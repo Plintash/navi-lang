@@ -1088,7 +1088,9 @@ pub struct GenericParam {
 /// The type's generic parameters and where clause.
 #[derive(Clone, Debug)]
 pub struct Generics {
-    /// The parameters, in order.
+    /// The lifetime parameters, in order (names include the leading quote: `'a`).
+    pub lifetimes: Vec<GenericParam>,
+    /// The type and const parameters, in order.
     pub params: Vec<GenericParam>,
     /// The where clause's predicates as written ("" if none).
     pub where_clause: String,
@@ -1227,11 +1229,14 @@ impl TypeInfo {
         self.variants[0].fields.clone()
     }
 
-    /// The type with its parameters: Name<T, N>.
+    /// The type with its parameters: Name<'a, T, N>.
     pub fn self_type(&self) -> Code {
         let mut c = self.name.to_code();
-        if self.generics.params.len() > 0 {
+        if self.generics.lifetimes.len() > 0 || self.generics.params.len() > 0 {
             let mut ps: Vec<Code> = Vec::new();
+            for l in self.generics.lifetimes.iter() {
+                ps.push(l.name.to_code());
+            }
             for p in self.generics.params.iter() {
                 ps.push(p.name.to_code());
             }
@@ -1242,14 +1247,17 @@ impl TypeInfo {
         c
     }
 
-    /// <T, const N: usize>: the parameters without their bounds (a helper
+    /// <'a, T, const N: usize>: the parameters without their bounds (a helper
     /// type's declaration), empty if none.
     pub fn params(&self) -> Code {
         let mut c = Code::new();
-        if self.generics.params.len() == 0 {
+        if self.generics.lifetimes.len() == 0 && self.generics.params.len() == 0 {
             return c;
         }
         let mut ps: Vec<Code> = Vec::new();
+        for l in self.generics.lifetimes.iter() {
+            ps.push(l.name.to_code());
+        }
         for p in self.generics.params.iter() {
             let mut x = Code::new();
             if p.is_const {
@@ -1328,8 +1336,16 @@ impl TypeInfo {
     /// type of the derive's: self_ty is it with them).
     pub fn impl_for_type(&self, trait_path: &str, bound: Code, self_ty: Code, items: Code) -> Code {
         let mut c = Code::from_text("impl");
-        if self.generics.params.len() > 0 {
+        if self.generics.lifetimes.len() > 0 || self.generics.params.len() > 0 {
             let mut ps: Vec<Code> = Vec::new();
+            for l in self.generics.lifetimes.iter() {
+                let mut x = l.name.to_code();
+                if l.bounds.len() > 0 {
+                    x.push_str(":");
+                    x.push_str(l.bounds.as_str());
+                }
+                ps.push(x);
+            }
             for p in self.generics.params.iter() {
                 let mut x = Code::new();
                 if p.is_const {
@@ -2578,23 +2594,7 @@ impl Dec {
         let module = self.str();
         let vis = self.str();
         let attrs = self.attrs();
-        let mut params = Vec::new();
-        self.open();
-        while !self.at_close() {
-            self.open();
-            let pname = self.ident();
-            let is_const = self.int() != 0;
-            let bounds = self.str();
-            let ty = self.str();
-            self.close();
-            params.push(GenericParam {
-                name: pname,
-                is_const,
-                bounds,
-                ty,
-            });
-        }
-        let where_clause = self.str();
+        let generics = self.generics();
         let is_enum = self.int() != 0;
         let mut variants = Vec::new();
         self.open();
@@ -2612,36 +2612,40 @@ impl Dec {
             module,
             vis,
             attrs,
-            generics: Generics {
-                params,
-                where_clause,
-            },
+            generics,
             is_enum,
             variants,
             by_ref: false,
         }
     }
 
-    // [params] where: a type's or function's generics.
+    // [params] where: a type's or function's generics (kind 2 = lifetime).
     fn generics(&mut self) -> Generics {
+        let mut lifetimes = Vec::new();
         let mut params = Vec::new();
         self.open();
         while !self.at_close() {
             self.open();
             let pname = self.ident();
-            let is_const = self.int() != 0;
+            let kind = self.int();
             let bounds = self.str();
             let ty = self.str();
             self.close();
-            params.push(GenericParam {
+            let gp = GenericParam {
                 name: pname,
-                is_const,
+                is_const: kind == 1,
                 bounds,
                 ty,
-            });
+            };
+            if kind == 2 {
+                lifetimes.push(gp);
+            } else {
+                params.push(gp);
+            }
         }
         let where_clause = self.str();
         Generics {
+            lifetimes,
             params,
             where_clause,
         }

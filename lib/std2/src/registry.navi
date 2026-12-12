@@ -1,0 +1,71 @@
+//! Registries: tables of items declared anywhere in the program
+//! (docs/macros.md), as Rust's `inventory` and `linkme` crates give.
+//!
+//! A library declares a [`Registry`] as a `static`; any crate that depends
+//! on it adds items with `#[register(path)]` on a `static` of the item
+//! type, often written by an attribute macro. Every registered `static` of
+//! the crates linked into the program is in the table, even if nothing
+//! names it, in the order of the statics' paths (the same in every build).
+//!
+//! The items are added while the program's statics are initialized,
+//! before `main` runs: a static whose initializer reads a registry may see
+//! only part of it.
+
+use crate::{cell::UnsafeCell, marker::Sync, vec::Vec};
+
+struct RegistryInner<T: 'static> {
+    keys: Vec<&'static str>,
+    items: Vec<&'static T>,
+}
+
+/// A table of references to the items registered to it with `#[register(path)]`.
+pub struct Registry<T: 'static> {
+    inner: UnsafeCell<RegistryInner<T>>,
+}
+
+// SAFETY: `Registry::add` is only called during single-threaded static
+// initialization before `main`. After `main` starts, a `Registry` is only read.
+unsafe impl<T: Sync + 'static> Sync for Registry<T> {}
+
+impl<T: 'static> Registry<T> {
+    /// Returns an empty registry (the program's registrations fill it).
+    pub fn new() -> Registry<T> {
+        Registry {
+            inner: UnsafeCell::new(RegistryInner {
+                keys: Vec::new(),
+                items: Vec::new(),
+            }),
+        }
+    }
+
+    /// Returns references to the registered items, in the order of their
+    /// statics' paths.
+    pub fn items(&self) -> &[&'static T] {
+        unsafe { (*self.inner.get()).items.as_slice() }
+    }
+
+    /// Returns the number of registered items.
+    pub fn len(&self) -> usize {
+        unsafe { (*self.inner.get()).items.len() }
+    }
+
+    /// Returns `true` if no item is registered.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Adds `item` under `key` (its static's path), in key order. The
+    /// compiler calls this for each `#[register]` static.
+    #[doc(hidden)]
+    pub fn add(&self, key: &'static str, item: &'static T) {
+        unsafe {
+            let inner = &mut *self.inner.get();
+            let mut i = inner.keys.len();
+            while i > 0 && inner.keys[i - 1] > key {
+                i -= 1;
+            }
+            inner.keys.insert(i, key);
+            inner.items.insert(i, item);
+        }
+    }
+}

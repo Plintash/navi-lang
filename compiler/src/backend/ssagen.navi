@@ -1896,15 +1896,21 @@ impl Builder {
                 return;
             }
             mir::CAST_ENUM => {
+                let vs = self.fg.g.p.info.adts[&from.d().id].variants;
+                let mut neg = false;
+                for v in vs.iter() {
+                    if v.discr < 0 {
+                        neg = true;
+                    }
+                }
                 if !x.is_place() || fc.kind != C_MEM {
                     let (w0, _) = self.operand(x, &fc);
-                    let r = self.int_conv(w0, false, ty_bytes(w0.ty), dc.t0);
+                    let r = self.int_conv(w0, neg, ty_bytes(w0.ty), dc.t0);
                     self.assign_words(place, dc, r, None);
                     return;
                 }
                 let (p, _, _) = self.addr(x.place());
                 let l = self.fg.g.lay_of(from);
-                let vs = self.fg.g.p.info.adts[&from.d().id].variants;
                 if l.tag != layout::TAG_INT {
                     let d = if vs.len() > 0 { vs[0].discr } else { 0 };
                     let r = self.cnst(dc.t0, canon(dc.t0, d));
@@ -1913,12 +1919,6 @@ impl Builder {
                 }
                 let tp = self.off_ptr(p, l.tag_off);
                 let tag = self.load(int_ty(l.tag_size), tp);
-                let mut neg = false;
-                for v in vs.iter() {
-                    if v.discr < 0 {
-                        neg = true;
-                    }
-                }
                 let r = self.int_conv(tag, neg, l.tag_size, dc.t0);
                 self.assign_words(place, dc, r, None);
                 return;

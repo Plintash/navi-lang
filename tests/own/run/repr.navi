@@ -1,0 +1,136 @@
+// #[repr(...)] layout, enum discriminants, unions, and derives on types with lifetimes.
+
+use std::mem::{align_of, size_of};
+use std::marker::PhantomData;
+
+#[repr(C)]
+struct CS {
+    a: u8,
+    b: u32,
+    c: u16,
+}
+
+#[repr(packed)]
+struct Packed1 {
+    a: u8,
+    b: u64,
+    c: u16,
+}
+
+#[repr(C, packed)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[repr(packed(2))]
+struct Packed2 {
+    a: u8,
+    b: u64,
+    c: u8,
+}
+
+#[repr(align(16))]
+struct Aligned16 {
+    x: u32,
+}
+
+#[repr(C, align(32))]
+struct CAligned32 {
+    a: u8,
+    b: u64,
+}
+
+#[repr(transparent)]
+struct TransparentStruct<T> {
+    _m: PhantomData<u64>,
+    val: T,
+}
+
+#[repr(transparent)]
+enum TransparentEnum {
+    Only((), u32),
+}
+
+#[repr(u8)]
+enum ColorU8 {
+    Red = 1,
+    Green = 200,
+    Blue,
+}
+
+#[repr(i8)]
+enum SignedI8 {
+    Neg = -5,
+    Zero = 0,
+    Pos = 42,
+}
+
+#[repr(i16)]
+enum SignedI16 {
+    Low = -1000,
+    High = 1000,
+}
+
+#[repr(u32)]
+enum BigTag {
+    A = 0,
+    B = 1,
+}
+
+#[repr(C)]
+enum CEnum {
+    X = 10,
+    Y = 20,
+}
+
+#[repr(C)]
+enum NoNiche<'a> {
+    None,
+    Some(&'a i32),
+}
+
+enum WithNiche<'a> {
+    None,
+    Some(&'a i32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Borrowed<'a> {
+    s: &'a str,
+    n: i32,
+}
+
+fn main() {
+    println(`${size_of::<CS>()} ${align_of::<CS>()}`);
+    println(`${size_of::<Packed1>()} ${align_of::<Packed1>()}`);
+    println(`${size_of::<EpollEvent>()} ${align_of::<EpollEvent>()}`);
+    println(`${size_of::<Packed2>()} ${align_of::<Packed2>()}`);
+    println(`${size_of::<Aligned16>()} ${align_of::<Aligned16>()}`);
+    println(`${size_of::<CAligned32>()} ${align_of::<CAligned32>()}`);
+    println(`${size_of::<TransparentStruct<u32>>()} ${align_of::<TransparentStruct<u32>>()}`);
+    println(`${size_of::<TransparentEnum>()} ${align_of::<TransparentEnum>()}`);
+
+    // Packed field read/write (unaligned access)
+    let ev = EpollEvent { events: 0x11223344, data: 0x0102030405060708 };
+    let e = ev.events;
+    let d = ev.data;
+    println(`${e} ${d}`);
+
+    // Enum repr sizes & casts
+    println(`${size_of::<ColorU8>()} ${ColorU8::Green as u32} ${ColorU8::Blue as u32}`);
+    let neg = SignedI8::Neg;
+    println(`${size_of::<SignedI8>()} ${neg as i32} ${SignedI8::Pos as i32}`);
+    let lo = SignedI16::Low;
+    println(`${size_of::<SignedI16>()} ${lo as i32} ${SignedI16::High as i32}`);
+    println(`${size_of::<BigTag>()} ${size_of::<CEnum>()} ${CEnum::Y as i32}`);
+    println(`${size_of::<WithNiche<'static>>()} ${size_of::<NoNiche<'static>>()}`);
+
+    // Derive on type with lifetime parameter
+    let b1 = Borrowed { s: "hi", n: 7 };
+    let b2 = b1.clone();
+    assert_eq(&b1, &b2);
+    let b3 = Borrowed { s: "hi", n: 8 };
+    assert(b1 < b3);
+    println(`${b1:?}`);
+}

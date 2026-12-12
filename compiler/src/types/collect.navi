@@ -951,10 +951,23 @@ impl Collector {
             return *ai;
         }
         let g = self.generics_of(d);
+        let is_enum = d.kind == resolve::DEF_ENUM;
+        let is_union = match &d.node {
+            Node::Item(Item::Struct(n)) => n.is_union,
+            _ => false,
+        };
+        let attrs = match &d.node {
+            Node::Item(Item::Struct(n)) => &n.base.attrs,
+            Node::Item(Item::Enum(n)) => &n.base.attrs,
+            _ => &Vec::new(),
+        };
+        let repr = self.parse_repr(d, attrs, is_enum, is_union);
         let ai = &mut AdtInfo {
             def: d,
             generics: g,
-            is_enum: d.kind == resolve::DEF_ENUM,
+            is_enum,
+            is_union,
+            repr,
             kind: ast::StructKind::Named,
             fields: Vec::new(),
             variants: Vec::new(),
@@ -1007,10 +1020,251 @@ impl Collector {
                     next += 1;
                     ai.variants.push(vi);
                 }
+                if ai.repr.int >= 0 {
+                    let ik = ai.repr.int as IntKind;
+                    let (lo, hi): (i64, i64) = match ik {
+                        I8 => (-128, 127),
+                        U8 => (0, 255),
+                        I16 => (-32768, 32767),
+                        U16 => (0, 65535),
+                        I32 => (-2147483648, 2147483647),
+                        U32 => (0, 4294967295),
+                        _ => (i64::MIN, i64::MAX),
+                    };
+                    for v in ai.variants.iter() {
+                        let bad = if ik == U64 || ik == USIZE || ik == U128 {
+                            v.discr < 0
+                        } else {
+                            v.discr < lo || v.discr > hi
+                        };
+                        if bad {
+                            self.errorf(
+                                d.file,
+                                v.def.pos,
+                                `discriminant value ${v.discr} does not fit in #[repr(${int_name(ik)})]`
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                if ai.repr.transparent && ai.variants.len() != 1 {
+                    self.errorf(
+                        d.file,
+                        d.pos,
+                        "#[repr(transparent)] enum must have exactly one variant".to_string(),
+                    );
+                }
             }
             _ => {}
         }
         ai
+    }
+
+    // Parses and validates #[repr(...)] attributes on a struct, union or enum.
+    fn parse_repr(
+        &mut self,
+        d: &Def,
+        attrs: &Vec<&ast::Attr>,
+        is_enum: bool,
+        is_union: bool,
+    ) -> Repr {
+        let mut r = default_repr();
+        let mut has_rust = false;
+        for a in attrs.iter() {
+            if a.path.segments.len() != 1 || a.path.segments[0].name.value != "repr" {
+                continue;
+            }
+            let toks = &a.args;
+            if toks.len() == 0 {
+                self.errorf(
+                    d.file,
+                    a.path.pos(),
+                    "#[repr(...)] requires a representation hint".to_string(),
+                );
+                continue;
+            }
+            let mut i = 0;
+            while i < toks.len() {
+                let t = &toks[i];
+                if t.kind == crate::syntax::token::COMMA {
+                    i += 1;
+                    continue;
+                }
+                if t.kind != crate::syntax::token::IDENT {
+                    self.errorf(
+                        d.file,
+                        t.pos,
+                        `unrecognized representation hint '${t.text}'`.to_string(),
+                    );
+                    i += 1;
+                    continue;
+                }
+                let name = t.text;
+                let pos = t.pos;
+                i += 1;
+                // Optional parenthesized argument, e.g. packed(2) or align(16).
+                let mut arg_val: Option<i64> = None;
+                let mut has_arg = false;
+                if i < toks.len() && toks[i].kind == crate::syntax::token::L_PAREN {
+                    has_arg = true;
+                    i += 1;
+                    if i < toks.len() && toks[i].kind == crate::syntax::token::INT {
+                        let s = toks[i].text.replace("_", "");
+                        arg_val = s.parse::<i64>().ok();
+                        i += 1;
+                    }
+                    while i < toks.len() && toks[i].kind != crate::syntax::token::R_PAREN {
+                        i += 1;
+                    }
+                    if i < toks.len() {
+                        i += 1; // consume ')'
+                    }
+                }
+                match name {
+                    "C" => {
+                        if has_arg {
+                            self.errorf(d.file, pos, "#[repr(C)] takes no arguments".to_string());
+                        }
+                        r.c = true;
+                    }
+                    "Rust" => {
+                        if has_arg {
+                            self.errorf(d.file, pos, "#[repr(Rust)] takes no arguments".to_string());
+                        }
+                        has_rust = true;
+                    }
+                    "transparent" => {
+                        if has_arg {
+                            self.errorf(
+                                d.file,
+                                pos,
+                                "#[repr(transparent)] takes no arguments".to_string(),
+                            );
+                        }
+                        r.transparent = true;
+                    }
+                    "packed" => {
+                        let n = if has_arg {
+                            match arg_val {
+                                Some(v) if v > 0 && (v & (v - 1)) == 0 && v <= 1 << 29 => v,
+                                _ => {
+                                    self.errorf(
+                                        d.file,
+                                        pos,
+                                        "#[repr(packed(N))]: N must be a power of two".to_string(),
+                                    );
+                                    1
+                                }
+                            }
+                        } else {
+                            1
+                        };
+                        if r.packed == 0 || n < r.packed {
+                            r.packed = n;
+                        }
+                    }
+                    "align" => {
+                        let n = if has_arg {
+                            match arg_val {
+                                Some(v) if v > 0 && (v & (v - 1)) == 0 && v <= 1 << 29 => v,
+                                _ => {
+                                    self.errorf(
+                                        d.file,
+                                        pos,
+                                        "#[repr(align(N))]: N must be a power of two".to_string(),
+                                    );
+                                    0
+                                }
+                            }
+                        } else {
+                            self.errorf(
+                                d.file,
+                                pos,
+                                "#[repr(align(N))] requires an alignment".to_string(),
+                            );
+                            0
+                        };
+                        if n > r.align {
+                            r.align = n;
+                        }
+                    }
+                    "i128" | "u128" => {
+                        self.errorf(
+                            d.file,
+                            pos,
+                            `#[repr(${name})] is not supported`.to_string(),
+                        );
+                    }
+                    "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
+                    | "usize" => {
+                        if has_arg {
+                            self.errorf(
+                                d.file,
+                                pos,
+                                `#[repr(${name})] takes no arguments`.to_string(),
+                            );
+                        }
+                        let ik: IntKind = match name {
+                            "i8" => I8,
+                            "i16" => I16,
+                            "i32" => I32,
+                            "i64" => I64,
+                            "isize" => ISIZE,
+                            "u8" => U8,
+                            "u16" => U16,
+                            "u32" => U32,
+                            "u64" => U64,
+                            _ => USIZE,
+                        };
+                        if !is_enum {
+                            self.errorf(
+                                d.file,
+                                pos,
+                                `#[repr(${name})] is only allowed on enums`.to_string(),
+                            );
+                        } else if r.int >= 0 && r.int != ik as i8 {
+                            self.errorf(
+                                d.file,
+                                pos,
+                                "conflicting integer #[repr(...)] hints on enum".to_string(),
+                            );
+                        } else {
+                            r.int = ik as i8;
+                        }
+                    }
+                    _ => {
+                        self.errorf(
+                            d.file,
+                            pos,
+                            `unrecognized representation hint '${name}'`.to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if r.packed > 0 && r.align > 0 {
+            self.errorf(
+                d.file,
+                d.pos,
+                "#[repr(packed)] and #[repr(align)] cannot be combined".to_string(),
+            );
+        }
+        if r.packed > 0 && is_enum {
+            self.errorf(
+                d.file,
+                d.pos,
+                "#[repr(packed)] is not allowed on enums".to_string(),
+            );
+        }
+        if r.transparent && (r.c || has_rust || r.int >= 0 || r.packed > 0 || r.align > 0) {
+            self.errorf(
+                d.file,
+                d.pos,
+                "#[repr(transparent)] cannot be combined with other #[repr(...)] hints".to_string(),
+            );
+        }
+        let _ = is_union;
+        r
     }
 
     fn lower_fields(&mut self, e: Env, d: &mut Def, fs: &Vec<&ast::Field>) -> Vec<&mut Field> {

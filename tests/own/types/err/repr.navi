@@ -1,0 +1,65 @@
+// #[repr(...)] validation errors.
+
+#[repr()] //~ ERROR #[repr(...)] requires a representation hint
+struct Empty {}
+
+#[repr(bogus)] //~ ERROR unrecognized representation hint 'bogus'
+struct Unknown {}
+
+#[repr(packed, align(8))]
+struct PackedAndAlign { //~ ERROR #[repr(packed)] and #[repr(align)] cannot be combined
+    x: u32,
+}
+
+#[repr(packed)]
+enum PackedEnum { //~ ERROR #[repr(packed)] is not allowed on enums
+    A,
+}
+
+#[repr(u8)] //~ ERROR #[repr(u8)] is only allowed on enums
+struct IntOnStruct {
+    x: u8,
+}
+
+#[repr(transparent, C)]
+struct TransparentC { //~ ERROR #[repr(transparent)] cannot be combined with other #[repr(...)] hints
+    x: u32,
+}
+
+#[repr(transparent)]
+enum TransparentTwo { //~ ERROR #[repr(transparent)] enum must have exactly one variant
+    A(u32),
+    B(u32),
+}
+
+#[repr(align(3))] //~ ERROR #[repr(align(N))]: N must be a power of two
+struct BadAlign {
+    x: u32,
+}
+
+#[repr(packed(6))] //~ ERROR #[repr(packed(N))]: N must be a power of two
+struct BadPacked {
+    x: u32,
+}
+
+#[repr(u8)]
+enum Overflow {
+    A = 256, //~ ERROR discriminant value 256 does not fit in #[repr(u8)]
+}
+
+#[repr(u8)]
+enum NegUnsigned {
+    A = -1, //~ ERROR discriminant value -1 does not fit in #[repr(u8)]
+}
+
+#[repr(u8, u16)] //~ ERROR conflicting integer #[repr(...)] hints on enum
+enum ConflictInt {
+    A,
+}
+
+#[repr(i128)] //~ ERROR #[repr(i128)] is not supported
+enum BadI128 {
+    A,
+}
+
+fn main() {}

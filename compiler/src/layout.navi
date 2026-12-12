@@ -226,19 +226,31 @@ impl Computer {
 
     /// Lays out fields in declaration order with natural alignment.
     fn record(&mut self, fields: &Vec<&Type>) -> &mut Layout {
+        self.record_repr(fields, 0, 0)
+    }
+
+    fn record_repr(&mut self, fields: &Vec<&Type>, packed: i64, min_align: i64) -> &mut Layout {
         let l = lay(0, 1);
         let mut off = 0i64;
         for f in fields.iter() {
             let fl = self.of(*f);
-            off = align_to(off, fl.align);
+            let fa = if packed > 0 && packed < fl.align {
+                packed
+            } else {
+                fl.align
+            };
+            off = align_to(off, fa);
             l.fields.push(off);
             for p in fl.ptrs.iter() {
                 l.ptrs.push(off + *p);
             }
             off += fl.size;
-            if fl.align > l.align {
-                l.align = fl.align;
+            if fa > l.align {
+                l.align = fa;
             }
+        }
+        if min_align > l.align {
+            l.align = min_align;
         }
         l.size = align_to(off, l.align);
         l
@@ -338,17 +350,56 @@ impl Computer {
 
     fn adt(&mut self, t: &Type) -> &mut Layout {
         let ai = self.info.adts[&t.d().id];
+        let repr = ai.repr.clone();
         if !ai.is_enum {
             let fts = self.field_types(t, -1);
-            return self.record(&fts);
+            if ai.is_union {
+                let l = lay(0, 1);
+                let mut max_size = 0i64;
+                for f in fts.iter() {
+                    let fl = self.of(*f);
+                    l.fields.push(0);
+                    let fa = if repr.packed > 0 && repr.packed < fl.align {
+                        repr.packed
+                    } else {
+                        fl.align
+                    };
+                    if fa > l.align {
+                        l.align = fa;
+                    }
+                    if fl.size > max_size {
+                        max_size = fl.size;
+                    }
+                    for p in fl.ptrs.iter() {
+                        if !l.ptrs.contains(p) {
+                            l.ptrs.push(*p);
+                        }
+                    }
+                }
+                if repr.align > l.align {
+                    l.align = repr.align;
+                }
+                l.size = align_to(max_size, l.align);
+                return l;
+            }
+            return self.record_repr(&fts, repr.packed, repr.align);
         }
         let n = ai.variants.len();
         if n == 0 {
-            return lay(0, 1);
+            return lay(0, if repr.align > 1 { repr.align } else { 1 });
+        }
+        // Single-variant #[repr(transparent)] enum: layout of its fields (no tag).
+        if repr.transparent && n == 1 {
+            let fts = self.field_types(t, 0);
+            let rl = self.record(&fts);
+            rl.variants.push(rl.fields.clone());
+            rl.fields = Vec::new();
+            return rl;
         }
         // Option-like enums: one unit variant and one variant holding a single
-        // non-null pointer use the null pointer for the unit variant.
-        if n == 2 {
+        // non-null pointer use the null pointer for the unit variant (disabled
+        // under #[repr(C)] or #[repr(int)]).
+        if n == 2 && !repr.c && repr.int < 0 {
             let mut unit = 0;
             while unit < 2 {
                 let other = 1 - unit;
@@ -359,7 +410,12 @@ impl Computer {
                         || ft.kind == types::K_FN && ft.abi.len() == 0
                     {
                         let fl = self.of(ft);
-                        let l = lay(fl.size, fl.align);
+                        let al = if repr.align > fl.align {
+                            repr.align
+                        } else {
+                            fl.align
+                        };
+                        let l = lay(align_to(fl.size, al), al);
                         l.tag = TAG_NICHE;
                         l.niche_variant = unit;
                         l.variants.push(Vec::new());
@@ -372,7 +428,8 @@ impl Computer {
                 unit += 1;
             }
         }
-        // Tag: the smallest integer that holds every discriminant.
+        // Tag: explicit #[repr(int)] / #[repr(C)], or the smallest integer
+        // that holds every discriminant.
         let mut min_d = ai.variants[0].discr;
         let mut max_d = ai.variants[0].discr;
         for v in ai.variants.iter() {
@@ -383,7 +440,15 @@ impl Computer {
                 max_d = v.discr;
             }
         }
-        let tag_size = if min_d >= 0 && max_d <= 0xff || min_d >= -128 && max_d <= 127 {
+        let tag_size = if repr.int >= 0 {
+            int_size(repr.int as types::IntKind)
+        } else if repr.c {
+            if min_d >= -2147483648 && max_d <= 0xffffffff {
+                4
+            } else {
+                8
+            }
+        } else if min_d >= 0 && max_d <= 0xff || min_d >= -128 && max_d <= 127 {
             1
         } else if min_d >= -32768 && max_d <= 0xffff {
             2
@@ -392,7 +457,8 @@ impl Computer {
         } else {
             8
         };
-        let l = lay(0, tag_size);
+        let tag_align = if tag_size == 16 { 8 } else { tag_size };
+        let l = lay(0, tag_align);
         l.tag = TAG_INT;
         l.tag_size = tag_size;
         let mut max_end = tag_size;
@@ -436,6 +502,9 @@ impl Computer {
                 max_end = off;
             }
             i += 1;
+        }
+        if repr.align > l.align {
+            l.align = repr.align;
         }
         l.size = align_to(max_end, l.align);
         l

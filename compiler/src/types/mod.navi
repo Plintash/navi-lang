@@ -1467,10 +1467,37 @@ pub struct Field {
     pub rty: Option<&Type>,
 }
 
+/// Representation attributes (#[repr(...)]) of a struct, union or enum.
+#[derive(Clone)]
+pub struct Repr {
+    /// #[repr(C)]
+    pub c: bool,
+    /// #[repr(transparent)]
+    pub transparent: bool,
+    /// #[repr(u8/i8/...)]: -1 if none, else an IntKind (I8..U128).
+    pub int: i8,
+    /// #[repr(packed)] or #[repr(packed(N))]: 0 if not packed, else N.
+    pub packed: i64,
+    /// #[repr(align(N))]: 0 if none, else N.
+    pub align: i64,
+}
+
+pub fn default_repr() -> Repr {
+    Repr {
+        c: false,
+        transparent: false,
+        int: -1,
+        packed: 0,
+        align: 0,
+    }
+}
+
 pub struct AdtInfo {
     pub def: &mut Def,
     pub generics: &mut Generics,
     pub is_enum: bool,
+    pub is_union: bool,
+    pub repr: Repr,
     pub kind: StructKind,
     pub fields: Vec<&mut Field>,
     pub variants: Vec<&mut VariantInfo>,

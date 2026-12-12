@@ -92,9 +92,22 @@ pub fn encode(e: &mut Enc, it: &Item, module: &str, src: &str) {
     e.close();
 }
 
-// [params] where.
+// [params] where (lifetimes encoded first with kind 2).
 fn generics_of(e: &mut Enc, generics: &Generics) {
     e.open();
+    for lp in generics.lifetimes.iter() {
+        e.open();
+        e.str(`'${lp.name.value}`.to_string().as_str());
+        e.int(lp.name.pos as i64);
+        e.int(2);
+        let mut bs: Vec<String> = Vec::new();
+        for b in lp.bounds.iter() {
+            bs.push(`'${b.value}`.to_string());
+        }
+        e.str(bs.join(" + ").as_str());
+        e.str("");
+        e.close();
+    }
     for p in generics.params.iter() {
         e.open();
         e.str(p.name.value.as_str());
