@@ -142,7 +142,7 @@ impl Builder {
         // (An async block's body owns its environment, as a FnOnce's.)
         let once = {
             let t = self.type_of(x);
-            t.kind == types::K_CLOSURE && (t.int == 1 || t.int == 2)
+            t.kind == types::K_CLOSURE && (t.int == 1 || t.int == 2 || t.int == 5)
         };
         let mut found: Vec<CapPath> = Vec::new();
         self.cap_walk(body, CAP_VALUE, &inside, once, &mut found);
@@ -484,10 +484,19 @@ impl Builder {
     /// Lowers closure x of ownership semantics into its own Func and stores
     /// the closure value (its environment: the captures) in dest.
     pub fn own_closure(&mut self, x: &Expr, dest: Place) {
-        let (params, body) = match &x.kind {
-            ExprKind::Closure { params, body, .. } => (params.clone(), *body),
+        let (is_async, params, body) = match &x.kind {
+            ExprKind::Closure {
+                is_async,
+                params,
+                body,
+                ..
+            } => (*is_async, params.clone(), *body),
             _ => panic("not a closure"),
         };
+        if is_async {
+            self.own_async_closure(x, params, body, dest);
+            return;
+        }
         let vt = self.type_of(x);
         let ft = if vt.kind == types::K_CLOSURE {
             vt.el()
@@ -593,6 +602,243 @@ impl Builder {
                 closure: Some(f),
             },
         );
+    }
+
+    // Lowers an async closure (async [move] |params| body): its closure value
+    // holds the captured environment, and calling it returns a coroutine future
+    // (CallRefFuture when lending, CallOnceFuture when by-value or non-lending).
+    fn own_async_closure(
+        &mut self,
+        x: &Expr,
+        params: Vec<&ast::Param>,
+        body: &Expr,
+        dest: Place,
+    ) {
+        let vt = self.type_of(x);
+        let caps = self.own_captures(x);
+        let mut env_tys: Vec<&Type> = Vec::new();
+        for c in caps.iter() {
+            env_tys.push(match c.mode {
+                CAP_VALUE => c.ty,
+                CAP_MUT => self.ctx().reference(true, c.ty),
+                _ => self.ctx().reference(false, c.ty),
+            });
+        }
+        let env_ty = self.ctx().tuple(env_tys.clone());
+        let par = self.ctx().shared();
+        self.info.closure_envs.insert(x.id, env_ty, par);
+        let main_wf = if vt.int == 4 {
+            let wf_ref = self.build_async_closure_pair(
+                x,
+                vt,
+                &caps,
+                &env_tys,
+                env_ty,
+                &params,
+                body,
+                true,
+            );
+            let wf_once = self.build_async_closure_pair(
+                x,
+                vt,
+                &caps,
+                &env_tys,
+                env_ty,
+                &params,
+                body,
+                false,
+            );
+            wf_ref.async_once = Some(wf_once);
+            wf_ref
+        } else {
+            self.build_async_closure_pair(x, vt, &caps, &env_tys, env_ty, &params, body, false)
+        };
+        let ops = self.capture_ops(x, &caps);
+        self.assign(
+            dest,
+            Rvalue::Aggregate {
+                kind: AGG_CLOSURE,
+                ty: vt,
+                variant: 0,
+                ops,
+                closure: Some(main_wf),
+            },
+        );
+    }
+
+    // Builds the coroutine future and call-wrapper function for an async
+    // closure (by_ref = true for CallRefFuture, false for CallOnceFuture).
+    fn build_async_closure_pair(
+        &mut self,
+        x: &Expr,
+        vt: &Type,
+        caps: &Vec<CapPath>,
+        env_tys: &Vec<&Type>,
+        env_ty: &Type,
+        params: &Vec<&ast::Param>,
+        body: &Expr,
+        by_ref: bool,
+    ) -> &mut Func {
+        let ft = vt.el();
+        let out_ty = ft.ret.unwrap();
+        let fut_ty = self.ctx().async_closure_fut(vt, by_ref);
+        let fut_key = types::closure_env_key(fut_ty);
+        let passed_env_ty = if by_ref {
+            self.ctx().reference(vt.is_mut, env_ty)
+        } else {
+            env_ty
+        };
+        let mut cenv_tys: Vec<&Type> = Vec::new();
+        cenv_tys.push(passed_env_ty);
+        for pt in ft.elems.iter() {
+            cenv_tys.push(*pt);
+        }
+        let cenv_ty = self.ctx().tuple(cenv_tys);
+        let u32_ = self.ctx().int(types::U32);
+        let mut parts: Vec<&Type> = Vec::new();
+        parts.push(u32_);
+        parts.push(cenv_ty);
+        let value_ty = self.ctx().tuple(parts.clone());
+        let par = self.ctx().shared();
+        self.info.closure_envs.insert(fut_key, value_ty, par);
+        let cname = `${self.fn_.name}::{async_closure#${self.p.closure_base + self.p.closures.len()}}`
+            .to_string();
+        let coro = new_func(cname, None, self.fn_.owner, self.fn_.file);
+        coro.closure = true;
+        coro.coroutine = Some((fut_ty, x.pos(), false));
+        coro.closure_id = fut_key;
+        coro.captures = parts;
+        self.p.closures.push(coro);
+        let cx_ty = self.context_ref_type();
+        let child = &mut Builder {
+            p: self.p,
+            info: self.info,
+            body: self.body,
+            fn_: coro,
+            cur: -1,
+            locals: HashMap::new(),
+            captures: HashMap::new(),
+            env_local: 0,
+            loops: Vec::new(),
+            ldepth: 0,
+            defer_scopes: Vec::new(),
+            closure_node: Some(x),
+            closure_caps: self.closure_caps,
+            defer_closures: self.defer_closures,
+            or_bound: None,
+            own: true,
+            drops: Vec::new(),
+            extend: false,
+            extend_refs: Vec::new(),
+            extend_scope: 0,
+            pos: x.pos(),
+            guard_alias: None,
+            cap_paths: caps.clone(),
+            cap_env: None,
+            async_cx: None,
+        };
+        child.new_local(out_ty, "");
+        child.env_local = child.new_local(cenv_ty, "env");
+        child.cap_env = Some(if by_ref {
+            local_place(child.env_local).field(0).deref()
+        } else {
+            local_place(child.env_local).field(0)
+        });
+        child.async_cx = Some(child.new_local(cx_ty, "cx"));
+        coro.nargs = 2;
+        child.cur = child.new_block() as i64;
+        child.push_scope(true);
+        child.scope_local(child.env_local, true);
+        let mut i = 0;
+        while i < params.len() {
+            child.bind_pattern(params[i].pat, local_place(child.env_local).field(i + 1));
+            i += 1;
+        }
+        child.expr_into(body, local_place(0));
+        child.return_();
+        child.drops.pop();
+        finish_func(self.p, coro);
+
+        // Wrapper function: fn(env: passed_env_ty, arg0, ...) -> fut_ty.
+        let st_ty = match self.info.closure_env(fut_ty) {
+            Some(e) => e.elems[0],
+            None => u32_,
+        };
+        let wname = `${self.fn_.name}::{closure#${self.p.closure_base + self.p.closures.len()}}`
+            .to_string();
+        let wf = new_func(wname, None, self.fn_.owner, self.fn_.file);
+        wf.closure = true;
+        wf.closure_id = if !by_ref && vt.int == 4 {
+            x.id | 0x20000000
+        } else {
+            x.id
+        };
+        wf.captures = env_tys.clone();
+        self.p.closures.push(wf);
+        let wb = &mut Builder {
+            p: self.p,
+            info: self.info,
+            body: self.body,
+            fn_: wf,
+            cur: -1,
+            locals: HashMap::new(),
+            captures: HashMap::new(),
+            env_local: 0,
+            loops: Vec::new(),
+            ldepth: 0,
+            defer_scopes: Vec::new(),
+            closure_node: Some(x),
+            closure_caps: self.closure_caps,
+            defer_closures: self.defer_closures,
+            or_bound: None,
+            own: true,
+            drops: Vec::new(),
+            extend: false,
+            extend_refs: Vec::new(),
+            extend_scope: 0,
+            pos: x.pos(),
+            guard_alias: None,
+            cap_paths: Vec::new(),
+            cap_env: None,
+            async_cx: None,
+        };
+        wb.new_local(fut_ty, "");
+        let env_l = wb.new_local(passed_env_ty, "env");
+        let mut alocs: Vec<usize> = Vec::new();
+        i = 0;
+        while i < ft.elems.len() {
+            alocs.push(wb.new_local(ft.elems[i], `arg${i}`.to_string().as_str()));
+            i += 1;
+        }
+        wf.nargs = 1 + alocs.len();
+        wb.cur = wb.new_block() as i64;
+        let mut ce_ops: Vec<Operand> = Vec::new();
+        ce_ops.push(copy(local_place(env_l)));
+        for a in alocs.iter() {
+            ce_ops.push(copy(local_place(*a)));
+        }
+        let ce = wb.temp(cenv_ty);
+        wb.assign(ce.clone(), aggregate(AGG_TUPLE, cenv_ty, 0, ce_ops));
+        let mut vops: Vec<Operand> = Vec::new();
+        vops.push(int_const(
+            C_INT,
+            crate::mir::coroutine::STATE_UNRESUMED,
+            st_ty,
+        ));
+        vops.push(copy(ce));
+        wb.assign(
+            local_place(0),
+            Rvalue::Aggregate {
+                kind: AGG_CLOSURE,
+                ty: fut_ty,
+                variant: 0,
+                ops: vops,
+                closure: Some(coro),
+            },
+        );
+        wb.terminate(Term::Return);
+        finish_func(self.p, wf);
+        wf
     }
 
     /// The captures caps of closure (or async block) x, taken here: by

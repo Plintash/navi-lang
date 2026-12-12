@@ -299,8 +299,9 @@ impl Sb {
             // (Ownership semantics: a closure's, function's or fn pointer's
             // Fn::call, FnMut::call_mut, FnOnce::call_once, for dyn Fn: the
             // call with the tuple's elements as the arguments.)
-            "Fn" | "FnMut" | "FnOnce" => {
-                let callee = if method == "call_once" {
+            "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce" => {
+                let by_val = method == "call_once" || method == "async_call_once";
+                let callee = if by_val {
                     a1.clone()
                 } else {
                     a1.deref()
@@ -314,7 +315,11 @@ impl Sb {
                 }
                 let next = self.block();
                 self.term(Term::Call {
-                    fn_op: copy(callee),
+                    fn_op: if by_val {
+                        Operand::Move(callee)
+                    } else {
+                        copy(callee)
+                    },
                     args: ops,
                     dest: ret,
                     target: next as i64,
@@ -625,7 +630,7 @@ impl Sb {
             types::K_CLOSURE => {
                 // (An async block's future: the function dropping it, by
                 // its state; the call made direct by mono::own_closure_call.)
-                if t.int == 2 && !t.is_self {
+                if types::is_coroutine(t) {
                     let rt = self.ctx.reference(true, t);
                     let r = self.local(rt);
                     self.assign(

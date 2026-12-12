@@ -243,6 +243,29 @@ fn erase_bounds(bs: &Vec<&TraitRef>) -> Vec<&TraitRef> {
     out
 }
 
+/// Whether t is a coroutine future (async block int=2, or an async closure's
+/// CallOnceFuture int=6 / CallRefFuture int=7).
+pub fn is_coroutine(t: &Type) -> bool {
+    t.kind == K_CLOSURE && !t.is_self && (t.int == 2 || t.int == 6 || t.int == 7)
+}
+
+/// Whether t is an async closure (int=3 non-lending, int=4 lending, int=5 once).
+pub fn is_async_closure(t: &Type) -> bool {
+    t.kind == K_CLOSURE && !t.is_self && (t.int == 3 || t.int == 4 || t.int == 5)
+}
+
+/// Key in Info.closure_envs (and Func.closure_id) for closure/coroutine type t.
+pub fn closure_env_key(t: &Type) -> u32 {
+    let id = t.len as u32;
+    if t.int == 6 {
+        id | 0x40000000
+    } else if t.int == 7 {
+        id | 0x80000000
+    } else {
+        id
+    }
+}
+
 pub fn same(a: &Type, b: &Type) -> bool {
     std::ptr::eq(a, b)
 }
@@ -953,6 +976,43 @@ impl Ctx {
             ..blank(K_CLOSURE)
         })
     }
+    /// The type of an async closure (kind: 3 non-lending, 4 lending, 5 once).
+    pub fn async_closure(
+        &mut self,
+        def: &mut Def,
+        id: u32,
+        at: i32,
+        sig: &Type,
+        args: Vec<&Type>,
+        is_mut: bool,
+        kind: IntKind,
+    ) -> &Type {
+        self.intern(Type {
+            def: Some(def),
+            len: id as i64,
+            index: at,
+            elem: Some(sig),
+            args,
+            is_mut,
+            int: kind,
+            ..blank(K_CLOSURE)
+        })
+    }
+    /// The CallOnceFuture (int=6) or CallRefFuture (int=7) of async closure c.
+    pub fn async_closure_fut(&mut self, c: &Type, by_ref: bool) -> &Type {
+        let out = c.el().ret.unwrap();
+        let sig = self.func(Vec::new(), out, "");
+        self.intern(Type {
+            def: c.def,
+            len: c.len,
+            index: c.index,
+            elem: Some(sig),
+            args: c.args.clone(),
+            is_mut: by_ref && c.is_mut,
+            int: if by_ref { 7 } else { 6 },
+            ..blank(K_CLOSURE)
+        })
+    }
 
     /// Closure or function item type t with its signature and arguments
     /// replaced.
@@ -1270,9 +1330,14 @@ fn write_bounds(b: &mut String, bounds: &Vec<&TraitRef>) {
 /// The trait part of a trait reference (without Self): Iterator<Item = i32>.
 pub fn trait_ref_string(tr: &TraitRef) -> String {
     let mut b = tr.trait_def().name.clone();
-    // std's Fn and FnMut as written: Fn(A, B) -> C.
+    // std's Fn/AsyncFn traits as written: Fn(A, B) -> C.
     let d = tr.trait_def();
-    if (b == "Fn" || b == "FnMut" || b == "FnOnce")
+    if (b == "Fn"
+        || b == "FnMut"
+        || b == "FnOnce"
+        || b == "AsyncFn"
+        || b == "AsyncFnMut"
+        || b == "AsyncFnOnce")
         && d.krate.is_std
         && tr.args.len() == 1
         && tr.args[0].kind == K_TUPLE

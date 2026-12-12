@@ -34,6 +34,37 @@ pub trait Fn<Args>: FnMut<Args> {
     fn call(&self, args: Args) -> Self::Output;
 }
 
+/// An asynchronous function that can be called once by value (Rust 1.85).
+pub trait AsyncFnOnce<Args> {
+    /// The future returned by calling this function.
+    type CallOnceFuture: crate::future::Future<Output = Self::Output>;
+    /// The output of the returned future.
+    type Output;
+
+    /// Calls the async function by value, returning its future.
+    fn async_call_once(self, args: Args) -> Self::CallOnceFuture
+    where
+        Self: Sized;
+}
+
+/// An asynchronous function that can be called through `&mut`, returning a
+/// future that may borrow from the closure's environment.
+pub trait AsyncFnMut<Args>: AsyncFnOnce<Args> {
+    /// The future returned by calling this function through `&` or `&mut`.
+    type CallRefFuture<'a>: crate::future::Future<Output = Self::Output>
+    where
+        Self: 'a;
+
+    /// Calls the async function through `&mut self`.
+    fn async_call_mut(&mut self, args: Args) -> Self::CallRefFuture<'_>;
+}
+
+/// An asynchronous function that can be called through `&`.
+pub trait AsyncFn<Args>: AsyncFnMut<Args> {
+    /// Calls the async function through `&self`.
+    fn async_call(&self, args: Args) -> Self::CallRefFuture<'_>;
+}
+
 /// The `+` operator.
 pub trait Add<Rhs = Self> {
     type Output;

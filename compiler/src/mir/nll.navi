@@ -295,12 +295,16 @@ impl Nll {
                 if t.is_self {
                     return t;
                 }
-                match self.envs.get(&(t.len as u32)) {
+                let key = types::closure_env_key(t);
+                match self.envs.get(&key) {
                     Some(es) => {
                         let tt = self.ctx().tuple(es.clone());
                         self.renumber(tt)
                     }
-                    None => t,
+                    None => match self.info.closure_env(t) {
+                        Some(env) => self.renumber(env),
+                        None => t,
+                    },
                 }
             }
             // (fn pointers' regions are bound by them: not related here.)
@@ -559,6 +563,25 @@ impl Nll {
         } else {
             sup0
         };
+        // Builtin AsyncFnMut::CallRefFuture<'r> related to the concrete
+        // coroutine tuple (state, (&'r [mut] Env, args...)).
+        if sub.kind == types::K_PROJ
+            && sub.d().name == "CallRefFuture"
+            && sub.args.len() >= 1
+            && sup.kind == types::K_TUPLE
+            && sup.elems.len() >= 2
+            && sup.elems[1].kind == types::K_TUPLE
+            && sup.elems[1].elems.len() >= 1
+            && sup.elems[1].elems[0].kind == types::K_REF
+        {
+            if let Some(r) = sup.elems[1].elems[0].ret {
+                self.relate(sub.args[0], r, v, pos);
+            }
+            if let Some(s) = sub.tr().self_ty {
+                self.relate(s, sup.elems[1].elems[0].el(), xform(v, INVARIANT), pos);
+            }
+            return;
+        }
         if sub.kind != sup.kind {
             return;
         }

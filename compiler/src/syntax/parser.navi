@@ -1464,7 +1464,10 @@ impl Parser {
                 && self.kind() == L_PAREN
                 && (seg.name.value == "Fn"
                     || seg.name.value == "FnMut"
-                    || seg.name.value == "FnOnce")
+                    || seg.name.value == "FnOnce"
+                    || seg.name.value == "AsyncFn"
+                    || seg.name.value == "AsyncFnMut"
+                    || seg.name.value == "AsyncFnOnce")
             {
                 seg.args = Some(self.fn_trait_args());
             }
@@ -2460,20 +2463,23 @@ impl Parser {
         match k {
             L_PAREN => return self.paren_or_tuple(),
             L_BRACKET => return self.array(),
-            OR | OR_OR => return self.closure(false),
+            OR | OR_OR => return self.closure(false, false),
             KW_MOVE if self.peek(1).kind == OR || self.peek(1).kind == OR_OR => {
                 self.next();
                 self.own(t.pos, "a move closure");
-                return self.closure(true);
+                return self.closure(true, false);
             }
             KW_ASYNC => {
                 self.next();
                 self.own(t.pos, "async");
                 let is_move = self.got(KW_MOVE);
+                if self.kind() == OR || self.kind() == OR_OR {
+                    return self.closure(is_move, true);
+                }
                 if self.kind() != L_BRACE {
                     let tt = self.tok();
                     let d = self.describe(&tt);
-                    self.errorf(tt.pos, `expected '{' after async, found ${d}`.to_string());
+                    self.errorf(tt.pos, `expected '{' or '|' after async, found ${d}`.to_string());
                     return self.mk_expr(ExprKind::Bad(t.pos));
                 }
                 let body = self.block();
@@ -2898,8 +2904,8 @@ impl Parser {
         self.mk_expr(ExprKind::StructLit { path, fields, base })
     }
 
-    // |params| body (after move, is_move).
-    fn closure(&mut self, is_move: bool) -> &Expr {
+    // [async] [move] |params| body.
+    fn closure(&mut self, is_move: bool, is_async: bool) -> &Expr {
         let pos = self.pos();
         let mut params = Vec::new();
         if !self.got(OR_OR) {
@@ -2930,6 +2936,7 @@ impl Parser {
             return self.mk_expr(ExprKind::Closure {
                 pos,
                 is_move,
+                is_async,
                 params,
                 result,
                 body,
@@ -2939,6 +2946,7 @@ impl Parser {
         self.mk_expr(ExprKind::Closure {
             pos,
             is_move,
+            is_async,
             params,
             result: None,
             body,

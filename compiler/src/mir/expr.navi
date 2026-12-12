@@ -1614,6 +1614,12 @@ impl Builder {
         if self.own && self.own_dyn_call(fun, call_args, dest.clone(), lparen) {
             return;
         }
+        // (Ownership semantics: a lending async closure or a generic F: AsyncFn*
+        // is called through AsyncFn::async_call / AsyncFnMut::async_call_mut /
+        // AsyncFnOnce::async_call_once so NLL tracks CallRefFuture's borrow.)
+        if self.own && self.own_async_fn_call(fun, call_args, dest.clone(), lparen) {
+            return;
+        }
         // (Ownership semantics: a callee that is a place, (self.f)(x), is
         // called where it is: borrowed for Fn and FnMut, not copied out.)
         let mut f = if self.own && is_place_expr(fun) && !matches_path(fun) {
@@ -1778,6 +1784,124 @@ impl Builder {
         };
         let mut targs = Vec::new();
         targs.push(at);
+        let mut args = Vec::new();
+        args.push(Operand::Move(r));
+        args.push(Operand::Move(tup));
+        self.call(self.trait_fn(m, t, targs), args, dest, pos);
+        true
+    }
+
+    // Ownership semantics: a call of a lending async closure (K_CLOSURE int==4)
+    // or a generic F: AsyncFn / AsyncFnMut / AsyncFnOnce (without Fn* bounds)
+    // lowered to AsyncFn::async_call(&f, (args..)) / async_call_mut / async_call_once.
+    fn own_async_fn_call(
+        &mut self,
+        fun: &Expr,
+        call_args: &Vec<&Expr>,
+        dest: Place,
+        pos: Pos,
+    ) -> bool {
+        let t0 = self.type_of(fun);
+        let mut t = t0;
+        let mut n = 0;
+        while t.kind == types::K_REF && n < 8 {
+            t = t.el();
+            n += 1;
+        }
+        let mut how = "";
+        let mut args_ty: Option<&Type> = None;
+        if t.kind == types::K_CLOSURE && t.int == 4 {
+            how = if t.is_mut { "AsyncFnMut" } else { "AsyncFn" };
+            args_ty = Some(self.ctx().tuple(t.el().elems.clone()));
+        } else if t.kind == types::K_PARAM || t.kind == types::K_OPAQUE {
+            let mut bounds: Vec<&types::TraitRef> = Vec::new();
+            if t.kind == types::K_PARAM {
+                if let Some(d) = self.fn_.owner.or(self.fn_.def) {
+                    for p in self.info.generics_of(d).all_preds().iter() {
+                        if let Some(st) = p.trait_ref.self_ty {
+                            if types::same(st, t) {
+                                bounds.push(p.trait_ref);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for b in t.bounds.iter() {
+                    bounds.push(*b);
+                }
+            }
+            for b in bounds.iter() {
+                let bn = self.info.lang_name(b.trait_def());
+                if bn == "Fn" || bn == "FnMut" || bn == "FnOnce" {
+                    return false;
+                }
+                if (bn == "AsyncFn" || bn == "AsyncFnMut" || bn == "AsyncFnOnce")
+                    && b.args.len() == 1
+                {
+                    let better = how.len() == 0
+                        || bn == "AsyncFn"
+                        || (bn == "AsyncFnMut" && how == "AsyncFnOnce");
+                    if better {
+                        how = if bn == "AsyncFn" {
+                            "AsyncFn"
+                        } else if bn == "AsyncFnMut" {
+                            "AsyncFnMut"
+                        } else {
+                            "AsyncFnOnce"
+                        };
+                        args_ty = Some(b.args[0]);
+                    }
+                }
+            }
+        }
+        let at = match args_ty {
+            Some(a) => a,
+            None => return false,
+        };
+        let mut ops = Vec::new();
+        for a in call_args.iter() {
+            ops.push(self.operand(*a));
+        }
+        let tup = self.temp(at);
+        self.assign(tup.clone(), aggregate(AGG_TUPLE, at, 0, ops));
+        let mut targs = Vec::new();
+        targs.push(at);
+        if how == "AsyncFnOnce" {
+            let m = self
+                .info
+                .trait_item("AsyncFnOnce", "async_call_once")
+                .unwrap();
+            let fop = self.operand(fun);
+            let mut args = Vec::new();
+            args.push(fop);
+            args.push(Operand::Move(tup));
+            self.call(self.trait_fn(m, t, targs), args, dest, pos);
+            return true;
+        }
+        let is_mut = how == "AsyncFnMut";
+        let mut p = self.place_or_temp(fun);
+        let mut pt = t0;
+        while pt.kind == types::K_REF {
+            p = p.deref();
+            pt = pt.el();
+        }
+        let rt = self.ctx().reference(is_mut, t);
+        let r = self.temp(rt);
+        self.assign(
+            r.clone(),
+            Rvalue::Ref {
+                is_mut,
+                place: p,
+                kind: BK_PLAIN,
+            },
+        );
+        let m = if is_mut {
+            self.info
+                .trait_item("AsyncFnMut", "async_call_mut")
+                .unwrap()
+        } else {
+            self.info.trait_item("AsyncFn", "async_call").unwrap()
+        };
         let mut args = Vec::new();
         args.push(Operand::Move(r));
         args.push(Operand::Move(tup));

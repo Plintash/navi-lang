@@ -716,7 +716,7 @@ impl Mono {
                     }
                     self.p.auto_errs.insert(key, true);
                     let (subject, verb) = if st.kind == crate::types::K_CLOSURE {
-                        if st.int == 2 {
+                        if crate::types::is_coroutine(st) {
                             ("future".to_string(), "holds")
                         } else {
                             ("closure".to_string(), "captures")
@@ -1092,7 +1092,7 @@ impl Mono {
                 None => self.p.func(d)?,
             }
         };
-        closure_in(host, t.len as u32)
+        closure_in(host, crate::types::closure_env_key(t))
     }
 
     // A function constant naming the instance it runs (none: unchanged).
@@ -1469,6 +1469,14 @@ fn own_closure_call(
         }
         return false;
     }
+    let cf = if t.int == 4 && moved {
+        match cf.async_once {
+            Some(o) => o,
+            None => cf,
+        }
+    } else {
+        cf
+    };
     let pt = cf.locals[1].ty;
     let env = if pt.kind == crate::types::K_REF {
         let rt = p.info.ctx.reference(pt.is_mut, t);
@@ -1589,6 +1597,14 @@ fn closure_in(f: &Func, id: u32) -> Option<&mut Func> {
                         }
                         if let Some(x) = closure_in(*cf, id) {
                             return Some(x);
+                        }
+                        if let Some(o) = cf.async_once {
+                            if o.closure_id == id {
+                                return Some(o);
+                            }
+                            if let Some(x) = closure_in(o, id) {
+                                return Some(x);
+                            }
                         }
                     }
                 }

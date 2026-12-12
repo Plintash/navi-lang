@@ -405,11 +405,13 @@ impl FnCtx {
                 self.ctx().never
             }
             ExprKind::Closure {
+                is_move,
+                is_async,
                 params,
                 result,
                 body,
                 ..
-            } => self.closure(x.id, x.pos(), params, *result, *body, h),
+            } => self.closure(x.id, x.pos(), *is_move, *is_async, params, *result, *body, h),
             ExprKind::Select { pos, arms } => self.select_expr(*pos, arms, hint),
             ExprKind::Async { pos, body, .. } => self.async_block(x.id, *pos, *body, h),
             ExprKind::Await { x: inner, pos } => self.await_expr(*inner, *pos),
@@ -1104,7 +1106,16 @@ impl FnCtx {
         }
         match t.kind {
             K_FN => Some(t),
-            K_CLOSURE => Some(t.el()),
+            K_CLOSURE => {
+                if is_coroutine(t) {
+                    return None;
+                }
+                if is_async_closure(t) {
+                    let fut = self.ctx().async_closure_fut(t, t.int == 4);
+                    return Some(self.ctx().func(t.el().elems.clone(), fut, ""));
+                }
+                Some(t.el())
+            }
             K_PARAM | K_OPAQUE | K_DYN => {
                 let mut bounds: Vec<&TraitRef> = Vec::new();
                 if t.kind == K_PARAM {
@@ -1139,12 +1150,60 @@ impl FnCtx {
                         }
                     }
                 }
-                let ps = params?;
-                let r = match ret {
-                    Some(r) => r,
-                    None => self.ctx().unit,
+                if let Some(ps) = params {
+                    let r = match ret {
+                        Some(r) => r,
+                        None => self.ctx().unit,
+                    };
+                    return Some(self.ctx().func(ps, r, ""));
+                }
+                // AsyncFn / AsyncFnMut / AsyncFnOnce bound: returns the
+                // CallRefFuture (or CallOnceFuture for AsyncFnOnce) projection.
+                let mut async_kind = "";
+                let mut async_tr: Option<&TraitRef> = None;
+                let mut async_ps: Option<Vec<&Type>> = None;
+                for b in bounds.iter() {
+                    let n = self.lang_name(b.trait_def());
+                    if n != "AsyncFn" && n != "AsyncFnMut" && n != "AsyncFnOnce" {
+                        continue;
+                    }
+                    if b.args.len() == 1 {
+                        let a = self.inf.shallow(b.args[0]);
+                        if a.kind == K_TUPLE {
+                            let better = async_kind.len() == 0
+                                || n == "AsyncFn"
+                                || (n == "AsyncFnMut" && async_kind == "AsyncFnOnce");
+                            if better {
+                                async_kind = if n == "AsyncFn" {
+                                    "AsyncFn"
+                                } else if n == "AsyncFnMut" {
+                                    "AsyncFnMut"
+                                } else {
+                                    "AsyncFnOnce"
+                                };
+                                async_tr = Some(*b);
+                                async_ps = Some(a.elems.clone());
+                            }
+                        }
+                    }
+                }
+                let ps = async_ps?;
+                let tr = async_tr?;
+                let base_tr = &TraitRef {
+                    tdef: tr.tdef,
+                    self_ty: Some(t),
+                    args: tr.args.clone(),
+                    bindings: Vec::new(),
                 };
-                Some(self.ctx().func(ps, r, ""))
+                let assoc_name = if async_kind == "AsyncFnOnce" {
+                    "CallOnceFuture"
+                } else {
+                    "CallRefFuture"
+                };
+                let assoc = self.c.find_assoc_type_in_supers(base_tr, assoc_name)?;
+                let owner = self.c.trait_ref_for(base_tr, assoc.parent.unwrap());
+                let fut = self.ctx().proj(assoc, owner);
+                Some(self.ctx().func(ps, fut, ""))
             }
             _ => None,
         }
@@ -1871,6 +1930,8 @@ impl FnCtx {
         &mut self,
         id: u32,
         at: Pos,
+        is_move: bool,
+        is_async: bool,
         params: &Vec<&ast::Param>,
         result: Option<&ast::Type>,
         body: &Expr,
@@ -1887,6 +1948,7 @@ impl FnCtx {
             }
             None => None,
         };
+        let mut from_async_bound = false;
         // A fn value expected: a closure that captures nothing is one (as
         // Rust coerces it to a fn pointer); else the closure has a type of
         // its own (docs/mono.md), its signature from a Fn or FnMut bound
@@ -1897,8 +1959,9 @@ impl FnCtx {
             if let Some(ht) = h {
                 let hv = self.inf.shallow(ht);
                 if hv.kind == K_INFER {
-                    if let Some(sig) = self.sig_from_pending(hv) {
+                    if let Some((sig, is_ab)) = self.sig_from_pending(hv) {
                         fn_hint = Some(sig);
+                        from_async_bound = is_ab;
                         own = true;
                     }
                 }
@@ -1942,7 +2005,16 @@ impl FnCtx {
         let ret = match result {
             Some(r) => self.lower(r),
             None => match fn_hint {
-                Some(fh) => fh.ret.unwrap(),
+                Some(fh) => {
+                    if is_async && !from_async_bound {
+                        match self.future_output_of(fh.ret.unwrap()) {
+                            Some(out) => out,
+                            None => self.inf.fresh(),
+                        }
+                    } else {
+                        fh.ret.unwrap()
+                    }
+                }
                 None => self.inf.fresh(),
             },
         };
@@ -1951,8 +2023,9 @@ impl FnCtx {
         self.ret = Some(ret);
         self.loops = Vec::new();
         self.closures.push((id, false));
-        // (.await in a closure is not in the async block around it.)
-        self.in_async.push(false);
+        // (.await in a sync closure is not in an enclosing async block; in an
+        // async closure it is.)
+        self.in_async.push(is_async);
         let bt = self.infer(body, Some(ret));
         // (A mismatch is the innermost tail's: an async fn's body is in a
         // block of generated code.)
@@ -1971,7 +2044,7 @@ impl FnCtx {
         let sig = self.ctx().func(ps, ret, "");
         let caps = self.captures_anything(id, body);
         self.closure_caps.insert(id, caps);
-        if expect_fn {
+        if expect_fn && !is_async {
             if caps {
                 self.errorf(at, CAPTURING_FN.to_string());
             }
@@ -1994,7 +2067,83 @@ impl FnCtx {
         };
         let key = (line as i32) * 4096 + col as i32;
         let once = owner.krate.ownership && self.moves_captures(id, body);
+        if is_async {
+            let kind: IntKind = if once {
+                5
+            } else if caps && self.async_closure_lends(id, is_move, writes, body) {
+                4
+            } else {
+                3
+            };
+            return self.ctx().async_closure(owner, id, key, sig, args, writes, kind);
+        }
         self.ctx().closure(owner, id, key, sig, args, writes, once)
+    }
+
+    // Whether an async closure lends from its environment (so it implements
+    // AsyncFn/AsyncFnMut rather than Fn/FnMut): a non-move closure that
+    // mutates a capture (&mut T is not Copy), or a move closure that captures
+    // any non-Copy local.
+    fn async_closure_lends(
+        &mut self,
+        id: u32,
+        is_move: bool,
+        writes: bool,
+        body: &Expr,
+    ) -> bool {
+        if !is_move {
+            return writes;
+        }
+        let mut inside: HashMap<u32, bool> = HashMap::new();
+        inside.insert(id, true);
+        crate::syntax::walk::inspect_expr(body, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Expr(x) = v {
+                match &x.kind {
+                    ExprKind::Closure { .. } | ExprKind::Async { .. } => {
+                        inside.insert(x.id, true);
+                    }
+                    _ => {}
+                }
+            }
+            true
+        });
+        let paths = self.info.res.paths;
+        let mut locals: Vec<u32> = Vec::new();
+        crate::syntax::walk::inspect_expr(body, |v: crate::syntax::walk::Visit| -> bool {
+            if let crate::syntax::walk::Visit::Expr(x) = v {
+                if let ExprKind::Path(p) = &x.kind {
+                    if let Some(r) = paths.get(&p.id) {
+                        if r.kind == resolve::RES_LOCAL
+                            && !inside.contains_key(&r.local.unwrap().fn_node.id())
+                        {
+                            let lid = r.local.unwrap().id;
+                            if !locals.contains(&lid) {
+                                locals.push(lid);
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        });
+        let copy_def = match self.lang("Copy") {
+            Some(d) => d,
+            None => return true,
+        };
+        for lid in locals.iter() {
+            let t = match self.body.locals.get(lid) {
+                Some(t) => self.inf.resolve(*t),
+                None => return true,
+            };
+            if t.kind == K_INFER {
+                return true;
+            }
+            let tr = trait_ref(copy_def, Some(t), Vec::new());
+            if self.holds(tr) != SEL_YES {
+                return true;
+            }
+        }
+        false
     }
 
     // Whether closure id (body) moves out of what it captures: a variable
@@ -2449,9 +2598,9 @@ impl FnCtx {
                 }
                 for b in bounds.iter() {
                     let n = self.lang_name(b.trait_def());
-                    if n == "Fn" {
+                    if n == "Fn" || n == "AsyncFn" {
                         fn_ = true;
-                    } else if n == "FnMut" {
+                    } else if n == "FnMut" || n == "AsyncFnMut" {
                         fn_mut = true;
                     }
                 }
@@ -2522,7 +2671,7 @@ impl FnCtx {
         None
     }
 
-    fn sig_from_pending(&mut self, v: &Type) -> Option<&Type> {
+    fn sig_from_pending(&mut self, v: &Type) -> Option<(&Type, bool)> {
         // (The bound's arguments may be projections waiting for their
         // self types: <Iter<&A> as Iterator>::Item.)
         self.solve_pending(false);
@@ -2541,7 +2690,8 @@ impl FnCtx {
                 continue;
             }
             let n = self.lang_name(o.tr.trait_def());
-            if (n != "Fn" && n != "FnMut" && n != "FnOnce") || o.tr.args.len() != 1 {
+            let is_ab = n == "AsyncFn" || n == "AsyncFnMut" || n == "AsyncFnOnce";
+            if (!is_ab && n != "Fn" && n != "FnMut" && n != "FnOnce") || o.tr.args.len() != 1 {
                 continue;
             }
             let a = self.inf.shallow(o.tr.args[0]);
@@ -2571,7 +2721,7 @@ impl FnCtx {
                 }
                 eprintln(`sig_from_pending: ${a2} -> ${pr:?}`);
             }
-            return Some(self.ctx().func(ps, r, ""));
+            return Some((self.ctx().func(ps, r, ""), is_ab));
         }
         None
     }

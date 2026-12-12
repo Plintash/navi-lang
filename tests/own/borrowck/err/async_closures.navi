@@ -1,0 +1,33 @@
+// Borrow checking for lending async closures and generic AsyncFnMut.
+
+use std::task::yield_now;
+
+async fn overlap_direct() {
+    let mut v: Vec<i32> = Vec::new();
+    let mut f = async move |x: i32| {
+        yield_now().await;
+        v.push(x);
+        v.len()
+    };
+    let a = f(1);
+    let b = f(2); //~ ERROR cannot borrow
+    let _ = (a, b);
+}
+
+async fn overlap_generic<F: AsyncFnMut(i32) -> usize>(f: &mut F) {
+    let a = f(1);
+    let b = f(2); //~ ERROR cannot borrow
+    let _ = (a, b);
+}
+
+async fn once_twice() {
+    let s = String::from("hi");
+    let f = async move || {
+        yield_now().await;
+        drop(s);
+    };
+    f().await;
+    f().await; //~ ERROR use of moved value
+}
+
+fn main() {}

@@ -1,0 +1,116 @@
+// Async closures (Rust 1.85): async |..| {..}, async move |..| {..},
+// AsyncFn / AsyncFnMut / AsyncFnOnce, lending captures across .await,
+// and interop with async fn and regular Fn returning Future.
+
+use std::future::{self, Future};
+use std::task::{block_on, yield_now};
+
+async fn add10(x: i32) -> i32 {
+    yield_now().await;
+    x + 10
+}
+
+async fn run_async_fn<F: AsyncFn(i32) -> i32>(f: &F, a: i32, b: i32) -> i32 {
+    let (x, y) = future::join(f(a), f(b)).await;
+    x + y
+}
+
+async fn run_async_fn_mut<F: AsyncFnMut(i32) -> usize>(f: &mut F) -> usize {
+    let a = f(10).await;
+    let b = f(20).await;
+    let c = f(30).await;
+    a + b + c
+}
+
+async fn run_async_fn_once<F: AsyncFnOnce() -> i32>(f: F) -> i32 {
+    f().await
+}
+
+// Simulates HTTP Server::serve / Router::route taking Fn(T) -> Fut.
+async fn run_fn_fut<F, Fut>(f: F, x: i32) -> i32
+where
+    F: Fn(i32) -> Fut,
+    Fut: Future<Output = i32>,
+{
+    f(x).await
+}
+
+fn main() {
+    block_on(async {
+        // 1. Non-capturing async closure.
+        let inc = async |x: i32| {
+            yield_now().await;
+            x + 1
+        };
+        println(`basic=${inc(41).await}`);
+
+        // 2. Shared-ref capturing async closure (concurrent calls ok).
+        let tag = String::from("hello");
+        let with_tag = async |x: i32| {
+            yield_now().await;
+            tag.len() as i32 + x
+        };
+        let (r1, r2) = future::join(with_tag(1), with_tag(2)).await;
+        println(`ref_cap=${r1},${r2}`);
+
+        // 3. Lending AsyncFnMut closure: owns Vec, mutates across .await.
+        let mut v: Vec<i32> = Vec::new();
+        let mut pusher = async move |x: i32| {
+            yield_now().await;
+            v.push(x);
+            v.len()
+        };
+        let n1 = pusher(1).await;
+        let n2 = pusher(2).await;
+        println(`lending_mut=${n1},${n2}`);
+
+        // 4. Lending AsyncFn closure: owns String, lends &self across .await,
+        //    concurrent calls via &f allowed!
+        let owned = String::from("abcd");
+        let reader = async move |x: i32| {
+            yield_now().await;
+            owned.len() as i32 + x
+        };
+        let (c1, c2) = future::join(reader(10), reader(20)).await;
+        println(`lending_ref=${c1},${c2}`);
+
+        // 5. Consuming AsyncFnOnce closure.
+        let bye = String::from("gone");
+        let consume = async move || {
+            yield_now().await;
+            let n = bye.len() as i32;
+            drop(bye);
+            n
+        };
+        println(`once=${run_async_fn_once(consume).await}`);
+
+        // 6. Generic AsyncFn with: async closure, lending async closure,
+        //    regular |x| async move {..}, and top-level async fn.
+        let g1 = run_async_fn(&inc, 1, 2).await;
+        let g2 = run_async_fn(&reader, 1, 2).await;
+        let reg = |x: i32| async move {
+            yield_now().await;
+            x * 2
+        };
+        let g3 = run_async_fn(&reg, 3, 4).await;
+        let g4 = run_async_fn(&add10, 5, 6).await;
+        println(`generic_fn=${g1},${g2},${g3},${g4}`);
+
+        // 7. Generic AsyncFnMut with lending async closure.
+        let mut acc: Vec<i32> = Vec::new();
+        let mut push2 = async move |x: i32| {
+            yield_now().await;
+            acc.push(x);
+            acc.len()
+        };
+        let gmut = run_async_fn_mut(&mut push2).await;
+        println(`generic_mut=${gmut}`);
+
+        // 8. Non-lending async closure passed where Fn(i32) -> Fut is expected.
+        let h = run_fn_fut(async |x: i32| {
+            yield_now().await;
+            x * 3
+        }, 7).await;
+        println(`fn_fut=${h}`);
+    });
+}
