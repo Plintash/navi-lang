@@ -1,0 +1,26 @@
+// Coinductive auto-trait solving (Send, Sync, Unpin) on recursive ADTs
+// through containers with written unsafe impls (Box, Vec, BTreeMap).
+
+use std::{collections::BTreeMap, rc::Rc};
+
+enum Good {
+    Leaf,
+    Boxed(Box<Good>),
+    List(Vec<Good>),
+    Map(BTreeMap<String, Good>),
+}
+
+struct Bad {
+    next: Option<Box<Bad>>,
+    rc: Rc<i32>,
+}
+
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+fn main() {
+    assert_send::<Good>();
+    assert_sync::<Good>();
+    assert_send::<Bad>(); //~ ERROR the trait bound Bad: Send is not satisfied
+    assert_sync::<Bad>(); //~ ERROR the trait bound Bad: Sync is not satisfied
+}
