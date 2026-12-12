@@ -1,8 +1,6 @@
-// std::base64, std::hex, std::pem and std::hash::{crc32, adler32} against the
-// RFC test vectors (the expected values are Python's base64 and zlib).
-//
-// G3-GAP: std::crypto (MD5, SHA-1, SHA-2, HMAC) tests from tests/run/codecs.navi
-// will be added when std::crypto is ported in G3.
+// std::base64, std::hex, std::pem, std::crypto (MD5, SHA-1, SHA-2, HMAC, subtle)
+// and std::hash::{crc32, adler32} against the RFC test vectors (the expected
+// values are Python's hashlib, base64 and zlib).
 use std::base64::{
     self, DecodeError, DecodeSliceError, EncodeSliceError, Engine, alphabet,
     engine::{
@@ -11,6 +9,12 @@ use std::base64::{
     },
     prelude::*,
 };
+use std::crypto::Digest;
+use std::crypto::hmac::{Hmac, Mac};
+use std::crypto::md5::Md5;
+use std::crypto::sha1::Sha1;
+use std::crypto::sha2::{Sha224, Sha256, Sha384, Sha512};
+use std::crypto::subtle::{ConstantTimeEq, constant_time_eq};
 use std::error::Error;
 use std::hash::{Hasher, adler32, crc32};
 use std::hex::{self, FromHex, FromHexError, ToHex};
@@ -247,4 +251,137 @@ fn checksums() {
     let mut ad2 = adler32::Adler32::from_checksum(adler32::hash(b"Wiki"));
     ad2.write_slice(b"pedia");
     assert_eq(ad2.checksum(), 0x11e60398);
+}
+
+#[test]
+fn digests() {
+    let mut million = Vec::new();
+    million.resize(1000000, b'a');
+    let inputs = [
+        b"".to_vec(),
+        b"abc".to_vec(),
+        b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".to_vec(),
+        million,
+    ];
+    // MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512 of each input.
+    let want = [
+        [
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+        ],
+        [
+            "900150983cd24fb0d6963f7d28e17f72",
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        ],
+        [
+            "8215ef0796a20bcaaae116d3876c664a",
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+            "75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b",
+            "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445",
+        ],
+        [
+            "7707d6ae4e027c70eea2a935c2296f21",
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f",
+            "20794655980c91d8bbb4c1ea97618a4bf03f42581948b2ee4ee7ad67",
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985",
+            "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b",
+        ],
+    ];
+    let mut i = 0;
+    while i < inputs.len() {
+        let data = &inputs[i];
+        let w = want[i];
+        assert_eq(hex::encode(Md5::digest(data)).as_str(), w[0]);
+        assert_eq(hex::encode(Sha1::digest(data)).as_str(), w[1]);
+        assert_eq(hex::encode(Sha224::digest(data)).as_str(), w[2]);
+        assert_eq(hex::encode(Sha256::digest(data)).as_str(), w[3]);
+        assert_eq(hex::encode(Sha384::digest(data)).as_str(), w[4]);
+        assert_eq(hex::encode(Sha512::digest(data)).as_str(), w[5]);
+        i += 1;
+    }
+}
+
+#[test]
+fn incremental_update() {
+    let mut h = Sha256::new();
+    h.update("ab");
+    h.update("c");
+    assert_eq(
+        hex::encode(h.finalize()).as_str(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+}
+
+#[test]
+fn hmac() {
+    let mut m = Hmac::<Sha256>::new_from_slice(b"key").unwrap();
+    m.update(b"The quick brown fox jumps over the lazy dog");
+    let tag = m.finalize();
+    assert_eq(
+        hex::encode(&tag).as_str(),
+        "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+    );
+    assert(
+        Hmac::<Sha256>::new_from_slice(b"key")
+            .unwrap()
+            .chain_update(b"The quick brown fox jumps over the lazy dog")
+            .verify_slice(&tag)
+            .is_ok(),
+    );
+    let m2 = Hmac::<Sha512>::new_from_slice(&[0xaau8; 131])
+        .unwrap()
+        .chain_update(b"Test Using Larger Than Block-Size Key - Hash Key First");
+    assert_eq(
+        hex::encode(m2.finalize()).as_str(),
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+    );
+
+    assert(constant_time_eq(b"secret", b"secret"));
+    assert(!constant_time_eq(b"secret", b"secreT"));
+    assert(!constant_time_eq(b"secret", b"secrets"));
+    let a = Vec::from([1u8, 2, 3]);
+    let b = Vec::from([1u8, 2, 3]);
+    let same: bool = a.ct_eq(&b).into();
+    assert(same);
+}
+
+// SHA-256 of every length 0 to 200 and of 1 MiB (the CPU's instructions
+// when it has them, else software; NAVI_DEBUG=noaes forces software): the
+// digests hashed together, as Python's hashlib gives.
+#[test]
+fn sha256_lengths() {
+    let mut outer = Sha256::new();
+    let mut n = 0usize;
+    while n <= 200 {
+        let mut data: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            data.push(((i * 7 + n) & 0xff) as u8);
+            i += 1;
+        }
+        outer.update(Sha256::digest(data.as_slice()).as_slice());
+        n += 1;
+    }
+    let mut big: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < (1 << 20) {
+        big.push(((i * 31) >> 3) as u8);
+        i += 1;
+    }
+    outer.update(Sha256::digest(big.as_slice()).as_slice());
+    assert_eq(
+        hex::encode(outer.finalize()).as_str(),
+        "e829e6cd0e0da7a5c13a1999d24293a746d6b3caed63017ef56a0ec8cd9691a3",
+    );
 }
