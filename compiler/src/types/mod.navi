@@ -193,7 +193,7 @@ pub fn trait_ref_has_regions(tr: &TraitRef) -> bool {
         return true;
     }
     for b in tr.bindings.iter() {
-        if b.ty.erased.is_some() {
+        if list_has_regions(&b.args) || b.ty.erased.is_some() {
             return true;
         }
     }
@@ -220,6 +220,7 @@ pub fn erase_trait_ref(tr: &TraitRef) -> &TraitRef {
     for b in tr.bindings.iter() {
         bindings.push(AssocBinding {
             name: b.name.clone(),
+            args: erase_list(&b.args),
             ty: erased(b.ty),
         });
     }
@@ -322,6 +323,7 @@ pub struct TraitRef {
 #[derive(Clone)]
 pub struct AssocBinding {
     pub name: String,
+    pub args: Vec<&Type>,
     pub ty: &Type,
 }
 
@@ -389,6 +391,7 @@ fn hash_trait_ref(h0: u64, tr: &TraitRef) -> u64 {
         for c in b.name.bytes() {
             h = mix(h, c as u64);
         }
+        h = hash_list(h, &b.args);
         h = mix(h, b.ty.id as u64);
     }
     h
@@ -447,7 +450,7 @@ fn hash_type(t: &Type) -> u64 {
             &t.args,
         ),
         K_PARAM => mix(mix(h, t.d().id as u64), if t.is_self { 1 } else { 0 }),
-        K_PROJ => hash_trait_ref(mix(h, t.d().id as u64), t.tr()),
+        K_PROJ => hash_list(hash_trait_ref(mix(h, t.d().id as u64), t.tr()), &t.args),
         K_DYN | K_OPAQUE => {
             let mut hd = mix(h, t.index as u64);
             if let Some(r) = t.ret {
@@ -481,7 +484,10 @@ fn trait_ref_eq(a: &TraitRef, b: &TraitRef) -> bool {
     }
     let mut i = 0;
     while i < a.bindings.len() {
-        if a.bindings[i].name != b.bindings[i].name || !same(a.bindings[i].ty, b.bindings[i].ty) {
+        if a.bindings[i].name != b.bindings[i].name
+            || !list_eq(&a.bindings[i].args, &b.bindings[i].args)
+            || !same(a.bindings[i].ty, b.bindings[i].ty)
+        {
             return false;
         }
         i += 1;
@@ -534,7 +540,7 @@ fn type_eq(a: &Type, b: &Type) -> bool {
                 && list_eq(&a.args, &b.args)
         }
         K_PARAM => a.d().id == b.d().id && a.is_self == b.is_self,
-        K_PROJ => a.d().id == b.d().id && trait_ref_eq(a.tr(), b.tr()),
+        K_PROJ => a.d().id == b.d().id && trait_ref_eq(a.tr(), b.tr()) && list_eq(&a.args, &b.args),
         K_DYN | K_OPAQUE => {
             if a.index != b.index || !same_opt(a.ret, b.ret) {
                 return false;
@@ -638,7 +644,11 @@ pub fn trait_key(tr: Option<&TraitRef>) -> String {
             };
             let mut b = `${t.trait_def().id}:${self_key}<${types_key(&t.args)}>`.to_string();
             for bd in t.bindings.iter() {
-                b.push_str(&`{${bd.name}=${bd.ty.id}}`.to_string());
+                if bd.args.len() > 0 {
+                    b.push_str(&`{${bd.name}<${types_key(&bd.args)}>=${bd.ty.id}}`.to_string());
+                } else {
+                    b.push_str(&`{${bd.name}=${bd.ty.id}}`.to_string());
+                }
             }
             b
         }
@@ -751,7 +761,7 @@ impl Ctx {
             K_ADT => self.adt(t.d(), erase_list(&t.args)),
             K_PROJ => {
                 let tr = erase_trait_ref(t.tr());
-                self.proj(t.d(), tr)
+                self.proj_args(t.d(), tr, erase_list(&t.args))
             }
             K_DYN => self.dyn_(erase_bounds(&t.bounds)),
             K_OPAQUE => {
@@ -1003,9 +1013,13 @@ impl Ctx {
         })
     }
     pub fn proj(&mut self, assoc: &mut Def, tr: &TraitRef) -> &Type {
+        self.proj_args(assoc, tr, Vec::new())
+    }
+    pub fn proj_args(&mut self, assoc: &mut Def, tr: &TraitRef, args: Vec<&Type>) -> &Type {
         self.intern(Type {
             def: Some(assoc),
             trait_ref: Some(tr),
+            args,
             ..blank(K_PROJ)
         })
     }
@@ -1204,6 +1218,11 @@ pub fn write_type(b: &mut String, t: &Type) {
             }
             b.push_str("::");
             b.push_str(t.d().name.as_str());
+            if t.args.len() > 0 {
+                b.push('<');
+                write_types(b, &t.args);
+                b.push('>');
+            }
         }
         K_DYN => {
             b.push_str("dyn ");
@@ -1280,6 +1299,11 @@ pub fn trait_ref_string(tr: &TraitRef) -> String {
                 b.push_str(", ");
             }
             b.push_str(tr.bindings[i].name.as_str());
+            if tr.bindings[i].args.len() > 0 {
+                b.push('<');
+                write_types(&mut b, &tr.bindings[i].args);
+                b.push('>');
+            }
             b.push_str(" = ");
             write_type(&mut b, tr.bindings[i].ty);
             i += 1;
@@ -1442,6 +1466,7 @@ pub struct ImplInfo {
 
 pub struct AssocTypeInfo {
     pub def: &mut Def,
+    pub generics: &mut Generics,
     pub bounds: Vec<&TraitRef>,
     pub value: Option<&Type>,
     /// value with regions (ownership semantics).

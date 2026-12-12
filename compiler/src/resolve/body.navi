@@ -692,18 +692,25 @@ impl Resolver {
         res
     }
 
+    fn resolve_generic_args(&mut self, s: &mut Scope, a: &GenericArgs) {
+        for l in a.lifetimes.iter() {
+            self.use_lifetime(s, *l);
+        }
+        for t in a.args.iter() {
+            self.resolve_type(s, *t);
+        }
+        for b in a.bindings.iter() {
+            if let Some(ga) = b.args {
+                self.resolve_generic_args(s, ga);
+            }
+            self.resolve_type(s, b.ty);
+        }
+    }
+
     fn resolve_path_inner(&mut self, s: &mut Scope, p: &Path, ns: Namespace) -> Res {
         for seg in p.segments.iter() {
             if let Some(a) = seg.args {
-                for l in a.lifetimes.iter() {
-                    self.use_lifetime(s, *l);
-                }
-                for t in a.args.iter() {
-                    self.resolve_type(s, *t);
-                }
-                for b in a.bindings.iter() {
-                    self.resolve_type(s, b.ty);
-                }
+                self.resolve_generic_args(s, a);
             }
         }
         if let Some(q) = p.qself {

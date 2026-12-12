@@ -1070,6 +1070,7 @@ impl Parser {
         self.where_clause(t.generics);
         if self.got(EQ) {
             t.ty = Some(self.typ());
+            self.where_clause(t.generics);
         }
         self.expect(SEMI);
         t
@@ -1539,6 +1540,7 @@ impl Parser {
         ga.args.push(self.mk_ty(TypeKind::Tuple { lparen, elems }));
         ga.bindings.push(&AssocBinding {
             name: name(lparen, "Output"),
+            args: None,
             ty: out,
         });
         ga
@@ -1569,11 +1571,20 @@ impl Parser {
                     }
                     ga.lifetimes.push(l);
                 }
-                _ if k == IDENT && self.peek(1).kind == EQ => {
+                _ if self.at_assoc_binding() => {
                     let nm = self.name();
-                    self.next();
+                    let args = if self.kind() == LT {
+                        Some(self.generic_args())
+                    } else {
+                        None
+                    };
+                    self.expect(EQ);
                     let t = self.typ();
-                    ga.bindings.push(&AssocBinding { name: nm, ty: t });
+                    ga.bindings.push(&AssocBinding {
+                        name: nm,
+                        args,
+                        ty: t,
+                    });
                 }
                 INT | MINUS | KW_TRUE | KW_FALSE | CHAR => {
                     // A const argument.
@@ -1594,6 +1605,55 @@ impl Parser {
         }
         self.expect_gt();
         ga
+    }
+
+    // Whether the current tokens start an associated type binding:
+    // Name = Ty or Name<...> = Ty (GAT).
+    fn at_assoc_binding(&self) -> bool {
+        if self.kind() != IDENT {
+            return false;
+        }
+        let k1 = self.peek(1).kind;
+        if k1 == EQ {
+            return true;
+        }
+        if k1 != LT {
+            return false;
+        }
+        let mut j = 2usize;
+        let mut depth: i32 = 1;
+        while depth > 0 {
+            let k = self.peek(j).kind;
+            match k {
+                LT => depth += 1,
+                GT => depth -= 1,
+                SHR => {
+                    depth -= 2;
+                    if depth <= 0 {
+                        return false;
+                    }
+                }
+                GE => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                SHR_EQ => {
+                    depth -= 2;
+                    if depth == 0 {
+                        return true;
+                    }
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                EOF | SEMI | R_BRACE => return false,
+                _ => {}
+            }
+            j += 1;
+        }
+        self.peek(j).kind == EQ
     }
 
     // --- Types ---------------------------------------------------------------

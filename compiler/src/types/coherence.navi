@@ -48,6 +48,10 @@ impl Collector {
                 Some(x) => *x,
                 None => continue,
             };
+            if item.kind == resolve::DEF_ASSOC_TYPE && decl.kind == resolve::DEF_ASSOC_TYPE {
+                self.check_assoc_type_impl(*item, decl, ii, itr, &tm);
+                continue;
+            }
             if item.kind != resolve::DEF_ASSOC_FN || decl.kind != resolve::DEF_ASSOC_FN {
                 continue;
             }
@@ -105,6 +109,71 @@ impl Collector {
                 self.errorf(item.file, item.pos, `method ${name} has an incompatible signature for trait ${ti.def.name}: expected ${want}, found ${got}`.to_string());
             }
         }
+    }
+
+    // Checks an impl's associated type (possibly a GAT) against the trait's
+    // declaration: matching generic parameters, and satisfying the trait's
+    // bounds on the associated type.
+    fn check_assoc_type_impl(
+        &mut self,
+        item: &mut Def,
+        decl: &mut Def,
+        ii: &mut ImplInfo,
+        itr: &TraitRef,
+        tm: &ParamMap,
+    ) {
+        let ia = self.assoc_type(item);
+        let da = self.assoc_type(decl);
+        let tname = itr.trait_def().name.clone();
+        if ia.generics.lifetimes.len() != da.generics.lifetimes.len() {
+            let n = ia.generics.lifetimes.len();
+            self.errorf(
+                item.file,
+                item.pos,
+                `associated type ${item.name} has ${n} lifetime parameter${plural(n)} but its declaration in trait ${tname} has ${da.generics.lifetimes.len()}`
+                    .to_string(),
+            );
+            return;
+        }
+        if ia.generics.params.len() != da.generics.params.len() {
+            let n = ia.generics.params.len();
+            self.errorf(
+                item.file,
+                item.pos,
+                `associated type ${item.name} has ${n} generic parameter${plural(n)} but its declaration in trait ${tname} has ${da.generics.params.len()}`
+                    .to_string(),
+            );
+            return;
+        }
+        let val = match ia.value {
+            Some(v) => v,
+            None => return,
+        };
+        if da.bounds.len() == 0 {
+            return;
+        }
+        let mut m: ParamMap = HashMap::new();
+        for (k, v) in tm.iter() {
+            m.insert(*k, *v);
+        }
+        let mut i = 0;
+        while i < da.generics.params.len() {
+            m.insert(da.generics.params[i].def.id, ia.generics.params[i].ty);
+            i += 1;
+        }
+        let fc = self.new_fn_ctx(item);
+        let nv = fc.norm_sig(val);
+        for b in da.bounds.iter() {
+            let nb = subst_trait_ref(self.ctx(), *b, &m, Some(ii.self_ty));
+            let tr = &TraitRef {
+                tdef: Some(nb.trait_def()),
+                self_ty: Some(nv),
+                args: nb.args.clone(),
+                bindings: nb.bindings.clone(),
+            };
+            fc.require(tr, item.pos);
+        }
+        fc.solve_pending(true);
     }
 
     // The rules of impls of the language's traits (ownership semantics,
@@ -371,9 +440,20 @@ impl Collector {
             };
             for t in self.supertraits(tr).iter() {
                 for ch in self.children_of(t.trait_def()).iter() {
-                    if ch.kind == resolve::DEF_ASSOC_TYPE && !given.contains_key(&ch.name) {
-                        let bn = b.trait_def().name.clone();
-                        self.errorf(file, pos, `the associated type ${ch.name} of trait ${t.trait_def().name} must be specified in dyn ${bn} (write dyn ${bn}<${ch.name} = ...>)`.to_string());
+                    if ch.kind == resolve::DEF_ASSOC_TYPE {
+                        let ai = self.assoc_type(*ch);
+                        if ai.generics.lifetimes.len() > 0 || ai.generics.params.len() > 0 {
+                            let bn = b.trait_def().name.clone();
+                            self.errorf(
+                                file,
+                                pos,
+                                `trait ${bn} cannot be made into an object: associated type ${ch.name} has generic parameters`
+                                    .to_string(),
+                            );
+                        } else if !given.contains_key(&ch.name) {
+                            let bn = b.trait_def().name.clone();
+                            self.errorf(file, pos, `the associated type ${ch.name} of trait ${t.trait_def().name} must be specified in dyn ${bn} (write dyn ${bn}<${ch.name} = ...>)`.to_string());
+                        }
                     }
                 }
             }

@@ -20,6 +20,8 @@ pub struct Obligation {
 pub struct PendingProj {
     /// The associated type.
     pub assoc: &mut Def,
+    /// The GAT arguments, if any.
+    pub args: Vec<&Type>,
     /// The inference variable standing for it.
     pub target: &Type,
 }
@@ -400,9 +402,16 @@ impl FnCtx {
         // the impl did not apply).
         if self_ty.kind == K_PROJ {
             let ptr = self.inf.resolve_trait_ref(self_ty.tr());
-            if !trait_ref_has_param(ptr) {
+            let gargs = self.inf.resolve_list(&self_ty.args);
+            let mut has_p = trait_ref_has_param(ptr);
+            for a in gargs.iter() {
+                if mentions(*a, K_PARAM, false) {
+                    has_p = true;
+                }
+            }
+            if !has_p {
                 let snap = self.snap();
-                match self.normalize_proj_now(self_ty.d(), ptr) {
+                match self.normalize_proj_now(self_ty.d(), ptr, &gargs) {
                     Some(n) => {
                         let nt = self.inf.shallow(n);
                         if nt.kind != K_PROJ {
@@ -418,7 +427,13 @@ impl FnCtx {
                     }
                     None => {
                         self.undo(snap);
-                        if trait_ref_has_infer(ptr) {
+                        let mut has_i = trait_ref_has_infer(ptr);
+                        for a in gargs.iter() {
+                            if has_infer(*a) {
+                                has_i = true;
+                            }
+                        }
+                        if has_i {
                             return (None, SEL_AMBIG);
                         }
                     }
@@ -519,6 +534,51 @@ impl FnCtx {
                         let sel = selection(SEL_DYN);
                         sel.pred = Some(h);
                         return (Some(sel), SEL_YES);
+                    }
+                }
+            }
+        }
+
+        // 2b. Bounds declared on an associated type (including GATs:
+        // `type CallRefFuture<'a>: Future<Output = Self::Output>`).
+        if self_ty.kind == K_PROJ {
+            let ai = self.c.assoc_type(self_ty.d());
+            if ai.bounds.len() > 0 {
+                let ptr = self_ty.tr();
+                let mut m: ParamMap = HashMap::new();
+                if let Some(ti) = self.c.trait_info(ptr.trait_def()) {
+                    let mut i = 0;
+                    while i < ti.generics.params.len() && i < ptr.args.len() {
+                        m.insert(ti.generics.params[i].def.id, ptr.args[i]);
+                        i += 1;
+                    }
+                }
+                let mut j = 0;
+                while j < ai.generics.params.len() && j < self_ty.args.len() {
+                    m.insert(ai.generics.params[j].def.id, self_ty.args[j]);
+                    j += 1;
+                }
+                for b in ai.bounds.clone().iter() {
+                    let nb = subst_trait_ref(self.ctx(), *b, &m, ptr.self_ty);
+                    let bound = &TraitRef {
+                        tdef: Some(nb.trait_def()),
+                        self_ty: Some(self_ty),
+                        args: nb.args.clone(),
+                        bindings: nb.bindings.clone(),
+                    };
+                    let mut hit: Option<&TraitRef> = None;
+                    for s in self.c.supertraits(bound).iter() {
+                        if hit.is_none() && s.trait_def().id == tr.trait_def().id {
+                            hit = Some(*s);
+                        }
+                    }
+                    if let Some(h) = hit {
+                        if self.probe_match(h, tr) {
+                            self.match_trait_ref(h, tr);
+                            let sel = selection(SEL_PARAM);
+                            sel.pred = Some(h);
+                            return (Some(sel), SEL_YES);
+                        }
                     }
                 }
             }
@@ -740,11 +800,17 @@ impl FnCtx {
             return None;
         }
         let ptr = self.inf.resolve_trait_ref(self_ty.tr());
+        let gargs = self.inf.resolve_list(&self_ty.args);
         if trait_ref_has_param(ptr) {
             return None;
         }
+        for a in gargs.iter() {
+            if mentions(*a, K_PARAM, false) {
+                return None;
+            }
+        }
         let snap = self.snap();
-        match self.normalize_proj_now(self_ty.d(), ptr) {
+        match self.normalize_proj_now(self_ty.d(), ptr, &gargs) {
             Some(n) => {
                 let nt = self.inf.shallow(n);
                 if nt.kind == K_PROJ {
@@ -782,7 +848,7 @@ impl FnCtx {
             self.pending = Vec::new();
             for ob in cur.iter() {
                 if let Some(pj) = ob.proj {
-                    let t = match self.normalize_proj_now(pj.assoc, ob.tr) {
+                    let t = match self.normalize_proj_now(pj.assoc, ob.tr, &pj.args) {
                         None => {
                             self.pending.push(*ob);
                             continue;
@@ -878,7 +944,8 @@ impl FnCtx {
                 bindings: Vec::new(),
             };
             let owner = self.c.trait_ref_for(full, assoc.parent.unwrap());
-            let got = match self.normalize_proj_now(assoc, owner) {
+            let gargs = self.normalize_list(&b.args);
+            let got = match self.normalize_proj_now(assoc, owner, &gargs) {
                 Some(g) => g,
                 None => {
                     let v = self.inf.fresh();
@@ -886,7 +953,11 @@ impl FnCtx {
                     self.pending.push(&mut Obligation {
                         tr: owner2,
                         pos,
-                        proj: Some(&mut PendingProj { assoc, target: v }),
+                        proj: Some(&mut PendingProj {
+                            assoc,
+                            args: gargs,
+                            target: v,
+                        }),
                     });
                     v
                 }
@@ -980,13 +1051,14 @@ impl FnCtx {
                 let ttr = t.tr();
                 let s = self.normalize(ttr.self_ty.unwrap());
                 let args = self.normalize_list(&ttr.args);
+                let gargs = self.normalize_list(&t.args);
                 let tr = &TraitRef {
                     tdef: Some(ttr.trait_def()),
                     self_ty: Some(s),
                     args,
                     bindings: Vec::new(),
                 };
-                if let Some(r) = self.normalize_proj_now(t.d(), tr) {
+                if let Some(r) = self.normalize_proj_now(t.d(), tr, &gargs) {
                     return r;
                 }
                 // Not decidable yet (the self type or a nested bound still has
@@ -997,6 +1069,7 @@ impl FnCtx {
                     pos: self.cur_pos,
                     proj: Some(&mut PendingProj {
                         assoc: t.d(),
+                        args: gargs,
                         target: v,
                     }),
                 });
@@ -1053,10 +1126,15 @@ impl FnCtx {
         }
     }
 
-    /// Tries to compute <tr.self as tr.trait>::assoc. It returns None if the
-    /// self type is not known well enough yet, or the projection itself if
-    /// it is rigid (a parameter without a binding).
-    pub fn normalize_proj_now(&mut self, assoc: &mut Def, tr: &TraitRef) -> Option<&Type> {
+    /// Tries to compute <tr.self as tr.trait>::assoc<gat_args>. It returns None
+    /// if the self type is not known well enough yet, or the projection itself
+    /// if it is rigid (a parameter without a binding).
+    pub fn normalize_proj_now(
+        &mut self,
+        assoc: &mut Def,
+        tr: &TraitRef,
+        gat_args: &Vec<&Type>,
+    ) -> Option<&Type> {
         let self_ty = self.inf.shallow(tr.self_ty.unwrap());
         if self_ty.kind == K_INFER && self.inf.vars[self_ty.var as usize].kind == VAR_GENERAL {
             return None;
@@ -1065,13 +1143,16 @@ impl FnCtx {
         let parent = assoc.parent.unwrap();
         for p in self.preds.clone().iter() {
             for b in p.bindings.iter() {
-                if b.name != assoc.name {
+                if b.name != assoc.name || b.args.len() != gat_args.len() {
                     continue;
                 }
                 let owner = self.c.trait_ref_for(*p, parent);
-                if owner.trait_def().id == parent.id && self.probe_match(owner, tr) {
-                    self.match_trait_ref(owner, tr);
-                    return Some(self.normalize(b.ty));
+                if owner.trait_def().id == parent.id {
+                    let snap = self.snap();
+                    if self.match_trait_ref(owner, tr) && self.inf.unify_all(&b.args, gat_args) {
+                        return Some(self.normalize(b.ty));
+                    }
+                    self.undo(snap);
                 }
             }
         }
@@ -1080,7 +1161,7 @@ impl FnCtx {
         if self_ty.kind == K_OPAQUE || self_ty.kind == K_DYN {
             for bd in self_ty.bounds.clone().iter() {
                 for b in bd.bindings.iter() {
-                    if b.name != assoc.name {
+                    if b.name != assoc.name || b.args.len() != gat_args.len() {
                         continue;
                     }
                     let full = &TraitRef {
@@ -1090,9 +1171,13 @@ impl FnCtx {
                         bindings: bd.bindings.clone(),
                     };
                     let owner = self.c.trait_ref_for(full, parent);
-                    if owner.trait_def().id == parent.id && self.probe_match(owner, tr) {
-                        self.match_trait_ref(owner, tr);
-                        return Some(self.normalize(b.ty));
+                    if owner.trait_def().id == parent.id {
+                        let snap = self.snap();
+                        if self.match_trait_ref(owner, tr) && self.inf.unify_all(&b.args, gat_args)
+                        {
+                            return Some(self.normalize(b.ty));
+                        }
+                        self.undo(snap);
                     }
                 }
             }
@@ -1140,11 +1225,12 @@ impl FnCtx {
                         self.ctx().err
                     });
                 }
-                let val: Option<&Type> = match ii.items.get(&assoc.name) {
-                    Some(item) => self.c.assoc_type(*item).value,
-                    None => self.c.assoc_type(assoc).value, // trait default
+                let (item, from_impl) = match ii.items.get(&assoc.name) {
+                    Some(item) => (*item, true),
+                    None => (assoc, false), // trait default
                 };
-                let v = match val {
+                let ai = self.c.assoc_type(item);
+                let v = match ai.value {
                     Some(v) => v,
                     None => return Some(self.ctx().err),
                 };
@@ -1167,13 +1253,39 @@ impl FnCtx {
                     }
                 }
                 let mut m: ParamMap = HashMap::new();
-                let all = ii.generics.all();
-                let mut i = 0;
-                while i < all.len() {
-                    m.insert(all[i].def.id, sel.args[i]);
-                    i += 1;
+                let st_sub = if from_impl {
+                    let all = ii.generics.all();
+                    let mut i = 0;
+                    while i < all.len() {
+                        m.insert(all[i].def.id, sel.args[i]);
+                        i += 1;
+                    }
+                    Some(ii.self_ty)
+                } else {
+                    if let Some(ti) = self.c.trait_info(tr.trait_def()) {
+                        let mut i = 0;
+                        while i < ti.generics.params.len() && i < tr.args.len() {
+                            m.insert(ti.generics.params[i].def.id, tr.args[i]);
+                            i += 1;
+                        }
+                    }
+                    tr.self_ty
+                };
+                let mut j = 0;
+                while j < ai.generics.params.len() && j < gat_args.len() {
+                    m.insert(ai.generics.params[j].def.id, gat_args[j]);
+                    j += 1;
                 }
-                let st2 = subst(self.ctx(), v, &m, Some(ii.self_ty));
+                let pos = self.cur_pos;
+                for p in ai.generics.preds.iter() {
+                    let req = subst_trait_ref(self.ctx(), p.trait_ref, &m, st_sub);
+                    self.pending.push(&mut Obligation {
+                        tr: req,
+                        pos,
+                        proj: None,
+                    });
+                }
+                let st2 = subst(self.ctx(), v, &m, st_sub);
                 return Some(self.normalize(st2));
             }
             SEL_BUILTIN => {
@@ -1184,13 +1296,18 @@ impl FnCtx {
             }
             SEL_DYN | SEL_PARAM => {
                 for b in sel.pred.unwrap().bindings.iter() {
-                    if b.name == assoc.name {
-                        return Some(self.normalize(b.ty));
+                    if b.name == assoc.name && b.args.len() == gat_args.len() {
+                        let snap2 = self.snap();
+                        if self.inf.unify_all(&b.args, gat_args) {
+                            return Some(self.normalize(b.ty));
+                        }
+                        self.undo(snap2);
                     }
                 }
                 // Rigid projection on a parameter (or dyn without a binding).
                 let r = self.inf.resolve_trait_ref(tr);
-                return Some(self.ctx().proj(assoc, r));
+                let g = self.inf.resolve_list(gat_args);
+                return Some(self.ctx().proj_args(assoc, r, g));
             }
             _ => {}
         }

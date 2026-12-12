@@ -1,0 +1,73 @@
+// GAT borrow checking: LendingIterator borrows self for the lifetime of the
+// yielded item; overlapping borrows and escaping references are rejected.
+
+trait LendingIter {
+    type Item<'a> where Self: 'a;
+    fn next<'a>(&'a mut self) -> Option<Self::Item<'a>>;
+}
+
+struct WindowsMut {
+    data: Vec<i32>,
+    pos: usize,
+}
+
+impl LendingIter for WindowsMut {
+    type Item<'a> = &'a mut i32 where Self: 'a;
+
+    fn next<'a>(&'a mut self) -> Option<&'a mut i32> {
+        if self.pos < self.data.len() {
+            let i = self.pos;
+            self.pos += 1;
+            Some(&mut self.data[i])
+        } else {
+            None
+        }
+    }
+}
+
+fn overlap() {
+    let mut w = WindowsMut {
+        data: Vec::from([1, 2, 3]),
+        pos: 0,
+    };
+    let a = w.next();
+    let b = w.next(); //~ ERROR cannot borrow
+    let _ = (a, b);
+}
+
+fn generic_overlap<I: LendingIter>(it: &mut I) {
+    let a = it.next();
+    let b = it.next(); //~ ERROR cannot borrow
+    let _ = (a, b);
+}
+
+fn escape<'a>() -> Option<&'a mut i32> {
+    let mut w = WindowsMut {
+        data: Vec::from([1]),
+        pos: 0,
+    };
+    w.next() //~ ERROR does not live long enough
+}
+
+// where Self: 'a enforced on GATs when not implied by &'a self.
+trait Proj {
+    type Out<'a> where Self: 'a;
+    fn make<'a>(&self) -> Option<Self::Out<'a>>;
+}
+
+struct Holder<'s> {
+    r: &'s i32,
+}
+
+impl<'s> Proj for Holder<'s> {
+    type Out<'a> = &'a i32 where Self: 'a;
+    fn make<'a>(&self) -> Option<&'a i32> {
+        None
+    }
+}
+
+fn bad_outlives<'s, 'b>(h: &Holder<'s>) -> Option<&'b i32> {
+    h.make() //~ ERROR lifetime may not live long enough
+}
+
+fn main() {}

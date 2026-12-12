@@ -1,0 +1,48 @@
+// GAT type errors: wrong argument counts, impl mismatch, unmet GAT bounds,
+// and object safety (traits with GATs cannot be made into dyn).
+
+use std::fmt::Display;
+
+trait LendingIter {
+    type Item<'a> where Self: 'a;
+    fn next<'a>(&'a mut self) -> Option<Self::Item<'a>>;
+}
+
+trait Family {
+    type Ptr<T>: Clone;
+    fn wrap<T: Clone>(v: T) -> Self::Ptr<T>;
+}
+
+struct NoClone;
+
+struct BadFamily;
+impl Family for BadFamily {
+    type Ptr<T> = NoClone; //~ ERROR the trait bound NoClone: Clone is not satisfied
+    fn wrap<T: Clone>(_v: T) -> NoClone {
+        NoClone
+    }
+}
+
+struct WrongCount;
+impl LendingIter for WrongCount {
+    type Item = i32; //~ ERROR associated type Item has 0 lifetime parameters but its declaration in trait LendingIter has 1
+    fn next<'a>(&'a mut self) -> Option<i32> {
+        None
+    }
+}
+
+struct WrongTypeCount;
+impl Family for WrongTypeCount {
+    type Ptr = i32; //~ ERROR associated type Ptr has 0 generic parameters but its declaration in trait Family has 1
+    fn wrap<T: Clone>(_v: T) -> i32 {
+        0
+    }
+}
+
+fn bad_dyn(_d: &dyn LendingIter) {} //~ ERROR trait LendingIter cannot be made into an object: associated type Item has generic parameters
+
+fn bad_args<'a, 'b, I: LendingIter>(x: I::Item<'a, 'b>) {} //~ ERROR associated type Item takes 1 lifetime argument but 2 were supplied
+
+fn bad_type_args<F: Family>(x: F::Ptr<i32, i32>) {} //~ ERROR associated type Ptr takes 1 generic argument but 2 were supplied
+
+fn main() {}

@@ -261,7 +261,8 @@ pub fn subst(ctx: &mut Ctx, t: &Type, m: &ParamMap, self_ty: Option<&Type>) -> &
         }
         K_PROJ => {
             let tr = subst_trait_ref(ctx, t.tr(), m, self_ty);
-            ctx.proj(t.d(), tr)
+            let args = subst_list(ctx, &t.args, m, self_ty);
+            ctx.proj_args(t.d(), tr, args)
         }
         K_DYN => {
             let bs = subst_bounds(ctx, &t.bounds, m, self_ty);
@@ -331,6 +332,7 @@ pub fn subst_trait_ref(
     for b in tr.bindings.iter() {
         bindings.push(AssocBinding {
             name: b.name.clone(),
+            args: subst_list(ctx, &b.args, m, self_ty),
             ty: subst(ctx, b.ty, m, self_ty),
         });
     }
@@ -398,7 +400,8 @@ fn fold_type_dyn(ctx: &mut Ctx, t: &Type, f: &mut dyn FnMut(&Type) -> Option<&Ty
         }
         K_PROJ => {
             let tr = fold_trait_ref_dyn(ctx, t.tr(), f);
-            ctx.proj(t.d(), tr)
+            let args = fold_list(ctx, &t.args, f);
+            ctx.proj_args(t.d(), tr, args)
         }
         K_DYN => {
             let bs = fold_bounds(ctx, &t.bounds, f);
@@ -459,6 +462,7 @@ fn fold_trait_ref_dyn(
     for b in tr.bindings.iter() {
         bindings.push(AssocBinding {
             name: b.name.clone(),
+            args: fold_list(ctx, &b.args, f),
             ty: fold_type_dyn(ctx, b.ty, f),
         });
     }
@@ -510,7 +514,7 @@ pub fn mentions(t: &Type, k: Kind, self_only: bool) -> bool {
                     return true;
                 }
             }
-            mentions_any(&t.tr().args, k, self_only)
+            mentions_any(&t.tr().args, k, self_only) || mentions_any(&t.args, k, self_only)
         }
         K_DYN | K_OPAQUE => {
             for b in t.bounds.iter() {
@@ -518,7 +522,7 @@ pub fn mentions(t: &Type, k: Kind, self_only: bool) -> bool {
                     return true;
                 }
                 for bd in b.bindings.iter() {
-                    if mentions(bd.ty, k, self_only) {
+                    if mentions_any(&bd.args, k, self_only) || mentions(bd.ty, k, self_only) {
                         return true;
                     }
                 }
@@ -580,6 +584,9 @@ fn visit_dyn(t: &Type, f: &mut dyn FnMut(&Type)) {
             for a in t.tr().args.iter() {
                 visit_dyn(*a, f);
             }
+            for a in t.args.iter() {
+                visit_dyn(*a, f);
+            }
         }
         K_DYN | K_OPAQUE => {
             for b in t.bounds.iter() {
@@ -587,6 +594,9 @@ fn visit_dyn(t: &Type, f: &mut dyn FnMut(&Type)) {
                     visit_dyn(*a, f);
                 }
                 for bd in b.bindings.iter() {
+                    for a in bd.args.iter() {
+                        visit_dyn(*a, f);
+                    }
                     visit_dyn(bd.ty, f);
                 }
             }
@@ -1170,20 +1180,22 @@ impl Collector {
             }
         };
         let tr2 = self.trait_ref_for(tr, assoc.parent.unwrap());
-        self.ctx().proj(assoc, tr2)
+        let ag = self.generics_of(assoc);
+        let gat_args = self.lower_generic_args(
+            e,
+            assoc,
+            Some(ag),
+            p.segments[0].args,
+            Some(self_ty),
+            p.segments[0].name.pos,
+        );
+        self.ctx().proj_args(assoc, tr2, gat_args)
     }
 
     /// Resolves Base::Name where Base is a type parameter or Self: the
     /// trait is found among the bounds of the parameter.
     fn assoc_shorthand(&mut self, e: Env, base: &Type, seg: &ast::PathSegment, pos: Pos) -> &Type {
         let name = seg.name.value.clone();
-        if let Some(a) = seg.args {
-            self.errorf(
-                e.file,
-                a.lt,
-                "associated types take no generic arguments".to_string(),
-            );
-        }
         if base.kind == K_ERROR {
             return base;
         }
@@ -1204,7 +1216,7 @@ impl Collector {
             );
             return self.ctx().err;
         }
-        let mut hits: Vec<&Type> = Vec::new();
+        let mut hits: Vec<(&mut Def, &TraitRef)> = Vec::new();
         let mut seen: HashMap<u32, bool> = HashMap::new();
         for tr in candidates.iter() {
             for sup in self.supertraits(*tr).iter() {
@@ -1213,7 +1225,7 @@ impl Collector {
                 }
                 seen.insert(sup.trait_def().id, true);
                 if let Some(a) = self.find_own_assoc_type(sup.trait_def(), name.as_str()) {
-                    hits.push(self.ctx().proj(a, *sup));
+                    hits.push((a, *sup));
                 }
             }
         }
@@ -1226,7 +1238,11 @@ impl Collector {
             return self.ctx().err;
         }
         if hits.len() == 1 {
-            return hits[0];
+            let (a, sup) = hits[0];
+            let ag = self.generics_of(a);
+            let gat_args =
+                self.lower_generic_args(e, a, Some(ag), seg.args, Some(base), seg.name.pos);
+            return self.ctx().proj_args(a, sup, gat_args);
         }
         self.errorf(
             e.file,
@@ -1369,20 +1385,30 @@ impl Collector {
         if let Some(ga) = last.args {
             for b in ga.bindings.iter() {
                 let ty = self.lower_type(be.no_impl("associated type bindings"), b.ty);
-                if self
-                    .find_assoc_type_in_supers(tr, b.name.value.as_str())
-                    .is_none()
-                {
-                    self.errorf(
-                        e.file,
-                        b.name.pos,
-                        `trait ${trait_def.name} has no associated type ${b.name.value}`
-                            .to_string(),
-                    );
-                    continue;
-                }
+                let assoc = match self.find_assoc_type_in_supers(tr, b.name.value.as_str()) {
+                    Some(a) => a,
+                    None => {
+                        self.errorf(
+                            e.file,
+                            b.name.pos,
+                            `trait ${trait_def.name} has no associated type ${b.name.value}`
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                };
+                let ag = self.generics_of(assoc);
+                let gat_args = self.lower_generic_args(
+                    be.no_impl("associated type bindings"),
+                    assoc,
+                    Some(ag),
+                    b.args,
+                    self_ty,
+                    b.name.pos,
+                );
                 tr.bindings.push(AssocBinding {
                     name: b.name.value.clone(),
+                    args: gat_args,
                     ty,
                 });
             }

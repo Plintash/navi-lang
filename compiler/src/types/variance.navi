@@ -202,7 +202,15 @@ fn walk(
             }
             c
         }
-        K_PROJ => walk_trait_ref(info, t.tr(), xform(v, INVARIANT), index, out),
+        K_PROJ => {
+            let mut c = walk_trait_ref(info, t.tr(), xform(v, INVARIANT), index, out);
+            for a in t.args.iter() {
+                if walk(info, *a, xform(v, INVARIANT), index, out) {
+                    c = true;
+                }
+            }
+            c
+        }
         _ => false,
     }
 }
@@ -224,6 +232,11 @@ fn walk_trait_ref(
         }
     }
     for b in tr.bindings.iter() {
+        for a in b.args.iter() {
+            if walk(info, *a, v, index, out) {
+                c = true;
+            }
+        }
         if walk(info, b.ty, v, index, out) {
             c = true;
         }

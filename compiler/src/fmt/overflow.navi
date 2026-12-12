@@ -92,7 +92,13 @@ impl Ctx {
             }
             Node::L(l) => Some(lifetime(*l)),
             Node::B(b) => {
-                let n = self.ident(b.name);
+                let mut n = self.ident(b.name);
+                if let Some(ga) = b.args {
+                    if ga.lifetimes.len() > 0 || ga.args.len() > 0 || ga.bindings.len() > 0 {
+                        let gsh = sh.shrink_left(n.len())?;
+                        n.push_str(self.generic_args(ga, gsh)?.as_str());
+                    }
+                }
                 let t = self.typ(b.ty, sh.offset_left(n.len() + 3)?)?;
                 Some(cat3(n.as_str(), " = ", t.as_str()))
             }

@@ -1,0 +1,23 @@
+// Generic Associated Types (GATs): lifetime and type parameters on
+// associated types, trailing where clauses, GAT bounds and bindings.
+
+trait LendingIter { // sig: trait LendingIter
+    type Item<'a> where Self: 'a; // sig: type LendingIter::Item<'a> where Self: 'a
+    fn next<'a>(&'a mut self) -> Option<Self::Item<'a>>; // sig: fn LendingIter::next<'a>(&'a mut Self) -> Option<<Self as LendingIter>::Item<'a>>
+}
+
+struct SliceIter<'s> { data: &'s [i32], i: usize } // sig: struct SliceIter<'s> { data: &'s [i32], i: usize }
+
+impl<'s> LendingIter for SliceIter<'s> { // sig: impl<'s> LendingIter for SliceIter<'s>
+    type Item<'a> = &'a i32 where Self: 'a; // sig: type Item<'a> = &'a i32 where SliceIter<'s>: 'a
+    fn next<'a>(&'a mut self) -> Option<&'a i32> { loop {} } // sig: fn next<'a>(&'a mut SliceIter<'s>) -> Option<&'a i32>
+}
+
+trait Family { // sig: trait Family
+    type Pointer<T>; // sig: type Family::Pointer<T>
+    fn wrap<T>(v: T) -> Self::Pointer<T>; // sig: fn Family::wrap<T>(T) -> <Self as Family>::Pointer<T>
+}
+
+fn use_family<F: Family<Pointer<i32> = Box<i32>>>(x: F::Pointer<i32>) -> Box<i32> { x } // sig: fn use_family<F: Family<Pointer<i32> = Box<i32>>>(F::Pointer<i32>) -> Box<i32>
+
+fn main() {}

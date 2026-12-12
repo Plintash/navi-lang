@@ -246,6 +246,50 @@ impl Nll {
                 let r = self.fresh();
                 self.ctx().dyn_r(t.bounds.clone(), Some(r))
             }
+            types::K_PROJ => {
+                let tr = t.tr();
+                let s = match tr.self_ty {
+                    Some(x) => Some(self.renumber(x)),
+                    None => None,
+                };
+                let mut tr_args: Vec<&Type> = Vec::new();
+                let tnl = match self.info.traits.get(&tr.trait_def().id) {
+                    Some(ti) => ti.generics.lifetimes.len(),
+                    None => 0,
+                };
+                let mut k = 0;
+                while k < tnl {
+                    tr_args.push(self.fresh());
+                    k += 1;
+                }
+                for a in tr.args.iter() {
+                    if a.kind != types::K_REGION {
+                        tr_args.push(self.renumber(*a));
+                    }
+                }
+                let tr2 = &types::TraitRef {
+                    tdef: tr.tdef,
+                    self_ty: s,
+                    args: tr_args,
+                    bindings: Vec::new(),
+                };
+                let mut gargs: Vec<&Type> = Vec::new();
+                let gnl = match self.info.assoc.get(&t.d().id) {
+                    Some(ai) => ai.generics.lifetimes.len(),
+                    None => 0,
+                };
+                k = 0;
+                while k < gnl {
+                    gargs.push(self.fresh());
+                    k += 1;
+                }
+                for a in t.args.iter() {
+                    if a.kind != types::K_REGION {
+                        gargs.push(self.renumber(*a));
+                    }
+                }
+                self.ctx().proj_args(t.d(), tr2, gargs)
+            }
             // A closure value: its environment (what it captures).
             types::K_CLOSURE => {
                 if t.is_self {
@@ -383,11 +427,138 @@ impl Nll {
         }
     }
 
+    // Normalizes a projection <S as Trait<...>>::Assoc<gat_args> with regions
+    // when an impl matches, enforcing GAT where-clauses (such as Self: 'a).
+    fn normalize_proj(&mut self, t: &Type, pos: Pos, depth: i32) -> &Type {
+        if t.kind != types::K_PROJ || depth > 8 {
+            return t;
+        }
+        let tr = t.tr();
+        let etr = types::erase_trait_ref(tr);
+        let assoc = t.d();
+        if let Some(ii) = self.info.impl_holding(etr) {
+            let (item, from_impl) = match ii.items.get(&assoc.name) {
+                Some(it) => (*it, true),
+                None => (assoc, false),
+            };
+            if let Some(ai) = self.info.assoc.get(&item.id) {
+                let ai = *ai;
+                if let Some(rv) = ai.rvalue.or(ai.value) {
+                    let mut m: ParamMap = HashMap::new();
+                    if from_impl {
+                        if let (Some(is), Some(s)) = (ii.rself_ty, tr.self_ty) {
+                            match_rparams(is, s, &mut m);
+                        }
+                        if let Some(itr) = ii.rtrait_ref {
+                            let mut k = 0;
+                            while k < itr.args.len() && k < tr.args.len() {
+                                match_rparams(itr.args[k], tr.args[k], &mut m);
+                                k += 1;
+                            }
+                        }
+                        for l in ii.generics.lifetimes.iter() {
+                            if !m.contains_key(&l.id) {
+                                m.insert(l.id, self.fresh());
+                            }
+                        }
+                    } else if let Some(ti) = self.info.traits.get(&tr.trait_def().id) {
+                        let mut k = 0;
+                        let nl = ti.generics.lifetimes.len();
+                        while k < nl && k < tr.args.len() {
+                            m.insert(ti.generics.lifetimes[k].id, tr.args[k]);
+                            k += 1;
+                        }
+                        let mut j = 0;
+                        while j < ti.generics.params.len() && nl + j < tr.args.len() {
+                            m.insert(ti.generics.params[j].def.id, tr.args[nl + j]);
+                            j += 1;
+                        }
+                    }
+                    let gnl = ai.generics.lifetimes.len();
+                    let mut k = 0;
+                    while k < gnl && k < t.args.len() {
+                        m.insert(ai.generics.lifetimes[k].id, t.args[k]);
+                        k += 1;
+                    }
+                    let mut j = 0;
+                    while j < ai.generics.params.len() && gnl + j < t.args.len() {
+                        m.insert(ai.generics.params[j].def.id, t.args[gnl + j]);
+                        j += 1;
+                    }
+                    let st = tr.self_ty;
+                    for o in ai.generics.outlives.iter() {
+                        let ot = subst(self.ctx(), o.ty, &m, st);
+                        let ob = subst(self.ctx(), o.bound, &m, st);
+                        self.all_outlive(ot, ob, pos);
+                    }
+                    if from_impl {
+                        if let Some(dai) = self.info.assoc.get(&assoc.id) {
+                            let dai = *dai;
+                            let mut dm: ParamMap = HashMap::new();
+                            let dnl = dai.generics.lifetimes.len();
+                            let mut dk = 0;
+                            while dk < dnl && dk < t.args.len() {
+                                dm.insert(dai.generics.lifetimes[dk].id, t.args[dk]);
+                                dk += 1;
+                            }
+                            let mut dj = 0;
+                            while dj < dai.generics.params.len() && dnl + dj < t.args.len() {
+                                dm.insert(dai.generics.params[dj].def.id, t.args[dnl + dj]);
+                                dj += 1;
+                            }
+                            for o in dai.generics.outlives.iter() {
+                                let ot = subst(self.ctx(), o.ty, &dm, st);
+                                let ob = subst(self.ctx(), o.bound, &dm, st);
+                                self.all_outlive(ot, ob, pos);
+                            }
+                        }
+                    }
+                    let res = subst(self.ctx(), rv, &m, st);
+                    return self.normalize_proj(res, pos, depth + 1);
+                }
+            }
+        }
+        // Rigid projection: still enforce the trait GAT's outlives bounds.
+        if let Some(dai) = self.info.assoc.get(&assoc.id) {
+            let dai = *dai;
+            if dai.generics.outlives.len() > 0 {
+                let mut dm: ParamMap = HashMap::new();
+                let dnl = dai.generics.lifetimes.len();
+                let mut dk = 0;
+                while dk < dnl && dk < t.args.len() {
+                    dm.insert(dai.generics.lifetimes[dk].id, t.args[dk]);
+                    dk += 1;
+                }
+                let mut dj = 0;
+                while dj < dai.generics.params.len() && dnl + dj < t.args.len() {
+                    dm.insert(dai.generics.params[dj].def.id, t.args[dnl + dj]);
+                    dj += 1;
+                }
+                for o in dai.generics.outlives.iter() {
+                    let ot = subst(self.ctx(), o.ty, &dm, tr.self_ty);
+                    let ob = subst(self.ctx(), o.bound, &dm, tr.self_ty);
+                    self.all_outlive(ot, ob, pos);
+                }
+            }
+        }
+        t
+    }
+
     // sub <: sup at variance v (COVARIANT: sub's regions outlive sup's).
-    fn relate(&mut self, sub: &Type, sup: &Type, v: Variance, pos: Pos) {
+    fn relate(&mut self, sub0: &Type, sup0: &Type, v: Variance, pos: Pos) {
         if v == BIVARIANT {
             return;
         }
+        let sub = if sub0.kind == types::K_PROJ {
+            self.normalize_proj(sub0, pos, 0)
+        } else {
+            sub0
+        };
+        let sup = if sup0.kind == types::K_PROJ {
+            self.normalize_proj(sup0, pos, 0)
+        } else {
+            sup0
+        };
         if sub.kind != sup.kind {
             return;
         }
@@ -450,6 +621,25 @@ impl Nll {
                     self.relate(a, b, v, pos);
                 }
             }
+            types::K_PROJ => {
+                if sub.d().id != sup.d().id {
+                    return;
+                }
+                let iv = xform(v, INVARIANT);
+                if let (Some(a), Some(b)) = (sub.tr().self_ty, sup.tr().self_ty) {
+                    self.relate(a, b, iv, pos);
+                }
+                let mut i = 0;
+                while i < sub.tr().args.len() && i < sup.tr().args.len() {
+                    self.relate(sub.tr().args[i], sup.tr().args[i], iv, pos);
+                    i += 1;
+                }
+                i = 0;
+                while i < sub.args.len() && i < sup.args.len() {
+                    self.relate(sub.args[i], sup.args[i], iv, pos);
+                    i += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -479,6 +669,22 @@ impl Nll {
             types::K_DYN => {
                 if let Some(x) = t.ret {
                     self.outlives(x, r, pos);
+                }
+            }
+            types::K_PROJ => {
+                let nt = self.normalize_proj(t, pos, 0);
+                if nt.kind != types::K_PROJ {
+                    self.all_outlive(nt, r, pos);
+                    return;
+                }
+                if let Some(s) = t.tr().self_ty {
+                    self.all_outlive(s, r, pos);
+                }
+                for a in t.tr().args.iter() {
+                    self.all_outlive(*a, r, pos);
+                }
+                for a in t.args.iter() {
+                    self.all_outlive(*a, r, pos);
                 }
             }
             _ => {}
@@ -929,6 +1135,17 @@ impl Nll {
                     self.regions_in(*a, out);
                 }
             }
+            types::K_PROJ => {
+                if let Some(s) = t.tr().self_ty {
+                    self.regions_in(s, out);
+                }
+                for a in t.tr().args.iter() {
+                    self.regions_in(*a, out);
+                }
+                for a in t.args.iter() {
+                    self.regions_in(*a, out);
+                }
+            }
             _ => {}
         }
     }
@@ -1193,6 +1410,17 @@ impl Nll {
                     self.implied(*x, known);
                 }
             }
+            types::K_PROJ => {
+                if let Some(s) = t.tr().self_ty {
+                    self.implied(s, known);
+                }
+                for x in t.tr().args.iter() {
+                    self.implied(*x, known);
+                }
+                for x in t.args.iter() {
+                    self.implied(*x, known);
+                }
+            }
             types::K_SLICE | types::K_ARRAY | types::K_PTR => self.implied(t.el(), known),
             _ => {}
         }
@@ -1386,6 +1614,78 @@ fn stmt_live(s: &Stmt, live: &mut Vec<u64>) {
             }
         }
         Stmt::StorageDead(l) => kill_local(live, *l),
+        _ => {}
+    }
+}
+
+// Binds an impl header's region and type parameters from a concrete type
+// (structural match for GAT region normalization).
+fn match_rparams(pat: &Type, actual: &Type, m: &mut ParamMap) {
+    if pat.kind == types::K_REGION && pat.int == types::R_PARAM {
+        if !m.contains_key(&pat.d().id) {
+            m.insert(pat.d().id, actual);
+        }
+        return;
+    }
+    if pat.kind == types::K_PARAM && !pat.is_self {
+        if !m.contains_key(&pat.d().id) {
+            m.insert(pat.d().id, actual);
+        }
+        return;
+    }
+    if pat.kind != actual.kind {
+        return;
+    }
+    match pat.kind {
+        types::K_REF => {
+            if let (Some(a), Some(b)) = (pat.ret, actual.ret) {
+                match_rparams(a, b, m);
+            }
+            match_rparams(pat.el(), actual.el(), m);
+        }
+        types::K_PTR | types::K_SLICE | types::K_ARRAY => {
+            match_rparams(pat.el(), actual.el(), m);
+        }
+        types::K_TUPLE => {
+            let mut i = 0;
+            while i < pat.elems.len() && i < actual.elems.len() {
+                match_rparams(pat.elems[i], actual.elems[i], m);
+                i += 1;
+            }
+        }
+        types::K_ADT => {
+            if pat.d().id != actual.d().id {
+                return;
+            }
+            let mut i = 0;
+            while i < pat.args.len() && i < actual.args.len() {
+                match_rparams(pat.args[i], actual.args[i], m);
+                i += 1;
+            }
+        }
+        types::K_DYN => {
+            if let (Some(a), Some(b)) = (pat.ret, actual.ret) {
+                match_rparams(a, b, m);
+            }
+        }
+        types::K_PROJ => {
+            if pat.d().id != actual.d().id {
+                return;
+            }
+            if let (Some(a), Some(b)) = (pat.tr().self_ty, actual.tr().self_ty) {
+                match_rparams(a, b, m);
+            }
+            let mut i = 0;
+            while i < pat.tr().args.len() && i < actual.tr().args.len() {
+                match_rparams(pat.tr().args[i], actual.tr().args[i], m);
+                i += 1;
+            }
+            i = 0;
+            while i < pat.args.len() && i < actual.args.len() {
+                match_rparams(pat.args[i], actual.args[i], m);
+                i += 1;
+            }
+        }
         _ => {}
     }
 }

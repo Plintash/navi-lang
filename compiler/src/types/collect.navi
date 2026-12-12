@@ -1401,8 +1401,10 @@ impl Collector {
             Node::Item(Item::TypeAlias(n)) => *n,
             _ => panic("not an associated type"),
         };
+        let g = self.generics_of(d);
         let ai = &mut AssocTypeInfo {
             def: d,
+            generics: g,
             bounds: Vec::new(),
             value: None,
             rvalue: None,
@@ -1414,15 +1416,48 @@ impl Collector {
         let parent = d.parent.unwrap();
         if parent.kind == resolve::DEF_TRAIT {
             let str_ = self.self_trait_ref(parent);
-            let self_ty = self.ctx().proj(d, str_);
+            let mut own_args: Vec<&Type> = Vec::new();
+            for p in g.params.iter() {
+                own_args.push(p.ty);
+            }
+            let self_ty = self.ctx().proj_args(d, str_, own_args.clone());
+            let mut rself_ty = self_ty;
+            if d.krate.ownership && g.lifetimes.len() > 0 {
+                let mut rargs: Vec<&Type> = Vec::new();
+                for l in g.lifetimes.iter() {
+                    rargs.push(self.ctx().region_param(*l));
+                }
+                for p in own_args.iter() {
+                    rargs.push(*p);
+                }
+                rself_ty = self.ctx().proj_args(d, str_, rargs);
+            }
+            let pe = e.with_regions(RM_ERROR);
             let mut maybe = false;
             for b in n.bounds.iter() {
-                if let ast::Bound::Trait { maybe: true, .. } = *b {
-                    maybe = true;
-                }
-                let Some(bp) = b.required() else { continue };
-                if let Some(tr) = self.lower_trait_ref(e, bp, Some(self_ty)) {
-                    ai.bounds.push(tr);
+                match *b {
+                    ast::Bound::Trait { maybe: true, .. } => {
+                        maybe = true;
+                    }
+                    ast::Bound::Trait {
+                        binder,
+                        maybe: false,
+                        path,
+                    } => {
+                        let names: Vec<String> = binder.iter().map(|nm| nm.value.clone()).collect();
+                        let be = if names.len() > 0 { e.bind(names) } else { e };
+                        if let Some(tr) = self.lower_trait_ref(be, *path, Some(self_ty)) {
+                            ai.bounds.push(tr);
+                        }
+                    }
+                    ast::Bound::Lifetime(l) => {
+                        if let Some(r) = self.lower_region(pe, Some(*l), l.pos) {
+                            g.outlives.push(&Outlives {
+                                ty: rself_ty,
+                                bound: r,
+                            });
+                        }
+                    }
                 }
             }
             // (Sized unless it says ?Sized, with ownership semantics.)
