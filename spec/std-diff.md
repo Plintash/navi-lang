@@ -50,55 +50,52 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 | Rust | navi 现在 | 原因 |
 |---|---|---|
 | `Iterator::try_fold`、`try_for_each`（`Try` trait） | 不提供 | 没有 `Try` trait（以后加） |
-| 平台扩展 `std::os`（`os::fd`、`os::unix::ffi::OsStrExt` 等） | 没有 | 和异步 I/O 一起做 |
+| 平台扩展 `std::os`（`os::fd`、`os::unix::ffi::OsStrExt` 等） | 已有 `os::{unix,windows}::{fs,process}`；`os::fd` 与 `OsStrExt` 暂未提供 | 暂不需要 |
 | `navi bench`（`std::bench::Bencher`） | 所有权语义下还不支持 | 以后加 |
-| 泛型关联类型（GAT）、`LendingIterator` 一类 API | 不提供 | 语言还不支持 GAT |
 
 ## 6. 照着常用 crate 做的模块
 
-Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std，API 照最常用的 crate（签名、生命周期、`Drop` 的行为都同 crate），规则同第 1 节（没有宏）。下面列出和 crate 不同的地方；http 建在 std 的执行器上（异步的 `Client`、`Server`，另有阻塞的 `blocking::Client`，同 reqwest），细节在阶段 G 定。
+Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std，API 照最常用的 crate（签名、生命周期、`Drop` 的行为都同 crate），规则同第 1 节（没有宏）。下面列出和 crate 不同的地方；`tls` 与 `http` 建在 std 的异步执行器之上，只有异步 API（同 `std::net` 与 `std::process`）。
 
 ### std::url（url crate）
 
 | 项目 | url crate | navi | 原因 |
 |---|---|---|---|
 | 国际化域名 | 用 IDNA 转成 punycode | 非 ASCII 的主机名返回 `ParseError::IdnaError` | 没有 IDNA 表 |
-| `Url::host` | `Option<Host<&str>>` | `Option<Host>`（`Host::Domain(String)`） | 没有默认类型参数 |
 | `url[Position::A..Position::B]` | 用 `Position` 区间切片 | `url.slice(Position::A, Position::B)` | 不能用自定义类型的区间做 `Index` |
-| `query_pairs()` | 迭代 `(Cow<str>, Cow<str>)` | 迭代 `(String, String)` | 没有 `Cow` |
-| `socket_addrs` | 参数是 `impl Fn() -> Option<u16>` | 参数是 `fn() -> Option<u16>` | 还没改成泛型（docs/refactor.md I1） |
+| `socket_addrs` | 同步 `fn` | `async fn`（走异步 `net::lookup_host`），参数为泛型 `F: Fn() -> Option<u16>` | 网络解析只有异步 |
 | `percent_encoding::AsciiSet` | `&'static AsciiSet` 常量 | 常量和参数是值（`NON_ALPHANUMERIC`、`CONTROLS`）；`add`/`remove`/`union`/`complement` 同样是 `const fn` | 集合只有 16 字节 |
 | `make_relative`、`from_file_path`、`to_file_path` | 有 | 没有 | 暂不需要 |
 
-### std::http（类型照 http crate，客户端照 reqwest::blocking，路由照 Go 的 ServeMux）
+### std::http（类型照 http crate，客户端照 reqwest 异步 API，路由照 Go 的 ServeMux）
 
 | 项目 | 参考 | navi | 原因 |
 |---|---|---|---|
+| 异步模型 | reqwest 提供异步与 `blocking` | 只有异步 API（`http::get`/`post`、`RequestBuilder::send`、`Response::bytes`/`text`/`json`、`Request::bytes`/`text`/`json`、`Server::bind`/`serve`、`Router::handle` 都是 `async fn`）；处理函数按值接收 `Request` 并返回 `Future<Output = Response>`（支持 `async \|req\| {}` 与 `\|req\| async move {}`） | 网络只有异步 |
 | TLS | reqwest 用 native-tls 或 rustls，支持 TLS 1.2 和 1.3 | https 走 `std::tls`（TLS 1.3 和 1.2）；`ClientBuilder::add_root_certificate`、`tls_built_in_root_certs`、`danger_accept_invalid_certs`、`danger_accept_invalid_hostnames` 同 reqwest；证书类型是 `crypto::x509::Certificate`（`http::Certificate`） | — |
 | `HeaderMap` | 键是 `HeaderName`，值是 `HeaderValue` | 键和值都是字符串：`get` 返回 `Option<&str>`，`get_all` 返回 `Vec<&str>`；名字不区分大小写，存成小写，按插入顺序保留多个值 | 简化 |
-| `Request<T>` / `Response<T>` | 泛型 body | 不带类型参数，body 是 `Body`（字节或 `&mut dyn Read`）；收到的消息的 body 从连接上读 | 简化 |
-| `Method` | `Method::GET` 等常量 | 相同；不是 `Copy`（值类型，赋值即拷贝） | 没有 `Copy` |
-| 读取响应 | reqwest `text()` / `bytes()` / `json()` | 相同（按值接收）；`json::<T>()` 用 `std::json` | — |
+| `Request<T>` / `Response<T>` | 泛型 body | 不带类型参数，body 是 `Body`（`Vec<u8>` 或 `Pin<Box<dyn AsyncRead + Send>>`）；收到的消息的 body 异步从连接上读 | 简化 |
+| `Method` | `Method::GET` 等常量 | 相同（内部 `Cow<'static, str>`，标准方法零分配；`Clone` 而非 `Copy`） | — |
+| 读取响应 | reqwest `text()` / `bytes()` / `json()` | 相同（异步、按值接收）；`json::<T>()` 用 `std::json`（`T: DeserializeOwned`） | — |
 | 构造响应（服务端） | tiny_http `Response::from_string` 等 | `Response::from_string`、`from_html`、`from_json(&x)`、`from_body`、`error(status, msg)`（同 Go 的 `http.Error`）、`redirect`；链式修改用 `with_status`、`with_header`、`with_body` | `text`/`json` 已经是读取方法 |
-| `http::get` / `http::post` | reqwest `blocking::get` 每次新建 `Client` | 共用一个默认 `Client`（同 Go 的 `DefaultClient`），连接复用 | 每次新建会留下打开的连接 |
+| `http::get` / `http::post` | reqwest 每次新建 `Client` | 共用一个默认 `Client`（同 Go 的 `DefaultClient`），连接复用 | 每次新建会留下打开的连接 |
 | 复用的连接上请求失败 | 重发（hyper：请求未写出时） | 只重发可重放的请求：幂等方法（GET、HEAD、OPTIONS、TRACE、PUT、DELETE）或带 `Idempotency-Key`，且 body 可以再发（同 Go 的 `shouldRetryRequest`）；超时不重发 | POST 可能已被服务端处理 |
-| 客户端超时 | reqwest `timeout` 是整个请求的时限（从开始连接到响应体读完） | 相同（同 Go 的 `Client.Timeout`）：连接、TLS 握手、发请求、等响应头、读响应体共用一个时间点，跟随的重定向也算在内，HTTP/1.1 和 HTTP/2 一样；超时后 HTTP/1.1 关掉连接，HTTP/2 只重置这个流。`RequestBuilder::timeout` 同 reqwest，替换客户端的。`connect_timeout` 同 reqwest，管 TCP 连接（名字的所有地址，同 `net::Dialer`）和 TLS 握手 | — |
-| TCP keep-alive | reqwest `tcp_keepalive(Option<Duration>)` | 同名；默认每 30 秒（同 Go 的 `DefaultTransport`） | — |
+| 客户端超时 | reqwest `timeout` 是整个请求的时限（从开始连接到响应体读完） | 相同（同 Go 的 `Client.Timeout`）：连接、TLS 握手、发请求、等响应头、读响应体共用一个时间点，跟随的重定向也算在内，HTTP/1.1 和 HTTP/2 一样；超时后 HTTP/1.1 关掉连接，HTTP/2 只重置这个流。`RequestBuilder::timeout` 同 reqwest，替换客户端的。`connect_timeout` 同 reqwest，管 TCP 连接和 TLS 握手 | — |
 | 服务端超时 | Go `ReadTimeout`、`WriteTimeout`、`IdleTimeout` | `Server::read_timeout` 同 Go 的 `ReadTimeout`：从请求开始（连接上后面的请求从它的第一行起）读完头和 body 的时限，是 deadline，慢慢发不会延长；`write_timeout` 同 `WriteTimeout`：从读完请求头到写完响应（处理函数的时间也算）；两者也管 TLS 握手；`idle_timeout` 同 Go；读请求超时直接断开，不回应答（同 Go）；不管 HTTP/2 的流 | — |
-| 处理函数 panic | Go 的服务器恢复 panic，只断开这个连接 | 相同（打印 panic 的消息；HTTP/2 只重置这个流，同 Go 的 `INTERNAL_ERROR`） | — |
+| 处理函数 panic | Go 的服务器恢复 panic，只断开这个连接 | 相同（同步阶段与 `.await` 恢复后的 panic 都捕获；HTTP/1.1 断开连接，HTTP/2 重置流为 `INTERNAL_ERROR`） | — |
 | `Content-Type` | Go 用 `DetectContentType` 嗅探 | 有 body 又没设时一律 `text/plain; charset=utf-8` | 简化 |
 | 未读完的请求体 | Go 读掉最多 256 KiB 后复用连接 | 相同 | — |
 | 路由 | Go 1.22 `ServeMux` 模式 | 支持 `[METHOD ][HOST]/path`、`{name}`、`{name...}`、`{$}`、末尾 `/` 的子树、404/405（带 `Allow`）、子树根补斜杠的 301；不做路径清理（`//`、`..`）的重定向；冲突检查只查完全相同的模式 | 简化 |
 | HTTP/2 | reqwest 和 Go 都自动协商 | 同 Go：TLS 上 ALPN 选 h2；明文要服务端 `Protocols::set_unencrypted_http2(true)`（Go 1.24 的 `http.Protocols`）、客户端 `http2_prior_knowledge()`（reqwest 的名字）；`http1_only()` 关掉；不做服务端推送、优先级、trailers（收到的丢掉）、`Upgrade: h2c`（RFC 9113 已删） | — |
 | 代理、Cookie jar、压缩 | reqwest 有 | 没有 | 暂不需要 |
 
-### std::tls（API 照 native-tls crate，实现照 Go 的 crypto/tls）
+### std::tls（API 照 native-tls / tokio-native-tls，实现照 Go 的 crypto/tls）
 
 | 项目 | native-tls | navi | 原因 |
 |---|---|---|---|
 | 实现 | 调系统的 TLS 库（OpenSSL、Secure Transport、SChannel） | 纯 navi 实现（同 Go），证书验证用 `crypto::x509`（macOS、Windows 上是系统的验证器） | 用户选择照 Go 自己实现 |
 | 版本 | 系统支持的都行 | TLS 1.3 和 1.2 的客户端和服务端（同 Go 的默认）：1.2 是 ECDHE 加 AES-GCM、ChaCha20-Poly1305 或 AES-CBC-SHA；不支持重协商，不支持 1.1 及更早 | 同 Go |
-| `connect` | 返回 `Result<TlsStream<S>, HandshakeError<S>>`（可能 `WouldBlock`） | 返回 `Result<TlsStream<S>, Error>`；流都是阻塞的 | 没有非阻塞流 |
+| `connect` / `accept` | 同步返回 `Result<TlsStream<S>, HandshakeError<S>>` | 只有异步：`async fn connect/accept` over `S: AsyncRead + AsyncWrite + Unpin`，返回 `Result<TlsStream<S>, Error>`；`TlsStream<S>` 实现 `AsyncRead` + `AsyncWrite` | 网络只有异步 |
 | `Certificate` | `native_tls::Certificate` | 就是 `crypto::x509::Certificate` | 不需要两个类型 |
 | `Identity`、`TlsAcceptor` | `Identity::from_pkcs8`、`from_pkcs12` | `Identity::from_pkcs8`（私钥也可以是 PKCS#1、SEC 1 的 PEM）、`from_parts`；没有 PKCS#12；`TlsAcceptorBuilder::alpn_protocols` 是新增的（同 Go 的 NextProtos） | 不需要 PKCS#12 |
 | 客户端证书 | `TlsConnectorBuilder::identity`；服务端没有 | 客户端同 native-tls；服务端照 Go：`TlsAcceptorBuilder::client_auth(ClientAuth::…)`（Go 的五种 ClientAuthType）和 `add_client_ca`，`TlsStream::peer_certificate` 取客户端证书 | native-tls 服务端不支持 |
@@ -111,8 +108,7 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 
 | 项目 | regex crate | navi | 原因 |
 |---|---|---|---|
-| 用闭包计算替换文本 | `replace_all(text, \|caps\| ...)`（`Replacer` 对 `FnMut` 实现） | `replace_all_with(text, \|caps\| ...)`（还有 `replace_with`、`replacen_with`）；`Replacer` 只对 `&str`、`String`、`&String`、`NoExpand` 实现 | 对闭包的通用 impl 会和 `&str` 等的重叠（同 `str` 的模式） |
-| `replace` 等的返回值 | `Cow<str>` | `String` | 没有 `Cow` |
+| 用闭包计算替换文本 | `replace_all(text, \|caps\| ...)`（`Replacer` 对 `FnMut` 实现） | `replace_all_with(text, \|caps\| ...)`（还有 `replace_with`、`replacen_with`）；`Replacer` 只对 `&str`、`String`、`&String`、`Cow<str>`、`NoExpand` 实现 | 对闭包的通用 impl 会和 `&str` 等的重叠（同 `str` 的模式） |
 | `&caps[i]`、`&caps["name"]` | `Index`，组不存在时 panic | `caps.at(i)`（组没参与匹配时是 `""`）；按名字用 `caps.name("n")` | 不能对返回 `str` 的 `Index` 做重载 |
 | `Match::range` | `Range<usize>` | 相同 | — |
 | `regex::bytes`、`Regex::captures_read`、`CaptureLocations`、`RegexSet` 的 `matches_read_at` | 有 | 没有 | 暂不需要 |
@@ -129,8 +125,6 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 | `OsRng` 的来源 | `getrandom` crate | macOS `getentropy`；Linux/Android `getrandom` 系统调用（不可用时读 `/dev/urandom`）；Windows `rand_s` | — |
 | `StandardUniform` 的元组 | 最多 12 个元素 | 最多 6 个 | 先做常用的 |
 | `IteratorRandom::choose`、`choose_multiple`，`IndexedRandom::choose_multiple` | 有 | 有，分布相同，但抽取顺序和 crate 不同（同一个种子的结果不同） | 简化 |
-| `WeightedIndex::new` | 参数是元素可 `Borrow<X>` 的迭代器 | 元素就是 `X` 的迭代器（传数组或 `Vec`，不能传 `&[X]`） | 历史原因：当时没有 `Borrow` |
-| `Distribution::map` | `F: Fn(T) -> S`，返回 `Map<D, F, T, S>` | `F: Fn(T) -> U`，返回 `DistMap<D, T, U>`（闭包放在堆上） | 返回类型里不带闭包的类型 |
 | `rand::distr` 的其他分布（`Slice`、`WeightedAliasIndex`、rand_distr 里的正态分布等） | 有 | 没有 | 暂不需要 |
 
 ### std::chrono（chrono crate 0.4）
@@ -141,8 +135,7 @@ Go 的标准库里有、Rust 要靠第三方 crate 的功能，navi 放进 std�
 |---|---|---|---|
 | `Local` | 读 tz 数据库（Unix）或 Win32 API | 用 C 库的 `localtime_r`（Windows：`_localtime64_s`），同样遵守 `TZ` | 不自带时区数据库 |
 | `Local` 的 `Ambiguous` | 文档说是 `(earliest, latest)`，0.4.44 在 Unix 上实际按偏移量从小到大排（较晚的在前） | 按文档：较早的在前 | 照文档的语义 |
-| `Copy` | `NaiveDate`、`DateTime` 等是 `Copy` | 值类型，赋值就是拷贝 | 没有 `Copy` |
-| `format` 的返回值 | `DelayedFormat<StrftimeItems>` | `DelayedFormat`（不带类型参数）；格式串在显示时解析，不合法时 `to_string` panic（同 chrono） | 简化 |
+| `format` 的返回值 | `DelayedFormat<StrftimeItems>` | `DelayedFormat<'a>`（不带类型参数，借用格式串）；格式串在显示时解析，不合法时 `to_string` panic（同 chrono） | 简化 |
 | `StrftimeItems`、`Parsed` 的逐字段 setter、`format::Locale`、`serde` 支持、`chrono-tz` | 有 | 没有（`Parsed` 只有 `to_*` 方法） | 暂不需要 |
 | `NaiveDate::from_ymd` 等会 panic 的旧接口（0.4 已弃用） | 有 | 只有 `_opt` 版本 | 照新接口 |
 
@@ -187,9 +180,8 @@ DEFLATE、zlib、gzip 都是 std 自己实现的（没有用 miniz 或 zlib）�
 | 指定 target | `info!(target: "net", ...)` | `log::log_target("net", Level::Info, msg)` | 没有宏 |
 | 默认 target | 模块路径 `module_path!()` | 相同：调用处的模块路径（日志函数是 `#[track_caller]`，编译器把模块路径记在调用位置里） | 没有宏 |
 | 环境变量 | `RUST_LOG` | `NAVI_LOG`（语法相同：`info`、`net=debug,warn`） | — |
-| `Target::Pipe` | `Box<dyn Write + Send>` | `&mut dyn Write` | 没有 `Box` |
 | 颜色、`WriteStyle` | 有 | 接受但不输出颜色 | 简化 |
-| `kv`（结构化字段）、`log::Log` 的 `&'static` 全局记录器以外的用法 | 有 | 没有 | 暂不需要 |
+| `kv`（结构化字段） | 有 | 没有 | 暂不需要 |
 
 ### std::build（navi 新增：构建信息）
 
@@ -208,7 +200,6 @@ DEFLATE、zlib、gzip 都是 std 自己实现的（没有用 miniz 或 zlib）�
 | `value_parser!(T)`、`value_parser!(u16).range(..)`、`["a", "b"]` | 宏和多种 `IntoResettable` | `ValueParser::of::<T>()`（或函数 `value_parser::<T>()`，`T: FromStr`，`T::Err: Display`；解析失败的消息是 `FromStr` 的错误，8/16/32 位整数同 clap 报 `300 is not in 0..=255`）、`i64_range(lo, hi)`、`u64_range`、`possible(&[..])`、`i64()`、`u64()`、`f64()`、`bool()`、`string()` | 没有宏 |
 | `get_one::<T>` | 返回 `Option<&T>`，值在解析时按 value_parser 转换；类型不符时 panic | 返回 `Option<T>`：解析命令行时 value_parser 已检查过值（包括环境变量和默认值），取值时用 `T` 的 `FromStr` 从字符串转换；转换不了即定义与取值不符，panic（`try_get_one` 返回错误） | 没有 `Any`，不能存类型擦除的值 |
 | `get_many::<T>` | `ValuesRef<T>` | `vec::IntoIter<T>` | 同上 |
-| builder 方法 | 消费 `self` | `&mut self`，返回 `&mut Self`（同 `std::process::Command`）；`Command::arg`/`subcommand` 接受 `impl Into<Arg>`/`impl Into<Command>`，链式调用的结果（`&mut Arg`）直接加入，`&Arg` 加入其克隆；`Args::augment_args` 等 trait 方法仍按值传 `Command` | 没有 move：按值的 `self` 每次调用都复制整个 `Command`（原来 100 个参数的命令构建一次约 1.7 ms，平方级） |
 | 颜色、自动换行到终端宽度、`long_help` 与 `help` 两种格式 | 有 | 不输出颜色、不按宽度换行；`render_long_help` 同 `render_help` | 简化 |
 | 负数作为值（`allow_negative_numbers`）、`ArgGroup`、`Command::mut_arg`、补全脚本 | 有 | 没有 | 暂不需要 |
 
@@ -219,7 +210,6 @@ DEFLATE、zlib、gzip 都是 std 自己实现的（没有用 miniz 或 zlib）�
 | 项目 | csv crate | navi | 原因 |
 |---|---|---|---|
 | `Position` 的 `line`、`byte` | 由 csv-core 的状态机得出：`\r\n` 的 `\n` 算在下一条记录的开头，引号字段里的换行不计行数 | 记录第一个字节的偏移和它所在的行 | 照记录的真实位置 |
-| `deserialize`、`serialize` | serde | 通过 `std::serde`，和 csv crate 相同：结构体按表头名对应字段（没有表头时按位置），元组、数组、`Vec` 按位置；`Option` 字段空字符串是 `None` | 相同 |
-| `headers()` | 返回 `&StringRecord` | 返回 `StringRecord`（拷贝） | 简化 |
+| `deserialize`、`serialize` | serde | 通过 `std::serde`（支持完整 `'de` 零拷贝反序列化与 `DeserializeOwned`），和 csv crate 相同：结构体按表头名对应字段（没有表头时按位置），元组、数组、`Vec` 按位置；`Option` 字段空字符串是 `None` | 相同 |
 | `write_record` 结束只用 `write_field` 写出的记录 | `write_record(None::<&[u8]>)` | 传一个空迭代器（如空 `Vec`） | 写法差异 |
-| `StringRecord` 的 `Index`（`&rec[0]`）、`Reader::seek`、`csv::invalid_option` 等 | 有 | 用 `get(i)`；其余没有 | 暂不需要 |
+| `Reader::seek`、`csv::invalid_option` 等 | 有 | 没有 | 暂不需要 |

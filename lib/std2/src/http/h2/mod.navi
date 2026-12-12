@@ -617,8 +617,11 @@ impl Core {
     pub(crate) fn send(&self, b: Vec<u8>) {
         let tx = self.tx.lock().unwrap();
         if let Some(sender) = &*tx {
-            if sender.send(b).is_ok() {
-                self.queued.fetch_add(1, Ordering::Relaxed);
+            // Increment before send so writer_task cannot fetch_sub before we
+            // fetch_add and underflow the unsigned counter to usize::MAX.
+            self.queued.fetch_add(1, Ordering::AcqRel);
+            if sender.send(b).is_err() {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
