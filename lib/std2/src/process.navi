@@ -91,7 +91,7 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExitStatus {
     // (Unix: the wait status; Windows: the exit code.)
-    raw: i32,
+    pub(crate) raw: i32,
 }
 
 impl ExitStatus {
@@ -285,7 +285,7 @@ impl crate::convert::TryFrom<ChildStderr> for Stdio {
 #[derive(Debug)]
 pub struct Command {
     program: OsString,
-    args: Vec<OsString>,
+    pub(crate) args: Vec<OsString>,
     clear_env: bool,
     // (Set: Some; removed: None.)
     env: Vec<(OsString, Option<OsString>)>,
@@ -294,6 +294,11 @@ pub struct Command {
     // (Another child's streams given: GIVEN.)
     given: [Option<crate::sys::FileDesc>; 3],
     kill_on_drop: bool,
+    // Windows (os::windows::process::CommandExt): CreateProcessW's
+    // creation flags, and which arguments go into the command line as they
+    // are (raw_arg; the others are quoted as the C runtime parses them).
+    pub(crate) creation_flags: u32,
+    pub(crate) raw: Vec<bool>,
 }
 
 impl Command {
@@ -307,6 +312,8 @@ impl Command {
             stdio: [None, None, None],
             given: [None, None, None],
             kill_on_drop: false,
+            creation_flags: 0,
+            raw: Vec::new(),
         }
     }
 
@@ -462,7 +469,7 @@ impl Command {
             Some(p) => Some(p.as_os_str()),
             None => None,
         };
-        let (pid, handle) = crate::sys::spawn(&self.program, &argv, &env, cwd, &kinds, &fds)?;
+        let (pid, handle) = self.sys_spawn(&argv, &env, cwd, &kinds, &fds)?;
         drop(theirs);
         let mut child = Child {
             pid,
@@ -502,6 +509,47 @@ impl Command {
     pub async fn output(&mut self) -> io::Result<Output> {
         let c = self.spawn_with([NULL, PIPED, PIPED])?;
         c.wait_with_output().await
+    }
+
+    #[cfg(target_os = "windows")]
+    fn sys_spawn(
+        &self,
+        argv: &[OsString],
+        env: &[OsString],
+        cwd: Option<&OsStr>,
+        kinds: &[u8],
+        fds: &[i64],
+    ) -> io::Result<(i64, i64)> {
+        // (raw marks args; argv has the program first.)
+        let mut raw: Vec<bool> = Vec::with_capacity(argv.len());
+        raw.push(false);
+        let mut i = 0;
+        while i < self.args.len() {
+            raw.push(i < self.raw.len() && self.raw[i]);
+            i += 1;
+        }
+        crate::sys::spawn_ext(
+            &self.program,
+            argv,
+            &raw,
+            self.creation_flags,
+            env,
+            cwd,
+            kinds,
+            fds,
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn sys_spawn(
+        &self,
+        argv: &[OsString],
+        env: &[OsString],
+        cwd: Option<&OsStr>,
+        kinds: &[u8],
+        fds: &[i64],
+    ) -> io::Result<(i64, i64)> {
+        crate::sys::spawn(&self.program, argv, env, cwd, kinds, fds)
     }
 }
 
