@@ -1,0 +1,69 @@
+// Regression tests for:
+// 1. movecheck drop-flag elaboration when one branch moves a whole struct,
+//    another branch partially moves a Drop field, and a third keeps it.
+// 2. TypeId::of distinguishing same-named types in different modules.
+
+use std::any::TypeId;
+use std::task::block_on;
+
+struct Frame {
+    kind: u8,
+    payload: Vec<u8>,
+}
+
+fn take_all(f: Frame) -> usize {
+    f.payload.len()
+}
+
+fn handle_sync(f: Frame) -> usize {
+    match f.kind {
+        0 => take_all(f),
+        1 => {
+            let block = f.payload;
+            block.len()
+        }
+        _ => f.payload.len(),
+    }
+}
+
+async fn noop() {}
+
+async fn handle_async(f: Frame) -> usize {
+    match f.kind {
+        0 => take_all(f),
+        1 => {
+            let block = f.payload;
+            if block.len() == 999 {
+                noop().await;
+            }
+            block.len()
+        }
+        _ => f.payload.len(),
+    }
+}
+
+mod a {
+    pub struct Error(pub i32);
+}
+
+mod b {
+    pub struct Error(pub i32);
+}
+
+fn main() {
+    let r0 = handle_sync(Frame { kind: 0, payload: b"0123456789abcdef".to_vec() });
+    let r1 = handle_sync(Frame { kind: 1, payload: b"0123456789abcdef".to_vec() });
+    let r2 = handle_sync(Frame { kind: 2, payload: b"0123456789abcdef".to_vec() });
+    println(`sync ${r0} ${r1} ${r2}`);
+
+    block_on(async {
+        let a0 = handle_async(Frame { kind: 0, payload: b"0123456789abcdef".to_vec() }).await;
+        let a1 = handle_async(Frame { kind: 1, payload: b"0123456789abcdef".to_vec() }).await;
+        let a2 = handle_async(Frame { kind: 2, payload: b"0123456789abcdef".to_vec() }).await;
+        println(`async ${a0} ${a1} ${a2}`);
+    });
+
+    assert_ne(TypeId::of::<a::Error>(), TypeId::of::<b::Error>());
+    assert_eq(TypeId::of::<a::Error>(), TypeId::of::<a::Error>());
+    println("type_id ok");
+}

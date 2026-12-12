@@ -994,7 +994,7 @@ impl Checker {
             if u {
                 any_uninit = true;
             }
-            if i != ri || u != ru {
+            if i != ri || u != ru || (*x != pi && self.moved_at.contains_key(x)) {
                 uniform = false;
             }
         }
@@ -1025,6 +1025,10 @@ impl Checker {
             Some(fts) => {
                 let mut i = 0;
                 while i < fts.len() {
+                    if !self.info.needs_drop(self.owner, fts[i]) {
+                        i += 1;
+                        continue;
+                    }
                     let fp = place.field(i);
                     let mut key: Vec<Proj> = place.proj.clone();
                     let mut pr = proj(P_FIELD);
