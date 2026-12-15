@@ -103,8 +103,8 @@
 //!         .build(),
 //! );
 //! assert_eq(
-//!     *logger.lines.lock().unwrap(),
-//!     Vec::from(["WARN: disk almost full".to_string()]),
+//!     &*logger.lines.lock().unwrap(),
+//!     &Vec::from(["WARN: disk almost full".to_string()]),
 //! );
 //! ```
 //!
@@ -589,17 +589,22 @@ fn empty_args<'a>() -> fmt::Arguments<'a> {
 /// ```
 /// use std::log::{Level, Record};
 ///
-/// let r = Record::builder()
-///     .level(Level::Warn)
-///     .target("app::db")
-///     .args(`pool at ${90}%`)
-///     .line(Some(42))
-///     .build();
-/// assert_eq(r.level(), Level::Warn);
-/// assert_eq(r.target(), "app::db");
-/// assert_eq(r.args().to_string(), "pool at 90%");
-/// assert_eq(r.line(), Some(42));
-/// assert_eq(r.file(), None);
+/// let n = 90;
+/// let check = |r: Record| {
+///     assert_eq(r.level(), Level::Warn);
+///     assert_eq(r.target(), "app::db");
+///     assert_eq(r.args().to_string(), "pool at 90%");
+///     assert_eq(r.line(), Some(42));
+///     assert_eq(r.file(), None);
+/// };
+/// check(
+///     Record::builder()
+///         .level(Level::Warn)
+///         .target("app::db")
+///         .args(`pool at ${n}%`)
+///         .line(Some(42))
+///         .build(),
+/// );
 /// ```
 #[derive(Clone)]
 pub struct Record<'a> {
@@ -673,20 +678,24 @@ impl<'a> Debug for Record<'a> {
 /// # Examples
 ///
 /// ```
-/// use std::log::{Level, Metadata, RecordBuilder};
+/// use std::log::{Level, Metadata, Record, RecordBuilder};
 ///
 /// let m = Metadata::builder()
 ///     .level(Level::Error)
 ///     .target("net")
 ///     .build();
-/// let r = RecordBuilder::new()
-///     .metadata(m)
-///     .args(`reset`)
-///     .file(Some("src/net.navi"))
-///     .build();
-/// assert_eq(r.level(), Level::Error);
-/// assert_eq(r.target(), "net");
-/// assert_eq(r.file(), Some("src/net.navi"));
+/// let check = |r: Record| {
+///     assert_eq(r.level(), Level::Error);
+///     assert_eq(r.target(), "net");
+///     assert_eq(r.file(), Some("src/net.navi"));
+/// };
+/// check(
+///     RecordBuilder::new()
+///         .metadata(m)
+///         .args(`reset`)
+///         .file(Some("src/net.navi"))
+///         .build(),
+/// );
 /// ```
 #[derive(Debug)]
 pub struct RecordBuilder<'a> {

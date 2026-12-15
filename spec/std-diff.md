@@ -1,8 +1,6 @@
 # navi std 与 Rust std 的差异
 
-navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法名、签名（包括生命周期）、`Drop` 的行为都相同。本文件列出**所有**偏离 Rust 的地方。规则见 [language.md](language.md) 1.14；每增加一处偏离，都要先在这里登记。
-
-> 状态：按 [docs/ownership.md](../docs/ownership.md) 改写（2026-12-07，阶段 A），描述新的 std（过渡期在 `lib/std2`）。原来因为有 GC、没有 Drop/move/生命周期而偏离 Rust 的条目（显式 `close()`、引用语义的集合、去掉生命周期的签名、`Drain` 立即取走、锁不带数据等）在新 std 里都和 Rust 一样，已删除；见 git 历史里的本文件。写 `lib/std2` 时逐条核对下面的条目。
+navi 的标准库（`lib/std`）照搬 Rust std：模块路径、类型名、trait 名、方法名、签名（包括生命周期）、`Drop` 的行为都相同。本文件列出**所有**偏离 Rust 的地方。规则见 [language.md](language.md) 1.14；每增加一处偏离，都要先在这里登记。
 
 ## 1. 统一的改写规则
 
@@ -19,11 +17,11 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 | `std::panic::{panic, assert, assert_msg, assert_eq, assert_ne, assert_eq_msg, assert_ne_msg, todo, unimplemented, unreachable}`（都在 prelude 里） | 代替对应的宏，带 `#[track_caller]`；`assert(cond)` 失败时的消息是 `assertion failed: 条件的原文`（同 Rust；由 `#[caller_args]` 传入）；自定义消息用 `assert_msg(cond, msg)`（Rust 的 `assert!(cond, "...")`，msg 同 `panic` 的参数）、`assert_eq_msg(a, b, `...`)`、`assert_ne_msg`；没有 `debug_assert!` 系列：只有一种构建模式，断言一直生效；`assert_eq<A: PartialEq<B> + Debug, B: Debug>(left: A, right: B)` 和宏一样允许两边类型不同；参数按值传，非 `Copy` 的会被 move（宏是借用），之后还要用时传引用：`assert_eq(&v, &expected)` |
 | `include_str(path)`、`include_bytes(path)` | Rust 的 `include_str!`、`include_bytes!`，做成编译器认识的函数（prelude 里）：参数是字符串字面量，路径相对于调用所在的文件；`include_bytes` 返回 `&'static [u8]`（Rust 是 `&'static [u8; N]`） |
 | `std::pin::pin(v)` | Rust 的 `pin!` |
-| 异步执行器（`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`）和异步 IO（`std::net`、`std::process`、`io::stdin`、`std::time` 的计时器；docs/async.md）、`std::future::{join, select}` | Rust 的 std 不带执行器（language.md 1.11）；API 照 tokio 的常用部分（`spawn`、`spawn_blocking`、`JoinHandle`、`net::TcpListener`/`TcpStream`/`UdpSocket`、`time::sleep`/`timeout`/`interval`），细节在阶段 F 定 |
+| 异步执行器（`std::task::{block_on, spawn, spawn_blocking, JoinHandle}`）和异步 IO（`std::net`、`std::process`、`io::stdin`、`std::time` 的计时器；docs/async.md）、`std::future::{join, select}` | Rust 的 std 不带执行器（language.md 1.11）；API 照 tokio 的常用部分（`spawn`、`spawn_blocking`、`JoinHandle`、`net::TcpListener`/`TcpStream`/`UdpSocket`、`time::sleep`/`timeout`/`interval`） |
 | `Location::args()` | 调用处参数的原文：调用的是带 `#[caller_args]` 的函数时才有，否则是 `""` |
 | `thread::cpu_count() -> usize` | CPU 数（同 Go 的 `runtime.NumCPU`） |
 | `std::bench::Bencher` | `navi bench` 用（Rust 里是不稳定的 `test::Bencher`）：`iter(f)` |
-| `std::any::type_name` | 和 Rust 一样，但名字不带模块路径（`Vec<i32>`，Rust 是 `alloc::vec::Vec<i32>`）；std2 还没有 |
+| `std::any::type_name` | 和 Rust 一样，但名字不带模块路径（`Vec<i32>`，Rust 是 `alloc::vec::Vec<i32>`） |
 | `std::js`（只在 js-wasm32 上） | 同 Go 的 syscall/js：`global()`、`Value`、`Func::new` 让 navi 的闭包能被 JS 调用 |
 | 第 6 节的模块 | http、tls、json、serde、regex、log、cli、csv、compress、crypto、base64/hex、chrono、rand、url、build |
 
@@ -36,22 +34,22 @@ navi 的标准库照搬 Rust std：模块路径、类型名、trait 名、方法
 | `char` 的分类和大小写映射 | 随 Rust 版本更新的 Unicode 版本 | 规则相同，表固定为 Unicode 15.0 | 表来自 Go 的 unicode 包 |
 | `env::home_dir` | 没有 `HOME` 时查 `getpwuid_r` | 只看 `HOME`（Windows：`USERPROFILE`） | 简化 |
 | `thread::Builder::spawn` | 创建 OS 线程失败时返回 `Err` | 同 Rust | — |
-| 阻塞 I/O | `std::process::Command`、`io::stdin`、`std::net` 是阻塞的 | 只有异步的（阶段 F，用户 2026-12-08）；`process` 只有 `exit`、`abort`、`id`、`ExitCode`；`std::fs` 和标准输出、错误照旧是同步的，同 Rust（用户 2026-12-09） | 网络和进程的 I/O 只做异步 |
+| 阻塞 I/O | `std::process::Command`、`io::stdin`、`std::net` 是阻塞的 | 只有异步的；`std::process` 同步部分只有 `exit`、`abort`、`id`、`ExitCode`（`Command`/`Child` 为异步）；`std::fs` 和标准输出、错误照旧是同步的，同 Rust | 网络和进程的 I/O 只做异步 |
 | `sync::atomic` 的内存序 | 按参数的 `Ordering` | 所有操作都按 `SeqCst` 做（比要求的强，结果相同） | 先求正确 |
 | 线程局部变量的个数 | 不限 | 每个 `LocalKey` 一个 OS 键：macOS 至多约 512 个，Windows（FLS）128 个 | crate 分开编译，统一布局要链接时做 |
 | `panic = "abort"` | `Cargo.toml` 的 `[profile.*]` | `navi.toml` 的 `[profile]`（只有一种构建模式） | 只有一种构建模式 |
 
 ## 4. 网络（std::net）
 
-网络只有异步的（阶段 F），API 照 tokio 的常用部分，到时在这里登记差异。旧 std 照 Go 加的 deadline、`Dialer`、`set_keepalive` 不再提供。
+网络只有异步的，API 照 tokio 的常用部分（`TcpListener`、`TcpStream`、`UdpSocket`、`lookup_host` 等），建在 std 的异步执行器与反应器之上。
 
-## 5. 暂时的差异（等 std2 补齐后消除）
+## 5. 暂时的差异
 
 | Rust | navi 现在 | 原因 |
 |---|---|---|
 | `Iterator::try_fold`、`try_for_each`（`Try` trait） | 不提供 | 没有 `Try` trait（以后加） |
 | 平台扩展 `std::os`（`os::fd`、`os::unix::ffi::OsStrExt` 等） | 已有 `os::{unix,windows}::{fs,process}`；`os::fd` 与 `OsStrExt` 暂未提供 | 暂不需要 |
-| `navi bench`（`std::bench::Bencher`） | 所有权语义下还不支持 | 以后加 |
+| `navi bench`（`std::bench::Bencher`） | 暂不支持 | 以后加 |
 
 ## 6. 照着常用 crate 做的模块
 

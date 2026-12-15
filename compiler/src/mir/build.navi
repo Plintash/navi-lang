@@ -183,31 +183,40 @@ fn build_rest(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
     for k in tkeys.iter() {
         all.push(p.templates[k]);
     }
-    // A program's entry (its main's crate is the last).
-    let crates = &p.info.r().res.r().crates;
-    if crates.len() > 0 {
-        let top = crates[crates.len() - 1];
-        for d in defs.iter() {
-            if d.kind == resolve::DEF_FN && d.name == "main" && d.krate.is_same(top) {
-                if let Some(mf) = p.funcs.get(&d.id) {
-                    let mf = *mf;
-                    if let Some(e) = own_entry(p, *d, mf) {
-                        p.own_entry = Some(e);
-                        all.push(e);
-                    }
-                }
-            }
+    // A test program's entry (rt::testing::test_main), else the program's
+    // root main (its crate is the last).
+    let tests = match p.ext {
+        Some(e) => e.tests.clone(),
+        None => Vec::new(),
+    };
+    if tests.len() > 0 {
+        if let Some(e) = crate::mir::harness::own_test_entry(p, &tests) {
+            p.own_entry = Some(e);
+            all.push(e);
         }
     }
     if p.own_entry.is_none() {
-        let tests = match p.ext {
-            Some(e) => e.tests.clone(),
-            None => Vec::new(),
-        };
-        if tests.len() > 0 {
-            if let Some(e) = crate::mir::harness::own_test_entry(p, &tests) {
-                p.own_entry = Some(e);
-                all.push(e);
+        let crates = &p.info.r().res.r().crates;
+        if crates.len() > 0 {
+            let top = crates[crates.len() - 1];
+            let root_def = match top.root {
+                Some(r) => r.def,
+                None => None,
+            };
+            for d in defs.iter() {
+                if d.kind == resolve::DEF_FN
+                    && d.name == "main"
+                    && d.krate.is_same(top)
+                    && resolve::same_def(d.parent, root_def)
+                {
+                    if let Some(mf) = p.funcs.get(&d.id) {
+                        let mf = *mf;
+                        if let Some(e) = own_entry(p, *d, mf) {
+                            p.own_entry = Some(e);
+                            all.push(e);
+                        }
+                    }
+                }
             }
         }
     }

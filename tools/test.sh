@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs the tests with a self-hosted navi: tests/run (navi test), tests/ui
-# (diagnostics), navi test / bench on tests/harness, fmt, lsp, the front
+# Runs the tests with a self-hosted navi: tests/own/test (navi test), tests/ui
+# (diagnostics), navi test on tests/own/harness, fmt, lsp, the front
 # end's tests and dependencies.
 #
 #   tools/test.sh path/to/navi
@@ -57,14 +57,6 @@ match_diags() {
 		END { for (i = 1; i <= n; i++) if (!used[i]) { print "missing: " line[i] ": " kind[i] " " text[i]; bad = 1 } exit bad }' \
 		"$tmp/diag.want" "$tmp/diag.got" > "$tmp/diag.diff"
 }
-# tests/run: files of #[test] functions; navi test runs them (in parallel,
-# each file's output printed when it ends), all must pass. A hung test
-# fails after 5 minutes. (js-wasm32's std first: tests build for it
-# themselves, several processes at once, which navi test does not see;
-# docs/build-graph.md.)
-printf 'pub fn f() {}\n' > "$tmp/wasm_std.navi"
-"$navi" build --target js-wasm32 -o "$tmp/wasm_std.wasm" "$tmp/wasm_std.navi" > /dev/null 2>&1 || true
-"$navi" test --timeout 5m tests/run/*.navi || fail=1
 # tests/ui: navi build reports exactly the annotated errors and warnings;
 # a file without ERROR annotations builds.
 for f in tests/ui/*.navi; do
@@ -93,10 +85,6 @@ set +e
 code=$?
 (cd tests/derive/bad && "$navi" build -o "$tmp/derive-bad" > "$tmp/derive-bad.build" 2>&1)
 bad=$?
-(cd tests/derive/badjs && "$navi" build --target js-wasm32 -o "$tmp/derive-badjs.wasm" > "$tmp/derive-badjs.build" 2>&1)
-badjs=$?
-(cd tests/derive/blockjs && "$navi" build --target js-wasm32 -o "$tmp/derive-blockjs.wasm" > "$tmp/derive-blockjs.build" 2>&1)
-blockjs=$?
 set -e
 if [ "$code" = 0 ] && cmp -s "$tmp/derive-app.out" tests/derive/app/expected.out; then
 	echo "ok   derive macros (tests/derive/app)"
@@ -110,20 +98,6 @@ if [ "$bad" != 0 ] && match_diags; then
 else
 	echo "FAIL derive macro errors (tests/derive/bad)"; head -20 "$tmp/diag.diff"; fail=1
 fi
-annotations tests/derive/badjs/src/lib.navi > "$tmp/diag.want"
-diags < "$tmp/derive-badjs.build" > "$tmp/diag.got"
-if [ "$badjs" != 0 ] && match_diags; then
-	echo "ok   extern \"js\" checks (tests/derive/badjs)"
-else
-	echo "FAIL extern \"js\" checks (tests/derive/badjs)"; head -20 "$tmp/diag.diff"; fail=1
-fi
-annotations tests/derive/blockjs/src/lib.navi > "$tmp/diag.want"
-diags < "$tmp/derive-blockjs.build" > "$tmp/diag.got"
-if [ "$blockjs" != 0 ] && match_diags; then
-	echo "ok   blocking exports (tests/derive/blockjs)"
-else
-	echo "FAIL blocking exports (tests/derive/blockjs)"; head -20 "$tmp/diag.diff"; fail=1
-fi
 # The assembler (compiler/src/asm) against clang's, where there is one
 # that targets both (macOS).
 if [ "$(uname -s)" = Darwin ] && command -v clang > /dev/null && command -v objdump > /dev/null && command -v python3 > /dev/null; then
@@ -135,32 +109,8 @@ if [ "$(uname -s)" = Darwin ] && command -v clang > /dev/null && command -v objd
 		fi
 	done
 fi
-# navi test and navi bench on a crate with passing and failing tests.
-set +e
-# (Without call stacks: they name threads and full paths; tests/run/traceback
-# has them.)
-NAVI_TRACEBACK=none "$navi" test tests/harness > "$tmp/harness.out" 2>/dev/null
-code=$?
-# (A failed test's panic message names its file by its full path.)
-got_out=$(grep -v ' panicked at ' "$tmp/harness.out")
-set -e
-if [ "$got_out" = "$(cat tests/harness/expected.out)" ] && [ "$code" = 1 ]; then
-	echo "ok   navi test tests/harness"
-else
-	echo "FAIL navi test tests/harness (exit $code)"; echo "$got_out"; fail=1
-fi
-# (With what each iteration allocated, as go test -benchmem: fib nothing,
-# a Vec of 16 u64 at least 128 bytes in one or more objects.)
-bo=$("$navi" bench tests/harness 2>&1)
-if [ "$(echo "$bo" | grep -c ' ns/iter ')" = 3 ] \
-	&& echo "$bo" | grep -Eq 'bench_fib .* 0 B/iter +0 allocs/iter' \
-	&& echo "$bo" | grep 'bench_alloc ' | awk '{ for (i = 1; i < NF; i++) { if ($(i+1) == "B/iter") b = $i; if ($(i+1) == "allocs/iter") a = $i } } END { exit !(b >= 128 && a >= 1) }'; then
-	echo "ok   navi bench tests/harness"
-else
-	echo "FAIL navi bench tests/harness"; echo "$bo"; fail=1
-fi
-# std, std2 and the compiler stay formatted (navi fmt, as nightly rustfmt).
-for d in lib/std lib/std2 compiler; do
+# std and the compiler stay formatted (navi fmt, as nightly rustfmt).
+for d in lib/std compiler; do
 	if "$navi" fmt --check $d > "$tmp/stdfmt.out" 2>&1; then echo "ok   navi fmt --check $d"; else echo "FAIL navi fmt --check $d"; head -20 "$tmp/stdfmt.out"; fail=1; fi
 done
 # std's per-type integer, float and atomic code (num.navi, num/ext.navi,
@@ -273,10 +223,7 @@ for f in tests/syntax/*.navi; do
 	if "$navi" parse "$f" > "$tmp/parse.out" 2>&1; then echo "ok   $f"; else echo "FAIL $f (parse)"; head -5 "$tmp/parse.out"; fail=1; fi
 done
 for f in tests/resolve/*/*.navi; do front resolve-dump "$f"; done
-# tests/own: programs of ownership semantics (docs/ownership.md), with
-# lib/std2. (Set and put back: sh keeps an assignment before a function.)
-old_std=${NAVI_STD-}
-export NAVI_STD="$root/lib/std2"
+# tests/own: programs of ownership semantics (docs/ownership.md).
 for f in tests/own/resolve/*/*.navi; do front resolve-dump "$f"; done
 for f in tests/own/types/*/*.navi tests/own/borrowck/*/*.navi; do front types-dump "$f"; done
 # tests/own/mir: x.navi's MIR (moves, drops, storage) is x.out.
@@ -286,12 +233,12 @@ for f in tests/own/mir/*.navi; do
 done
 exe=
 if [ "$os" = windows ]; then exe=.exe; fi
-# All of lib/std2 checked (types, moves, borrows): a program builds only
+# All of lib/std checked (types, moves, borrows): a program builds only
 # the std functions it uses, unchecked.
 if "$navi" build -d checkstd -o "$tmp/own_check$exe" tests/own/run/hello.navi > "$tmp/own.out" 2>&1; then
-	echo "ok   lib/std2 (checkstd)"
+	echo "ok   lib/std (checkstd)"
 else
-	echo "FAIL lib/std2 (checkstd)"; head -20 "$tmp/own.out"; fail=1
+	echo "FAIL lib/std (checkstd)"; head -20 "$tmp/own.out"; fail=1
 fi
 # tests/own/run: programs compiled and run (docs/codegen-own.md); x.navi's
 # output (stdout and stderr) is x.out, its exit status 0 or what a line
@@ -340,7 +287,6 @@ fi
 if ls tests/own/test/*.navi > /dev/null 2>&1; then
 	"$navi" test --timeout 5m tests/own/test/*.navi || fail=1
 fi
-if [ -n "$old_std" ]; then NAVI_STD=$old_std; else unset NAVI_STD; fi
 # Dependencies (see compiler/src/deps.navi): app needs foo (a path, as f)
 # and bar v1.0.0 (git); foo needs util (a path) and bar v1.1.0, so both
 # versions of bar are in app. navi.lock keeps a tag that moves; navi update
@@ -463,7 +409,7 @@ if [ "$r" = "7,8 1,2,3" ]; then echo "ok   generic code in two crates"; else ech
 d=$tmp/buildinfo
 mkdir -p "$d/lib/src" "$d/app/src"
 printf '[package]\nname = "lib"\nversion = "0.3.0"\n' > "$d/lib/navi.toml"
-printf 'use std::{build, fmt};\npub fn v() -> &str { build::package_version() }\n#[inline(never)]\npub fn c() -> &str { build::var("commit").unwrap_or("-") }\npub fn f(x: &dyn fmt::Display) -> String { x.to_string() }\n' > "$d/lib/src/lib.navi"
+printf 'use std::{build, fmt};\npub fn v() -> &'\''static str { build::package_version() }\n#[inline(never)]\npub fn c() -> &'\''static str { build::var("commit").unwrap_or("-") }\npub fn f(x: &dyn fmt::Display) -> String { x.to_string() }\n' > "$d/lib/src/lib.navi"
 printf '[package]\nname = "app"\nversion = "1.2.0"\ndescription = "Demo"\nauthors = ["A", "B"]\nlicense = "MIT"\n\n[dependencies]\nlib = { path = "../lib" }\n' > "$d/app/navi.toml"
 printf 'use std::cli::Parser;\n#[derive(Parser)]\n#[command(version, about)]\nstruct Cli {}\nfn main() {\n    if std::env::args().count() > 1 { Cli::parse(); }\n    println(`${std::build::package_name()} ${std::build::package_version()} ${std::build::package_description()} ${lib::v()} ${std::build::var("commit").unwrap_or("-")} ${std::build::package_authors()} ${std::build::package_license()} ${lib::c()}`);\n}\n' > "$d/app/src/main.navi"
 b1=$(cd "$d/app" && "$navi" run 2>&1 | tail -1) || true
@@ -477,20 +423,20 @@ else
 	echo "FAIL std::build"; printf '%s\n' "$b1" "$b2" "$b3" "$b4"; fail=1
 fi
 # A panic escaping a C callback ends the program as an uncaught panic does
-# (exit 101) after the callback's own defers: unwinding stops at C's frames
+# (exit 101) after the callback's own drops: unwinding stops at C's frames
 # (it walked into them and crashed).
 d=$tmp/cbpanic
 mkdir -p "$d"
-printf 'extern "C" {\n    fn qsort(base: *mut u8, n: usize, size: usize, cmp: extern "C" fn(*const u8, *const u8) -> i32);\n}\nextern "C" fn cmp(a: *const u8, b: *const u8) -> i32 {\n    defer println("callback defer");\n    if unsafe { *(a as *const i32) } == 3 { panic("boom in callback"); }\n    0\n}\nfn main() {\n    defer println("main defer");\n    let mut v = [5i32, 3, 1, 4];\n    unsafe { qsort(&mut v as *mut [i32; 4] as *mut u8, 4, 4, cmp); }\n    println("after");\n}\n' > "$d/main.navi"
+printf 'struct Guard(&'\''static str);\nimpl Drop for Guard {\n    fn drop(&mut self) { println(self.0); }\n}\nextern "C" {\n    fn qsort(base: *mut u8, n: usize, size: usize, cmp: extern "C" fn(*const u8, *const u8) -> i32);\n}\nextern "C" fn cmp(a: *const u8, b: *const u8) -> i32 {\n    let _g = Guard("callback drop");\n    if unsafe { *(a as *const i32) } == 3 { panic("boom in callback"); }\n    0\n}\nfn main() {\n    let _g = Guard("main drop");\n    let mut v = [5i32, 3, 1, 4];\n    unsafe { qsort(&mut v as *mut [i32; 4] as *mut u8, 4, 4, cmp); }\n    println("after");\n}\n' > "$d/main.navi"
 c=0; o=$(cd "$d" && "$navi" run main.navi 2>&1) || c=$?
-if [ "$c" = 101 ] && echo "$o" | grep -q "boom in callback" && ! echo "$o" | grep -q "main defer\|after"; then echo "ok   panic in a C callback"; else echo "FAIL panic in a C callback (exit $c)"; echo "$o" | tail -5; fail=1; fi
+if [ "$c" = 101 ] && echo "$o" | grep -q "boom in callback" && ! echo "$o" | grep -q "main drop\|after"; then echo "ok   panic in a C callback"; else echo "FAIL panic in a C callback (exit $c)"; echo "$o" | tail -5; fail=1; fi
 # A log record's target is the module path the compiler gives the caller
 # (it was derived from the file's path: the directory's name, not the
 # package's).
 d=$tmp/logdir/not-the-name
 mkdir -p "$d/src/net"
 printf '[package]\nname = "app"\n' > "$d/navi.toml"
-printf 'mod net;\nuse std::log::{self, LevelFilter, Log, Metadata, Record};\nstruct P;\nimpl Log for P {\n    fn enabled(&self, m: &Metadata) -> bool { true }\n    fn log(&self, r: &Record) { println(r.target()); }\n    fn flush(&self) {}\n}\nfn main() { log::set_logger(&P).unwrap(); log::set_max_level(LevelFilter::Trace); log::info("a"); net::go(); }\n' > "$d/src/main.navi"
+printf 'mod net;\nuse std::log::{self, LevelFilter, Log, Metadata, Record};\nstruct P;\nstatic LOGGER: P = P;\nimpl Log for P {\n    fn enabled(&self, m: &Metadata<'\''_>) -> bool { true }\n    fn log(&self, r: &Record<'\''_>) { println(r.target()); }\n    fn flush(&self) {}\n}\nfn main() { log::set_logger(&LOGGER).unwrap(); log::set_max_level(LevelFilter::Trace); log::info("a"); net::go(); }\n' > "$d/src/main.navi"
 printf 'pub fn go() { std::log::info("b"); }\n' > "$d/src/net/mod.navi"
 o=$(cd "$d" && "$navi" run 2>&1 | tr '\n' ' ')
 if [ "$o" = "app app::net " ]; then echo "ok   log targets are module paths"; else echo "FAIL log targets are module paths: $o"; fail=1; fi
@@ -502,10 +448,6 @@ mkdir -p "$d"
 printf '#[test]\nfn takes_arg(x: i32) {}\n#[test]\nfn returns() -> i32 { 1 }\n#[test]\n#[should_panic(wrong)]\nfn bad_panic() {}\n#[test]\n#[ignore(why)]\nfn bad_ignore() {}\n' > "$d/t.navi"
 o=$(cd "$d" && "$navi" test --no-run t.navi 2>&1 | grep -c '^t.navi:\([247]\|10\):4: ') || true
 if [ "$o" = 4 ]; then echo "ok   test signatures checked with the crate"; else echo "FAIL test signatures checked with the crate ($o of 4 reported)"; fail=1; fi
-# #[ignore]d tests run with --ignored (only them) or --include-ignored.
-o=$(NAVI_TRACEBACK=none "$navi" test tests/harness -- --ignored 2>/dev/null | grep -c '^--- FAIL: tests::\(slow\|online\)') || true
-o2=$(NAVI_TRACEBACK=none "$navi" test tests/harness -- --include-ignored 2>/dev/null | grep -c '^--- FAIL: tests::') || true
-if [ "$o" = 2 ] && [ "$o2" = 4 ]; then echo "ok   ignored tests run when asked"; else echo "FAIL ignored tests run when asked ($o of 2, $o2 of 4)"; fail=1; fi
 # A function longer than an arm64 conditional branch reaches (1 MiB): it
 # is made again with long branches (it failed to build).
 d=$tmp/longfn
@@ -584,7 +526,7 @@ grep -q '"crates/util",' "$pj/ws/navi.toml" || p_fail "new did not add the membe
 printf '\nutil = { workspace = true }\n' >> "$pj/ws/app/navi.toml"
 printf 'fn main() { println(`twice ${util::twice(21)}`); }\n#[test]\nfn unit() { assert_eq(util::twice(2), 4); }\n' > "$pj/ws/app/src/main.navi"
 mkdir -p "$pj/ws/app/tests" "$pj/ws/crates/util/tests"
-printf '#[test]\nfn runs_the_program() {\n    let out = std::process::Command::new(std::env::var("NAVI_BIN_EXE_app").unwrap()).output().unwrap();\n    assert_eq(String::from_utf8(out.stdout).unwrap(), "twice 42\\n");\n}\n' > "$pj/ws/app/tests/cli.navi"
+printf '#[test]\nfn runs_the_program() {\n    let out = std::task::block_on(async {\n        std::process::Command::new(std::env::var("NAVI_BIN_EXE_app").unwrap()).output().await.unwrap()\n    });\n    assert_eq(String::from_utf8(out.stdout).unwrap(), "twice 42\\n");\n}\n' > "$pj/ws/app/tests/cli.navi"
 printf 'pub fn twice(x: i32) -> i32 { x * 2 }\n' > "$pj/ws/crates/util/src/lib.navi"
 printf 'use util::twice;\n#[test]\nfn from_outside() { assert_eq(twice(5), 10); }\n' > "$pj/ws/crates/util/tests/api.navi"
 mkdir -p "$pj/ws/crates/old/src" && printf '[package]\nname = "old"\n' > "$pj/ws/crates/old/navi.toml" && printf 'fn main() {}\n' > "$pj/ws/crates/old/src/main.navi"
@@ -693,16 +635,16 @@ r=$(pr elsewhere/gen run)
 # key hashes them).
 cp -R tests/packages/pathmod "$pj/"
 [ "$(pr pathmod run)" = "hello world" ] || p_fail "#[path] outside src/: $(pr pathmod run)"
-printf 'pub mod inner;\n\npub fn hello() -> &str {\n    "hi"\n}\n' > "$pj/pathmod/shared/greet.navi"
-printf 'pub fn who() -> &str {\n    "there"\n}\n' > "$pj/pathmod/shared/inner.navi"
+printf 'pub mod inner;\n\npub fn hello() -> &'\''static str {\n    "hi"\n}\n' > "$pj/pathmod/shared/greet.navi"
+printf 'pub fn who() -> &'\''static str {\n    "there"\n}\n' > "$pj/pathmod/shared/inner.navi"
 [ "$(pr pathmod run)" = "hi there" ] || p_fail "#[path] modules changed: $(pr pathmod run)"
 # Read-only static data (docs/staticdata.md, part 3): in
-# tests/run/static_data.navi a static of strings, one pointing to another
-# static and a &dyn are read-only (DATA_CONST, not scanned); a Mutex, one
+# tests/own/test/static_data.navi a static of strings, one pointing to another
+# static and a &dyn are read-only (DATA_CONST); a Mutex, one
 # with an object of its own and a static mut are not.
 for s in NAMES:read-only SOME:read-only SHOWN:read-only GREETING:read-only BOXED:written COUNTER:written; do
 	n=${s%%:*}
-	l=$(NAVI_CACHE=off "$navi" test --no-run -d staticdata=$n tests/run/static_data.navi 2>&1 | grep "^staticdata $n: data" | grep -v "objects$" | head -1)
+	l=$(NAVI_CACHE=off "$navi" test --no-run -d staticdata=$n tests/own/test/static_data.navi 2>&1 | grep "^staticdata $n: data" | grep -v "objects$" | head -1)
 	case "$s:$l" in *:read-only:*read-only) ;; *:written:) ;; *) p_fail "read-only data: $n: $l" ;; esac
 done
 # Small functions' bodies are in a library's export data

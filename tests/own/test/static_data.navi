@@ -1,7 +1,9 @@
 // Statics whose initial values are computed while compiling, data with no
 // code (docs/staticdata.md; -d staticdata=name says which are): their
 // values are those their initializers make.
+use std::collections::HashMap;
 use std::fmt::Display;
+use std::sync::Mutex;
 
 static TABLE: [u32; 6] = [1, 2, 3, 5, 8, 13];
 static NAMES: [&str; 3] = ["zero", "one", "two"];
@@ -38,16 +40,13 @@ fn double(x: i32) -> i32 {
 
 static FUNCS: [fn(i32) -> i32; 1] = [double];
 
-// (js-wasm32 has no C function pointers.)
-#[cfg(not(target_os = "js"))]
 extern "C" fn triple(x: i32) -> i32 {
     x * 3
 }
 
-#[cfg(not(target_os = "js"))]
 static C_FUNC: extern "C" fn(i32) -> i32 = triple;
 
-static SHOWN: &dyn Display = &ORIGIN_X;
+static SHOWN: &(dyn Display + Sync) = &ORIGIN_X;
 static ORIGIN_X: i32 = 42;
 
 // Computed: calls and loops.
@@ -103,9 +102,9 @@ fn tables_and_strings() {
 
 #[test]
 fn enums_structs_and_pointers() {
-    assert_eq(SHAPES[0], Shape::Circle { r: 3 });
-    assert_eq(SHAPES[1], Shape::Rect(-2, 7));
-    assert_eq(SHAPES[2], Shape::Empty);
+    assert_eq(&SHAPES[0], &Shape::Circle { r: 3 });
+    assert_eq(&SHAPES[1], &Shape::Rect(-2, 7));
+    assert_eq(&SHAPES[2], &Shape::Empty);
     assert_eq(ORIGIN.y, -1);
     assert_eq(SOME.unwrap().y, -1);
     assert(std::ptr::eq(SOME.unwrap(), &ORIGIN));
@@ -115,7 +114,6 @@ fn enums_structs_and_pointers() {
     assert_eq(`${SHOWN}`.to_string(), "42");
 }
 
-#[cfg(not(target_os = "js"))]
 #[test]
 fn a_c_function_pointer() {
     assert_eq(C_FUNC(5), 15);
@@ -134,21 +132,13 @@ fn computed() {
     assert_eq(SUM, 14);
 }
 
-// Objects an initializer allocates are data too (Go lays out a slice
-// literal's array and a &T{} so): they stay, and what the program stores
-// in them later (with the write barrier, as into a static) is kept.
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 static mut LIST: Vec<String> = Vec::new();
 static mut WORDS: Vec<&str> = words();
 static mut MAP: HashMap<String, i64> = HashMap::new();
-static MU: Mutex = Mutex::new();
-static BOXED: &Point = &Point { x: 5, y: 6 };
-// Two statics, one object.
-static SAME: &Point = BOXED;
+static MU: Mutex<i64> = Mutex::new(0);
+static BOXED: Box<Point> = Box::new(Point { x: 5, y: 6 });
 
-fn words() -> Vec<&str> {
+fn words() -> Vec<&'static str> {
     let mut v = Vec::new();
     v.push("x");
     v.push("yy");
@@ -158,29 +148,26 @@ fn words() -> Vec<&str> {
 #[test]
 fn allocated_objects() {
     assert_eq(BOXED.y, 6);
-    assert(std::ptr::eq(SAME, BOXED));
     unsafe {
         assert_eq(WORDS.len(), 2);
         assert_eq(WORDS[1], "yy");
         WORDS.push("zzz");
         assert_eq(WORDS[2], "zzz");
     }
-    // Collections run while values are stored and dropped.
     let mut r = 0;
     while r < 50 {
-        MU.lock();
-        unsafe {
-            LIST.push(`item ${r}`.to_string());
-            MAP.insert(`k${r}`.to_string(), r);
+        {
+            let mut g = MU.lock().unwrap();
+            *g += 1;
+            unsafe {
+                LIST.push(`item ${r}`.to_string());
+                MAP.insert(`k${r}`.to_string(), r);
+            }
         }
-        MU.unlock();
         std::hint::black_box(Vec::<u64>::with_capacity(1000));
-        if r % 10 == 0 {
-            std::gc::collect();
-        }
         r += 1;
     }
-    std::gc::collect();
+    assert_eq(*MU.lock().unwrap(), 50);
     unsafe {
         assert_eq(LIST.len(), 50);
         assert_eq(LIST[49].as_str(), "item 49");
@@ -192,7 +179,7 @@ fn allocated_objects() {
 // A field written after a pointer one keeps the pointer (the evaluation's
 // writes once dropped the pointer word before the one written).
 struct Linked {
-    to: &Point,
+    to: &'static Point,
     n: i64,
 }
 
@@ -212,15 +199,13 @@ fn a_field_written_after_a_pointer() {
 }
 
 // Read-only data (docs/staticdata.md, part 3): a constant and statics with
-// no object and nothing that changes through &self are in DATA_CONST, not
-// scanned; their pointers (strings, other statics, vtables) stay good
-// across collections, and &CONST is one place.
+// no object and nothing that changes through &self are in DATA_CONST;
+// &CONST is one place.
 const GREETING: (&str, &[u32; 6]) = ("hi", &TABLE);
 
 #[test]
-fn read_only_data_across_collections() {
+fn read_only_data() {
     let a = &GREETING;
-    std::gc::collect();
     let b = &GREETING;
     assert(std::ptr::eq(a, b));
     assert_eq(a.0, "hi");

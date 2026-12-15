@@ -112,7 +112,10 @@ impl Analysis {
     fn add_module_names(&self, m: Mut<Module>, from: Option<Mut<Module>>, items: &mut Items) {
         let mut ns = 0;
         while ns < m.bindings.len() {
-            for (name, b) in m.bindings[ns].iter() {
+            let mut bnames: Vec<String> = m.bindings[ns].keys().map(|k| k.clone()).collect();
+            bnames.sort();
+            for name in bnames.iter() {
+                let b = m.bindings[ns][name];
                 if !can_see(&b.vis, from) {
                     continue;
                 }
@@ -121,7 +124,10 @@ impl Analysis {
                     None => items.add(name.as_str(), 9, String::new()),
                 }
             }
-            for (name, bs) in m.globs[ns].iter() {
+            let mut gnames: Vec<String> = m.globs[ns].keys().map(|k| k.clone()).collect();
+            gnames.sort();
+            for name in gnames.iter() {
+                let bs = &m.globs[ns][name];
                 if bs.len() == 0 || !can_see(&bs[0].vis, from) {
                     continue;
                 }
@@ -161,7 +167,10 @@ impl Analysis {
             }
             return;
         }
-        for (_, im) in info.impls.iter() {
+        let mut ikeys: Vec<u32> = info.impls.keys().map(|k| *k).collect();
+        ikeys.sort();
+        for ik in ikeys.iter() {
+            let im = info.impls[ik];
             if im.trait_ref.is_some() {
                 continue;
             }
@@ -173,9 +182,12 @@ impl Analysis {
             if !ok {
                 continue;
             }
-            for (name, it) in im.items.iter() {
+            let mut inames: Vec<String> = im.items.keys().map(|k| k.clone()).collect();
+            inames.sort();
+            for name in inames.iter() {
+                let it = im.items[name];
                 if can_see(&it.vis, from) {
-                    items.add(name.as_str(), item_kind(it.kind), self.def_detail(*it));
+                    items.add(name.as_str(), item_kind(it.kind), self.def_detail(it));
                 }
             }
         }
@@ -224,13 +236,19 @@ impl Analysis {
                 }
             }
         }
-        for (_, im) in info.impls.iter() {
+        let mut ikeys: Vec<u32> = info.impls.keys().map(|k| *k).collect();
+        ikeys.sort();
+        for ik in ikeys.iter() {
+            let im = info.impls[ik];
             if !same_head(im.self_ty, t) {
                 continue;
             }
-            for (name, it) in im.items.iter() {
+            let mut inames: Vec<String> = im.items.keys().map(|k| k.clone()).collect();
+            inames.sort();
+            for name in inames.iter() {
+                let it = im.items[name];
                 if it.kind == DEF_ASSOC_FN && (im.trait_ref.is_some() || can_see(&it.vis, from)) {
-                    items.add(name.as_str(), 2, self.def_detail(*it));
+                    items.add(name.as_str(), 2, self.def_detail(it));
                 }
             }
             // A trait's provided methods.
