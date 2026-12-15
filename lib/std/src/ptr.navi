@@ -1,227 +1,216 @@
-//! Raw pointers and pointer identity.
-//!
-//! References (`&T`, `&mut T`) are pointers managed by the garbage
-//! collector; `==` on them compares the values they point to. [`eq`]
-//! compares the addresses instead. Raw pointers (`*const T`, `*mut T`) are
-//! used in `unsafe` code and FFI; dereferencing them is unsafe.
+//! Raw pointers, as Rust's std::ptr.
 
-/// Compares two references by address: whether they point to the same
-/// object.
+use crate::intrinsics;
+
+/// Drops the value at to_drop where it is (its drop glue: Drop::drop,
+/// then its parts; the compiler makes it for each type).
 ///
-/// `a == b` on references compares the values they point to; `ptr::eq`
-/// tells two equal but distinct values apart.
+/// # Safety
 ///
-/// # Examples
+/// to_drop must point to a valid value, which is not used after.
+#[intrinsic]
+pub unsafe fn drop_in_place<T: ?Sized>(to_drop: *mut T);
+
+/// The value at src, a bitwise copy (src keeps it: one of them must not
+/// be dropped).
 ///
-/// ```
-/// use std::ptr;
+/// # Safety
 ///
-/// let a = &5;
-/// let b = &5;
-/// let c = a;
-/// assert(a == b); // equal values
-/// assert(!ptr::eq(a, b)); // different objects
-/// assert(ptr::eq(a, c));
-/// ```
-pub fn eq<T>(a: &T, b: &T) -> bool {
-    (a as *const T) == (b as *const T)
+/// src must point to a valid T.
+pub unsafe fn read<T>(src: *const T) -> T {
+    intrinsics::ptr_read(src)
 }
 
-/// The address p holds, as an integer the collector does not take for a
-/// reference to anything: for an address that is not an object's (C
-/// memory, the stack, a static), or an object's used only as a number (an
-/// identity, printed). An integer made with `as usize` from a pointer is
-/// an object's address, and in std may not be live across a call (docs/
-/// rtframes.md): no frame's map says it holds a pointer, so the object may
-/// be freed meanwhile.
+/// Puts value at dst, not dropping what was there.
 ///
-/// # Examples
+/// # Safety
 ///
-/// ```
-/// use std::ptr;
-///
-/// let x = 5;
-/// let a = ptr::untraced(&x);
-/// assert(a != 0);
-/// ```
-#[intrinsic]
-pub fn untraced<T>(p: *const T) -> usize;
+/// dst must be valid for a write of a T.
+pub unsafe fn write<T>(dst: *mut T, value: T) {
+    intrinsics::ptr_write(dst, value)
+}
 
-/// Creates a null raw pointer.
-///
-/// # Examples
-///
-/// ```
-/// use std::ptr;
-///
-/// let p: *const i32 = ptr::null();
-/// assert(p.is_null());
-/// ```
+/// drop_in_place of a dyn value: its vtable's first entry, called with its
+/// data pointer (the compiler calls this for drop_in_place::<dyn Trait>).
+#[doc(hidden)]
+pub unsafe fn drop_dyn<T: ?Sized>(p: *mut T) {
+    let vt = intrinsics::dyn_vtable(p as *const T);
+    let f = *(vt as *const fn(*mut u8));
+    f(intrinsics::dyn_data(p as *const T))
+}
+
+/// The null pointer.
 pub fn null<T>() -> *const T {
     0usize as *const T
 }
 
-/// Creates a null mutable raw pointer.
-///
-/// # Examples
-///
-/// ```
-/// use std::ptr;
-///
-/// let p: *mut i32 = ptr::null_mut();
-/// assert(p.is_null());
-/// ```
+/// The null pointer (mutable).
 pub fn null_mut<T>() -> *mut T {
     0usize as *mut T
 }
 
 impl<T> *const T {
-    /// Returns `true` if the pointer is null.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let x = 10;
-    /// let p = &x as *const i32;
-    /// assert(!p.is_null());
-    /// assert(std::ptr::null::<i32>().is_null());
-    /// ```
-    #[inline]
+    /// Whether the pointer is null.
     pub fn is_null(self) -> bool {
-        self == null()
+        self as usize == 0
     }
 
-    /// Adds an offset of `n` elements (`n * size_of::<T>()` bytes) to the
-    /// pointer.
+    /// The pointer n T's on.
     ///
     /// # Safety
     ///
     /// The result must point into (or one past the end of) the same
-    /// object as `self`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let a = [1, 2, 3];
-    /// let p = a.as_slice().as_ptr();
-    /// assert_eq(unsafe { p.add(2).read() }, 3);
-    /// ```
+    /// object as self.
     pub unsafe fn add(self, n: usize) -> *const T {
-        crate::rt::ptr_offset(self, n)
+        intrinsics::ptr_offset(self, n)
     }
 
-    /// The pointer n bytes on (as Rust's `byte_add`): arithmetic on an
-    /// address that stays a pointer, which an integer would not (in std a
-    /// pointer becomes an integer only through [`untraced`]).
+    /// The pointer n T's back.
     ///
     /// # Safety
     ///
-    /// As [`add`](Self::add)'s.
-    #[inline]
-    pub unsafe fn byte_add(self, n: usize) -> *const T {
-        crate::rt::ptr_offset(self as *const u8, n) as *const T
-    }
-
-    /// Reads the value the pointer points to (a copy of it, as `*p`).
-    ///
-    /// # Safety
-    ///
-    /// The pointer must point to a valid value of type `T`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let x = 12;
-    /// let p = &x as *const i32;
-    /// assert_eq(unsafe { p.read() }, 12);
-    /// ```
-    pub unsafe fn read(self) -> T {
-        *self
+    /// As add's.
+    pub unsafe fn sub(self, n: usize) -> *const T {
+        (self as usize - n * intrinsics::size_of::<T>()) as *const T
     }
 }
 
 impl<T> *mut T {
-    /// Returns `true` if the pointer is null.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut x = 10;
-    /// let p = &mut x as *mut i32;
-    /// assert(!p.is_null());
-    /// assert(std::ptr::null_mut::<i32>().is_null());
-    /// ```
-    #[inline]
+    /// Whether the pointer is null.
     pub fn is_null(self) -> bool {
-        self == null_mut()
+        self as usize == 0
     }
 
-    /// Adds an offset of `n` elements (`n * size_of::<T>()` bytes) to the
-    /// pointer.
+    /// The pointer n T's on.
     ///
     /// # Safety
     ///
-    /// The result must point into (or one past the end of) the same
-    /// object as `self`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut a = [1, 2, 3];
-    /// let p = a.as_mut_slice().as_mut_ptr();
-    /// unsafe {
-    ///     p.add(1).write(20);
-    /// }
-    /// assert_eq(a, [1, 20, 3]);
-    /// ```
+    /// As `*const T`'s.
     pub unsafe fn add(self, n: usize) -> *mut T {
-        crate::rt::ptr_offset(self as *const T, n) as *mut T
+        intrinsics::ptr_offset(self as *const T, n) as *mut T
     }
 
-    /// The pointer n bytes on (as Rust's `byte_add`).
+    /// The pointer n T's back.
     ///
     /// # Safety
     ///
-    /// As [`add`](Self::add)'s.
-    #[inline]
-    pub unsafe fn byte_add(self, n: usize) -> *mut T {
-        crate::rt::ptr_offset(self as *const u8, n) as *mut T
+    /// As `*const T`'s.
+    pub unsafe fn sub(self, n: usize) -> *mut T {
+        (self as usize - n * intrinsics::size_of::<T>()) as *mut T
+    }
+}
+
+/// Copies n T's from src to dst (they may overlap).
+///
+/// # Safety
+///
+/// Both must be valid for n T's.
+pub unsafe fn copy<T>(src: *const T, dst: *mut T, n: usize) {
+    let s = src as *const u8;
+    let d = dst as *mut u8;
+    let bytes = n * intrinsics::size_of::<T>();
+    if (d as usize) < (s as usize) {
+        let mut i = 0;
+        while i < bytes {
+            *d.add(i) = *s.add(i);
+            i += 1;
+        }
+    } else {
+        let mut i = bytes;
+        while i > 0 {
+            i -= 1;
+            *d.add(i) = *s.add(i);
+        }
+    }
+}
+
+/// Copies n T's from src to dst (they must not overlap).
+///
+/// # Safety
+///
+/// As copy's, and no overlap.
+pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, n: usize) {
+    copy(src, dst, n)
+}
+
+/// Sets n bytes from dst to v.
+///
+/// # Safety
+///
+/// dst must be valid for n bytes.
+pub unsafe fn write_bytes(dst: *mut u8, v: u8, n: usize) {
+    let mut i = 0;
+    while i < n {
+        *dst.add(i) = v;
+        i += 1;
+    }
+}
+
+/// Whether two pointers are the same address.
+pub fn eq<T: ?Sized>(a: *const T, b: *const T) -> bool {
+    intrinsics::dyn_data(a) as usize == intrinsics::dyn_data(b) as usize
+}
+
+/// A pointer that is never null.
+pub struct NonNull<T: ?Sized> {
+    pointer: *const T,
+}
+
+impl<T: ?Sized> NonNull<T> {
+    /// p, if it is not null.
+    pub fn new(p: *mut T) -> crate::option::Option<NonNull<T>> {
+        if intrinsics::dyn_data(p as *const T) as usize == 0 {
+            crate::option::Option::None
+        } else {
+            crate::option::Option::Some(NonNull {
+                pointer: p as *const T,
+            })
+        }
     }
 
-    /// Reads the value the pointer points to (a copy of it, as `*p`).
+    /// p, which is not null.
     ///
     /// # Safety
     ///
-    /// The pointer must point to a valid value of type `T`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut x = 12;
-    /// let p = &mut x as *mut i32;
-    /// assert_eq(unsafe { p.read() }, 12);
-    /// ```
-    pub unsafe fn read(self) -> T {
-        *self
+    /// p must not be null.
+    pub unsafe fn new_unchecked(p: *mut T) -> NonNull<T> {
+        NonNull {
+            pointer: p as *const T,
+        }
     }
 
-    /// Overwrites the value the pointer points to with `v` (as `*p = v`).
-    ///
+    pub fn as_ptr(self) -> *mut T {
+        self.pointer as *mut T
+    }
+
     /// # Safety
     ///
-    /// The pointer must point to a valid, writable location for a `T`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut x = 0;
-    /// let p = &mut x as *mut i32;
-    /// unsafe {
-    ///     p.write(7);
-    /// }
-    /// assert_eq(x, 7);
-    /// ```
-    pub unsafe fn write(self, v: T) {
-        *self = v;
+    /// As `&*p`'s.
+    pub unsafe fn as_ref<'a>(&self) -> &'a T {
+        &*self.pointer
     }
+
+    /// # Safety
+    ///
+    /// As `&mut *p`'s.
+    pub unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
+        &mut *(self.pointer as *mut T)
+    }
+}
+
+impl<T: ?Sized> crate::clone::Clone for NonNull<T> {
+    fn clone(&self) -> NonNull<T> {
+        NonNull {
+            pointer: self.pointer,
+        }
+    }
+}
+
+impl<T: ?Sized> crate::marker::Copy for NonNull<T> {}
+
+/// Swaps the values at x and y (which may overlap).
+pub unsafe fn swap<T>(x: *mut T, y: *mut T) {
+    let t = read(x as *const T);
+    copy(y as *const T, x, 1);
+    write(y, t);
 }

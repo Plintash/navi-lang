@@ -1,1481 +1,320 @@
-//! A hash map implemented with open addressing (linear probing and tombstones).
-//!
-//! See [`HashMap`] for the map itself, [`Entry`] for the entry API, and
-//! [`Iter`], [`IterMut`], [`Keys`], [`Values`] and [`ValuesMut`] for its
-//! iterators.
-//!
-//! # Examples
-//!
-//! Grouping words by their first letter with the entry API:
-//!
-//! ```
-//! use std::collections::HashMap;
-//!
-//! let mut by_letter: HashMap<char, Vec<&str>> = HashMap::new();
-//! for word in "apple banana avocado cherry blueberry".split_whitespace() {
-//!     let first = word.chars().next().unwrap();
-//!     by_letter.entry(first).or_default().push(word);
-//! }
-//!
-//! assert_eq(by_letter.len(), 3);
-//! assert_eq(by_letter[&'a'], Vec::from(["apple", "avocado"]));
-//! assert_eq(by_letter[&'b'], Vec::from(["banana", "blueberry"]));
-//! assert_eq(by_letter[&'c'], Vec::from(["cherry"]));
-//! ```
+//! A hash map, as Rust's std::collections::hash_map: a SwissTable
+//! (collections::table) of (key, value) pairs, hashed with SipHash-1-3 and
+//! random keys (RandomState) by default.
 
+pub use crate::hash::{DefaultHasher, RandomState};
 use crate::{
-    fmt::{self, Debug, Formatter},
-    hash::{DefaultHasher, Hash, Hasher},
-    ops::Index,
+    borrow::Borrow,
+    clone::Clone,
+    cmp::{Eq, PartialEq},
+    collections::table::{RawIntoIter, RawTable},
+    default::Default,
+    fmt,
+    hash::{BuildHasher, Hash},
+    iter::{Extend, FromIterator, IntoIterator, Iterator},
+    marker::PhantomData,
+    mem,
+    ops::{FnMut, FnOnce, Index},
+    option::Option::{self, None, Some},
 };
 
-/// A hash map implemented with open addressing (linear probing).
-///
-/// It is required that the keys implement the [`Eq`] and
-/// [`Hash`](crate::hash::Hash) traits, and that `k1 == k2` implies that the two
-/// keys hash equally. Keys are hashed with
-/// [`DefaultHasher`](crate::hash::DefaultHasher), which in navi is FxHash:
-/// fast, but not resistant to HashDoS attacks as Rust's SipHash is, so a map
-/// keyed by untrusted input can be made slow by an attacker who picks colliding
-/// keys.
-///
-/// Navi's `HashMap` differs from Rust's in a few ways:
-///
-/// - The iteration order is deterministic: there is no random seed, so it
-///   depends only on the keys and on the history of insertions and removals,
-///   and a program visits the entries in the same order on every run. The order
-///   is still unspecified: do not rely on it.
-/// - A `HashMap` is a shared handle, as [`Vec`] is: assigning or passing a map
-///   shares its table, so a change through one copy is seen through the others.
-///   Use [`clone`](Clone::clone) for an independent copy.
-/// - There is no hasher type parameter and no `BuildHasher`: keys are always
-///   hashed with [`DefaultHasher`](crate::hash::DefaultHasher).
-/// - An [`Entry`] does not borrow the map. It refers to a slot of the table, so
-///   the map must not change (through another copy) while an entry is in use;
-///   Rust's borrow checker ensures that.
-///
-/// Indexing with `map[&key]` returns the value of a key and panics if the key
-/// is not in the map.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut book_reviews: HashMap<&str, &str> = HashMap::new();
-///
-/// // Review some books.
-/// book_reviews.insert("Adventures of Huckleberry Finn", "My favorite book.");
-/// book_reviews.insert("Grimms' Fairy Tales", "Masterpiece.");
-/// book_reviews.insert("Pride and Prejudice", "Very enjoyable.");
-/// book_reviews.insert("The Adventures of Sherlock Holmes", "Eye lyked it alot.");
-///
-/// // Check for a specific one.
-/// assert(!book_reviews.contains_key(&"Les Misérables"));
-///
-/// // Oops, this review has a lot of spelling mistakes, let's delete it.
-/// book_reviews.remove(&"The Adventures of Sherlock Holmes");
-/// assert_eq(book_reviews.len(), 3);
-///
-/// // Look up the values associated with some keys.
-/// assert_eq(
-///     book_reviews.get(&"Pride and Prejudice"),
-///     Some(&"Very enjoyable."),
-/// );
-/// assert_eq(book_reviews.get(&"Alice's Adventure in Wonderland"), None);
-///
-/// // Look up the value for a key (panics if the key is not found).
-/// assert_eq(book_reviews[&"Grimms' Fairy Tales"], "Masterpiece.");
-///
-/// // Iterate over everything.
-/// for (book, review) in book_reviews.iter() {
-///     println(`${book}: "${review}"`);
-/// }
-/// ```
-///
-/// A map can be built from an iterator of key-value pairs:
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let solar_distance: HashMap<&str, f32> = [
-///     ("Mercury", 0.4),
-///     ("Venus", 0.7),
-///     ("Earth", 1.0),
-///     ("Mars", 1.5),
-/// ]
-/// .into_iter()
-/// .collect();
-/// assert_eq(solar_distance[&"Earth"], 1.0);
-/// ```
-///
-/// Copies of a map share it; [`clone`](Clone::clone) makes an independent one:
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut a: HashMap<i32, &str> = HashMap::new();
-/// a.insert(1, "one");
-/// let mut b = a;
-/// b.insert(2, "two");
-/// assert_eq(a.len(), 2);
-///
-/// let mut c = a.clone();
-/// c.insert(3, "three");
-/// assert_eq(a.len(), 2);
-/// assert_eq(c.len(), 3);
-/// ```
-///
-/// # Keys, references and changes
-///
-/// A key is stored as it is given: a key that is a handle (a `String`, a
-/// `Vec`, a struct holding one) is shared with the caller, and changing it
-/// after inserting it breaks the map (its entry stays where its old value
-/// hashed, so it is not found). Insert a `clone()` of a key that is changed
-/// later.
-///
-/// A reference to a value ([`HashMap::get_mut`], [`Entry::or_insert`],
-/// [`HashMap::iter_mut`]'s items) points into the map's table. An insertion
-/// may grow the map, which moves its entries to a new table, and a removal
-/// frees the entry's slot for a later insertion: a write through the
-/// reference afterwards is then lost, or changes another key's value. Take
-/// the reference again after changing the map.
-///
-/// Inserting or removing entries while iterating over the map is allowed,
-/// but the iteration may then skip entries or visit some twice.
-pub struct HashMap<K, V> {
-    t: &mut Table<K, V>,
+/// A map from keys to values, by hash: K must be Eq and Hash (keys equal
+/// hash equal); S makes the hashers.
+pub struct HashMap<K, V, S = RandomState> {
+    table: RawTable<(K, V)>,
+    hash_builder: S,
 }
 
-enum Slot<K, V> {
-    Empty,
-    Deleted,
-    Full(K, V),
+// The hash of k by s.
+fn make_hash<Q: Hash + ?Sized, S: BuildHasher>(s: &S, k: &Q) -> u64 {
+    s.hash_one(k)
 }
 
-struct Table<K, V> {
-    slots: Vec<Slot<K, V>>,
-    len: usize,
-    used: usize, // full + deleted
+impl<K, V> HashMap<K, V, RandomState> {
+    /// An empty map (no allocation).
+    pub fn new() -> HashMap<K, V, RandomState> {
+        HashMap::with_hasher(RandomState::new())
+    }
+
+    /// An empty map with room for capacity entries.
+    pub fn with_capacity(capacity: usize) -> HashMap<K, V, RandomState> {
+        HashMap::with_capacity_and_hasher(capacity, RandomState::new())
+    }
 }
 
-fn hash_of<K: Hash>(k: &K) -> u64 {
-    let mut h = DefaultHasher::new();
-    k.hash(&mut h);
-    h.finish()
-}
-
-impl<K, V> HashMap<K, V>
-where
-    K: Hash + Eq,
-{
-    /// Creates an empty `HashMap`.
-    ///
-    /// The hash map is initially created with a capacity of 0, so it will not
-    /// allocate until it is first inserted into.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, i32> = HashMap::new();
-    /// assert(map.is_empty());
-    /// map.insert("a", 1);
-    /// assert_eq(map.len(), 1);
-    /// ```
-    pub fn new() -> HashMap<K, V> {
+impl<K, V, S> HashMap<K, V, S> {
+    /// An empty map whose hashers hash_builder makes.
+    pub fn with_hasher(hash_builder: S) -> HashMap<K, V, S> {
         HashMap {
-            t: &mut Table {
-                slots: Vec::new(),
-                len: 0,
-                used: 0,
-            },
+            table: RawTable::new(),
+            hash_builder,
         }
     }
 
-    /// Creates an empty `HashMap` with room for at least `capacity` entries.
-    ///
-    /// The hash map will be able to hold at least `capacity` elements without
-    /// reallocating. If `capacity` is 0, the hash map will not allocate.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, i32> = HashMap::with_capacity(10);
-    /// assert(map.is_empty());
-    /// map.insert("a", 1);
-    /// assert_eq(map[&"a"], 1);
-    /// ```
-    pub fn with_capacity(capacity: usize) -> HashMap<K, V> {
-        let m = HashMap::new();
-        if capacity > 0 {
-            m.t.resize(capacity * 2);
-        }
-        m
-    }
-
-    /// Reserves capacity for at least `additional` more entries.
-    ///
-    /// The map may reserve more space to avoid frequent reallocations. Does
-    /// nothing if the capacity is already sufficient.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, i32> = HashMap::new();
-    /// map.reserve(10);
-    /// map.insert("a", 1);
-    /// assert_eq(map.len(), 1);
-    /// ```
-    pub fn reserve(&mut self, additional: usize) {
-        let want = (self.t.len + additional) * 2;
-        if want > self.t.slots.len() {
-            self.t.resize(want);
+    /// with_hasher, with room for capacity entries.
+    pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> HashMap<K, V, S> {
+        HashMap {
+            table: RawTable::with_capacity(capacity),
+            hash_builder,
         }
     }
 
-    /// Returns the number of entries in the map.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut a = HashMap::new();
-    /// assert_eq(a.len(), 0);
-    /// a.insert(1, "a");
-    /// assert_eq(a.len(), 1);
-    /// ```
+    /// How many entries it holds without growing.
+    pub fn capacity(&self) -> usize {
+        self.table.capacity()
+    }
+
+    /// The number of entries.
     pub fn len(&self) -> usize {
-        self.t.len
+        self.table.len()
     }
 
-    /// Returns `true` if the map contains no entries.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut a = HashMap::new();
-    /// assert(a.is_empty());
-    /// a.insert(1, "a");
-    /// assert(!a.is_empty());
-    /// ```
+    /// Whether it has no entries.
     pub fn is_empty(&self) -> bool {
-        self.t.len == 0
+        self.table.len() == 0
     }
 
-    /// Clears the map, removing all key-value pairs.
-    ///
-    /// Unlike Rust's, this also lets go of the table (its memory is reclaimed
-    /// by the GC), so the map starts again from no capacity. Every copy of the
-    /// map sees it empty, since they share it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut a = HashMap::new();
-    /// a.insert(1, "a");
-    /// a.clear();
-    /// assert(a.is_empty());
-    /// ```
-    pub fn clear(&mut self) {
-        self.t.slots = Vec::new();
-        self.t.len = 0;
-        self.t.used = 0;
+    /// The BuildHasher.
+    pub fn hasher(&self) -> &S {
+        &self.hash_builder
     }
 
-    /// Inserts a key-value pair into the map.
-    ///
-    /// If the map did not have this key present, [`None`] is returned.
-    ///
-    /// If the map did have this key present, the value is updated, and the old
-    /// value is returned. The key is not updated, though (it matters for types
-    /// that can be `==` without being identical).
-    ///
-    /// The key is stored as given: a key that is a handle (a `String`, a `Vec`)
-    /// is shared with the caller, and changing it afterwards breaks the map.
-    /// Insert a `clone()` of a key that is changed later.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// assert_eq(map.insert(37, "a"), None);
-    /// assert(!map.is_empty());
-    ///
-    /// map.insert(37, "b");
-    /// assert_eq(map.insert(37, "c"), Some("b"));
-    /// assert_eq(map[&37], "c");
-    /// ```
-    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-        let i = self.t.find_or_slot(&k);
-        match &mut self.t.slots[i] {
-            Slot::Full(_, old) => {
-                let prev = crate::mem::replace(old, v);
-                return Some(prev);
-            }
-            Slot::Deleted => {}
-            Slot::Empty => {
-                self.t.used += 1;
-            }
-        }
-        self.t.slots[i] = Slot::Full(k, v);
-        self.t.len += 1;
-        if self.t.used * 4 >= self.t.slots.len() * 3 {
-            self.t.grow();
-        }
-        None
-    }
-
-    /// Returns a reference to the value corresponding to the key, or [`None`]
-    /// if the key is not in the map.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert(1, "a");
-    /// assert_eq(map.get(&1), Some(&"a"));
-    /// assert_eq(map.get(&2), None);
-    /// ```
-    pub fn get<Q: Hash + Eq>(&self, k: &Q) -> Option<&V>
-    where
-        K: crate::borrow::Borrow<Q>,
-    {
-        match self.t.find(k) {
-            Some(i) => match &self.t.slots[i] {
-                Slot::Full(_, v) => Some(v),
-                _ => None,
-            },
-            None => None,
-        }
-    }
-
-    /// Returns a mutable reference to the value corresponding to the key, or
-    /// [`None`] if the key is not in the map.
-    ///
-    /// The reference points into the map's table: after an insertion grows the
-    /// map or the key is removed, a write through it is lost or changes another
-    /// key's value. Take it again after changing the map.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert(1, "a");
-    /// if let Some(x) = map.get_mut(&1) {
-    ///     *x = "b";
-    /// }
-    /// assert_eq(map[&1], "b");
-    /// ```
-    pub fn get_mut<Q: Hash + Eq>(&mut self, k: &Q) -> Option<&mut V>
-    where
-        K: crate::borrow::Borrow<Q>,
-    {
-        match self.t.find(k) {
-            Some(i) => match &mut self.t.slots[i] {
-                Slot::Full(_, v) => Some(v),
-                _ => None,
-            },
-            None => None,
-        }
-    }
-
-    /// Returns the key-value pair corresponding to the supplied key, or
-    /// [`None`] if the key is not in the map.
-    ///
-    /// The key returned is the one stored in the map, which may differ from the
-    /// one given if the key type's `==` is not identity.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert(1, "a");
-    /// assert_eq(map.get_key_value(&1), Some((&1, &"a")));
-    /// assert_eq(map.get_key_value(&2), None);
-    /// ```
-    pub fn get_key_value<Q: Hash + Eq>(&self, k: &Q) -> Option<(&K, &V)>
-    where
-        K: crate::borrow::Borrow<Q>,
-    {
-        match self.t.find(k) {
-            Some(i) => match &self.t.slots[i] {
-                Slot::Full(key, v) => Some((key, v)),
-                _ => None,
-            },
-            None => None,
-        }
-    }
-
-    /// Returns `true` if the map contains a value for the specified key.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert(1, "a");
-    /// assert(map.contains_key(&1));
-    /// assert(!map.contains_key(&2));
-    /// ```
-    pub fn contains_key<Q: Hash + Eq>(&self, k: &Q) -> bool
-    where
-        K: crate::borrow::Borrow<Q>,
-    {
-        self.t.find(k).is_some()
-    }
-
-    /// Removes a key from the map, returning the value at the key if the key
-    /// was previously in the map.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert(1, "a");
-    /// assert_eq(map.remove(&1), Some("a"));
-    /// assert_eq(map.remove(&1), None);
-    /// ```
-    pub fn remove<Q: Hash + Eq>(&mut self, k: &Q) -> Option<V>
-    where
-        K: crate::borrow::Borrow<Q>,
-    {
-        match self.t.find(k) {
-            Some(i) => Some(self.t.take(i).1),
-            None => None,
-        }
-    }
-
-    /// Gets the given key's corresponding entry in the map for in-place
-    /// manipulation.
-    ///
-    /// Unlike Rust's, the entry does not borrow the map: do not change the map
-    /// (through another copy of it) while using the entry.
-    ///
-    /// A reference the entry gives (`or_insert` ...) points into the map's
-    /// table: see [`HashMap::get_mut`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut letters: HashMap<char, i32> = HashMap::new();
-    ///
-    /// for ch in "a short treatise on fungi".chars() {
-    ///     *letters.entry(ch).or_insert(0) += 1;
-    /// }
-    ///
-    /// assert_eq(letters[&'s'], 2);
-    /// assert_eq(letters[&'t'], 3);
-    /// assert_eq(letters[&'u'], 1);
-    /// assert_eq(letters.get(&'y'), None);
-    /// ```
-    pub fn entry(&mut self, k: K) -> Entry<K, V> {
-        let i = self.t.find_or_slot(&k);
-        let map = HashMap { t: self.t };
-        match &self.t.slots[i] {
-            Slot::Full(_, _) => Entry::Occupied(OccupiedEntry { map, index: i }),
-            _ => Entry::Vacant(VacantEntry {
-                map,
-                key: k,
-                index: i,
-            }),
-        }
-    }
-
-    /// An iterator visiting all key-value pairs in arbitrary order. The
-    /// iterator element type is `(&K, &V)`.
-    ///
-    /// The order is unspecified, but deterministic: the same insertions and
-    /// removals give the same order on every run.
-    ///
-    /// Inserting or removing entries while iterating is allowed, but the
-    /// iteration may then skip entries or visit some twice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert("a", 1);
-    /// map.insert("b", 2);
-    /// map.insert("c", 3);
-    ///
-    /// let mut pairs: Vec<(&str, i32)> = map.iter().map(|(k, v)| (*k, *v)).collect();
-    /// pairs.sort();
-    /// assert_eq(pairs, Vec::from([("a", 1), ("b", 2), ("c", 3)]));
-    /// ```
+    /// The entries, in no particular order.
     pub fn iter(&self) -> Iter<K, V> {
-        Iter { t: self.t, i: 0 }
+        Iter {
+            table: &self.table,
+            next: 0,
+            left: self.table.len(),
+        }
     }
 
-    /// An iterator visiting all key-value pairs in arbitrary order, with
-    /// mutable references to the values. The iterator element type is `(&K,
-    /// &mut V)`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert("a", 1);
-    /// map.insert("b", 2);
-    /// map.insert("c", 3);
-    ///
-    /// // Update all values.
-    /// for (_, val) in map.iter_mut() {
-    ///     *val *= 2;
-    /// }
-    /// assert_eq(map[&"a"], 2);
-    /// assert_eq(map[&"c"], 6);
-    /// ```
+    /// The entries, the values mutable.
     pub fn iter_mut(&mut self) -> IterMut<K, V> {
-        IterMut { t: self.t, i: 0 }
+        let left = self.table.len();
+        IterMut {
+            table: &mut self.table as *mut RawTable<(K, V)>,
+            next: 0,
+            left,
+            _a: PhantomData,
+        }
     }
 
-    /// An iterator visiting all keys in arbitrary order. The iterator element
-    /// type is `&K`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert("a", 1);
-    /// map.insert("b", 2);
-    /// map.insert("c", 3);
-    ///
-    /// let mut keys: Vec<&str> = map.keys().copied().collect();
-    /// keys.sort();
-    /// assert_eq(keys, Vec::from(["a", "b", "c"]));
-    /// ```
+    /// The keys.
     pub fn keys(&self) -> Keys<K, V> {
-        Keys { it: self.iter() }
+        Keys { inner: self.iter() }
     }
 
-    /// An iterator visiting all values in arbitrary order. The iterator element
-    /// type is `&V`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert("a", 1);
-    /// map.insert("b", 2);
-    /// map.insert("c", 3);
-    ///
-    /// let total: i32 = map.values().copied().sum();
-    /// assert_eq(total, 6);
-    /// ```
+    /// The values.
     pub fn values(&self) -> Values<K, V> {
-        Values { it: self.iter() }
+        Values { inner: self.iter() }
     }
 
-    /// An iterator visiting all values mutably in arbitrary order. The iterator
-    /// element type is `&mut V`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert("a", 1);
-    /// map.insert("b", 2);
-    ///
-    /// for val in map.values_mut() {
-    ///     *val = *val + 10;
-    /// }
-    /// assert_eq(map[&"a"], 11);
-    /// assert_eq(map[&"b"], 12);
-    /// ```
+    /// The values, mutable.
     pub fn values_mut(&mut self) -> ValuesMut<K, V> {
         ValuesMut {
-            it: self.iter_mut(),
+            inner: self.iter_mut(),
         }
     }
 
-    /// Returns the number of entries the map can hold without reallocating.
-    ///
-    /// This number is a lower bound; the map might be able to hold more, but
-    /// is guaranteed to be able to hold at least this many.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let map: HashMap<i32, i32> = HashMap::with_capacity(100);
-    /// assert(map.capacity() >= 100);
-    /// ```
-    pub fn capacity(&self) -> usize {
-        let n = self.t.slots.len();
-        // (It grows when 3/4 of the slots are used.)
-        if n == 0 { 0 } else { n * 3 / 4 - 1 }
-    }
-
-    /// Removes a key from the map, returning the stored key and value if the
-    /// key was previously in the map.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map = HashMap::new();
-    /// map.insert(1, "a");
-    /// assert_eq(map.remove_entry(&1), Some((1, "a")));
-    /// assert_eq(map.remove(&1), None);
-    /// ```
-    pub fn remove_entry<Q: Hash + Eq>(&mut self, k: &Q) -> Option<(K, V)>
-    where
-        K: crate::borrow::Borrow<Q>,
-    {
-        match self.t.find(k) {
-            Some(i) => Some(self.t.take(i)),
-            None => None,
-        }
-    }
-
-    /// Clears the map, returning all key-value pairs as an iterator.
-    ///
-    /// Unlike Rust's, which removes them as the iterator is used, the map is
-    /// empty when `drain` returns, whether or not the iterator is used.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut a = HashMap::new();
-    /// a.insert(1, "a");
-    /// a.insert(2, "b");
-    ///
-    /// let mut drained: Vec<(i32, &str)> = a.drain().collect();
-    /// drained.sort();
-    /// assert_eq(drained, [(1, "a"), (2, "b")]);
-    /// assert(a.is_empty());
-    /// ```
-    pub fn drain(&mut self) -> Drain<K, V> {
-        let all = self.entries();
-        self.clear();
-        Drain {
-            it: all.into_iter(),
-        }
-    }
-
-    /// Creates a consuming iterator visiting all the keys in arbitrary order.
-    ///
-    /// navi's maps are shared by their copies, so the map is left as it is:
-    /// the iterator holds the keys it had when it was made.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let map = HashMap::from([("a", 1), ("b", 2), ("c", 3)]);
-    ///
-    /// let mut vec: Vec<&str> = map.into_keys().collect();
-    /// vec.sort_unstable();
-    /// assert_eq(vec, ["a", "b", "c"]);
-    /// ```
+    /// The keys, the map consumed.
     pub fn into_keys(self) -> IntoKeys<K, V> {
         IntoKeys {
-            it: self.entries().into_iter(),
+            inner: self.into_iter(),
         }
     }
 
-    /// Creates a consuming iterator visiting all the values in arbitrary
-    /// order.
-    ///
-    /// The map is left as it is, as with [`into_keys`](HashMap::into_keys).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let map = HashMap::from([("a", 1), ("b", 2), ("c", 3)]);
-    ///
-    /// let mut vec: Vec<i32> = map.into_values().collect();
-    /// vec.sort_unstable();
-    /// assert_eq(vec, [1, 2, 3]);
-    /// ```
+    /// The values, the map consumed.
     pub fn into_values(self) -> IntoValues<K, V> {
         IntoValues {
-            it: self.entries().into_iter(),
+            inner: self.into_iter(),
         }
     }
 
-    fn entries(&self) -> crate::vec::Vec<(K, V)> {
-        self.t.entries()
+    /// Takes every entry out (the map keeps its room).
+    pub fn drain(&mut self) -> Drain<K, V> {
+        let t = mem::replace(&mut self.table, RawTable::new());
+        Drain {
+            inner: t.into_iter(),
+            _a: PhantomData,
+        }
     }
 
-    /// Retains only the entries specified by the predicate.
-    ///
-    /// In other words, removes all pairs `(k, v)` for which `f(&k, &mut v)`
-    /// returns `false`. The entries are visited in arbitrary order; `f` may
-    /// change the values it keeps.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<i32, i32> = (0..8).map(|x| (x, x * 10)).collect();
-    /// map.retain(|k, _| k % 2 == 0);
-    /// assert_eq(map.len(), 4);
-    /// assert(map.contains_key(&6));
-    /// assert(!map.contains_key(&3));
-    /// ```
+    /// Keeps the entries f holds for.
     pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
         let mut i = 0;
-        while i < self.t.slots.len() {
-            let keep = match &mut self.t.slots[i] {
-                Slot::Full(k, v) => f(k, v),
-                _ => true,
-            };
-            if !keep {
-                self.t.take(i);
+        while i < self.table.buckets() {
+            if self.table.is_full(i) {
+                let keep = {
+                    let e = self.table.bucket_mut(i);
+                    f(&e.0, &mut e.1)
+                };
+                if !keep {
+                    drop(self.table.remove(i));
+                }
             }
             i += 1;
         }
     }
+
+    /// Removes every entry (keeping the room).
+    pub fn clear(&mut self) {
+        self.table.clear();
+    }
 }
 
-impl<K, V> Table<K, V>
-where
-    K: Hash + Eq,
-{
-    // Index of the slot holding k (a key, or a form it borrows as: hashes
-    // and compares the same).
-    fn find<Q: Hash + Eq>(&self, k: &Q) -> Option<usize>
+impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
+    // The table's hasher: an entry's key's hash.
+    fn hasher_fn(&self) -> HashOf<S> {
+        HashOf {
+            s: &self.hash_builder as *const S,
+        }
+    }
+
+    /// Room for additional more entries.
+    pub fn reserve(&mut self, additional: usize) {
+        let h = self.hasher_fn();
+        self.table.reserve(additional, &|e: &(K, V)| h.hash(&e.0));
+    }
+
+    /// As little room as holds the entries.
+    pub fn shrink_to_fit(&mut self) {
+        let h = self.hasher_fn();
+        self.table.shrink_to(0, &|e: &(K, V)| h.hash(&e.0));
+    }
+
+    /// As little room as holds the entries and min_capacity.
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        let h = self.hasher_fn();
+        self.table
+            .shrink_to(min_capacity, &|e: &(K, V)| h.hash(&e.0));
+    }
+
+    // The bucket of key k.
+    fn find<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<usize>
     where
-        K: crate::borrow::Borrow<Q>,
+        K: Borrow<Q>,
     {
-        let n = self.slots.len();
-        if n == 0 {
-            return None;
-        }
-        let mut i = (hash_of(k) as usize) & (n - 1);
-        loop {
-            match &self.slots[i] {
-                Slot::Empty => return None,
-                Slot::Full(key, _) => {
-                    if key.borrow() == k {
-                        return Some(i);
-                    }
-                }
-                Slot::Deleted => {}
-            }
-            i = (i + 1) & (n - 1);
+        let hash = make_hash(&self.hash_builder, k);
+        self.table.find(hash, |e: &(K, V)| e.0.borrow() == k)
+    }
+
+    /// The entry of key, to look at, insert or change in place.
+    pub fn entry(&mut self, key: K) -> Entry<K, V, S> {
+        let hash = make_hash(&self.hash_builder, &key);
+        match self.table.find(hash, |e: &(K, V)| e.0 == key) {
+            Some(i) => Entry::Occupied(OccupiedEntry {
+                map: self,
+                index: i,
+                key: Some(key),
+            }),
+            None => Entry::Vacant(VacantEntry {
+                map: self,
+                hash,
+                key,
+            }),
         }
     }
 
-    // Takes the entry out of full slot i (Deleted, its payload cleared:
-    // crate::vec::vacate).
-    fn take(&mut self, i: usize) -> (K, V) {
-        let old = crate::mem::replace(&mut self.slots[i], Slot::Deleted);
-        // (Cleared whole, then Deleted written again: the tag is a word of
-        // the slot.)
-        crate::vec::vacate(&mut self.slots[i] as *mut Slot<K, V>, 1);
-        self.slots[i] = Slot::Deleted;
-        self.len -= 1;
-        match old {
-            Slot::Full(k, v) => (k, v),
-            _ => unreachable(),
-        }
+    /// The value of key k.
+    pub fn get<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let i = self.find(k)?;
+        Some(&self.table.bucket(i).1)
     }
 
-    // Index of the slot holding k, or of the slot where it would go.
-    fn find_or_slot(&mut self, k: &K) -> usize {
-        if self.slots.len() == 0 {
-            self.resize(8);
-        }
-        let n = self.slots.len();
-        let mut i = (hash_of(k) as usize) & (n - 1);
-        let mut first_deleted = n;
-        loop {
-            match &self.slots[i] {
-                Slot::Empty => return if first_deleted < n { first_deleted } else { i },
-                Slot::Full(key, _) => {
-                    if key == k {
-                        return i;
-                    }
-                }
-                Slot::Deleted => {
-                    if first_deleted == n {
-                        first_deleted = i;
-                    }
-                }
-            }
-            i = (i + 1) & (n - 1);
-        }
+    /// The stored key and value of k.
+    pub fn get_key_value<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        let i = self.find(k)?;
+        let e = self.table.bucket(i);
+        Some((&e.0, &e.1))
     }
 
-    fn grow(&mut self) {
-        let n = if self.len * 2 >= self.slots.len() {
-            self.slots.len() * 2
-        } else {
-            self.slots.len()
-        };
-        self.resize(n);
+    /// Whether k is a key.
+    pub fn contains_key<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.find(k).is_some()
     }
 
-    fn resize(&mut self, want: usize) {
-        let mut n = 8;
-        while n < want {
-            n = n * 2;
-        }
-        // New memory is zeroed: every slot is Empty (the first variant).
-        let mut fresh: Vec<Slot<K, V>> = Vec::with_capacity(n);
-        unsafe {
-            fresh.set_len(n);
-        }
-        let old = crate::mem::replace(&mut self.slots, fresh);
-        self.len = 0;
-        self.used = 0;
-        for s in old.iter() {
-            if let Slot::Full(k, v) = s {
-                let mut j = (hash_of(k) as usize) & (n - 1);
-                loop {
-                    let empty = match &self.slots[j] {
-                        Slot::Empty => true,
-                        _ => false,
-                    };
-                    if empty {
-                        break;
-                    }
-                    j = (j + 1) & (n - 1);
-                }
-                self.slots[j] = Slot::Full(k.clone_shallow(), v.clone_shallow());
-                self.len += 1;
-                self.used += 1;
-            }
-        }
-    }
-}
-
-impl<K, V> HashMap<K, V> {
-    // keys, for the impls without K's bounds (HashSet's IntoIterator).
-    pub(crate) fn keys_unbounded(&self) -> Keys<K, V> {
-        Keys {
-            it: Iter { t: self.t, i: 0 },
-        }
-    }
-}
-
-impl<K, V> Table<K, V> {
-    // The entries, copied out (keys and values are copied by assignment).
-    fn entries(&self) -> crate::vec::Vec<(K, V)> {
-        let mut out = crate::vec::Vec::with_capacity(self.len);
-        for s in self.slots.iter() {
-            if let Slot::Full(k, v) = s {
-                out.push((k.clone_shallow(), v.clone_shallow()));
-            }
-        }
-        out
-    }
-}
-
-// Moving entries between tables copies them (values are copied by
-// assignment in navi; no Clone bound is needed).
-trait CloneShallow {
-    fn clone_shallow(&self) -> Self;
-}
-
-impl<T> CloneShallow for T {
-    fn clone_shallow(&self) -> T {
-        unsafe { *(self as *const T) }
-    }
-}
-
-/// A view into a single entry of a map, which may be either vacant or occupied.
-///
-/// This enum is constructed by [`HashMap::entry`].
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::{HashMap, hash_map::Entry};
-///
-/// let mut map: HashMap<&str, i32> = HashMap::new();
-/// map.entry("poneyland").and_modify(|e| *e += 1).or_insert(42);
-/// assert_eq(map[&"poneyland"], 42);
-/// map.entry("poneyland").and_modify(|e| *e += 1).or_insert(42);
-/// assert_eq(map[&"poneyland"], 43);
-/// match map.entry("poneyland") {
-///     Entry::Occupied(e) => assert_eq(*e.get(), 43),
-///     Entry::Vacant(_) => unreachable(),
-/// }
-/// ```
-pub enum Entry<K, V> {
-    /// An occupied entry.
-    Occupied(OccupiedEntry<K, V>),
-    /// A vacant entry.
-    Vacant(VacantEntry<K, V>),
-}
-
-/// A view into an occupied entry in a [`HashMap`]. It is part of the
-/// [`Entry`] enum.
-pub struct OccupiedEntry<K, V> {
-    map: HashMap<K, V>,
-    index: usize,
-}
-
-/// A view into a vacant entry in a [`HashMap`]. It is part of the [`Entry`]
-/// enum.
-pub struct VacantEntry<K, V> {
-    map: HashMap<K, V>,
-    key: K,
-    index: usize,
-}
-
-impl<K, V> Entry<K, V>
-where
-    K: Hash + Eq,
-{
-    /// Ensures a value is in the entry by inserting the default if empty,
-    /// and returns a mutable reference to the value in the entry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, u32> = HashMap::new();
-    ///
-    /// map.entry("poneyland").or_insert(3);
-    /// assert_eq(map[&"poneyland"], 3);
-    ///
-    /// *map.entry("poneyland").or_insert(10) *= 2;
-    /// assert_eq(map[&"poneyland"], 6);
-    /// ```
-    pub fn or_insert(self, default: V) -> &mut V {
-        match self {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(default),
-        }
+    /// The value of key k, mutably.
+    pub fn get_mut<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let i = self.find(k)?;
+        Some(&mut self.table.bucket_mut(i).1)
     }
 
-    /// Ensures a value is in the entry by inserting the result of the
-    /// default function if empty, and returns a mutable reference to the
-    /// value in the entry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, String> = HashMap::new();
-    /// let value = "hoho";
-    ///
-    /// map.entry("poneyland").or_insert_with(|| value.to_string());
-    /// assert_eq(map[&"poneyland"], "hoho");
-    /// ```
-    pub fn or_insert_with<F: FnMut() -> V>(self, mut f: F) -> &mut V {
-        match self {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(f()),
-        }
-    }
-
-    /// Ensures a value is in the entry by inserting, if empty, the result of
-    /// the default function called with the key, and returns a mutable
-    /// reference to the value in the entry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, usize> = HashMap::new();
-    /// map.entry("poneyland")
-    ///     .or_insert_with_key(|key| key.chars().count());
-    /// assert_eq(map[&"poneyland"], 9);
-    /// ```
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, mut f: F) -> &mut V {
-        match self {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let v = f(&e.key);
-                e.insert(v)
+    /// Maps k to v: the value k had, if any (the key kept is the old one).
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+        let hash = make_hash(&self.hash_builder, &k);
+        match self.table.find(hash, |e: &(K, V)| e.0 == k) {
+            Some(i) => Some(mem::replace(&mut self.table.bucket_mut(i).1, v)),
+            None => {
+                let h = self.hasher_fn();
+                self.table.insert(hash, (k, v), &|e: &(K, V)| h.hash(&e.0));
+                None
             }
         }
     }
 
-    /// Provides in-place mutable access to an occupied entry before any
-    /// potential inserts into the map.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, u32> = HashMap::new();
-    ///
-    /// map.entry("poneyland").and_modify(|e| *e += 1).or_insert(42);
-    /// assert_eq(map[&"poneyland"], 42);
-    ///
-    /// map.entry("poneyland").and_modify(|e| *e += 1).or_insert(42);
-    /// assert_eq(map[&"poneyland"], 43);
-    /// ```
-    pub fn and_modify<F: FnMut(&mut V)>(self, mut f: F) -> Entry<K, V> {
-        match self {
-            Entry::Occupied(mut e) => {
-                f(e.get_mut());
-                Entry::Occupied(e)
-            }
-            Entry::Vacant(e) => Entry::Vacant(e),
-        }
-    }
-
-    /// Returns a reference to this entry's key.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, u32> = HashMap::new();
-    /// assert_eq(*map.entry("poneyland").key(), "poneyland");
-    /// ```
-    pub fn key(&self) -> &K {
-        match self {
-            Entry::Occupied(e) => e.key(),
-            Entry::Vacant(e) => e.key(),
-        }
-    }
-}
-
-impl<K, V> Entry<K, V>
-where
-    K: Hash + Eq,
-    V: Default,
-{
-    /// Ensures a value is in the entry by inserting the default value if
-    /// empty, and returns a mutable reference to the value in the entry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let mut map: HashMap<&str, Option<u32>> = HashMap::new();
-    /// map.entry("poneyland").or_default();
-    ///
-    /// assert_eq(map[&"poneyland"], None);
-    /// ```
-    pub fn or_default(self) -> &mut V {
-        match self {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(V::default()),
-        }
-    }
-}
-
-impl<K, V> OccupiedEntry<K, V>
-where
-    K: Hash + Eq,
-{
-    /// Gets a reference to the key in the entry.
-    pub fn key(&self) -> &K {
-        match &self.map.t.slots[self.index] {
-            Slot::Full(k, _) => k,
-            _ => unreachable(),
-        }
-    }
-
-    /// Gets a reference to the value in the entry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::{HashMap, hash_map::Entry};
-    ///
-    /// let mut map: HashMap<&str, u32> = HashMap::new();
-    /// map.entry("poneyland").or_insert(12);
-    ///
-    /// if let Entry::Occupied(o) = map.entry("poneyland") {
-    ///     assert_eq(*o.get(), 12);
-    /// }
-    /// ```
-    pub fn get(&self) -> &V {
-        match &self.map.t.slots[self.index] {
-            Slot::Full(_, v) => v,
-            _ => unreachable(),
-        }
-    }
-
-    /// Gets a mutable reference to the value in the entry.
-    pub fn get_mut(&mut self) -> &mut V {
-        match &mut self.map.t.slots[self.index] {
-            Slot::Full(_, v) => v,
-            _ => unreachable(),
-        }
-    }
-
-    /// Converts the entry into a mutable reference to its value.
-    pub fn into_mut(self) -> &mut V {
-        match &mut self.map.t.slots[self.index] {
-            Slot::Full(_, v) => v,
-            _ => unreachable(),
-        }
-    }
-
-    /// Sets the value of the entry, and returns the entry's old value.
-    pub fn insert(&mut self, value: V) -> V {
-        crate::mem::replace(self.get_mut(), value)
-    }
-
-    /// Takes the value out of the entry, and returns it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::{HashMap, hash_map::Entry};
-    ///
-    /// let mut map: HashMap<&str, u32> = HashMap::new();
-    /// map.entry("poneyland").or_insert(12);
-    ///
-    /// if let Entry::Occupied(o) = map.entry("poneyland") {
-    ///     assert_eq(o.remove(), 12);
-    /// }
-    /// assert(!map.contains_key(&"poneyland"));
-    /// ```
-    pub fn remove(self) -> V {
-        self.remove_entry().1
-    }
-
-    /// Takes the ownership of the key and value from the map.
-    pub fn remove_entry(self) -> (K, V) {
-        self.map.t.take(self.index)
-    }
-}
-
-impl<K, V> VacantEntry<K, V>
-where
-    K: Hash + Eq,
-{
-    /// Gets a reference to the key that would be used when inserting a
-    /// value through the `VacantEntry`.
-    pub fn key(&self) -> &K {
-        &self.key
-    }
-
-    /// Takes ownership of the key.
-    pub fn into_key(self) -> K {
-        self.key
-    }
-
-    /// Sets the value of the entry with the `VacantEntry`'s key, and returns
-    /// a mutable reference to it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::{HashMap, hash_map::Entry};
-    ///
-    /// let mut map: HashMap<&str, u32> = HashMap::new();
-    ///
-    /// if let Entry::Vacant(o) = map.entry("poneyland") {
-    ///     *o.insert(37) += 1;
-    /// }
-    /// assert_eq(map[&"poneyland"], 38);
-    /// ```
-    pub fn insert(self, value: V) -> &mut V {
-        let t = self.map.t;
-        let mut i = self.index;
-        if let Slot::Empty = &t.slots[i] {
-            t.used += 1;
-        }
-        t.slots[i] = Slot::Full(self.key.clone_shallow(), value);
-        t.len += 1;
-        if t.used * 4 >= t.slots.len() * 3 {
-            // (Growing moves the entries: found again.)
-            t.grow();
-            i = t.find(&self.key).unwrap();
-        }
-        match &mut t.slots[i] {
-            Slot::Full(_, v) => v,
-            _ => unreachable(),
-        }
-    }
-}
-
-/// An iterator over the entries of a `HashMap`, in arbitrary order.
-///
-/// This struct is created by [`HashMap::iter`]. Its items are `(&K, &V)`.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut map = HashMap::new();
-/// map.insert("a", 1);
-/// let mut iter = map.iter();
-/// assert_eq(iter.next(), Some((&"a", &1)));
-/// assert_eq(iter.next(), None);
-/// ```
-pub struct Iter<K, V> {
-    t: &Table<K, V>,
-    i: usize,
-}
-
-impl<K, V> Iterator for Iter<K, V> {
-    type Item = (&K, &V);
-    fn next(&mut self) -> Option<(&K, &V)> {
-        while self.i < self.t.slots.len() {
-            let i = self.i;
-            self.i += 1;
-            if let Slot::Full(k, v) = &self.t.slots[i] {
-                return Some((k, v));
-            }
-        }
-        None
-    }
-}
-
-/// A mutable iterator over the entries of a `HashMap`, in arbitrary order.
-///
-/// This struct is created by [`HashMap::iter_mut`]. Its items are `(&K, &mut
-/// V)`.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut map = HashMap::new();
-/// map.insert("a", 1);
-/// for (_, v) in map.iter_mut() {
-///     *v += 1;
-/// }
-/// assert_eq(map[&"a"], 2);
-/// ```
-pub struct IterMut<K, V> {
-    t: &mut Table<K, V>,
-    i: usize,
-}
-
-impl<K, V> Iterator for IterMut<K, V> {
-    type Item = (&K, &mut V);
-    fn next(&mut self) -> Option<(&K, &mut V)> {
-        while self.i < self.t.slots.len() {
-            let i = self.i;
-            self.i += 1;
-            if let Slot::Full(k, v) = &mut self.t.slots[i] {
-                return Some((k, v));
-            }
-        }
-        None
-    }
-}
-
-/// An iterator over the keys of a `HashMap`, in arbitrary order.
-///
-/// This struct is created by [`HashMap::keys`]. Its items are `&K`.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut map = HashMap::new();
-/// map.insert("a", 1);
-/// let mut keys = map.keys();
-/// assert_eq(keys.next(), Some(&"a"));
-/// assert_eq(keys.next(), None);
-/// ```
-pub struct Keys<K, V> {
-    it: Iter<K, V>,
-}
-
-impl<K, V> Iterator for Keys<K, V> {
-    type Item = &K;
-    fn next(&mut self) -> Option<&K> {
-        match self.it.next() {
-            Some((k, _)) => Some(k),
-            None => None,
-        }
-    }
-}
-
-/// An iterator over the values of a `HashMap`, in arbitrary order.
-///
-/// This struct is created by [`HashMap::values`]. Its items are `&V`.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut map = HashMap::new();
-/// map.insert("a", 1);
-/// let mut values = map.values();
-/// assert_eq(values.next(), Some(&1));
-/// assert_eq(values.next(), None);
-/// ```
-pub struct Values<K, V> {
-    it: Iter<K, V>,
-}
-
-impl<K, V> Iterator for Values<K, V> {
-    type Item = &V;
-    fn next(&mut self) -> Option<&V> {
-        match self.it.next() {
+    /// Removes key k: its value.
+    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        match self.remove_entry(k) {
             Some((_, v)) => Some(v),
             None => None,
         }
     }
-}
 
-/// A mutable iterator over the values of a `HashMap`, in arbitrary order.
-///
-/// This struct is created by [`HashMap::values_mut`]. Its items are `&mut V`.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut map = HashMap::new();
-/// map.insert("a", 1);
-/// for v in map.values_mut() {
-///     *v = 5;
-/// }
-/// assert_eq(map[&"a"], 5);
-/// ```
-pub struct ValuesMut<K, V> {
-    it: IterMut<K, V>,
-}
-
-impl<K, V> Iterator for ValuesMut<K, V> {
-    type Item = &mut V;
-    fn next(&mut self) -> Option<&mut V> {
-        match self.it.next() {
-            Some((_, v)) => Some(v),
-            None => None,
-        }
+    /// Removes key k: the stored key and value.
+    pub fn remove_entry<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+    {
+        let i = self.find(k)?;
+        Some(self.table.remove(i))
     }
 }
 
-impl<K, V> Index<&K> for HashMap<K, V>
-where
-    K: Hash + Eq,
-{
-    type Output = V;
-    /// Returns a reference to the value corresponding to the supplied key.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key is not present in the `HashMap`.
-    #[track_caller]
-    fn index(&self, k: &K) -> &V {
-        match self.get(k) {
-            Some(v) => v,
-            None => panic("key not found in HashMap"),
-        }
+// A map's BuildHasher, for the table's rehashing (a pointer: the table is
+// borrowed mutably meanwhile).
+struct HashOf<S> {
+    s: *const S,
+}
+
+impl<S: BuildHasher> HashOf<S> {
+    fn hash<Q: Hash + ?Sized>(&self, k: &Q) -> u64 {
+        make_hash(unsafe { &*self.s }, k)
     }
 }
 
-impl<K, V> Clone for HashMap<K, V>
-where
-    K: Hash + Eq + Clone,
-    V: Clone,
-{
-    // Slot by slot. (Inserting the keys in slot order into a table that
-    // starts small piles them into long probe runs while it grows.)
-    /// Returns an independent copy of the map, cloning every key and value.
-    ///
-    /// The copy has the same table layout, so it iterates in the same order as
-    /// the original.
-    fn clone(&self) -> HashMap<K, V> {
-        let mut slots: Vec<Slot<K, V>> = Vec::with_capacity(self.t.slots.len());
-        for s in self.t.slots.iter() {
-            slots.push(match s {
-                Slot::Full(k, v) => Slot::Full(k.clone(), v.clone()),
-                Slot::Deleted => Slot::Deleted,
-                Slot::Empty => Slot::Empty,
-            });
-        }
+impl<K: Clone, V: Clone, S: Clone> Clone for HashMap<K, V, S> {
+    fn clone(&self) -> HashMap<K, V, S> {
         HashMap {
-            t: &mut Table {
-                slots,
-                len: self.t.len,
-                used: self.t.used,
-            },
+            table: self.table.clone(),
+            hash_builder: self.hash_builder.clone(),
         }
     }
 }
 
-impl<K, V> Default for HashMap<K, V>
-where
-    K: Hash + Eq,
-{
-    fn default() -> HashMap<K, V> {
-        HashMap::new()
-    }
-}
-
-impl<K, V> Debug for HashMap<K, V>
-where
-    K: Hash + Eq + Debug,
-    V: Debug,
-{
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let mut m = f.debug_map();
-        for (k, v) in self.iter() {
-            m.entry(k, v);
-        }
-        m.finish()
-    }
-}
-
-impl<K, V> PartialEq for HashMap<K, V>
-where
-    K: Hash + Eq,
-    V: PartialEq,
-{
-    /// Two maps are equal if they have the same keys, each with an equal value
-    /// (whatever their iteration orders).
-    fn eq(&self, other: &HashMap<K, V>) -> bool {
+impl<K: Eq + Hash, V: PartialEq, S: BuildHasher> PartialEq for HashMap<K, V, S> {
+    fn eq(&self, other: &HashMap<K, V, S>) -> bool {
         if self.len() != other.len() {
             return false;
         }
         for (k, v) in self.iter() {
             match other.get(k) {
                 Some(w) => {
-                    if v != w {
+                    if *v != *w {
                         return false;
                     }
                 }
@@ -1486,200 +325,495 @@ where
     }
 }
 
-impl<K, V> FromIterator<(K, V)> for HashMap<K, V>
-where
-    K: Hash + Eq,
+impl<K: Eq + Hash, V: Eq, S: BuildHasher> Eq for HashMap<K, V, S> {}
+
+impl<K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for HashMap<K, V, S> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<K, V, S: Default> Default for HashMap<K, V, S> {
+    fn default() -> HashMap<K, V, S> {
+        HashMap::with_hasher(S::default())
+    }
+}
+
+impl<'a, K: Eq + Hash + Borrow<Q>, Q: Eq + Hash + ?Sized, V, S: BuildHasher> Index<&'a Q>
+    for HashMap<K, V, S>
 {
-    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> HashMap<K, V> {
-        let mut m = HashMap::new();
-        for (k, v) in iter {
-            m.insert(k, v);
+    type Output = V;
+
+    #[track_caller]
+    fn index(&self, key: &'a Q) -> &V {
+        match self.get(key) {
+            Some(v) => v,
+            None => crate::panicking::panic_str("key not found", crate::panic::Location::caller()),
         }
+    }
+}
+
+impl<K: Eq + Hash, V, S: BuildHasher + Default> FromIterator<(K, V)> for HashMap<K, V, S> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> HashMap<K, V, S> {
+        let mut m = HashMap::with_hasher(S::default());
+        m.extend(iter);
         m
     }
 }
 
-impl<K, V> Extend<(K, V)> for HashMap<K, V>
-where
-    K: Hash + Eq,
-{
+impl<K: Eq + Hash, V, S: BuildHasher> Extend<(K, V)> for HashMap<K, V, S> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
-        for (k, v) in iter {
+        let it = iter.into_iter();
+        let (lo, _) = it.size_hint();
+        let n = if self.is_empty() { lo } else { (lo + 1) / 2 };
+        self.reserve(n);
+        for (k, v) in it {
             self.insert(k, v);
         }
     }
 }
 
-impl<K, V, const N: usize> From<[(K, V); N]> for HashMap<K, V>
-where
-    K: Hash + Eq,
+impl<'a, K: Eq + Hash + Clone, V: Clone, S: BuildHasher> Extend<(&'a K, &'a V)>
+    for HashMap<K, V, S>
 {
-    /// Converts a `[(K, V); N]` into a `HashMap<K, V>`.
-    ///
-    /// If any entries in the array have equal keys, all but one of the
-    /// corresponding values will be dropped.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let map1 = HashMap::from([(1, 2), (3, 4)]);
-    /// let map2: HashMap<i32, i32> = [(1, 2), (3, 4)].into();
-    /// assert_eq(map1, map2);
-    /// ```
-    fn from(a: [(K, V); N]) -> HashMap<K, V> {
-        let mut m = HashMap::with_capacity(N);
-        for (k, v) in a.iter() {
-            m.insert(k.clone_shallow(), v.clone_shallow());
+    fn extend<I: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k.clone(), v.clone());
         }
+    }
+}
+
+impl<K: Eq + Hash, V, const N: usize> crate::convert::From<[(K, V); N]>
+    for HashMap<K, V, RandomState>
+{
+    fn from(arr: [(K, V); N]) -> HashMap<K, V, RandomState> {
+        let mut m = HashMap::with_capacity(N);
+        m.extend(crate::vec::from_array(arr));
         m
     }
 }
 
-impl<K, V> IntoIterator for HashMap<K, V> {
+impl<K, V, S> IntoIterator for HashMap<K, V, S> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
-    /// Creates a consuming iterator visiting all the key-value pairs in
-    /// arbitrary order (a snapshot: the map, shared by its copies, is left as
-    /// it is).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashMap;
-    ///
-    /// let map = HashMap::from([("a", 1), ("b", 2)]);
-    /// let mut v: Vec<(&str, i32)> = map.into_iter().collect();
-    /// v.sort();
-    /// assert_eq(v, [("a", 1), ("b", 2)]);
-    /// ```
+
     fn into_iter(self) -> IntoIter<K, V> {
+        let HashMap { table, .. } = self;
         IntoIter {
-            it: self.t.entries().into_iter(),
+            inner: table.into_iter(),
         }
     }
 }
 
-impl<K, V> IntoIterator for &HashMap<K, V> {
-    type Item = (&K, &V);
-    type IntoIter = Iter<K, V>;
-    fn into_iter(self) -> Iter<K, V> {
-        Iter { t: self.t, i: 0 }
+impl<'a, K, V, S> IntoIterator for &'a HashMap<K, V, S> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Iter<'a, K, V>;
+
+    fn into_iter(self) -> Iter<'a, K, V> {
+        self.iter()
     }
 }
 
-impl<K, V> IntoIterator for &mut HashMap<K, V> {
-    type Item = (&K, &mut V);
-    type IntoIter = IterMut<K, V>;
-    fn into_iter(self) -> IterMut<K, V> {
-        IterMut { t: self.t, i: 0 }
+impl<'a, K, V, S> IntoIterator for &'a mut HashMap<K, V, S> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = IterMut<'a, K, V>;
+
+    fn into_iter(self) -> IterMut<'a, K, V> {
+        self.iter_mut()
     }
 }
 
-/// An owning iterator over the entries of a `HashMap`, in arbitrary order.
-///
-/// This struct is created by the [`into_iter`](IntoIterator::into_iter)
-/// method on [`HashMap`].
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let map = HashMap::from([("a", 1)]);
-/// let mut iter = map.into_iter();
-/// assert_eq(iter.next(), Some(("a", 1)));
-/// assert_eq(iter.next(), None);
-/// ```
-pub struct IntoIter<K, V> {
-    it: crate::vec::IntoIter<(K, V)>,
+/// HashMap::iter's.
+pub struct Iter<'a, K, V> {
+    table: &'a RawTable<(K, V)>,
+    next: usize,
+    left: usize,
 }
 
-impl<K, V> Iterator for IntoIter<K, V> {
-    type Item = (K, V);
-    fn next(&mut self) -> Option<(K, V)> {
-        self.it.next()
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<(&'a K, &'a V)> {
+        if self.left == 0 {
+            return None;
+        }
+        let i = self.table.next_full(self.next)?;
+        self.next = i + 1;
+        self.left -= 1;
+        let e = self.table.bucket(i);
+        Some((&e.0, &e.1))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
     }
 }
 
-/// A draining iterator over the entries of a `HashMap`.
-///
-/// This struct is created by [`HashMap::drain`].
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let mut map = HashMap::from([("a", 1)]);
-/// let mut iter = map.drain();
-/// assert_eq(iter.next(), Some(("a", 1)));
-/// assert(map.is_empty());
-/// ```
-pub struct Drain<K, V> {
-    it: crate::vec::IntoIter<(K, V)>,
-}
+impl<'a, K, V> crate::iter::ExactSizeIterator for Iter<'a, K, V> {}
 
-impl<K, V> Iterator for Drain<K, V> {
-    type Item = (K, V);
-    fn next(&mut self) -> Option<(K, V)> {
-        self.it.next()
+impl<'a, K, V> Clone for Iter<'a, K, V> {
+    fn clone(&self) -> Iter<'a, K, V> {
+        Iter {
+            table: self.table,
+            next: self.next,
+            left: self.left,
+        }
     }
 }
 
-/// An owning iterator over the keys of a `HashMap`.
-///
-/// This struct is created by [`HashMap::into_keys`].
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let map = HashMap::from([("a", 1)]);
-/// let mut keys = map.into_keys();
-/// assert_eq(keys.next(), Some("a"));
-/// assert_eq(keys.next(), None);
-/// ```
-pub struct IntoKeys<K, V> {
-    it: crate::vec::IntoIter<(K, V)>,
+/// HashMap::iter_mut's.
+pub struct IterMut<'a, K, V> {
+    table: *mut RawTable<(K, V)>,
+    next: usize,
+    left: usize,
+    _a: PhantomData<&'a mut V>,
 }
 
-impl<K, V> Iterator for IntoKeys<K, V> {
-    type Item = K;
-    fn next(&mut self) -> Option<K> {
-        match self.it.next() {
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
+        if self.left == 0 {
+            return None;
+        }
+        let t = unsafe { &mut *self.table };
+        let i = t.next_full(self.next)?;
+        self.next = i + 1;
+        self.left -= 1;
+        let e = unsafe { &mut *t.bucket_ptr(i) };
+        Some((&e.0, &mut e.1))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl<'a, K, V> crate::iter::ExactSizeIterator for IterMut<'a, K, V> {}
+
+/// HashMap::keys's.
+pub struct Keys<'a, K, V> {
+    inner: Iter<'a, K, V>,
+}
+
+impl<'a, K, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K;
+
+    fn next(&mut self) -> Option<&'a K> {
+        match self.inner.next() {
             Some((k, _)) => Some(k),
             None => None,
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
-/// An owning iterator over the values of a `HashMap`.
-///
-/// This struct is created by [`HashMap::into_values`].
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashMap;
-///
-/// let map = HashMap::from([("a", 1)]);
-/// let mut values = map.into_values();
-/// assert_eq(values.next(), Some(1));
-/// assert_eq(values.next(), None);
-/// ```
+impl<'a, K, V> crate::iter::ExactSizeIterator for Keys<'a, K, V> {}
+
+/// HashMap::values's.
+pub struct Values<'a, K, V> {
+    inner: Iter<'a, K, V>,
+}
+
+impl<'a, K, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+
+    fn next(&mut self) -> Option<&'a V> {
+        match self.inner.next() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, K, V> crate::iter::ExactSizeIterator for Values<'a, K, V> {}
+
+/// HashMap::values_mut's.
+pub struct ValuesMut<'a, K, V> {
+    inner: IterMut<'a, K, V>,
+}
+
+impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+
+    fn next(&mut self) -> Option<&'a mut V> {
+        match self.inner.next() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+/// HashMap's into_iter.
+pub struct IntoIter<K, V> {
+    inner: RawIntoIter<(K, V)>,
+}
+
+impl<K, V> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.inner.len();
+        (n, Some(n))
+    }
+}
+
+impl<K, V> crate::iter::ExactSizeIterator for IntoIter<K, V> {}
+
+/// HashMap::into_keys's.
+pub struct IntoKeys<K, V> {
+    inner: IntoIter<K, V>,
+}
+
+impl<K, V> Iterator for IntoKeys<K, V> {
+    type Item = K;
+
+    fn next(&mut self) -> Option<K> {
+        match self.inner.next() {
+            Some((k, _)) => Some(k),
+            None => None,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+/// HashMap::into_values's.
 pub struct IntoValues<K, V> {
-    it: crate::vec::IntoIter<(K, V)>,
+    inner: IntoIter<K, V>,
 }
 
 impl<K, V> Iterator for IntoValues<K, V> {
     type Item = V;
+
     fn next(&mut self) -> Option<V> {
-        match self.it.next() {
+        match self.inner.next() {
             Some((_, v)) => Some(v),
             None => None,
         }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+/// HashMap::drain's: the entries taken out (all of them, when dropped).
+pub struct Drain<'a, K, V> {
+    inner: RawIntoIter<(K, V)>,
+    _a: PhantomData<&'a mut HashMap<K, V>>,
+}
+
+impl<'a, K, V> Iterator for Drain<'a, K, V> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.inner.len();
+        (n, Some(n))
+    }
+}
+
+/// A key's entry in a map (HashMap::entry): occupied or vacant.
+pub enum Entry<'a, K, V, S = RandomState> {
+    Occupied(OccupiedEntry<'a, K, V, S>),
+    Vacant(VacantEntry<'a, K, V, S>),
+}
+
+impl<'a, K: Eq + Hash, V, S: BuildHasher> Entry<'a, K, V, S> {
+    /// The value, default inserted first if there is none.
+    pub fn or_insert(self, default: V) -> &'a mut V {
+        match self {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => v.insert(default),
+        }
+    }
+
+    /// The value, what default makes inserted first if there is none.
+    pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
+        match self {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => v.insert(default()),
+        }
+    }
+
+    /// or_insert_with, default given the key.
+    pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, default: F) -> &'a mut V {
+        match self {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => {
+                let value = default(&v.key);
+                v.insert(value)
+            }
+        }
+    }
+
+    /// The key.
+    pub fn key(&self) -> &K {
+        match self {
+            Entry::Occupied(o) => o.key(),
+            Entry::Vacant(v) => &v.key,
+        }
+    }
+
+    /// Calls f on the value if there is one.
+    pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> Entry<'a, K, V, S> {
+        match self {
+            Entry::Occupied(mut o) => {
+                f(o.get_mut());
+                Entry::Occupied(o)
+            }
+            Entry::Vacant(v) => Entry::Vacant(v),
+        }
+    }
+
+    /// The value, set to value (inserted if there was none): its entry.
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V, S> {
+        match self {
+            Entry::Occupied(mut o) => {
+                o.insert(value);
+                o
+            }
+            Entry::Vacant(v) => v.insert_entry(value),
+        }
+    }
+}
+
+impl<'a, K: Eq + Hash, V: Default, S: BuildHasher> Entry<'a, K, V, S> {
+    /// The value, V's default inserted first if there is none.
+    pub fn or_default(self) -> &'a mut V {
+        match self {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => v.insert(V::default()),
+        }
+    }
+}
+
+impl<'a, K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for Entry<'a, K, V, S> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Entry::Occupied(o) => f.debug_tuple("Entry").field(o).finish(),
+            Entry::Vacant(v) => f.debug_tuple("Entry").field(v).finish(),
+        }
+    }
+}
+
+/// An entry with a value.
+pub struct OccupiedEntry<'a, K, V, S = RandomState> {
+    map: &'a mut HashMap<K, V, S>,
+    index: usize,
+    // (The key entry was called with: not used, dropped with the entry.)
+    key: Option<K>,
+}
+
+impl<'a, K, V, S> OccupiedEntry<'a, K, V, S> {
+    /// The key (the map's).
+    pub fn key(&self) -> &K {
+        &self.map.table.bucket(self.index).0
+    }
+
+    /// The value.
+    pub fn get(&self) -> &V {
+        &self.map.table.bucket(self.index).1
+    }
+
+    /// The value, mutably.
+    pub fn get_mut(&mut self) -> &mut V {
+        &mut self.map.table.bucket_mut(self.index).1
+    }
+
+    /// The value, mutably, for as long as the map is borrowed.
+    pub fn into_mut(self) -> &'a mut V {
+        let p = self.map.table.bucket_ptr(self.index);
+        unsafe { &mut (*p).1 }
+    }
+
+    /// Sets the value: the old one.
+    pub fn insert(&mut self, value: V) -> V {
+        mem::replace(self.get_mut(), value)
+    }
+
+    /// Removes the entry: its value.
+    pub fn remove(self) -> V {
+        self.remove_entry().1
+    }
+
+    /// Removes the entry: its key and value.
+    pub fn remove_entry(self) -> (K, V) {
+        self.map.table.remove(self.index)
+    }
+}
+
+impl<'a, K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for OccupiedEntry<'a, K, V, S> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("OccupiedEntry")
+            .field("key", self.key())
+            .field("value", self.get())
+            .finish_non_exhaustive()
+    }
+}
+
+/// An entry with no value.
+pub struct VacantEntry<'a, K, V, S = RandomState> {
+    map: &'a mut HashMap<K, V, S>,
+    hash: u64,
+    key: K,
+}
+
+impl<'a, K: Eq + Hash, V, S: BuildHasher> VacantEntry<'a, K, V, S> {
+    /// The key.
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// The key, the entry given up.
+    pub fn into_key(self) -> K {
+        self.key
+    }
+
+    /// Inserts value: it, mutably.
+    pub fn insert(self, value: V) -> &'a mut V {
+        let e = self.insert_entry(value);
+        e.into_mut()
+    }
+
+    /// Inserts value: the entry.
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V, S> {
+        let VacantEntry { map, hash, key } = self;
+        let h = map.hasher_fn();
+        let i = map
+            .table
+            .insert(hash, (key, value), &|e: &(K, V)| h.hash(&e.0));
+        OccupiedEntry {
+            map,
+            index: i,
+            key: None,
+        }
+    }
+}
+
+impl<'a, K: fmt::Debug, V, S> fmt::Debug for VacantEntry<'a, K, V, S> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_tuple("VacantEntry").field(&self.key).finish()
     }
 }

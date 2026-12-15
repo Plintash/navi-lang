@@ -1,49 +1,151 @@
-//! Type names (Rust's std::any; TypeId and Any are not provided).
-//!
-//! # Examples
-//!
-//! ```
-//! use std::any::type_name;
-//!
-//! assert_eq(type_name::<Vec<i32>>(), "Vec<i32>");
-//! ```
+//! Types known at run time, as Rust's std::any (a panic's payload).
 
-/// Returns the name of a type as a string slice, as written in source, e.g.
-/// `"Vec<i32>"`.
-///
-/// Unlike Rust's, the name does not include module paths (Rust gives
-/// `alloc::vec::Vec<i32>`). It is meant for diagnostics: do not rely on
-/// its exact form.
-///
-/// # Examples
-///
-/// ```
-/// use std::any::type_name;
-///
-/// assert_eq(type_name::<i32>(), "i32");
-/// assert_eq(type_name::<Option<String>>(), "Option<String>");
-/// assert_eq(type_name::<(i32, &str)>(), "(i32, &str)");
-/// assert_eq(type_name::<fn(i32) -> bool>(), "fn(i32) -> bool");
-/// ```
-pub fn type_name<T>() -> &str {
-    // (The words of T's description: kind, size, align, name, its length.)
-    let d = crate::intrinsics::type_desc::<T>() as *const usize;
-    unsafe { crate::rt::str_from_raw(*d.add(3) as *const u8, *d.add(4)) }
+/// A type's identity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TypeId {
+    t: u64,
 }
 
-/// Returns the name of the type of the pointed-to value, as
-/// [`type_name`] does.
-///
-/// # Examples
-///
-/// ```
-/// use std::any::type_name_of_val;
-///
-/// let x = 1.5;
-/// assert_eq(type_name_of_val(&x), "f64");
-/// let v = Vec::from(["a"]);
-/// assert_eq(type_name_of_val(&v), "Vec<&str>");
-/// ```
-pub fn type_name_of_val<T>(x: &T) -> &str {
-    type_name::<T>()
+impl TypeId {
+    /// T's identity.
+    pub fn of<T: ?Sized + 'static>() -> TypeId {
+        TypeId {
+            t: crate::intrinsics::type_id::<T>(),
+        }
+    }
+}
+
+/// A value whose type is known at run time ('static types).
+pub trait Any: 'static {
+    /// The value's type.
+    fn type_id(&self) -> TypeId;
+}
+
+impl<T: 'static> Any for T {
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+
+impl dyn Any {
+    /// Whether the value is a T.
+    pub fn is<T: Any>(&self) -> bool {
+        self.type_id() == TypeId::of::<T>()
+    }
+
+    /// The value as a T, if it is one.
+    pub fn downcast_ref<T: Any>(&self) -> crate::option::Option<&T> {
+        if self.is::<T>() {
+            crate::option::Option::Some(unsafe {
+                &*(crate::intrinsics::dyn_data(self as *const dyn Any) as *const T)
+            })
+        } else {
+            crate::option::Option::None
+        }
+    }
+
+    /// The value as a T, mutably, if it is one.
+    pub fn downcast_mut<T: Any>(&mut self) -> crate::option::Option<&mut T> {
+        if self.is::<T>() {
+            crate::option::Option::Some(unsafe {
+                &mut *(crate::intrinsics::dyn_data(self as *const dyn Any) as *mut T)
+            })
+        } else {
+            crate::option::Option::None
+        }
+    }
+}
+
+impl dyn Any + crate::marker::Send {
+    pub fn is<T: Any>(&self) -> bool {
+        self.type_id() == TypeId::of::<T>()
+    }
+
+    pub fn downcast_ref<T: Any>(&self) -> crate::option::Option<&T> {
+        if self.is::<T>() {
+            crate::option::Option::Some(unsafe {
+                &*(crate::intrinsics::dyn_data(self as *const (dyn Any + crate::marker::Send))
+                    as *const T)
+            })
+        } else {
+            crate::option::Option::None
+        }
+    }
+}
+
+impl dyn Any + crate::marker::Send {
+    pub fn downcast_mut<T: Any>(&mut self) -> crate::option::Option<&mut T> {
+        if self.is::<T>() {
+            crate::option::Option::Some(unsafe {
+                &mut *(crate::intrinsics::dyn_data(self as *const (dyn Any + crate::marker::Send))
+                    as *mut T)
+            })
+        } else {
+            crate::option::Option::None
+        }
+    }
+}
+
+impl crate::boxed::Box<dyn Any> {
+    /// The box as a Box<T>, if the value is a T (else back as it was).
+    pub fn downcast<T: Any>(
+        self,
+    ) -> crate::result::Result<crate::boxed::Box<T>, crate::boxed::Box<dyn Any>> {
+        if self.is::<T>() {
+            let raw = crate::boxed::Box::into_raw(self);
+            crate::result::Result::Ok(unsafe {
+                crate::boxed::Box::from_raw(
+                    crate::intrinsics::dyn_data(raw as *const dyn Any) as *mut T
+                )
+            })
+        } else {
+            crate::result::Result::Err(self)
+        }
+    }
+}
+
+impl crate::boxed::Box<dyn Any + crate::marker::Send> {
+    pub fn downcast<T: Any>(
+        self,
+    ) -> crate::result::Result<crate::boxed::Box<T>, crate::boxed::Box<dyn Any + crate::marker::Send>>
+    {
+        if self.is::<T>() {
+            let raw = crate::boxed::Box::into_raw(self);
+            crate::result::Result::Ok(unsafe {
+                crate::boxed::Box::from_raw(crate::intrinsics::dyn_data(
+                    raw as *const (dyn Any + crate::marker::Send),
+                ) as *mut T)
+            })
+        } else {
+            crate::result::Result::Err(self)
+        }
+    }
+}
+
+impl crate::fmt::Debug for dyn Any {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("Any { .. }")
+    }
+}
+
+impl crate::fmt::Debug for dyn Any + crate::marker::Send {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("Any { .. }")
+    }
+}
+
+impl crate::fmt::Debug for dyn Any + crate::marker::Send + crate::marker::Sync {
+    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+        f.write_str("Any { .. }")
+    }
+}
+
+/// T's name (without module paths: `Vec<i32>`).
+pub fn type_name<T: ?crate::marker::Sized>() -> &'static str {
+    crate::intrinsics::type_name::<T>()
+}
+
+/// The name of the type of what x points to.
+pub fn type_name_of_val<T: ?crate::marker::Sized>(_x: &T) -> &'static str {
+    crate::intrinsics::type_name::<T>()
 }

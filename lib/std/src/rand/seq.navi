@@ -58,7 +58,7 @@ pub trait IndexedRandom {
     /// let empty: Vec<i32> = Vec::new();
     /// assert(empty.choose(&mut rand::rng()).is_none());
     /// ```
-    fn choose<R: Rng>(&self, rng: &mut R) -> Option<&Self::Output>;
+    fn choose<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<&Self::Output>;
 
     /// Returns an iterator over `amount` distinct elements (all of them
     /// if there are fewer), in random order.
@@ -76,11 +76,11 @@ pub trait IndexedRandom {
     /// assert_eq(picked.len(), 3);
     /// assert_eq(v.choose_multiple(&mut rand::rng(), 10).count(), 5);
     /// ```
-    fn choose_multiple<R: Rng>(
-        &self,
+    fn choose_multiple<'a, R: Rng + ?Sized>(
+        &'a self,
         rng: &mut R,
         amount: usize,
-    ) -> crate::vec::IntoIter<&Self::Output>;
+    ) -> crate::vec::IntoIter<&'a Self::Output>;
 }
 
 /// Choosing a random element of a slice, `Vec` or array to change.
@@ -97,7 +97,7 @@ pub trait IndexedMutRandom: IndexedRandom {
     /// *v.choose_mut(&mut rand::rng()).unwrap() += 1;
     /// assert_eq(v.iter().sum::<i32>(), 1);
     /// ```
-    fn choose_mut<R: Rng>(&mut self, rng: &mut R) -> Option<&mut Self::Output>;
+    fn choose_mut<R: Rng + ?Sized>(&mut self, rng: &mut R) -> Option<&mut Self::Output>;
 }
 
 /// Shuffling a slice, `Vec` or array in place.
@@ -115,7 +115,7 @@ pub trait SliceRandom: IndexedMutRandom {
     /// v.sort();
     /// assert_eq(v, Vec::from([1, 2, 3, 4, 5]));
     /// ```
-    fn shuffle<R: Rng>(&mut self, rng: &mut R);
+    fn shuffle<R: Rng + ?Sized>(&mut self, rng: &mut R);
 
     /// Shuffles `amount` randomly chosen elements to the end of the
     /// sequence and returns them (a uniform sample, in random order),
@@ -134,7 +134,7 @@ pub trait SliceRandom: IndexedMutRandom {
     /// assert_eq(picked.len(), 2);
     /// assert_eq(rest.len(), 4);
     /// ```
-    fn partial_shuffle<R: Rng>(
+    fn partial_shuffle<R: Rng + ?Sized>(
         &mut self,
         rng: &mut R,
         amount: usize,
@@ -143,7 +143,7 @@ pub trait SliceRandom: IndexedMutRandom {
 
 // amount distinct indices below n in random order (a partial
 // Fisher-Yates shuffle of 0..n).
-fn sample_indices<R: Rng>(rng: &mut R, n: usize, amount: usize) -> Vec<usize> {
+fn sample_indices<R: Rng + ?Sized>(rng: &mut R, n: usize, amount: usize) -> Vec<usize> {
     let k = if amount < n { amount } else { n };
     let mut idx: Vec<usize> = Vec::with_capacity(n);
     let mut i = 0;
@@ -164,7 +164,7 @@ fn sample_indices<R: Rng>(rng: &mut R, n: usize, amount: usize) -> Vec<usize> {
 impl<T> IndexedRandom for [T] {
     type Output = T;
 
-    fn choose<R: Rng>(&self, rng: &mut R) -> Option<&T> {
+    fn choose<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<&T> {
         if self.len() == 0 {
             return None;
         }
@@ -172,9 +172,13 @@ impl<T> IndexedRandom for [T] {
         Some(&self[i])
     }
 
-    fn choose_multiple<R: Rng>(&self, rng: &mut R, amount: usize) -> crate::vec::IntoIter<&T> {
+    fn choose_multiple<'a, R: Rng + ?Sized>(
+        &'a self,
+        rng: &mut R,
+        amount: usize,
+    ) -> crate::vec::IntoIter<&'a T> {
         let idx = sample_indices(rng, self.len(), amount);
-        let mut out: Vec<&T> = Vec::with_capacity(idx.len());
+        let mut out: Vec<&'a T> = Vec::with_capacity(idx.len());
         for i in idx.iter() {
             out.push(&self[*i]);
         }
@@ -183,7 +187,7 @@ impl<T> IndexedRandom for [T] {
 }
 
 impl<T> IndexedMutRandom for [T] {
-    fn choose_mut<R: Rng>(&mut self, rng: &mut R) -> Option<&mut T> {
+    fn choose_mut<R: Rng + ?Sized>(&mut self, rng: &mut R) -> Option<&mut T> {
         if self.len() == 0 {
             return None;
         }
@@ -193,14 +197,18 @@ impl<T> IndexedMutRandom for [T] {
 }
 
 impl<T> SliceRandom for [T] {
-    fn shuffle<R: Rng>(&mut self, rng: &mut R) {
+    fn shuffle<R: Rng + ?Sized>(&mut self, rng: &mut R) {
         if self.len() <= 1 {
             return;
         }
         self.partial_shuffle(rng, self.len());
     }
 
-    fn partial_shuffle<R: Rng>(&mut self, rng: &mut R, amount: usize) -> (&mut [T], &mut [T]) {
+    fn partial_shuffle<R: Rng + ?Sized>(
+        &mut self,
+        rng: &mut R,
+        amount: usize,
+    ) -> (&mut [T], &mut [T]) {
         let n = self.len();
         let m = if amount < n { n - amount } else { 0 };
         let mut i = m;
@@ -218,33 +226,42 @@ impl<T> SliceRandom for [T] {
                 i += 1;
             }
         }
-        (&mut self[m..n], &mut self[0..m])
+        let (rest, picked) = self.split_at_mut(m);
+        (picked, rest)
     }
 }
 
 impl<T, const N: usize> IndexedRandom for [T; N] {
     type Output = T;
-    fn choose<R: Rng>(&self, rng: &mut R) -> Option<&T> {
+    fn choose<R: Rng + ?Sized>(&self, rng: &mut R) -> Option<&T> {
         self.as_slice().choose(rng)
     }
 
-    fn choose_multiple<R: Rng>(&self, rng: &mut R, amount: usize) -> crate::vec::IntoIter<&T> {
+    fn choose_multiple<'a, R: Rng + ?Sized>(
+        &'a self,
+        rng: &mut R,
+        amount: usize,
+    ) -> crate::vec::IntoIter<&'a T> {
         self.as_slice().choose_multiple(rng, amount)
     }
 }
 
 impl<T, const N: usize> IndexedMutRandom for [T; N] {
-    fn choose_mut<R: Rng>(&mut self, rng: &mut R) -> Option<&mut T> {
+    fn choose_mut<R: Rng + ?Sized>(&mut self, rng: &mut R) -> Option<&mut T> {
         self.as_mut_slice().choose_mut(rng)
     }
 }
 
 impl<T, const N: usize> SliceRandom for [T; N] {
-    fn shuffle<R: Rng>(&mut self, rng: &mut R) {
+    fn shuffle<R: Rng + ?Sized>(&mut self, rng: &mut R) {
         self.as_mut_slice().shuffle(rng);
     }
 
-    fn partial_shuffle<R: Rng>(&mut self, rng: &mut R, amount: usize) -> (&mut [T], &mut [T]) {
+    fn partial_shuffle<R: Rng + ?Sized>(
+        &mut self,
+        rng: &mut R,
+        amount: usize,
+    ) -> (&mut [T], &mut [T]) {
         self.as_mut_slice().partial_shuffle(rng, amount)
     }
 }
@@ -262,13 +279,13 @@ impl<T, const N: usize> SliceRandom for [T; N] {
 ///     .unwrap();
 /// assert_eq(even % 2, 0);
 /// ```
-pub trait IteratorRandom: Iterator {
+pub trait IteratorRandom: Iterator + Sized {
     /// Returns a uniformly chosen item, or `None` if the iterator is
     /// empty.
     ///
     /// Reservoir sampling: it consumes the whole iterator and draws one
     /// random number per item.
-    fn choose<R: Rng>(self, rng: &mut R) -> Option<Self::Item> {
+    fn choose<R: Rng + ?Sized>(self, rng: &mut R) -> Option<Self::Item> {
         let mut it = self;
         let mut n: usize = 0;
         let mut res: Option<Self::Item> = None;
@@ -283,7 +300,7 @@ pub trait IteratorRandom: Iterator {
 
     /// The same as [`IteratorRandom::choose`] (whose result does not
     /// depend on size hints in navi either).
-    fn choose_stable<R: Rng>(self, rng: &mut R) -> Option<Self::Item> {
+    fn choose_stable<R: Rng + ?Sized>(self, rng: &mut R) -> Option<Self::Item> {
         self.choose(rng)
     }
 
@@ -299,7 +316,7 @@ pub trait IteratorRandom: Iterator {
     /// assert_eq(sample.len(), 5);
     /// assert(sample.iter().all(|x: &i32| -> bool { *x < 1000 }));
     /// ```
-    fn choose_multiple<R: Rng>(self, rng: &mut R, amount: usize) -> Vec<Self::Item> {
+    fn choose_multiple<R: Rng + ?Sized>(self, rng: &mut R, amount: usize) -> Vec<Self::Item> {
         let mut it = self;
         let mut res: Vec<Self::Item> = Vec::with_capacity(amount);
         while res.len() < amount {
@@ -340,7 +357,7 @@ impl IncreasingUniform {
     }
 
     // An index below n + 1.
-    fn next_index<R: RngCore>(&mut self, rng: &mut R) -> usize {
+    fn next_index<R: RngCore + ?Sized>(&mut self, rng: &mut R) -> usize {
         let next_n = self.n + 1;
         let next_remaining = if self.chunk_remaining == 0 {
             let (bound, remaining) = bound_u32(next_n);

@@ -10,32 +10,6 @@ use crate::{
 };
 
 impl FnGen {
-    /// Stores (or loads back) the register arguments at their stack slots,
-    /// before the frame is made (SP as at the entry).
-    pub(crate) fn ssa_spill_args(&mut self, store: bool) {
-        let mut m = self.m;
-        let aregs = &self.g.r().ti.arg_regs;
-        let first = self.first_arg();
-        let mut k = 0;
-        while k < self.sig.params.len() {
-            let p = &self.sig.params[k];
-            // (Its word in the caller's outgoing area: a parameter kept in
-            // memory is in this frame, docs/argslots.md.)
-            let off = 16 + p.off + self.g.ti.entry_sp;
-            let mut w = 0;
-            while p.reg >= 0 && w < p.class.words() {
-                let r = aregs[(p.reg + w) as usize];
-                if store {
-                    m.store(8, r, SP, off + 8 * w);
-                } else {
-                    m.load(8, r, SP, off + 8 * w);
-                }
-                w += 1;
-            }
-            k += 1;
-        }
-    }
-
     /// The stack-ABI entry: the parameters passed in registers to direct
     /// calls are loaded from the stack, then the register entry (.r)
     /// follows.
@@ -113,8 +87,7 @@ impl FnGen {
         self.ssa_parallel(&mut ds, &mut ss);
     }
 
-    /// An argument: from its register (moved at the entry), CTX (a
-    /// closure's environment) or its stack slot.
+    /// An argument: from its register (moved at the entry) or its stack slot.
     pub(crate) fn ssa_arg(&mut self, v: Mut<crate::ssa::Value>) {
         let mut m = self.m;
         let l = (v.aux_int >> 1) as usize;
@@ -126,26 +99,22 @@ impl FnGen {
         }
         let w = v.aux_int & 1;
         let d = self.ssa_dst(v, V1);
-        if self.ctx_env() && l == 1 {
-            m.mov(d, CTX);
+        let size = if w == 0 && !self.ssa_two(v) {
+            self.size(self.ltypes[l])
         } else {
-            let size = if w == 0 && !self.ssa_two(v) {
-                self.size(self.ltypes[l])
-            } else {
-                8
-            };
-            let sz = if size > 8 { 8 } else { size };
-            if crate::ssa::is_float(v.ty) {
-                m.fload(sz, d, FP, self.loff[l] + 8 * w);
-            } else {
-                m.load(sz, d, FP, self.loff[l] + 8 * w);
-            }
+            8
+        };
+        let sz = if size > 8 { 8 } else { size };
+        if crate::ssa::is_float(v.ty) {
+            m.fload(sz, d, FP, self.loff[l] + 8 * w);
+        } else {
+            m.load(sz, d, FP, self.loff[l] + 8 * w);
         }
         self.ssa_out(v, d);
     }
 
-    /// The return: the result to the caller (in registers or at RET), the
-    /// defers run, the saved registers restored.
+    /// The return: the result to the caller (in registers or at RET),
+    /// the saved registers restored.
     pub(crate) fn ssa_return(&mut self, v: Mut<crate::ssa::Value>) {
         let mut m = self.m;
         let nargs = v.args.len();
@@ -155,12 +124,6 @@ impl FnGen {
             self.ssa_return_regs(v, rw, size);
             return;
         }
-        // The result goes to the caller's place (RET) after the defers, as
-        // the function returns: no call of its own comes after, so that
-        // place holds nothing live while it runs (docs/stalewords.md).
-        // Its words as variables are staged meanwhile (the defers cannot
-        // change a variable), in the frame where the defers' call's map
-        // has those that are pointers (call_area).
         if nargs > 1 && size > 0 {
             let nw = if nargs > 2 { 2 } else { 1 };
             let mut w = 0;
@@ -175,24 +138,11 @@ impl FnGen {
                 }
                 w += 1;
             }
-            if self.ssa_defers {
-                m.store(8, V1, FP, self.tmp_off);
-                if nw == 2 {
-                    m.store(8, V2, FP, self.tmp_off + 8);
-                }
-                self.ssa_run_defers();
-                m.load(8, V1, FP, self.tmp_off);
-                if nw == 2 {
-                    m.load(8, V2, FP, self.tmp_off + 8);
-                }
-            }
             m.load(8, BASE, FP, SLOT_RET);
             m.store(if nw == 2 { 8 } else { size }, V1, BASE, 0);
             if nw == 2 {
                 m.store(8, V2, BASE, 8);
             }
-        } else {
-            self.ssa_run_defers();
         }
         if nargs == 1 && size > 0 && !self.ssa_var0 {
             m.load(8, BASE, FP, SLOT_RET);
@@ -215,7 +165,6 @@ impl FnGen {
         let ws = if size < 8 { size } else { 8 };
         let ws1 = size - 8;
         if nargs > 1 {
-            // Variables: the words are final before the defers.
             let mut w = 0;
             while w < rw {
                 let a = v.args[w as usize];
@@ -228,20 +177,7 @@ impl FnGen {
                 }
                 w += 1;
             }
-            if self.ssa_defers {
-                m.store(8, V1, FP, self.tmp_off);
-                if rw == 2 {
-                    m.store(8, V2, FP, self.tmp_off + 8);
-                }
-                self.ssa_run_defers();
-                m.load(8, V1, FP, self.tmp_off);
-                if rw == 2 {
-                    m.load(8, V2, FP, self.tmp_off + 8);
-                }
-            }
         } else {
-            // In memory: read after the defers.
-            self.ssa_run_defers();
             self.local_addr(I1, 0);
             m.load(ws, V1, I1, 0);
             if rw == 2 {
@@ -341,13 +277,8 @@ impl FnGen {
                     vt = V2;
                 }
                 m.mark(obj::DYN_USE, &d.dyn_key);
-                if self.g.p.own {
-                    // ([drop, size, align, methods...]: docs/codegen-own.md.)
-                    m.load(8, BASE, vt, 8 * (3 + d.method));
-                } else {
-                    m.load(8, CTX, vt, 16 * d.method + 8);
-                    m.load(8, BASE, vt, 16 * d.method);
-                }
+                // ([drop, size, align, methods...]: docs/codegen-own.md.)
+                m.load(8, BASE, vt, 8 * (3 + d.method));
                 self.pass_loc(v.pos);
                 self.ssa_ret_addr(v);
                 m.call_reg(BASE);
@@ -383,12 +314,6 @@ impl FnGen {
         let op = v.op;
         let t = v.args[0];
         if v.ty == crate::ssa::T_MEM {
-            return;
-        }
-        if t.op == crate::ssa::OP_ALLOC || t.op == crate::ssa::OP_ALLOCN {
-            let d = self.ssa_dst(v, V1);
-            m.load(8, d, FP, self.res_off);
-            self.ssa_out(v, d);
             return;
         }
         // (An AddC/SubB made its selects.)

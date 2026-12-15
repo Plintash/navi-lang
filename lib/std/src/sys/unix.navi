@@ -1,19 +1,15 @@
 //! POSIX (macOS and Linux with glibc or bionic): file descriptors, stat,
-//! directories, the environment, posix_spawn and waitpid.
-//!
-//! errno is per OS thread and a green thread may move to another one when
-//! it parks: it is read right after the failed C call (exit_blocked, run
-//! after a blocking one, neither parks nor makes failing C calls). The C
-//! functions that may block for long are declared without #[nonblocking]:
-//! their calls count the G as blocked (a collector proceeds meanwhile).
+//! directories, the environment, posix_spawn and waitpid. Paths, names and
+//! values are bytes (OsStr's).
 
 use crate::{
+    ffi::{OsStr, OsString},
     io::{self, Error, ErrorKind},
     string::String,
     sys::{DirEnt, FileAttr, cstring, from_cstr, rd_u16, rd_u32, rd_u64, split_env, zeroed},
+    vec::Vec,
 };
 
-#[nonblocking]
 extern "C" {
     fn strerror(e: i32) -> *const u8;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -78,7 +74,6 @@ extern "C" {
     #[link_name = "access"]
     fn c_access(path: *const u8, mode: i32) -> i32;
 }
-// May block: calls count the G as blocked (see sched::enter_blocked).
 extern "C" {
     #[link_name = "read"]
     fn c_read(fd: i32, buf: *mut u8, n: usize) -> isize;
@@ -88,7 +83,6 @@ extern "C" {
     fn c_open(path: *const u8, flags: i32, ...) -> i32;
     fn fsync(fd: i32) -> i32;
     fn waitpid(pid: i32, status: *mut u8, options: i32) -> i32;
-    fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32;
     fn posix_spawnp(
         pid: *mut u8,
         file: *const u8,
@@ -100,7 +94,6 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-#[nonblocking]
 extern "C" {
     #[link_name = "__error"]
     fn errno_ptr() -> *mut i32;
@@ -113,7 +106,6 @@ extern "C" {
 
 // The 64-bit-inode stat and dirent (the only ones on arm64).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[nonblocking]
 extern "C" {
     #[link_name = "stat"]
     fn c_stat(path: *const u8, buf: *mut u8) -> i32;
@@ -126,7 +118,6 @@ extern "C" {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-#[nonblocking]
 extern "C" {
     #[link_name = "stat$INODE64"]
     fn c_stat(path: *const u8, buf: *mut u8) -> i32;
@@ -141,7 +132,6 @@ extern "C" {
 }
 
 #[cfg(target_os = "linux")]
-#[nonblocking]
 extern "C" {
     #[link_name = "__errno_location"]
     fn errno_ptr() -> *mut i32;
@@ -235,109 +225,6 @@ const STAT_SIZE: usize = 128;
 // macOS limits a read or write to INT_MAX bytes.
 const IO_MAX: usize = 0x7ffff000;
 
-// --- Errors ------------------------------------------------------------------
-
-/// This thread's errno.
-pub fn errno() -> i32 {
-    unsafe { *errno_ptr() }
-}
-
-pub fn error_string(code: i32) -> String {
-    let p = unsafe { strerror(code) };
-    if p.is_null() {
-        return `Unknown error ${code}`.to_string();
-    }
-    from_cstr(p)
-}
-
-#[cfg(target_os = "macos")]
-pub fn decode_error_kind(code: i32) -> ErrorKind {
-    match code {
-        1 | 13 => ErrorKind::PermissionDenied,
-        2 => ErrorKind::NotFound,
-        4 => ErrorKind::Interrupted,
-        7 => ErrorKind::ArgumentListTooLong,
-        11 => ErrorKind::Deadlock,
-        12 => ErrorKind::OutOfMemory,
-        16 => ErrorKind::ResourceBusy,
-        17 => ErrorKind::AlreadyExists,
-        18 => ErrorKind::CrossesDevices,
-        20 => ErrorKind::NotADirectory,
-        21 => ErrorKind::IsADirectory,
-        22 => ErrorKind::InvalidInput,
-        26 => ErrorKind::ExecutableFileBusy,
-        27 => ErrorKind::FileTooLarge,
-        28 => ErrorKind::StorageFull,
-        29 => ErrorKind::NotSeekable,
-        30 => ErrorKind::ReadOnlyFilesystem,
-        31 => ErrorKind::TooManyLinks,
-        32 => ErrorKind::BrokenPipe,
-        35 => ErrorKind::WouldBlock,
-        36 => ErrorKind::InProgress,
-        45 | 78 => ErrorKind::Unsupported,
-        48 => ErrorKind::AddrInUse,
-        49 => ErrorKind::AddrNotAvailable,
-        50 => ErrorKind::NetworkDown,
-        51 => ErrorKind::NetworkUnreachable,
-        53 => ErrorKind::ConnectionAborted,
-        54 => ErrorKind::ConnectionReset,
-        57 => ErrorKind::NotConnected,
-        60 => ErrorKind::TimedOut,
-        61 => ErrorKind::ConnectionRefused,
-        62 => ErrorKind::FilesystemLoop,
-        63 => ErrorKind::InvalidFilename,
-        65 => ErrorKind::HostUnreachable,
-        66 => ErrorKind::DirectoryNotEmpty,
-        69 => ErrorKind::QuotaExceeded,
-        70 => ErrorKind::StaleNetworkFileHandle,
-        _ => ErrorKind::Uncategorized,
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn decode_error_kind(code: i32) -> ErrorKind {
-    match code {
-        1 | 13 => ErrorKind::PermissionDenied,
-        2 => ErrorKind::NotFound,
-        4 => ErrorKind::Interrupted,
-        7 => ErrorKind::ArgumentListTooLong,
-        11 => ErrorKind::WouldBlock,
-        12 => ErrorKind::OutOfMemory,
-        16 => ErrorKind::ResourceBusy,
-        17 => ErrorKind::AlreadyExists,
-        18 => ErrorKind::CrossesDevices,
-        20 => ErrorKind::NotADirectory,
-        21 => ErrorKind::IsADirectory,
-        22 => ErrorKind::InvalidInput,
-        26 => ErrorKind::ExecutableFileBusy,
-        27 => ErrorKind::FileTooLarge,
-        28 => ErrorKind::StorageFull,
-        29 => ErrorKind::NotSeekable,
-        30 => ErrorKind::ReadOnlyFilesystem,
-        31 => ErrorKind::TooManyLinks,
-        32 => ErrorKind::BrokenPipe,
-        35 => ErrorKind::Deadlock,
-        36 => ErrorKind::InvalidFilename,
-        38 | 95 => ErrorKind::Unsupported,
-        39 => ErrorKind::DirectoryNotEmpty,
-        40 => ErrorKind::FilesystemLoop,
-        98 => ErrorKind::AddrInUse,
-        99 => ErrorKind::AddrNotAvailable,
-        100 => ErrorKind::NetworkDown,
-        101 => ErrorKind::NetworkUnreachable,
-        103 => ErrorKind::ConnectionAborted,
-        104 => ErrorKind::ConnectionReset,
-        107 => ErrorKind::NotConnected,
-        110 => ErrorKind::TimedOut,
-        111 => ErrorKind::ConnectionRefused,
-        113 => ErrorKind::HostUnreachable,
-        115 => ErrorKind::InProgress,
-        116 => ErrorKind::StaleNetworkFileHandle,
-        122 => ErrorKind::QuotaExceeded,
-        _ => ErrorKind::Uncategorized,
-    }
-}
-
 fn os_err(code: i32) -> Error {
     Error::from_raw_os_error(code)
 }
@@ -346,7 +233,7 @@ fn os_err(code: i32) -> Error {
 
 /// Opens a file: access 0 read, 1 write, 2 both; creation one of the
 /// sys::OPEN_* values; mode for a new file (before the umask).
-pub fn open(path: &str, access: u8, append: bool, creation: u8, mode: u32) -> io::Result<i64> {
+pub fn open(path: &OsStr, access: u8, append: bool, creation: u8, mode: u32) -> io::Result<i64> {
     let c = cstring(path)?;
     let mut flags = O_CLOEXEC | access as i32;
     if append {
@@ -374,7 +261,7 @@ pub fn open(path: &str, access: u8, append: bool, creation: u8, mode: u32) -> io
 }
 
 pub fn read(fd: i64, buf: &mut [u8]) -> io::Result<usize> {
-    let p = crate::rt::slice_ptr(buf) as *mut u8;
+    let p = buf.as_mut_ptr();
     let n = if buf.len() > IO_MAX {
         IO_MAX
     } else {
@@ -393,7 +280,7 @@ pub fn read(fd: i64, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 pub fn write(fd: i64, buf: &[u8]) -> io::Result<usize> {
-    let p = crate::rt::slice_ptr(buf);
+    let p = buf.as_ptr();
     let n = if buf.len() > IO_MAX {
         IO_MAX
     } else {
@@ -430,6 +317,20 @@ pub fn close(fd: i64) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const F_DUPFD_CLOEXEC: i32 = 67;
+#[cfg(target_os = "linux")]
+const F_DUPFD_CLOEXEC: i32 = 1030;
+
+/// A second descriptor for fd's file, close-on-exec.
+pub fn dup(fd: i64) -> io::Result<i64> {
+    let r = unsafe { fcntl(fd as i32, F_DUPFD_CLOEXEC, 3) };
+    if r < 0 {
+        return Err(os_err(unsafe { *errno_ptr() }));
+    }
+    Ok(r as i64)
 }
 
 pub fn sync(fd: i64) -> io::Result<()> {
@@ -569,7 +470,7 @@ fn attr(b: &[u8]) -> FileAttr {
 
 /// stat (follow) or lstat.
 #[cfg(target_os = "macos")]
-pub fn stat(path: &str, follow: bool) -> io::Result<FileAttr> {
+pub fn stat(path: &OsStr, follow: bool) -> io::Result<FileAttr> {
     let c = cstring(path)?;
     let b = zeroed(STAT_SIZE);
     let p = b.as_ptr() as *mut u8;
@@ -595,7 +496,7 @@ pub fn fstat(fd: i64) -> io::Result<FileAttr> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn stat(path: &str, follow: bool) -> io::Result<FileAttr> {
+pub fn stat(path: &OsStr, follow: bool) -> io::Result<FileAttr> {
     let c = cstring(path)?;
     let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
     if let Some(r) = statx(AT_FDCWD, c.as_ptr(), flags) {
@@ -679,7 +580,7 @@ fn check(r: i32) -> io::Result<()> {
     }
 }
 
-pub fn unlink(path: &str) -> io::Result<()> {
+pub fn unlink(path: &OsStr) -> io::Result<()> {
     let c = cstring(path)?;
     let r = unsafe { c_unlink(c.as_ptr()) };
     if r < 0 {
@@ -688,7 +589,7 @@ pub fn unlink(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn rmdir(path: &str) -> io::Result<()> {
+pub fn rmdir(path: &OsStr) -> io::Result<()> {
     let c = cstring(path)?;
     let r = unsafe { c_rmdir(c.as_ptr()) };
     if r < 0 {
@@ -697,7 +598,7 @@ pub fn rmdir(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn mkdir(path: &str, mode: u32) -> io::Result<()> {
+pub fn mkdir(path: &OsStr, mode: u32) -> io::Result<()> {
     let c = cstring(path)?;
     let r = unsafe { c_mkdir(c.as_ptr(), mode) };
     if r < 0 {
@@ -706,7 +607,7 @@ pub fn mkdir(path: &str, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-pub fn rename(from: &str, to: &str) -> io::Result<()> {
+pub fn rename(from: &OsStr, to: &OsStr) -> io::Result<()> {
     let a = cstring(from)?;
     let b = cstring(to)?;
     let r = unsafe { c_rename(a.as_ptr(), b.as_ptr()) };
@@ -716,7 +617,7 @@ pub fn rename(from: &str, to: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn link(from: &str, to: &str) -> io::Result<()> {
+pub fn link(from: &OsStr, to: &OsStr) -> io::Result<()> {
     let a = cstring(from)?;
     let b = cstring(to)?;
     let r = unsafe { c_link(a.as_ptr(), b.as_ptr()) };
@@ -727,7 +628,7 @@ pub fn link(from: &str, to: &str) -> io::Result<()> {
 }
 
 /// A symbolic link at link pointing to target (dir: Windows only).
-pub fn symlink(target: &str, link: &str, dir: bool) -> io::Result<()> {
+pub fn symlink(target: &OsStr, link: &OsStr, dir: bool) -> io::Result<()> {
     let a = cstring(target)?;
     let b = cstring(link)?;
     let r = unsafe { c_symlink(a.as_ptr(), b.as_ptr()) };
@@ -737,7 +638,7 @@ pub fn symlink(target: &str, link: &str, dir: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn readlink(path: &str) -> io::Result<String> {
+pub fn readlink(path: &OsStr) -> io::Result<OsString> {
     let c = cstring(path)?;
     let mut size = 256;
     loop {
@@ -747,13 +648,13 @@ pub fn readlink(path: &str) -> io::Result<String> {
             return Err(os_err(unsafe { *errno_ptr() }));
         }
         if (r as usize) < size {
-            return Ok(String::from_utf8_lossy(&buf[0..r as usize]));
+            return Ok(OsString::from_vec(buf[0..r as usize].to_vec()));
         }
         size = size * 2;
     }
 }
 
-pub fn realpath(path: &str) -> io::Result<String> {
+pub fn realpath(path: &OsStr) -> io::Result<OsString> {
     let c = cstring(path)?;
     let buf = zeroed(4097);
     let r = unsafe { c_realpath(c.as_ptr(), buf.as_ptr() as *mut u8) };
@@ -764,7 +665,7 @@ pub fn realpath(path: &str) -> io::Result<String> {
 }
 
 /// Sets the permission bits (readonly: unused, Windows only).
-pub fn chmod(path: &str, mode: u32, readonly: bool) -> io::Result<()> {
+pub fn chmod(path: &OsStr, mode: u32, readonly: bool) -> io::Result<()> {
     let c = cstring(path)?;
     let r = unsafe { c_chmod(c.as_ptr(), mode) };
     if r < 0 {
@@ -773,51 +674,64 @@ pub fn chmod(path: &str, mode: u32, readonly: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// The entries of a directory (without . and ..), read at once.
-pub fn read_dir(path: &str) -> io::Result<Vec<DirEnt>> {
-    let c = cstring(path)?;
-    let d = unsafe { opendir(c.as_ptr()) };
-    if d.is_null() {
-        return Err(os_err(unsafe { *errno_ptr() }));
-    }
-    let mut out: Vec<DirEnt> = Vec::new();
-    let mut err = 0;
-    loop {
-        unsafe {
-            *errno_ptr() = 0;
-        }
-        let ent = unsafe { readdir(d) };
-        if ent.is_null() {
-            err = unsafe { *errno_ptr() };
-            break;
-        }
-        let name = from_cstr(crate::rt::ptr_offset(ent, DIRENT_NAME));
-        if name == "." || name == ".." {
-            continue;
-        }
-        let t = unsafe { *crate::rt::ptr_offset(ent, DIRENT_TYPE) };
-        let typ = match t {
-            1 => crate::sys::S_IFIFO,
-            2 => crate::sys::S_IFCHR,
-            4 => crate::sys::S_IFDIR,
-            6 => crate::sys::S_IFBLK,
-            8 => crate::sys::S_IFREG,
-            10 => crate::sys::S_IFLNK,
-            12 => crate::sys::S_IFSOCK,
-            _ => 0,
-        };
-        out.push(DirEnt { name, typ });
-    }
-    unsafe {
-        closedir(d);
-    }
-    if err != 0 {
-        return Err(os_err(err));
-    }
-    Ok(out)
+/// An open directory, read an entry at a time (closed when dropped).
+pub struct Dir {
+    d: *mut u8,
 }
 
-pub fn getcwd() -> io::Result<String> {
+unsafe impl Send for Dir {}
+unsafe impl Sync for Dir {}
+
+impl Dir {
+    pub fn open(path: &OsStr) -> io::Result<Dir> {
+        let c = cstring(path)?;
+        let d = unsafe { opendir(c.as_ptr()) };
+        if d.is_null() {
+            return Err(os_err(unsafe { *errno_ptr() }));
+        }
+        Ok(Dir { d })
+    }
+
+    /// The next entry (without . and ..), None at the end.
+    pub fn next(&mut self) -> Option<io::Result<DirEnt>> {
+        loop {
+            unsafe {
+                *errno_ptr() = 0;
+            }
+            let ent = unsafe { readdir(self.d) };
+            if ent.is_null() {
+                let e = unsafe { *errno_ptr() };
+                return if e != 0 { Some(Err(os_err(e))) } else { None };
+            }
+            let name = from_cstr(unsafe { ent.add(DIRENT_NAME) });
+            if name == "." || name == ".." {
+                continue;
+            }
+            let t = unsafe { *ent.add(DIRENT_TYPE) };
+            let typ = match t {
+                1 => crate::sys::S_IFIFO,
+                2 => crate::sys::S_IFCHR,
+                4 => crate::sys::S_IFDIR,
+                6 => crate::sys::S_IFBLK,
+                8 => crate::sys::S_IFREG,
+                10 => crate::sys::S_IFLNK,
+                12 => crate::sys::S_IFSOCK,
+                _ => 0,
+            };
+            return Some(Ok(DirEnt { name, typ }));
+        }
+    }
+}
+
+impl crate::ops::Drop for Dir {
+    fn drop(&mut self) {
+        unsafe {
+            closedir(self.d);
+        }
+    }
+}
+
+pub fn getcwd() -> io::Result<OsString> {
     let mut size = 512;
     loop {
         let buf = zeroed(size);
@@ -834,11 +748,11 @@ pub fn getcwd() -> io::Result<String> {
 }
 
 /// Removes a symbolic link (attr: its lstat).
-pub fn unlink_link(path: &str, attr: &FileAttr) -> io::Result<()> {
+pub fn unlink_link(path: &OsStr, attr: &FileAttr) -> io::Result<()> {
     unlink(path)
 }
 
-pub fn chdir(path: &str) -> io::Result<()> {
+pub fn chdir(path: &OsStr) -> io::Result<()> {
     let c = cstring(path)?;
     let r = unsafe { c_chdir(c.as_ptr()) };
     if r < 0 {
@@ -849,7 +763,7 @@ pub fn chdir(path: &str) -> io::Result<()> {
 
 // --- Environment -------------------------------------------------------------
 
-pub fn getenv(name: &str) -> Option<String> {
+pub fn getenv(name: &OsStr) -> Option<OsString> {
     let c = match cstring(name) {
         Ok(c) => c,
         Err(_) => return None,
@@ -862,8 +776,8 @@ pub fn getenv(name: &str) -> Option<String> {
     }
 }
 
-fn check_env_name(name: &str) -> io::Result<()> {
-    if name.len() == 0 || name.contains('=') {
+fn check_env_name(name: &OsStr) -> io::Result<()> {
+    if name.len() == 0 || name.as_encoded_bytes().contains(&b'=') {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             `invalid environment variable name: ${name:?}`.to_string(),
@@ -872,7 +786,7 @@ fn check_env_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn setenv(name: &str, value: &str) -> io::Result<()> {
+pub fn setenv(name: &OsStr, value: &OsStr) -> io::Result<()> {
     check_env_name(name)?;
     let n = cstring(name)?;
     let v = cstring(value)?;
@@ -883,7 +797,7 @@ pub fn setenv(name: &str, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn unsetenv(name: &str) -> io::Result<()> {
+pub fn unsetenv(name: &OsStr) -> io::Result<()> {
     check_env_name(name)?;
     let n = cstring(name)?;
     let r = unsafe { c_unsetenv(n.as_ptr()) };
@@ -895,15 +809,15 @@ pub fn unsetenv(name: &str) -> io::Result<()> {
 
 /// The environment as NAME=value strings: libc's own (what setenv and C
 /// code change too).
-fn env_strings() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn env_strings() -> Vec<OsString> {
+    let mut out: Vec<OsString> = Vec::new();
     let envp = c_environ();
     if envp.is_null() {
         return out;
     }
     let mut i = 0;
     loop {
-        let p = unsafe { *crate::rt::ptr_offset(envp, i) };
+        let p = unsafe { *(envp).add(i) };
         if p.is_null() {
             break;
         }
@@ -930,24 +844,25 @@ extern "C" {
 fn c_environ() -> *const *const u8 {
     let p = unsafe { dlsym(0 as *const u8, b"environ\0".as_ptr()) } as *const *const *const u8;
     if p.is_null() {
-        return crate::rt::native::os_envp() as *const *const u8;
+        let (argc, argv) = crate::rt::native::argc_argv();
+        return (argv + 8 * (argc + 1)) as *const *const u8;
     }
     unsafe { *p }
 }
 
 /// The environment's variables in order.
-pub fn environ() -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
+pub fn environ() -> Vec<(OsString, OsString)> {
+    let mut out: Vec<(OsString, OsString)> = Vec::new();
     for s in env_strings().iter() {
-        if let Some(kv) = split_env(s.as_str()) {
+        if let Some(kv) = split_env(s.as_os_str()) {
             out.push(kv);
         }
     }
     out
 }
 
-pub fn home_dir() -> Option<String> {
-    match getenv("HOME") {
+pub fn home_dir() -> Option<OsString> {
+    match getenv(OsStr::new("HOME")) {
         Some(h) => {
             if h.len() > 0 {
                 Some(h)
@@ -960,31 +875,26 @@ pub fn home_dir() -> Option<String> {
 }
 
 /// The command line's arguments (C's argv).
-pub fn args() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+pub fn args() -> Vec<OsString> {
+    let mut out: Vec<OsString> = Vec::new();
+    let (argc, argv) = crate::rt::native::argc_argv();
     let mut i = 0;
-    while i < crate::rt::os_arg_count() {
-        out.push(crate::rt::os_arg(i).to_string());
+    while i < argc {
+        out.push(from_cstr(unsafe { *((argv + 8 * i) as *const *const u8) }));
         i += 1;
     }
     out
 }
 
-pub fn temp_dir() -> String {
-    match getenv("TMPDIR") {
-        Some(t) => {
-            if t.len() > 0 {
-                t
-            } else {
-                "/tmp".to_string()
-            }
-        }
-        None => "/tmp".to_string(),
+pub fn temp_dir() -> OsString {
+    match getenv(OsStr::new("TMPDIR")) {
+        Some(t) if t.len() > 0 => t,
+        _ => OsString::from("/tmp"),
     }
 }
 
 #[cfg(target_os = "macos")]
-pub fn current_exe() -> io::Result<String> {
+pub fn current_exe() -> io::Result<OsString> {
     let mut size = zeroed(4);
     crate::sys::wr_u32(&mut size, 0, 4096);
     let buf = zeroed(4096);
@@ -996,15 +906,15 @@ pub fn current_exe() -> io::Result<String> {
         ));
     }
     let p = from_cstr(buf.as_ptr());
-    match realpath(p.as_str()) {
+    match realpath(&p) {
         Ok(r) => Ok(r),
         Err(_) => Ok(p),
     }
 }
 
 #[cfg(target_os = "linux")]
-pub fn current_exe() -> io::Result<String> {
-    readlink("/proc/self/exe")
+pub fn current_exe() -> io::Result<OsString> {
+    readlink(OsStr::new("/proc/self/exe"))
 }
 
 pub fn getpid() -> u32 {
@@ -1022,116 +932,17 @@ const O_NONBLOCK: i32 = 4;
 #[cfg(target_os = "linux")]
 const O_NONBLOCK: i32 = 0x800;
 
-/// A descriptor waited for in the poller (a socket, or a child's pipe; made
-/// non-blocking): an operation that would block parks the green thread
-/// instead of holding an OS thread (as Go's internal/poll.FD).
-pub(crate) struct Polled {
-    pd: *mut crate::rt::netpoll::PollDesc,
-}
-
-impl Polled {
-    /// Waits until the descriptor is readable (or writable) or the
-    /// deadline (monotonic nanoseconds; 0: none) passes: netpoll's READY,
-    /// TIMED_OUT or CLOSED.
-    pub(crate) fn wait(&self, write: bool, deadline: u64) -> i32 {
-        crate::rt::netpoll::wait(self.pd, write, deadline)
-    }
-
-    /// Wakes the G waiting to read (read) and the one waiting to write
-    /// (write): they try again (a deadline changed).
-    pub(crate) fn kick(&self, read: bool, write: bool) {
-        crate::rt::netpoll::kick(self.pd, read, write)
-    }
-}
-
-/// fd made non-blocking and registered with the poller; None (left
-/// blocking) if the poller does not take it.
-pub(crate) fn poll_open(fd: i64) -> Option<&mut Polled> {
-    let fl = unsafe { fcntl(fd as i32, 3) }; // F_GETFL
-    if fl < 0 {
-        return None;
-    }
+/// Ignores SIGPIPE, as Rust's runtime: a write to a pipe nobody reads fails
+/// with BrokenPipe instead of ending the process (children get the default
+/// back).
+pub fn init() {
     unsafe {
-        fcntl(fd as i32, 4, fl | O_NONBLOCK); // F_SETFL
-    }
-    let pd = crate::rt::netpoll::open(fd as i32);
-    if pd.is_null() {
-        unsafe {
-            fcntl(fd as i32, 4, fl);
-        }
-        return None;
-    }
-    Some(&mut Polled { pd })
-}
-
-/// Takes fd out of the poller (it is about to be closed).
-pub(crate) fn poll_close(p: &Polled) {
-    crate::rt::netpoll::close(p.pd);
-}
-
-/// Takes fd out of the poller and makes it blocking again (it is given to
-/// a child, as Go's File.Fd does).
-pub(crate) fn poll_release(p: &Polled, fd: i64) {
-    crate::rt::netpoll::close(p.pd);
-    let fl = unsafe { fcntl(fd as i32, 3) };
-    if fl >= 0 {
-        unsafe {
-            fcntl(fd as i32, 4, fl & !O_NONBLOCK);
-        }
+        signal(SIGPIPE, 1); // SIG_IGN
     }
 }
 
-// Waits until fd can be read (or written): an error if it was closed
-// meanwhile.
-fn poll_wait(p: &Polled, write: bool) -> io::Result<()> {
-    if p.wait(write, 0) == crate::rt::netpoll::CLOSED {
-        return Err(os_err(EBADF));
-    }
-    Ok(())
-}
-
-/// A read of a polled fd: parks while there is nothing to read.
-pub(crate) fn poll_read(p: &Polled, fd: i64, buf: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match read(fd, buf) {
-            Err(e) => {
-                if e.raw_os_error() != Some(EAGAIN) {
-                    return Err(e);
-                }
-                poll_wait(p, false)?;
-            }
-            Ok(n) => return Ok(n),
-        }
-    }
-}
-
-/// A write to a polled fd: parks while the pipe is full.
-pub(crate) fn poll_write(p: &Polled, fd: i64, buf: &[u8]) -> io::Result<usize> {
-    loop {
-        match write(fd, buf) {
-            Err(e) => {
-                if e.raw_os_error() != Some(EAGAIN) {
-                    return Err(e);
-                }
-                poll_wait(p, true)?;
-            }
-            Ok(n) => return Ok(n),
-        }
-    }
-}
-
-static mut SIGPIPE_IGNORED: bool = false;
-
-/// A pipe (read end, write end), close-on-exec. The first one ignores
-/// SIGPIPE (a write to a pipe nobody reads fails with BrokenPipe instead
-/// of ending the process, as in Rust; children get the default back).
+/// A pipe (read end, write end), close-on-exec.
 pub fn pipe_pair() -> io::Result<(i64, i64)> {
-    if !SIGPIPE_IGNORED {
-        SIGPIPE_IGNORED = true;
-        unsafe {
-            signal(SIGPIPE, 1);
-        } // SIG_IGN
-    }
     let fds = zeroed(8);
     let r = make_pipe(fds.as_ptr() as *mut u8);
     if r < 0 {
@@ -1148,11 +959,7 @@ fn make_pipe(fds: *mut u8) -> i32 {
     }
     unsafe {
         fcntl(*(fds as *const i32), F_SETFD, FD_CLOEXEC);
-        fcntl(
-            *(crate::rt::ptr_offset(fds as *const i32, 1)),
-            F_SETFD,
-            FD_CLOEXEC,
-        );
+        fcntl(*((fds as *const i32).add(1)), F_SETFD, FD_CLOEXEC);
     }
     0
 }
@@ -1167,31 +974,31 @@ fn make_pipe(fds: *mut u8) -> i32 {
 /// stdin, stdout and stderr each inherited (STDIO_INHERIT), /dev/null
 /// (STDIO_NULL) or a descriptor (STDIO_FD). Returns (pid, 0).
 pub fn spawn(
-    program: &str,
-    argv: &[String],
-    env: &[String],
-    cwd: Option<&str>,
+    program: &OsStr,
+    argv: &[OsString],
+    env: &[OsString],
+    cwd: Option<&OsStr>,
     kinds: &[u8],
     fds: &[i64],
 ) -> io::Result<(i64, i64)> {
     let found = find_program(program, env, cwd.is_some())?;
-    let prog = cstring(found.as_str())?;
+    let prog = cstring(&found)?;
     let mut keep: Vec<Vec<u8>> = Vec::new();
     let mut av: Vec<*const u8> = Vec::new();
     for a in argv.iter() {
-        let c = cstring(a.as_str())?;
+        let c = cstring(a)?;
         av.push(c.as_ptr());
         keep.push(c);
     }
     av.push(0 as *const u8);
     let mut ev: Vec<*const u8> = Vec::new();
     for s in env.iter() {
-        let c = cstring(s.as_str())?;
+        let c = cstring(s)?;
         ev.push(c.as_ptr());
         keep.push(c);
     }
     ev.push(0 as *const u8);
-    let dev_null = cstring("/dev/null")?;
+    let dev_null = cstring(OsStr::new("/dev/null"))?;
     let dir = match cwd {
         Some(d) => Some(cstring(d)?),
         None => None,
@@ -1257,9 +1064,6 @@ pub fn spawn(
         if r != 0 {
             return Err(os_err(r));
         }
-        if keep.len() > 1000000000 {
-            return Err(os_err(EINVAL));
-        } // keeps the strings alive until here
         return Ok((rd_u32(&pid, 0) as i64, 0));
     }
     unsafe {
@@ -1270,7 +1074,7 @@ pub fn spawn(
 }
 
 // Whether path names an executable file.
-fn executable(path: &str) -> io::Result<()> {
+fn executable(path: &OsStr) -> io::Result<()> {
     let c = cstring(path)?;
     let r = unsafe { c_access(c.as_ptr(), 1) }; // X_OK
     if r < 0 {
@@ -1292,32 +1096,32 @@ fn executable(path: &str) -> io::Result<()> {
 // child's environment has none) unless it has a slash. Done here rather than by
 // posix_spawnp so that a missing program is an error everywhere (bionic's
 // child exits with 127 instead).
-fn find_program(program: &str, env: &[String], has_cwd: bool) -> io::Result<String> {
-    if program.contains('/') {
-        if !has_cwd || program.starts_with("/") {
+fn find_program(program: &OsStr, env: &[OsString], has_cwd: bool) -> io::Result<OsString> {
+    let pb = program.as_encoded_bytes();
+    if pb.contains(&b'/') {
+        if !has_cwd || pb[0] == b'/' {
             executable(program)?;
         }
-        return Ok(program.to_string());
+        return Ok(program.to_os_string());
     }
-    let mut path = match getenv("PATH") {
-        Some(p) => p,
-        None => "/usr/bin:/bin".to_string(),
+    let mut path = match getenv(OsStr::new("PATH")) {
+        Some(p) => p.into_encoded_bytes(),
+        None => b"/usr/bin:/bin".to_vec(),
     };
     for s in env.iter() {
-        if s.starts_with("PATH=") {
-            path = s[5..].to_string();
+        if s.as_encoded_bytes().starts_with(b"PATH=") {
+            path = s.as_encoded_bytes()[5..].to_vec();
         }
     }
     let mut first_err: Option<Error> = None;
-    for dir in path.as_str().split(':') {
-        let cand = if dir.len() == 0 {
-            program.to_string()
-        } else if dir.ends_with("/") {
-            `${dir}${program}`.to_string()
-        } else {
-            `${dir}/${program}`.to_string()
-        };
-        match executable(cand.as_str()) {
+    for dir in path.split(|b| *b == b':') {
+        let mut cand: Vec<u8> = dir.to_vec();
+        if !cand.is_empty() && !cand.ends_with(b"/") {
+            cand.push(b'/');
+        }
+        cand.extend_from_slice(pb);
+        let cand = OsString::from_vec(cand);
+        match executable(&cand) {
             Ok(()) => return Ok(cand),
             Err(e) => {
                 if e.kind() != ErrorKind::NotFound
@@ -1367,6 +1171,29 @@ pub fn kill(pid: i64, handle: i64) -> io::Result<()> {
 pub fn close_process(handle: i64) {}
 
 /// Whether two variable names are the same (case matters on POSIX).
-pub fn env_name_eq(a: &str, b: &str) -> bool {
+pub fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
     a == b
+}
+
+/// Makes fd non-blocking (a pipe the reactor polls).
+pub fn set_nonblocking(fd: i64) -> io::Result<()> {
+    unsafe {
+        // F_GETFL, F_SETFL
+        let fl = fcntl(fd as i32, 3);
+        if fl < 0 || fcntl(fd as i32, 4, fl | O_NONBLOCK) < 0 {
+            return Err(os_err(*errno_ptr()));
+        }
+    }
+    Ok(())
+}
+
+/// Makes fd blocking again (a pipe given to a child).
+pub fn set_blocking(fd: i64) -> io::Result<()> {
+    unsafe {
+        let fl = fcntl(fd as i32, 3);
+        if fl < 0 || fcntl(fd as i32, 4, fl & !O_NONBLOCK) < 0 {
+            return Err(os_err(*errno_ptr()));
+        }
+    }
+    Ok(())
 }

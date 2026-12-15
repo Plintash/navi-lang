@@ -32,7 +32,6 @@ pub fn parse_file_ids(f: Ref<File>, ids: &mut IdGen) -> (Ref<SourceFile>, Mut<Er
         no_struct_lit: false,
         last_err_pos: NO_POS,
         ids,
-        own_syntax: Vec::new(),
     };
     let attrs = p.inner_attrs();
     let items = p.items(EOF);
@@ -42,7 +41,6 @@ pub fn parse_file_ids(f: Ref<File>, ids: &mut IdGen) -> (Ref<SourceFile>, Mut<Er
             file: f,
             attrs,
             items,
-            own_syntax: p.own_syntax,
         }),
         errs,
     )
@@ -56,7 +54,6 @@ pub struct Parser<'a> {
     no_struct_lit: bool,
     last_err_pos: Pos,
     ids: &'a mut IdGen,
-    own_syntax: Vec<(Pos, &'static str)>,
 }
 
 const PREC_OR_OR: i32 = 1;
@@ -200,23 +197,11 @@ impl<'a> Parser<'a> {
         self.errs.add(pos, msg);
     }
 
-    // Notes the first use of a kind of syntax only ownership semantics has
-    // (SourceFile::own_syntax).
-    fn own(&mut self, pos: Pos, what: &'static str) {
-        for (_, w) in self.own_syntax.iter() {
-            if *w == what {
-                return;
-            }
-        }
-        self.own_syntax.push((pos, what));
-    }
-
     // A lifetime ('a: the name without the quote).
     fn lifetime(&mut self) -> Ref<Name> {
         let t = self.tok();
         if t.kind == LIFETIME {
             self.next();
-            self.own(t.pos, "a lifetime");
             return name(t.pos, t.text);
         }
         let d = self.describe(&t);
@@ -547,8 +532,7 @@ impl<'a> Parser<'a> {
             KW_ASYNC => {
                 let n = self.peek(1).kind;
                 if n == KW_FN || n == KW_UNSAFE {
-                    let pos = self.next().pos;
-                    self.own(pos, "async fn");
+                    self.next();
                     let is_unsafe = self.got(KW_UNSAFE);
                     let mut f = self.fn_decl(base, "");
                     f.is_async = true;
@@ -725,9 +709,7 @@ impl<'a> Parser<'a> {
             let pos = self.next().pos;
             let mut ty = None;
             if self.got(COLON) {
-                let t = self.typ();
-                self.own(t.pos(), "a typed self");
-                ty = Some(t);
+                ty = Some(self.typ());
             }
             return Some(alloc(SelfParam {
                 pos,
@@ -850,11 +832,7 @@ impl<'a> Parser<'a> {
                 if self.got(KW_FOR) {
                     binder = self.binder();
                 }
-                let maybe = self.kind() == QUESTION;
-                if maybe {
-                    let q = self.next().pos;
-                    self.own(q, "?Trait");
-                }
+                let maybe = self.got(QUESTION);
                 bs.push(alloc(Bound::Trait {
                     binder,
                     maybe,
@@ -914,8 +892,7 @@ impl<'a> Parser<'a> {
     fn struct_decl(&mut self, base: ItemBase) -> Mut<StructDecl> {
         let is_union = self.kind() == IDENT;
         if is_union {
-            let pos = self.next().pos;
-            self.own(pos, "union");
+            self.next();
         } else {
             self.expect(KW_STRUCT);
         }
@@ -1123,8 +1100,7 @@ impl<'a> Parser<'a> {
         // impl !Trait for T (not the never type: a trait follows).
         let negative = self.kind() == NOT && is_path_begin(self.peek(1).kind);
         if negative {
-            let p = self.next().pos;
-            self.own(p, "a negative impl");
+            self.next();
         }
         let first = self.typ();
         let mut trait_path = None;
@@ -1901,11 +1877,6 @@ impl<'a> Parser<'a> {
                 b.stmts.push(alloc(Stmt::Let(s)));
                 return false;
             }
-            KW_DEFER => {
-                let s = self.defer_stmt();
-                b.stmts.push(s);
-                return false;
-            }
             _ => {}
         }
         if self.is_item_start() && !(k == KW_CONST && self.peek(1).kind == L_BRACE) {
@@ -1954,7 +1925,6 @@ impl<'a> Parser<'a> {
             L_BRACE | KW_IF | KW_MATCH | KW_LOOP | KW_WHILE | KW_FOR => {
                 return true;
             }
-            IDENT if self.at_select() => return true,
             KW_UNSAFE => return self.peek(1).kind == L_BRACE,
             LIFETIME => return self.peek(1).kind == COLON,
             _ => {}
@@ -1986,28 +1956,6 @@ impl<'a> Parser<'a> {
             init,
             els,
         })
-    }
-
-    fn defer_stmt(&mut self) -> Ref<Stmt> {
-        let pos = self.next().pos;
-        if self.kind() == L_BRACE {
-            let x = self.block();
-            self.got(SEMI);
-            return alloc(Stmt::Defer { pos, x });
-        }
-        let x = self.expr();
-        let ok = match &x.kind {
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
-            _ => false,
-        };
-        if !ok {
-            self.errorf(
-                x.pos(),
-                "defer needs a function call or a block".to_string(),
-            );
-        }
-        self.expect(SEMI);
-        alloc(Stmt::Defer { pos, x })
     }
 
     // --- Expressions ---------------------------------------------------------
@@ -2334,7 +2282,6 @@ impl<'a> Parser<'a> {
                     let t = self.tok();
                     if t.kind == KW_AWAIT {
                         self.next();
-                        self.own(t.pos, ".await");
                         x = self.mk_expr(ExprKind::Await { x, pos: t.pos });
                         continue;
                     }
@@ -2473,12 +2420,10 @@ impl<'a> Parser<'a> {
             OR | OR_OR => return self.closure(false, false),
             KW_MOVE if self.peek(1).kind == OR || self.peek(1).kind == OR_OR => {
                 self.next();
-                self.own(t.pos, "a move closure");
                 return self.closure(true, false);
             }
             KW_ASYNC => {
                 self.next();
-                self.own(t.pos, "async");
                 let is_move = self.got(KW_MOVE);
                 if self.kind() == OR || self.kind() == OR_OR {
                     return self.closure(is_move, true);
@@ -2578,9 +2523,6 @@ impl<'a> Parser<'a> {
             let lt = self.next();
             label = Some(name(lt.pos, lt.text));
             self.expect(COLON);
-        }
-        if self.at_select() {
-            return self.select_expr();
         }
         let t = self.tok();
         let k = t.kind;
@@ -2731,85 +2673,6 @@ impl<'a> Parser<'a> {
         self.no_struct_lit = old;
         self.expect(R_BRACE);
         self.mk_expr(ExprKind::Match { pos, x, arms })
-    }
-
-    // Whether a select expression starts here: `select {` (select is a
-    // name elsewhere, token::keyword).
-    fn at_select(&self) -> bool {
-        let t = self.tok();
-        t.kind == IDENT && t.text == "select" && self.peek(1).kind == L_BRACE && !self.no_struct_lit
-    }
-
-    fn select_expr(&mut self) -> Ref<Expr> {
-        let pos = self.next().pos;
-        self.expect(L_BRACE);
-        let old = self.no_struct_lit;
-        self.no_struct_lit = false;
-        let mut arms = Vec::new();
-        while self.kind() != R_BRACE && self.kind() != EOF {
-            let mut pt = None;
-            let mut op = None;
-            let mut guard = None;
-            let mut is_default = false;
-            if self.kind() == IDENT
-                && self.tok().text == "default"
-                && self.peek(1).kind == FAT_ARROW
-            {
-                self.next();
-                is_default = true;
-            } else if self.select_binding() {
-                pt = Some(self.pat_no_top_alt());
-                self.expect(EQ);
-                op = Some(self.expr());
-            } else {
-                op = Some(self.expr());
-            }
-            if let Some(o) = op {
-                let ok = match &o.kind {
-                    ExprKind::MethodCall { .. } => true,
-                    _ => false,
-                };
-                if !ok {
-                    self.errorf(
-                        o.pos(),
-                        "select case must be a recv() or send() call".to_string(),
-                    );
-                }
-                if self.got(KW_IF) {
-                    guard = Some(self.expr());
-                }
-            }
-            self.expect(FAT_ARROW);
-            let (body, block_like) = self.expr_stmt_head();
-            arms.push(alloc(SelectArm {
-                pat: pt,
-                op,
-                guard,
-                is_default,
-                body,
-            }));
-            if !self.got(COMMA) && !block_like && self.kind() != R_BRACE {
-                let t = self.tok();
-                let d = self.describe(&t);
-                let p = self.pos();
-                self.errorf(p, `expected ',' after select case, found ${d}`.to_string());
-                break;
-            }
-        }
-        self.no_struct_lit = old;
-        self.expect(R_BRACE);
-        self.mk_expr(ExprKind::Select { pos, arms })
-    }
-
-    fn select_binding(&self) -> bool {
-        let k = self.kind();
-        if k == IDENT || k == UNDERSCORE {
-            return self.peek(1).kind == EQ;
-        }
-        if k == KW_MUT {
-            return self.peek(1).kind == IDENT && self.peek(2).kind == EQ;
-        }
-        false
     }
 
     fn paren_or_tuple(&mut self) -> Ref<Expr> {
@@ -3276,7 +3139,6 @@ impl<'a> Parser<'a> {
             no_struct_lit: false,
             last_err_pos: 0,
             ids: &mut *self.ids,
-            own_syntax: Vec::new(),
         };
         let x = sp.expr();
         let err = if sp.kind() != EOF {
@@ -3287,10 +3149,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let sp_own = sp.own_syntax;
-        for (p, what) in sp_own.iter() {
-            self.own(*p, *what);
-        }
         if let Some((p, msg)) = err {
             self.errorf(p, msg);
         }
@@ -3429,9 +3287,6 @@ impl<'a> Parser<'a> {
             KW_MUT | KW_REF => {
                 self.next();
                 let by_ref = k == KW_REF;
-                if by_ref {
-                    self.own(t.pos, "a ref pattern");
-                }
                 let is_mut = !by_ref || self.got(KW_MUT);
                 let nm = self.name();
                 let mut sub = None;
@@ -3599,11 +3454,8 @@ impl<'a> Parser<'a> {
             // mut x, ref x, ref mut x (shorthand).
             let k = self.kind();
             if k == KW_MUT || k == KW_REF {
-                let p = self.next().pos;
+                self.next();
                 let by_ref = k == KW_REF;
-                if by_ref {
-                    self.own(p, "a ref pattern");
-                }
                 let is_mut = !by_ref || self.got(KW_MUT);
                 let nm = self.name();
                 fields.push(alloc(FieldPat {

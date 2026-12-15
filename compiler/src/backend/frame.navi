@@ -1,5 +1,5 @@
-//! A function's frame: its fixed slots, and its stack map (stack_meta,
-//! finish_meta) for the collector and stack moves.
+//! A function's frame: its fixed slots, layout, prologue, and its unwind
+//! record (own_meta, finish_meta) for panic unwinding.
 
 use crate::{
     arena::Mut,
@@ -8,95 +8,13 @@ use crate::{
     types,
 };
 
-const SLOT_CTX: i64 = -8;
-
 pub(crate) const SLOT_RET: i64 = -16;
 
 pub(crate) const SLOT_LOC: i64 = -24;
 
-pub(crate) const SLOT_DEFERS: i64 = -32;
-
-pub(crate) const FIXED_FRAME: i64 = 40;
-
-// Sets the stack map's bit of the word at FP offset off, if it is in the
-// frame and above the words that may all hold pointers (stack_meta).
-fn set_ptr_bit(bits: &mut Vec<u64>, frame: i64, any: i64, off: i64) {
-    let w = frame + off;
-    if w >= 0 && w < frame && w % 8 == 0 && w / 8 >= any {
-        let i = (w / 8 - any) as usize;
-        bits[i / 64] = bits[i / 64] | 1u64 << (i % 64) as u32;
-    }
-}
-
-/// Stack map flags (std::rt::stackmap's MAP_*, which codegen checks).
-pub const MAP_RUNTIME: u64 = 1;
-pub const MAP_OLD_STD: u64 = 2;
-pub const MAP_EXT: u64 = 4;
-pub const MAP_LIVE: u64 = 8;
-pub const MAP_WHOLE: u64 = 16;
-// The map ends with the stack objects' table (docs/stackobjects.md).
-pub const MAP_OBJS: u64 = 32;
-// The map says which words of the morestack stub's save area hold pointers
-// at the function's entry (docs/precisestops.md): none, or with
-// MAP_ENTRY_WORD a word after the parameter and result maps with them (a
-// map without MAP_ENTRY, an older compiler's, says nothing).
-pub const MAP_ENTRY: u64 = 64;
-pub const MAP_ENTRY_WORD: u64 = 128;
-// After that, the loops' polls: how many, then for each its return offset
-// (in code units) | which words of the morestack stub's save area hold
-// pointers there << 32 (docs/precisestops.md).
-pub const MAP_POLLS: u64 = 256;
-// A word after the entry mask: the words of the caller's outgoing area
-// (from its SP) the function's pointer parameters passed in registers are
-// stored in before morestack (docs/argslots.md); without it, none.
-pub const MAP_ENTRY_SPILL: u64 = 512;
-// The function keeps RET (its result's address in its caller's frame) at
-// FP-16 (SLOT_RET): a stack move adjusts it; no root, as the result there
-// holds nothing live until the function returns (docs/stalewords.md).
-// Without it, an older compiler's map has the slot as a pointer word.
-pub const MAP_RET: u64 = 1024;
-
-// A stack object's entry in a map's table (stack_meta): its FP offset (low
-// half, signed) | its words << 32 (16 bits), and a bit per word holding a
-// pointer: up to 16 words in the entry (<< 48), more in words after it
-// (bit k of word j: word 64j + k).
-fn push_obj(objs: &mut Vec<u64>, off: i64, size: i64, ptrs: &Vec<i64>) {
-    let words = ((size + 7) / 8) as u64;
-    if words > 0xffff {
-        panic(`a stack object of ${words} words`);
-    }
-    let e = objs.len();
-    objs.push((off as u64 & 0xffffffff) | words << 32);
-    if words <= 16 {
-        for p in ptrs.iter() {
-            objs[e] = objs[e] | 1u64 << (48 + *p / 8) as u32;
-        }
-    } else {
-        let at = objs.len();
-        let mut k = 0u64;
-        while k < (words + 63) / 64 {
-            objs.push(0);
-            k += 1;
-        }
-        for p in ptrs.iter() {
-            let w = (*p / 8) as usize;
-            objs[at + w / 64] = objs[at + w / 64] | 1u64 << (w % 64) as u32;
-        }
-    }
-}
-
-// Clears the bit set_ptr_bit sets.
-fn clear_ptr_bit(bits: &mut Vec<u64>, frame: i64, any: i64, off: i64) {
-    let w = frame + off;
-    if w >= 0 && w < frame && w % 8 == 0 && w / 8 >= any {
-        let i = (w / 8 - any) as usize;
-        bits[i / 64] = bits[i / 64] & !(1u64 << (i % 64) as u32);
-    }
-}
+pub(crate) const FIXED_FRAME: i64 = 32;
 
 impl Gen {
-    // The stack map of the function just made: its frame part (stack_meta)
-    // and each call's return offset and saved-register pointer mask.
     // Ownership semantics (D4): the function's unwind record, none if no
     // call has a landing pad: [frame size, n, (return offset << 32 | pad
     // offset) for each of n calls]; std::panicking reads it through
@@ -125,138 +43,7 @@ impl Gen {
     }
 
     pub(crate) fn finish_meta(&mut self, calls: &Vec<u64>) -> Vec<u64> {
-        if self.p.own {
-            return self.own_meta(calls);
-        }
-        let mut fm = std::mem::take(&mut self.cur_meta);
-        if fm.len() == 0 {
-            return fm;
-        }
-        // Each call: (its return offset / code unit) << 9 | the mask of the
-        // saved registers holding pointers there, 4 bytes, two in a word;
-        // then the index of the bitmap of the words live there, 2 bytes,
-        // four in a word (0: the function's, every word that may hold a
-        // pointer, for a call made without a tag).
-        fm.push(calls.len() as u64);
-        let mut idx: Vec<u64> = Vec::new();
-        let mut half = 0u64;
-        let mut ci = 0;
-        while ci < calls.len() {
-            let c = calls[ci];
-            let ret = c >> 32;
-            let tag = (c & 0xffffffff) as i64 - 1;
-            let known = tag >= 0 && (tag as usize) < self.cur_masks.len();
-            let mask = if known {
-                self.cur_masks[tag as usize] as u64
-            } else {
-                self.cur_all
-            };
-            let live = if known && (tag as usize) < self.cur_lives.len() {
-                self.cur_lives[tag as usize] as u64
-            } else {
-                0
-            };
-            let e = (ret / self.ti.code_unit) << 9 | mask;
-            if ci % 2 == 0 {
-                half = e;
-            } else {
-                fm.push(half | e << 32);
-            }
-            idx.push(live);
-            ci += 1;
-        }
-        if calls.len() % 2 == 1 {
-            fm.push(half);
-        }
-        let mut k = 0;
-        while k < idx.len() {
-            let mut w = 0u64;
-            let mut j = 0;
-            while j < 4 && k + j < idx.len() {
-                w = w | (idx[k + j] & 0xffff) << (16 * j) as u32;
-                j += 1;
-            }
-            fm.push(w);
-            k += 4;
-        }
-        // The bitmaps: how many, the bytes of each (a bit per word the
-        // function's bitmap has) | the call area's words << 32, then
-        // them, packed.
-        let nlive = self.cur_lives_tab.len();
-        let mut nptr = 0;
-        if nlive > 0 {
-            for w in self.cur_lives_tab[0].iter() {
-                nptr += w.count_ones() as usize;
-            }
-        }
-        let nbytes = (nptr + 7) / 8;
-        fm.push(nlive as u64);
-        fm.push(nbytes as u64 | self.cur_area << 32);
-        let mut bytes: Vec<u8> = Vec::new();
-        for b in self.cur_lives_tab.iter() {
-            let mut i = 0;
-            while i < nbytes {
-                bytes.push(if i / 8 < b.len() {
-                    (b[i / 8] >> (8 * (i % 8)) as u32) as u8
-                } else {
-                    0
-                });
-                i += 1;
-            }
-        }
-        let mut i = 0;
-        while i < bytes.len() {
-            let mut w = 0u64;
-            let mut j = 0;
-            while j < 8 && i + j < bytes.len() {
-                w = w | (bytes[i + j] as u64) << (8 * j) as u32;
-                j += 1;
-            }
-            fm.push(w);
-            i += 8;
-        }
-        // Flag 4: the four words after the calls say where this function's
-        // parameters are in its caller's outgoing area and its result in the
-        // caller's buffer, with their pointer words (a map an older compiler
-        // made has none).
-        fm[1] = fm[1] | MAP_EXT | MAP_LIVE;
-        fm.push(self.cur_argw);
-        fm.push(self.cur_argmask);
-        fm.push(self.cur_retw);
-        fm.push(self.cur_retmask);
-        fm[1] = fm[1] | MAP_ENTRY;
-        if self.cur_entry != 0 {
-            fm[1] = fm[1] | MAP_ENTRY_WORD;
-            fm.push(self.cur_entry);
-        }
-        if self.cur_spill != 0 {
-            fm[1] = fm[1] | MAP_ENTRY_SPILL;
-            fm.push(self.cur_spill);
-        }
-        if self.cur_polls.len() > 0 {
-            let mut ps: Vec<u64> = Vec::new();
-            for c in calls.iter() {
-                let tag = (c & 0xffffffff) as i64 - 1;
-                for (t, sm) in self.cur_polls.iter() {
-                    if *t == tag {
-                        ps.push(((c >> 32) / self.ti.code_unit) | *sm << 32);
-                    }
-                }
-            }
-            fm[1] = fm[1] | MAP_POLLS;
-            fm.push(ps.len() as u64);
-            for e in ps.iter() {
-                fm.push(*e);
-            }
-        }
-        // Flag 32: the stack objects (stack_meta), last.
-        if self.cur_objs.len() > 0 {
-            fm[1] = fm[1] | MAP_OBJS;
-            for w in self.cur_objs.iter() {
-                fm.push(*w);
-            }
-        }
-        fm
+        self.own_meta(calls)
     }
 }
 
@@ -267,371 +54,10 @@ impl FnGen {
         self.m.addr_of(r, FP, self.loff[l]);
     }
 
-    /// The function's stack map (for moving stacks; Go's stack maps, with
-    /// the saved registers): [frame size, flags (1: any word or register
-    /// may be a pointer: the runtime, which keeps addresses in integers;
-    /// 2, std scanned conservatively, is no longer set),
-    /// the number of words from SP that may all hold pointers (the buffers
-    /// and the outgoing area), the length of a bitmap of the words above
-    /// them that may, the bitmap, then the number of saved registers and
-    /// for each its index (x19 + k) << 32 | its FP offset]. The calls are
-    /// added by finish_meta, with masks of the saved registers holding
-    /// pointers at each position (cur_masks).
-    pub(crate) fn stack_meta(&mut self) {
-        let frame = self.frame;
-        let nw = frame / 8;
-        // (Code of no owner: generated, precise.)
-        let rt = crate::mir::inline::func_in_runtime(self.f, false);
-        // The runtime's frames get the same map as others: the collector
-        // still scans them whole (flag 1: their integers may hold the only
-        // address of an object), but a stack move goes by the map, as Go's
-        // treats a uintptr as no pointer.
-        // The bitmaps cover the whole frame from SP (any: 0). The call area
-        // at its bottom (the outgoing area and the buffers, area words) is
-        // described call by call (call_area); the function's bitmap, for a
-        // call without a tag, has all of it.
-        let area = (frame + self.buf_top) / 8;
-        let any = 0i64;
-        let mut bits: Vec<u64> = Vec::new();
-        let mut k = 0;
-        while k < (nw - any + 63) / 64 {
-            bits.push(0);
-            k += 1;
-        }
-        // (SLOT_RET is no pointer word: MAP_RET.)
-        if self.keeps_loc() {
-            set_ptr_bit(&mut bits, frame, any, SLOT_LOC);
-        }
-        set_ptr_bit(&mut bits, frame, any, SLOT_DEFERS);
-        let n = self.f.locals.len();
-        let mut i = 0;
-        while i < n {
-            if self.loff[i] < 0 {
-                let t = self.ltypes[i];
-                if t.kind != types::K_NEVER {
-                    let l = self.g.lay_of(t);
-                    for p in l.ptrs.iter() {
-                        set_ptr_bit(&mut bits, frame, any, self.loff[i] + *p);
-                    }
-                }
-            }
-            i += 1;
-        }
-        for o in self.ptr_slots.iter() {
-            set_ptr_bit(&mut bits, frame, any, *o);
-        }
-        // The parameters are in the caller's outgoing area, which starts at
-        // its SP, this frame's FP + 16 (the frame record): their pointer
-        // words by this frame's own layout, for a stack move to take those
-        // words by (as Go's argument maps) instead of every word there that
-        // looks like an address in the stack.
-        let mut argw = 0i64;
-        let mut argmask = 0u64;
-        let mut ai = self.first_arg();
-        while ai <= self.f.nargs {
-            let at = self.ltypes[ai];
-            if at.kind != types::K_NEVER {
-                let al = self.g.lay_of(at);
-                // (Its place there, wherever the function keeps it: one
-                // passed in a register is stored there before morestack.)
-                let base = self.sig.params[ai - self.first_arg()].off;
-                let end = (base + al.size + 7) / 8;
-                if end > argw {
-                    argw = end;
-                }
-                for q in al.ptrs.iter() {
-                    let aw = (base + *q) / 8;
-                    if aw >= 0 && aw < 64 {
-                        argmask = argmask | 1u64 << aw as u32;
-                    }
-                }
-            }
-            ai += 1;
-        }
-        // More than a word mask describes: those words taken conservatively.
-        if argw > 64 {
-            argmask = 18446744073709551615;
-        }
-        self.g.cur_argw = argw as u64;
-        self.g.cur_argmask = argmask;
-        // The registers holding pointers at the entry, where a stop in
-        // morestack finds them in its stub's save area: a closure's
-        // environment (the parameters are in the caller's outgoing area by
-        // then: ssa_spill_args; RET, the result's address, is no root:
-        // MAP_RET, a move adjusts the stub's copy as it does every saved
-        // RET).
-        let mut em = 0u64;
-        if self.f.closure {
-            let k = self.m.ms_slot(CTX);
-            if k >= 0 {
-                em = em | 1u64 << k as u32;
-            }
-        }
-        self.g.cur_entry = em;
-        // And the words of the caller's outgoing area its pointer
-        // parameters passed in registers go to before morestack
-        // (ssa_spill_args; docs/argslots.md).
-        let mut spill = 0u64;
-        for p in self.sig.params.iter() {
-            if p.reg < 0 {
-                continue;
-            }
-            let mut w = 0;
-            while w < p.class.words() {
-                let t = if w == 0 { p.class.t0 } else { p.class.t1 };
-                let k = p.off / 8 + w;
-                if t == crate::ssa::T_PTR && k >= 0 && k < 64 {
-                    spill = spill | 1u64 << k as u32;
-                }
-                w += 1;
-            }
-        }
-        self.g.cur_spill = spill;
-        // The result in memory (at RET, its caller's) holds nothing live
-        // while the function runs: it is written as the function returns,
-        // after its last call (docs/stalewords.md). (The words stay in the
-        // map's format: an older compiler's maps have the result there.)
-        let retw = 0u64;
-        let retmask = 0u64;
-        self.g.cur_retw = retw;
-        self.g.cur_retmask = retmask;
-        // The stack objects (docs/stackobjects.md): how many, then each's
-        // FP offset (low half, signed) | its words << 32 (16 bits), and a
-        // bit per word holding a pointer: up to 16 words in the entry
-        // (<< 48), more in words after it (bit k of word j: word 64j + k).
-        let mut objs: Vec<u64> = Vec::new();
-        let mut on = 0u64;
-        let mut oi = 0;
-        while oi < self.f.locals.len() {
-            if oi < self.ssa_obj_locals.len() && self.ssa_obj_locals[oi] && self.loff[oi] < 0 {
-                let t = self.ltypes[oi];
-                if t.kind != types::K_NEVER {
-                    let l = self.g.lay_of(t);
-                    if l.ptrs.len() > 0 {
-                        push_obj(&mut objs, self.loff[oi], l.size, &l.ptrs);
-                        on += 1;
-                    }
-                }
-            }
-            oi += 1;
-        }
-        // The defer records (linked into the defer list: docs/stalewords.md).
-        let nloc = self.f.locals.len();
-        let mut dj = 0;
-        while dj < self.ssa_defer_recs.len() {
-            if nloc + dj < self.ssa_obj_locals.len() && self.ssa_obj_locals[nloc + dj] {
-                let (off, size, ptrs) = self.defer_rec(dj);
-                if ptrs.len() > 0 {
-                    push_obj(&mut objs, off, size, &ptrs);
-                    on += 1;
-                }
-            }
-            dj += 1;
-        }
-        let mut g = self.g;
-        g.cur_objs.clear();
-        if on > 0 {
-            g.cur_objs.push(on);
-            for w in objs.iter() {
-                g.cur_objs.push(*w);
-            }
-        }
-        let mut meta = std::mem::take(&mut g.cur_meta);
-        meta.clear();
-        // (Flag 2, scanned whole as the runtime's, is no longer set: std
-        // outside the runtime keeps no address only in an integer, and its
-        // frames go by their maps as user code's do. Maps an older
-        // compiler made may still have it.)
-        // The bitmap at each call: the words live for the whole function
-        // (all but the pointer spill slots) and the spill slots live across
-        // it (crate::ssa::stacklive). The first is the function's own, for
-        // calls without a tag.
-        let al = self.ssa_alloc;
-        let mut base = bits.clone();
-        let mut spill: Vec<(usize, i64)> = Vec::new();
-        let mut sl = 0;
-        while sl < al.slot_ptr.len() {
-            if al.slot_ptr[sl] {
-                let off = self.ssa_slot_off(sl as i32);
-                clear_ptr_bit(&mut base, frame, any, off);
-                spill.push((sl, off));
-            }
-            sl += 1;
-        }
-        // The memory locals' pointer words, by the calls they are live at
-        // (crate::ssa::stacklive).
-        let mut lwords: Vec<(usize, Vec<i64>)> = Vec::new();
-        let nloc = self.f.locals.len();
-        let mut li = 0;
-        while li < nloc {
-            if self.loff[li] < 0 {
-                let t = self.ltypes[li];
-                if t.kind != types::K_NEVER {
-                    let l = self.g.lay_of(t);
-                    if l.ptrs.len() > 0 {
-                        let mut ws: Vec<i64> = Vec::new();
-                        for p in l.ptrs.iter() {
-                            let off = self.loff[li] + *p;
-                            clear_ptr_bit(&mut base, frame, any, off);
-                            ws.push(off);
-                        }
-                        lwords.push((li, ws));
-                    }
-                }
-            }
-            li += 1;
-        }
-        // The defer records, numbered after the locals (defer_rec).
-        let mut dj = 0;
-        while dj < self.ssa_defer_recs.len() {
-            let (off, _, ptrs) = self.defer_rec(dj);
-            if ptrs.len() > 0 {
-                let mut ws: Vec<i64> = Vec::new();
-                for p in ptrs.iter() {
-                    clear_ptr_bit(&mut base, frame, any, off + *p);
-                    ws.push(off + *p);
-                }
-                lwords.push((nloc + dj, ws));
-            }
-            dj += 1;
-        }
-        let mut whole_area = bits.clone();
-        let mut aw = 0;
-        while aw < area {
-            set_ptr_bit(&mut whole_area, frame, any, aw * 8 - frame);
-            aw += 1;
-        }
-        bits = whole_area;
-        let mut tab: Vec<Vec<u64>> = Vec::new();
-        let mut seen: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
-        tab.push(bits.clone());
-        seen.insert(bits.clone(), 0);
-        let mut lives: Vec<u32> = Vec::new();
-        lives.push(0);
-        let mut t = 1;
-        while t < self.ssa_lives.len() {
-            let live = &self.ssa_lives[t];
-            let mut b = base.clone();
-            for (s, off) in spill.iter() {
-                if *s / 64 < live.len() && (live[*s / 64] >> (*s % 64) as u32) & 1 != 0 {
-                    set_ptr_bit(&mut b, frame, any, *off);
-                }
-            }
-            if t < self.ssa_locals.len() {
-                let ll = &self.ssa_locals[t];
-                for (l, ws) in lwords.iter() {
-                    if *l / 64 < ll.len() && (ll[*l / 64] >> (*l % 64) as u32) & 1 != 0 {
-                        for o in ws.iter() {
-                            set_ptr_bit(&mut b, frame, any, *o);
-                        }
-                    }
-                }
-            }
-            // Its call area's live words (call_area; -1: all of it).
-            if t < self.ssa_areas.len() {
-                for w in self.ssa_areas[t].iter() {
-                    if *w < 0 {
-                        let mut k = 0;
-                        while k < area {
-                            set_ptr_bit(&mut b, frame, any, k * 8 - frame);
-                            k += 1;
-                        }
-                    } else if *w < area {
-                        set_ptr_bit(&mut b, frame, any, *w * 8 - frame);
-                    }
-                }
-            }
-            let ix = match seen.get(&b) {
-                Some(k) => *k,
-                None => {
-                    let k = tab.len() as u32;
-                    tab.push(b.clone());
-                    seen.insert(b, k);
-                    k
-                }
-            };
-            lives.push(ix);
-            t += 1;
-        }
-        // Each call's bitmap has a bit per word the function's has (as Go's
-        // stack maps cover the pointer slots only): bit k is the k-th
-        // such word.
-        let mut ctab: Vec<Vec<u64>> = Vec::new();
-        for b in tab.iter() {
-            let mut c: Vec<u64> = Vec::new();
-            let mut k = 0usize;
-            let mut i = 0usize;
-            while i < bits.len() * 64 {
-                if (bits[i / 64] >> (i % 64) as u32) & 1 != 0 {
-                    if k % 64 == 0 {
-                        c.push(0);
-                    }
-                    if (b[i / 64] >> (i % 64) as u32) & 1 != 0 {
-                        c[k / 64] = c[k / 64] | 1u64 << (k % 64) as u32;
-                    }
-                    k += 1;
-                }
-                i += 1;
-            }
-            ctab.push(c);
-        }
-        self.g.cur_lives = lives;
-        self.g.cur_lives_tab = ctab;
-        self.g.cur_area = area as u64;
-        meta.push(frame as u64);
-        // (#[conservative_frame]: scanned whole, docs/rtframes.md.)
-        let whole = match self.f.def {
-            Some(d) => d.krate.is_std && crate::codegen::fn_has_attr(d, "conservative_frame"),
-            None => false,
-        };
-        meta.push(
-            if rt { MAP_RUNTIME } else { 0 }
-                | if whole { MAP_WHOLE } else { 0 }
-                | if self.keeps_ret() { MAP_RET } else { 0 },
-        );
-        meta.push(any as u64);
-        meta.push(bits.len() as u64);
-        for b in bits.iter() {
-            meta.push(*b);
-        }
-        meta.push(self.saved.len() as u64);
-        let mut all = 0u64;
-        for sv in self.saved.iter() {
-            let k = (sv.0 - S0) as u64;
-            all = all | 1u64 << k as u32;
-            meta.push(k << 32 | (sv.1 as u64 & 0xffffffff));
-        }
-        self.g.cur_all = all;
-        // By call tag, from the register allocation.
-        g.cur_masks.clear();
-        for x in self.ssa_masks.iter() {
-            g.cur_masks.push(*x);
-        }
-        g.cur_meta = meta;
-        g.cur_polls = self.ssa_polls.clone();
-    }
-
-    // --- Terminators ---------------------------------------------------------
-
     /// Whether the function reads its caller's location (LOC):
     /// #[track_caller] and shims.
     pub(crate) fn keeps_loc(&self) -> bool {
         self.inst.track_caller && !self.f.closure
-    }
-
-    /// Defer record j in stacklive's numbering (ssa_defer_recs): its FP
-    /// offset, size and pointer words.
-    pub(crate) fn defer_rec(&self, j: usize) -> (i64, i64, Vec<i64>) {
-        let k = self.ssa_defer_recs[j];
-        let mut i = 0;
-        while i < self.defer_slots.len() {
-            if self.defer_slots[i].0 as i64 == k {
-                let (size, ptrs) = &self.defer_shapes[i];
-                return (self.defer_slots[i].1, *size, ptrs.clone());
-            }
-            i += 1;
-        }
-        (0, 0, Vec::new())
     }
 
     /// Whether local l is a parameter kept in the caller's outgoing area
@@ -653,20 +79,15 @@ impl FnGen {
 
 impl FnGen {
     /// Lays out the frame (docs: lower): the locals kept in memory, the
-    /// defer records, the saved registers, the spill slots, the buffers
-    /// and the outgoing area; sets loff, saved, the slots and frame.
+    /// saved registers, the spill slots, the buffers and the outgoing area;
+    /// sets loff, saved, the slots and frame.
     pub(crate) fn ssa_frame(&mut self, sf: Mut<crate::ssa::Func>) {
         let f = self.f;
         let al = self.ssa_alloc;
-        // The frame: the locals in memory, the saved registers, the spill
-        // slots, the buffers and the outgoing area.
         let n = f.locals.len();
         let mut cur = FIXED_FRAME;
         let mut i = 0;
         while i < n {
-            // (A parameter passed in a register and kept in memory is in
-            // this frame, stored at the entry; one passed on the stack stays
-            // in the caller's outgoing area: docs/argslots.md.)
             if self.param_in_caller(i) || sf.is_var[i] {
                 i += 1;
                 continue;
@@ -690,70 +111,20 @@ impl FnGen {
             i += 1;
         }
         cur = (cur + 7) / 8 * 8;
-        cur = self.ssa_defer_records(sf, cur);
         for r in al.used_callee.iter() {
             cur += 8;
             self.saved.push((*r, -cur));
         }
-        // std::rt::sched::enter_blocked and ms_record spill the
-        // callee-saved registers as their caller has them, for a collector
-        // to scan the G from its caller's frame (the call's map; docs/
-        // precisestops.md): they must change none.
-        if self.saved.len() > 0 {
-            if let Some(d) = self.f.def {
-                if d.krate.is_std && (d.name == "enter_blocked" || d.name == "ms_record") {
-                    panic(
-                        `std::rt::sched::${d.name} uses a callee-saved register: it must keep its caller's (as it spills them for the collector)`,
-                    );
-                }
-            }
-        }
         let nslots = al.slot_ptr.len() as i64;
         self.ssa_slots = -(cur + 8);
         cur += 8 * nslots;
-        let mut s = 0;
-        while s < al.slot_ptr.len() {
-            if al.slot_ptr[s] {
-                self.ptr_slots.push(self.ssa_slot_off(s as i32));
-            }
-            s += 1;
-        }
         let (max_res, max_out) = self.call_buffers();
-        self.buf_top = -cur;
         cur = (cur + max_res + 7) / 8 * 8;
         self.res_off = -cur;
         cur = (cur + 16 + 7) / 8 * 8;
         self.tmp_off = -cur;
         let frame = ((cur + 15) & !15) + ((max_out + 15) & !15);
         self.frame = frame;
-    }
-
-    /// Each defer's record (docs/defer.md): a slot of the frame, in the
-    /// defer list from the defer until its block ends; cur, the frame's
-    /// size so far, grows by them. The words that point (the next record,
-    /// the context, the arguments' pointers) are in the map, live at the
-    /// calls between its first write and its defer, and a stack object
-    /// after (the defer list reaches it until it is popped:
-    /// docs/stalewords.md).
-    fn ssa_defer_records(&mut self, sf: Mut<crate::ssa::Func>, start: i64) -> i64 {
-        let mut cur = start;
-        for b in sf.blocks.iter() {
-            for v in b.values.iter() {
-                if v.op != crate::ssa::OP_DEFER {
-                    continue;
-                }
-                if let crate::ssa::Aux::Defer(dd) = &v.aux {
-                    cur += dd.size;
-                    let off = -cur;
-                    self.defer_slots.push((v.aux_int as u32, off));
-                    self.defer_shapes.push((dd.size, dd.ptrs.clone()));
-                    for p in dd.ptrs.iter() {
-                        self.ptr_slots.push(off + *p);
-                    }
-                }
-            }
-        }
-        cur
     }
 
     /// The sizes of the call result buffer and of the outgoing area: the
@@ -782,77 +153,14 @@ impl FnGen {
         (max_res, max_out)
     }
 
-    /// The prologue (after the stack-ABI entry): the stack check, the
-    /// frame, the saved registers and the fixed slots kept.
-    pub(crate) fn ssa_prologue(&mut self, sf: Mut<crate::ssa::Func>) {
+    /// The prologue (after the stack-ABI entry): the frame, the saved
+    /// registers and the fixed slots kept.
+    pub(crate) fn ssa_prologue(&mut self) {
         let mut m = self.m;
-        let f = self.f;
         let frame = self.frame;
-        // (Ownership semantics: an OS thread's stack, which does not grow; a
-        // guard page stops one going past it, as Rust's.)
-        let own = self.g.p.own;
-        if !own {
-            let overflow = m.new_label();
-            let resume = m.new_label();
-            let need = frame + 16;
-            m.load(8, I1, GREG, 0);
-            m.mov(I2, SP);
-            m.add_imm(I2, -need);
-            m.cmp(I2, I1);
-            m.branch_if(LTU, overflow);
-            m.bind(resume);
-            self.stub_list.push(Stub::Overflow(overflow, resume, need));
-        }
         m.prologue(frame);
         for sv in self.saved.iter() {
             m.store(8, sv.0, FP, sv.1);
-        }
-        if own {
-            // (No collector reads the frame, no defers.)
-            if self.ctx_env() && !sf.is_var[1] {
-                m.store(8, CTX, FP, self.loff[1]);
-            }
-            if self.keeps_ret() {
-                m.store(8, RET, FP, SLOT_RET);
-            }
-            if self.keeps_loc() {
-                m.store(8, LOC, FP, SLOT_LOC);
-            }
-            return;
-        }
-        // The memory locals live at a call where not every path wrote them
-        // start zeroed (as Go's needzero): their words held what an earlier
-        // frame left there (docs/stackmaps.md).
-        let nloc = self.f.locals.len();
-        let mut zl = 0;
-        while zl < self.ssa_zero_locals.len() {
-            if zl >= nloc {
-                // (A defer record.)
-                if self.ssa_zero_locals[zl] {
-                    let (off, _, ptrs) = self.defer_rec(zl - nloc);
-                    for p in ptrs.iter() {
-                        m.store_zero(8, FP, off + *p);
-                    }
-                }
-            } else if self.ssa_zero_locals[zl] && self.loff[zl] < 0 {
-                let t = self.ltypes[zl];
-                if t.kind != types::K_NEVER {
-                    let l = self.g.lay_of(t);
-                    for p in l.ptrs.iter() {
-                        m.store_zero(8, FP, self.loff[zl] + *p);
-                    }
-                }
-            }
-            zl += 1;
-        }
-        // CTX, RET and LOC are kept only by functions that read them
-        // (direct callers do not set the others: see ssa_call).
-        if f.closure {
-            // The environment (CTX) is read by the entry's Arg 1, or kept in
-            // its slot.
-            if !sf.is_var[1] {
-                m.store(8, CTX, FP, self.loff[1]);
-            }
         }
         if self.keeps_ret() {
             m.store(8, RET, FP, SLOT_RET);
@@ -860,7 +168,5 @@ impl FnGen {
         if self.keeps_loc() {
             m.store(8, LOC, FP, SLOT_LOC);
         }
-        // (The unwinder reads every frame's defer chain.)
-        m.store_zero(8, FP, SLOT_DEFERS);
     }
 }

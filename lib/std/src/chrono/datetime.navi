@@ -35,15 +35,25 @@ use crate::{
 /// assert_eq(local, t);
 /// assert_eq((t + TimeDelta::minutes(30)).minute(), 16);
 /// ```
-#[derive(Clone)]
 pub struct DateTime<Tz: TimeZone> {
     utc: NaiveDateTime,
     offset: Tz::Offset,
 }
 
+impl<Tz: TimeZone> Clone for DateTime<Tz> {
+    fn clone(&self) -> DateTime<Tz> {
+        DateTime {
+            utc: self.utc,
+            offset: self.offset.clone(),
+        }
+    }
+}
+
+impl<Tz: TimeZone> Copy for DateTime<Tz> where Tz::Offset: Copy {}
+
 /// How many digits of fractional seconds [`DateTime::to_rfc3339_opts`]
 /// writes.
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum SecondsFormat {
     /// Whole seconds, no fraction.
     Secs,
@@ -292,7 +302,8 @@ impl<Tz: TimeZone> DateTime<Tz> {
     pub fn to_rfc2822(&self) -> String {
         let l = self.local();
         let off = format::offset_string(self.offset.fix().local_minus_utc(), false, false);
-        `${l.weekday()}, ${l.day()} ${&crate::chrono::naive::MONTH_NAMES[l.month() as usize - 1][0..3]} ${l.year():04} ${l.hour():02}:${l.minute():02}:${l.second():02} ${off}`.to_string()
+        let month = &crate::chrono::naive::MONTH_NAMES[l.month() as usize - 1][0..3];
+        `${l.weekday()}, ${l.day()} ${month} ${l.year():04} ${l.hour():02}:${l.minute():02}:${l.second():02} ${off}`.to_string()
     }
 
     /// Returns the date and time in the RFC 3339 (ISO 8601) format, such
@@ -371,8 +382,7 @@ impl<Tz: TimeZone> DateTime<Tz> {
     ///
     /// The result displays the formatted text. An invalid format string, or
     /// a specifier for a field the value lacks, makes displaying it fail
-    /// with `fmt::Error` (chrono's `to_string` panics then; navi's gives an
-    /// empty string).
+    /// with `fmt::Error` (so `to_string` panics then).
     ///
     /// # Examples
     ///
@@ -389,12 +399,12 @@ impl<Tz: TimeZone> DateTime<Tz> {
     ///     "2024-05-06T07:08:09+00:00",
     /// );
     /// ```
-    pub fn format(&self, fmt: &str) -> DelayedFormat {
+    pub fn format<'a>(&self, fmt: &'a str) -> DelayedFormat<'a> {
         let l = self.local();
         DelayedFormat::with_offset(
             l,
             self.offset.fix().local_minus_utc(),
-            `${self.offset}`.to_string(),
+            self.offset.to_string(),
             self.timestamp(),
             fmt,
         )
@@ -533,7 +543,10 @@ impl DateTime<FixedOffset> {
     ///
     /// A [`ParseError`] if the start of `s` does not match `fmt` or is not a
     /// valid date and time.
-    pub fn parse_and_remainder(s: &str, fmt: &str) -> ParseResult<(DateTime<FixedOffset>, &str)> {
+    pub fn parse_and_remainder<'a>(
+        s: &'a str,
+        fmt: &str,
+    ) -> ParseResult<(DateTime<FixedOffset>, &'a str)> {
         let (p, rest) = format::parse_and_remainder(s, fmt)?;
         Ok((p.to_datetime()?, rest))
     }

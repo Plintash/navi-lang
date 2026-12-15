@@ -70,20 +70,21 @@ pub fn context_primitive(n: u8) -> u8 {
 
 /// A cursor over DER bytes: each read takes one element off the front.
 ///
-/// Copying a reader (it is `Clone`) saves a position to come back to.
-#[derive(Clone)]
-pub struct Reader {
-    b: &[u8],
+/// Copying a reader (it is `Clone` and `Copy`) saves a position to come back
+/// to.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    b: &'a [u8],
 }
 
-impl Reader {
+impl<'a> Reader<'a> {
     /// Creates a reader over `b`.
-    pub fn new(b: &[u8]) -> Reader {
+    pub fn new(b: &'a [u8]) -> Reader<'a> {
         Reader { b }
     }
 
     /// Returns the bytes not read yet.
-    pub fn rest(&self) -> &[u8] {
+    pub fn rest(&self) -> &'a [u8] {
         self.b
     }
 
@@ -102,7 +103,7 @@ impl Reader {
     }
 
     /// The next element: its tag, contents and whole encoding.
-    pub fn read_any(&mut self) -> Option<(u8, &[u8], &[u8])> {
+    pub fn read_any(&mut self) -> Option<(u8, &'a [u8], &'a [u8])> {
         let b = self.b;
         if b.len() < 2 {
             return None;
@@ -142,7 +143,7 @@ impl Reader {
     }
 
     /// The contents of the next element, which must have tag.
-    pub fn read(&mut self, tag: u8) -> Option<&[u8]> {
+    pub fn read(&mut self, tag: u8) -> Option<&'a [u8]> {
         if self.peek_tag() != Some(tag) {
             return None;
         }
@@ -151,7 +152,7 @@ impl Reader {
     }
 
     /// The whole encoding of the next element, which must have tag.
-    pub fn read_element(&mut self, tag: u8) -> Option<&[u8]> {
+    pub fn read_element(&mut self, tag: u8) -> Option<&'a [u8]> {
         if self.peek_tag() != Some(tag) {
             return None;
         }
@@ -161,7 +162,7 @@ impl Reader {
 
     /// The contents of the next element if it has tag: Some(None) when the
     /// next is another (or there is none), None when it is malformed.
-    pub fn read_optional(&mut self, tag: u8) -> Option<Option<&[u8]>> {
+    pub fn read_optional(&mut self, tag: u8) -> Option<Option<&'a [u8]>> {
         if self.peek_tag() != Some(tag) {
             return Some(None);
         }
@@ -171,7 +172,7 @@ impl Reader {
 
     /// A reader over the contents of the next element, which must have
     /// tag (as cryptobyte's ReadASN1 into a String).
-    pub fn read_nested(&mut self, tag: u8) -> Option<Reader> {
+    pub fn read_nested(&mut self, tag: u8) -> Option<Reader<'a>> {
         let c = self.read(tag)?;
         Some(Reader::new(c))
     }
@@ -204,7 +205,7 @@ impl Reader {
     }
 
     /// An INTEGER's two's-complement bytes, minimally encoded.
-    pub fn read_integer_bytes(&mut self) -> Option<&[u8]> {
+    pub fn read_integer_bytes(&mut self) -> Option<&'a [u8]> {
         let c = self.read(INTEGER)?;
         if c.len() == 0 {
             return None;
@@ -219,7 +220,7 @@ impl Reader {
 
     /// A non-negative INTEGER's magnitude (big-endian, no leading zero
     /// unless it is zero).
-    pub fn read_unsigned(&mut self) -> Option<&[u8]> {
+    pub fn read_unsigned(&mut self) -> Option<&'a [u8]> {
         let c = self.read_integer_bytes()?;
         if (c[0] & 0x80) != 0 {
             return None;
@@ -245,7 +246,7 @@ impl Reader {
     }
 
     /// An OBJECT IDENTIFIER's contents (compared as bytes: see `oid`).
-    pub fn read_oid(&mut self) -> Option<&[u8]> {
+    pub fn read_oid(&mut self) -> Option<&'a [u8]> {
         let c = self.read(OID)?;
         // Non-empty, the last byte ends an arc, no arc starts with 0x80.
         if c.len() == 0 || (c[c.len() - 1] & 0x80) != 0 {
@@ -263,7 +264,7 @@ impl Reader {
 
     /// A BIT STRING: its bytes and how many bits of the last are unused
     /// (and zero, as DER wants).
-    pub fn read_bit_string(&mut self) -> Option<(&[u8], u8)> {
+    pub fn read_bit_string(&mut self) -> Option<(&'a [u8], u8)> {
         let c = self.read(BIT_STRING)?;
         if c.len() == 0 {
             return None;
@@ -279,7 +280,7 @@ impl Reader {
     }
 
     /// A BIT STRING whose bits are all used (keys and signatures).
-    pub fn read_bytes_bit_string(&mut self) -> Option<&[u8]> {
+    pub fn read_bytes_bit_string(&mut self) -> Option<&'a [u8]> {
         let (b, unused) = self.read_bit_string()?;
         if unused != 0 {
             return None;

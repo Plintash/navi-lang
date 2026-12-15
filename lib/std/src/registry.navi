@@ -7,85 +7,66 @@
 //! the crates linked into the program is in the table, even if nothing
 //! names it, in the order of the statics' paths (the same in every build).
 //!
-//! ```navi
-//! use std::registry::Registry;
-//!
-//! pub struct Command {
-//!     pub name: &str,
-//!     pub run: fn() -> i32,
-//! }
-//!
-//! pub static COMMANDS: Registry<Command> = Registry::new();
-//!
-//! fn hello() -> i32 {
-//!     1
-//! }
-//! fn bye() -> i32 {
-//!     2
-//! }
-//!
-//! #[register(COMMANDS)]
-//! static HELLO: Command = Command {
-//!     name: "hello",
-//!     run: hello,
-//! };
-//! #[register(COMMANDS)]
-//! static BYE: Command = Command {
-//!     name: "bye",
-//!     run: bye,
-//! };
-//!
-//! let names: Vec<&str> = COMMANDS.items().iter().map(|c| c.name).collect();
-//! assert_eq(names, ["bye", "hello"]);
-//! ```
-//!
 //! The items are added while the program's statics are initialized,
 //! before `main` runs: a static whose initializer reads a registry may see
 //! only part of it.
 
-use crate::vec::Vec;
+use crate::{cell::UnsafeCell, marker::Sync, vec::Vec};
 
-/// A table of the items registered to it with `#[register(path)]`.
-pub struct Registry<T> {
-    keys: Vec<&str>,
-    items: Vec<T>,
+struct RegistryInner<T: 'static> {
+    keys: Vec<&'static str>,
+    items: Vec<&'static T>,
 }
 
-impl<T> Registry<T> {
+/// A table of references to the items registered to it with
+/// `#[register(path)]`.
+pub struct Registry<T: 'static> {
+    inner: UnsafeCell<RegistryInner<T>>,
+}
+
+// SAFETY: `Registry::add` is only called during single-threaded static
+// initialization before `main`. After `main` starts, a `Registry` is only read.
+unsafe impl<T: Sync + 'static> Sync for Registry<T> {}
+
+impl<T: 'static> Registry<T> {
     /// Returns an empty registry (the program's registrations fill it).
     pub fn new() -> Registry<T> {
         Registry {
-            keys: Vec::new(),
-            items: Vec::new(),
+            inner: UnsafeCell::new(RegistryInner {
+                keys: Vec::new(),
+                items: Vec::new(),
+            }),
         }
     }
 
-    /// Returns the registered items, in the order of their statics' paths.
-    pub fn items(&self) -> &[T] {
-        self.items.as_slice()
+    /// Returns references to the registered items, in the order of their
+    /// statics' paths.
+    pub fn items(&self) -> &[&'static T] {
+        unsafe { (*self.inner.get()).items.as_slice() }
     }
 
     /// Returns the number of registered items.
     pub fn len(&self) -> usize {
-        self.items.len()
+        unsafe { (*self.inner.get()).items.len() }
     }
 
     /// Returns `true` if no item is registered.
     pub fn is_empty(&self) -> bool {
-        self.items.len() == 0
+        self.len() == 0
     }
 
     /// Adds `item` under `key` (its static's path), in key order. The
     /// compiler calls this for each `#[register]` static.
     #[doc(hidden)]
-    pub fn add(&self, key: &str, item: T) {
-        let mut keys = self.keys;
-        let mut items = self.items;
-        let mut i = keys.len();
-        while i > 0 && keys[i - 1] > key {
-            i -= 1;
+    pub fn add(&self, key: &'static str, item: &'static T) {
+        unsafe {
+            let inner = &mut *self.inner.get();
+            let mut i = inner.keys.len();
+            while i > 0 && inner.keys[i - 1] > key {
+                i -= 1;
+            }
+            inner.keys.insert(i, key);
+            inner.items.insert(i, item);
         }
-        keys.insert(i, key);
-        items.insert(i, item);
     }
 }

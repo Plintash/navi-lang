@@ -10,16 +10,13 @@
 //! # Examples
 //!
 //! ```
-//! use std::url::form_urlencoded;
+//! use std::{borrow::Cow, url::form_urlencoded};
 //!
-//! let pairs: Vec<(String, String)> = form_urlencoded::parse(b"a=1&b=x+y%21").collect();
-//! assert_eq(
-//!     pairs,
-//!     Vec::from([
-//!         ("a".to_string(), "1".to_string()),
-//!         ("b".to_string(), "x y!".to_string()),
-//!     ]),
-//! );
+//! let pairs: Vec<(Cow<str>, Cow<str>)> = form_urlencoded::parse(b"a=1&b=x+y%21").collect();
+//! assert_eq(pairs[0].0, "a");
+//! assert_eq(pairs[0].1, "1");
+//! assert_eq(pairs[1].0, "b");
+//! assert_eq(pairs[1].1, "x y!");
 //!
 //! let s = form_urlencoded::Serializer::new(String::new())
 //!     .append_pair("q", "a&b")
@@ -29,6 +26,7 @@
 //! ```
 
 use crate::{
+    borrow::Cow,
     fmt::{self, Display, Formatter},
     url::{
         Url,
@@ -39,10 +37,11 @@ use crate::{
 /// An iterator over the decoded name/value pairs of an
 /// `application/x-www-form-urlencoded` string, made by [`parse`].
 ///
-/// Each item is a `(String, String)` (the crate's are `Cow<str>`): `+` is
-/// decoded as a space, `%XX` escapes as their byte, and invalid UTF-8 is
-/// replaced by U+FFFD. Empty pieces (as in `a=1&&b=2`) are skipped, and a
-/// piece without `=` is a name with an empty value.
+/// Each item is a `(Cow<'a, str>, Cow<'a, str>)`: `+` is decoded as a space,
+/// `%XX` escapes as their byte, and invalid UTF-8 is replaced by U+FFFD
+/// (borrowing without allocation when none of those occur). Empty pieces
+/// (as in `a=1&&b=2`) are skipped, and a piece without `=` is a name with
+/// an empty value.
 ///
 /// # Examples
 ///
@@ -50,13 +49,42 @@ use crate::{
 /// use std::url::form_urlencoded;
 ///
 /// let mut it = form_urlencoded::parse(b"k&&x=%E2%9C%93");
-/// assert_eq(it.next(), Some(("k".to_string(), "".to_string())));
-/// assert_eq(it.next(), Some(("x".to_string(), "✓".to_string())));
+/// let (k, v) = it.next().unwrap();
+/// assert_eq(k, "k");
+/// assert_eq(v, "");
+/// let (k, v) = it.next().unwrap();
+/// assert_eq(k, "x");
+/// assert_eq(v, "✓");
 /// assert_eq(it.next(), None);
 /// ```
-#[derive(Clone)]
-pub struct Parse {
-    input: &[u8],
+#[derive(Clone, Debug)]
+pub struct Parse<'a> {
+    input: &'a [u8],
+}
+
+impl<'a> Parse<'a> {
+    /// Returns an iterator that yields `(String, String)` pairs instead of
+    /// `(Cow<'a, str>, Cow<'a, str>)`.
+    pub fn into_owned(self) -> ParseIntoOwned<'a> {
+        ParseIntoOwned { inner: self }
+    }
+}
+
+/// An iterator over owned `(String, String)` pairs, made by
+/// [`Parse::into_owned`].
+#[derive(Clone, Debug)]
+pub struct ParseIntoOwned<'a> {
+    inner: Parse<'a>,
+}
+
+impl<'a> Iterator for ParseIntoOwned<'a> {
+    type Item = (String, String);
+
+    fn next(&mut self) -> Option<(String, String)> {
+        self.inner
+            .next()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+    }
 }
 
 /// Parses an `application/x-www-form-urlencoded` string into an iterator
@@ -78,21 +106,26 @@ pub struct Parse {
 ///     Vec::from(["user: ann lee".to_string(), "id: 7".to_string()]),
 /// );
 /// ```
-pub fn parse(input: &[u8]) -> Parse {
+pub fn parse<'a>(input: &'a [u8]) -> Parse<'a> {
     Parse { input }
 }
 
-fn decode(b: &[u8]) -> String {
+fn decode<'a>(b: &'a [u8]) -> Cow<'a, str> {
+    if !b.contains(&b'+') {
+        return percent_encoding::percent_decode(b).decode_utf8_lossy();
+    }
     let mut v: Vec<u8> = Vec::with_capacity(b.len());
     for c in b.iter() {
         v.push(if *c == b'+' { b' ' } else { *c });
     }
-    String::from_utf8_lossy(percent_encoding::decode_bytes(v.as_slice()).as_slice())
+    let decoded = percent_encoding::decode_bytes(v.as_slice());
+    Cow::Owned(String::from_utf8_lossy(decoded.as_slice()).into_owned())
 }
 
-impl Iterator for Parse {
-    type Item = (String, String);
-    fn next(&mut self) -> Option<(String, String)> {
+impl<'a> Iterator for Parse<'a> {
+    type Item = (Cow<'a, str>, Cow<'a, str>);
+
+    fn next(&mut self) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
         loop {
             if self.input.len() == 0 {
                 return None;
@@ -119,7 +152,7 @@ impl Iterator for Parse {
             let value = if eq < piece.len() {
                 decode(&piece[eq + 1..])
             } else {
-                String::new()
+                Cow::Borrowed("")
             };
             return Some((name, value));
         }
@@ -127,16 +160,14 @@ impl Iterator for Parse {
 }
 
 // Encoded as is: ASCII letters and digits and *-._
-fn form_set() -> AsciiSet {
-    NON_ALPHANUMERIC
-        .remove(b'*')
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-}
+const FORM_SET: AsciiSet = NON_ALPHANUMERIC
+    .remove(b'*')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_');
 
 fn append_encoded(out: &mut String, s: &[u8]) {
-    let set = form_set();
+    let set = FORM_SET;
     for c in s.iter() {
         let c = *c;
         if c == b' ' {
@@ -164,9 +195,9 @@ fn append_encoded(out: &mut String, s: &[u8]) {
 /// let pieces: Vec<&str> = byte_serialize("a b&c".as_bytes()).collect();
 /// assert_eq(pieces, Vec::from(["a", "+", "b", "%26", "c"]));
 /// ```
-#[derive(Clone)]
-pub struct ByteSerialize {
-    bytes: &[u8],
+#[derive(Clone, Debug)]
+pub struct ByteSerialize<'a> {
+    bytes: &'a [u8],
 }
 
 /// Encodes a byte string as a name or value of
@@ -189,11 +220,11 @@ pub struct ByteSerialize {
 ///     "safe-chars_*.",
 /// );
 /// ```
-pub fn byte_serialize(input: &[u8]) -> ByteSerialize {
+pub fn byte_serialize<'a>(input: &'a [u8]) -> ByteSerialize<'a> {
     ByteSerialize { bytes: input }
 }
 
-impl Display for ByteSerialize {
+impl<'a> Display for ByteSerialize<'a> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let mut s = String::new();
         append_encoded(&mut s, self.bytes);
@@ -201,13 +232,14 @@ impl Display for ByteSerialize {
     }
 }
 
-impl Iterator for ByteSerialize {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
+impl<'a> Iterator for ByteSerialize<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
         if self.bytes.len() == 0 {
             return None;
         }
-        let set = form_set();
+        let set = FORM_SET;
         let b = self.bytes[0];
         if b == b' ' {
             self.bytes = &self.bytes[1..];
@@ -235,7 +267,7 @@ impl Iterator for ByteSerialize {
 /// A `Serializer` appends encoded name/value pairs, separated by `&`, to a
 /// `String` ([`Serializer::new`], [`Serializer::for_suffix`]) or to the
 /// query of a URL ([`Url::query_pairs_mut`], which updates the URL with
-/// each call). Its methods return `&mut Serializer`, so calls can be
+/// each call). Its methods return `&mut Serializer<'a>`, so calls can be
 /// chained; [`finish`](Serializer::finish) returns the result.
 ///
 /// # Examples
@@ -250,13 +282,13 @@ impl Iterator for ByteSerialize {
 ///     .finish();
 /// assert_eq(body, "name=Ann+Lee&note=1%2B1%3D2&subscribe");
 /// ```
-pub struct Serializer {
+pub struct Serializer<'a> {
     s: String,
     start: usize,
-    url: Option<&mut Url>,
+    url: Option<&'a mut Url>,
 }
 
-impl Serializer {
+impl<'a> Serializer<'a> {
     /// Creates a serializer that appends pairs to `target`.
     ///
     /// What `target` holds is taken as pairs already serialized (as the
@@ -276,7 +308,7 @@ impl Serializer {
     ///     .finish();
     /// assert_eq(s, "a=1&b=2");
     /// ```
-    pub fn new(target: String) -> Serializer {
+    pub fn new(target: String) -> Serializer<'a> {
         Serializer::for_suffix(target, 0)
     }
 
@@ -296,7 +328,7 @@ impl Serializer {
     ///     .finish();
     /// assert_eq(s, "/search?q=x&page=2");
     /// ```
-    pub fn for_suffix(target: String, start: usize) -> Serializer {
+    pub fn for_suffix(target: String, start: usize) -> Serializer<'a> {
         Serializer {
             s: target,
             start,
@@ -304,7 +336,7 @@ impl Serializer {
         }
     }
 
-    pub(crate) fn for_url(query: String, url: &mut Url) -> Serializer {
+    pub(crate) fn for_url(query: String, url: &'a mut Url) -> Serializer<'a> {
         Serializer {
             s: query,
             start: 0,
@@ -323,7 +355,7 @@ impl Serializer {
     /// u.query_pairs_mut().clear().append_pair("c", "3");
     /// assert_eq(u.query(), Some("c=3"));
     /// ```
-    pub fn clear(&mut self) -> &mut Serializer {
+    pub fn clear(&mut self) -> &mut Serializer<'a> {
         self.s.truncate(self.start);
         self.update();
         self
@@ -341,7 +373,7 @@ impl Serializer {
     ///     .finish();
     /// assert_eq(s, "q=rust+%26+navi");
     /// ```
-    pub fn append_pair(&mut self, name: &str, value: &str) -> &mut Serializer {
+    pub fn append_pair(&mut self, name: &str, value: &str) -> &mut Serializer<'a> {
         self.separator();
         append_encoded(&mut self.s, name.as_bytes());
         self.s.push('=');
@@ -363,7 +395,7 @@ impl Serializer {
     ///     .finish();
     /// assert_eq(s, "a=1&flag");
     /// ```
-    pub fn append_key_only(&mut self, name: &str) -> &mut Serializer {
+    pub fn append_key_only(&mut self, name: &str) -> &mut Serializer<'a> {
         self.separator();
         append_encoded(&mut self.s, name.as_bytes());
         self.update();
@@ -382,7 +414,7 @@ impl Serializer {
     ///     .finish();
     /// assert_eq(s, "x=1&y=a+b");
     /// ```
-    pub fn extend_pairs<I, K, V>(&mut self, iter: I) -> &mut Serializer
+    pub fn extend_pairs<I, K, V>(&mut self, iter: I) -> &mut Serializer<'a>
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<str>,
@@ -424,7 +456,7 @@ impl Serializer {
     }
 
     fn update(&mut self) {
-        if let Some(u) = self.url {
+        if let Some(u) = &mut self.url {
             u.set_query_raw(self.s.as_str());
         }
     }

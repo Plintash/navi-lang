@@ -21,11 +21,8 @@
 //! ```
 
 pub use super::Digest;
-use super::{BlockCore, Buffer};
-use crate::{
-    bytes::{be32, be64, push_be32, push_be64},
-    io,
-};
+use super::{BlockCore, Buffer, be32, be64, debug_on, push_be32, push_be64};
+use crate::{default::Default, io, result::Result::Ok, sync::LazyLock, vec::Vec};
 
 static K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -183,11 +180,11 @@ fn detect() -> bool {
     false
 }
 
-static HW: crate::sync::LazyLock<bool> = crate::sync::LazyLock::new(detect_now);
+static HW: LazyLock<bool> = LazyLock::new(detect_now);
 
 // (NAVI_DEBUG=noaes: software, as for AES.)
 fn detect_now() -> bool {
-    if crate::rt::native::debug_on("noaes") {
+    if debug_on("noaes") {
         return false;
     }
     detect()
@@ -196,7 +193,7 @@ fn detect_now() -> bool {
 // The blocks on the CPU's instructions, if it has them.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn hw_blocks(h: &mut [u32; 8], data: &[u8], at: usize, n: usize) -> bool {
-    if !*crate::sync::LazyLock::force(&HW) {
+    if !*LazyLock::force(&HW) {
         return false;
     }
     if n > 0 {
@@ -206,7 +203,7 @@ fn hw_blocks(h: &mut [u32; 8], data: &[u8], at: usize, n: usize) -> bool {
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn hw_blocks(h: &mut [u32; 8], data: &[u8], at: usize, n: usize) -> bool {
+fn hw_blocks(_h: &mut [u32; 8], _data: &[u8], _at: usize, _n: usize) -> bool {
     false
 }
 

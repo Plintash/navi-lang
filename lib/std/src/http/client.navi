@@ -1,26 +1,28 @@
-// The client (as reqwest::blocking): connections are kept and reused per
-// host once a response's body has been read to the end. Over https it
+// The async HTTP client (as reqwest::Client): connections are kept and reused
+// per origin once a response's body has been read to the end. Over https it
 // speaks HTTP/2 when the server chooses it by ALPN (as Go's and reqwest's):
-// one connection per host then carries every request at once.
+// one connection per origin then carries many concurrent requests.
 
 use crate::{
+    base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD},
     http::{
-        Body, Error, ErrorKind, HeaderMap, Method, Request, Response, StatusCode, Version,
+        Body, Cause, Error, ErrorKind, HeaderMap, Method, Request, Response, StatusCode, Version,
         h2::client::{self as h2c, ClientConn, TripError},
-        wire::{self, NetStream},
+        wire::{self, Incoming, NetStream},
     },
-    io::{self, BufReader, Read, Write},
-    net::{Conn as NetConn, Dialer, TcpStream, ToSocketAddrs},
-    sync::{LazyLock, Mutex},
-    time::{Duration, Instant},
+    io::{self, AsyncWriteExt, aio::BufReader},
+    net::{IpAddr, SocketAddr, TcpStream, lookup_host},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
+    time::{Duration, Instant, timeout_at},
     tls::{Certificate, TlsConnector},
-    url::Url,
+    url::{Host, Url},
 };
 
-/// A value that can be converted to a [`Url`]: `&str`, `String`, `Url`
-/// or `&Url`.
+/// A value that can be converted to a [`Url`]: `&str`, `String`, `&String`,
+/// `Url`, or `&Url`.
 ///
-/// The methods of [`Client`] that take a URL take any of these.
+/// The methods of [`Client`] (and the top-level [`get`] and [`post`] helpers)
+/// that take a URL take any of these.
 pub trait IntoUrl {
     /// Converts the value to a `Url`.
     ///
@@ -28,36 +30,46 @@ pub trait IntoUrl {
     ///
     /// Returns an error of kind [`ErrorKind::Builder`] if the string is
     /// not a valid absolute URL.
-    fn into_url(&self) -> Result<Url, Error>;
+    fn into_url(self) -> Result<Url, Error>;
 }
 
-impl IntoUrl for &str {
-    fn into_url(&self) -> Result<Url, Error> {
-        Ok(Url::parse(*self)?)
+impl<'a> IntoUrl for &'a str {
+    fn into_url(self) -> Result<Url, Error> {
+        Ok(Url::parse(self)?)
     }
 }
 
 impl IntoUrl for String {
-    fn into_url(&self) -> Result<Url, Error> {
+    fn into_url(self) -> Result<Url, Error> {
+        Ok(Url::parse(self.as_str())?)
+    }
+}
+
+impl<'a> IntoUrl for &'a String {
+    fn into_url(self) -> Result<Url, Error> {
         Ok(Url::parse(self.as_str())?)
     }
 }
 
 impl IntoUrl for Url {
-    fn into_url(&self) -> Result<Url, Error> {
+    fn into_url(self) -> Result<Url, Error> {
+        Ok(self)
+    }
+}
+
+impl<'a> IntoUrl for &'a Url {
+    fn into_url(self) -> Result<Url, Error> {
         Ok(self.clone())
     }
 }
 
-impl IntoUrl for &Url {
-    fn into_url(&self) -> Result<Url, Error> {
-        Ok((*self).clone())
-    }
-}
+// The shared client of `get` and `post` (as Go's DefaultClient): their
+// connections are reused and closed after idling.
+static DEFAULT: LazyLock<Client> = LazyLock::new(Client::new);
 
-/// Sends a `GET` request to `url` with a default [`Client`].
+/// Sends an async `GET` request to `url` with a shared default [`Client`].
 ///
-/// This is a shortcut for `get(url).send()` on a client that `get` and
+/// This is a shortcut for `get(url).send().await` on a client that `get` and
 /// [`post`] share (as Go's `http.Get` and `DefaultClient`): their
 /// connections are reused and closed after idling 90 seconds. A program
 /// that needs other settings makes its own [`Client`].
@@ -65,128 +77,159 @@ impl IntoUrl for &Url {
 /// # Errors
 ///
 /// Returns an error if `url` is not a valid `http` or `https` URL, or if
-/// connecting, sending the request or reading the response's head fails.
+/// connecting, sending the request, or reading the response's head fails.
 /// A response with an error status is not an error (see
 /// [`Response::error_for_status`]).
-///
-/// # Examples
-///
-/// ```no_run
-/// # fn main() -> Result<(), std::http::Error> {
-/// let body = std::http::get("https://www.rust-lang.org")?.text()?;
-/// println(`body = ${body}`);
-/// # Ok(())
-/// # }
-/// ```
-pub fn get<U: IntoUrl>(url: U) -> Result<Response, Error> {
-    LazyLock::force(&DEFAULT).get(url).send()
+pub async fn get<U: IntoUrl>(url: U) -> Result<Response, Error> {
+    LazyLock::force(&DEFAULT).get(url).send().await
 }
 
-/// Sends a `POST` request with the body to `url` with the default
+/// Sends an async `POST` request with `body` to `url` with the shared default
 /// [`Client`] (the one [`get`] uses).
 ///
-/// This is a shortcut for `post(url).body(body).send()` on that client; no
-/// `Content-Type` is set.
+/// This is a shortcut for `post(url).body(body).send().await` on that client;
+/// no `Content-Type` is set.
 ///
 /// # Errors
 ///
 /// Returns an error if `url` is not a valid `http` or `https` URL, or if
-/// connecting, sending the request or reading the response's head fails.
-///
-/// # Examples
-///
-/// ```no_run
-/// # fn main() -> Result<(), std::http::Error> {
-/// let resp = std::http::post("https://httpbin.org/post", "the body")?;
-/// println(`status: ${resp.status()}`);
-/// # Ok(())
-/// # }
-/// ```
-pub fn post<U: IntoUrl, B: Into<Body>>(url: U, body: B) -> Result<Response, Error> {
-    LazyLock::force(&DEFAULT).post(url).body(body).send()
+/// connecting, sending the request, or reading the response's head fails.
+pub async fn post<U: IntoUrl, B: Into<Body>>(url: U, body: B) -> Result<Response, Error> {
+    LazyLock::force(&DEFAULT).post(url).body(body).send().await
 }
 
-// The client of get and post (as Go's DefaultClient): their connections are
-// reused, and closed after idling (a client per call left one open each).
-static DEFAULT: LazyLock<Client> = LazyLock::new(Client::new);
-
-// An idle connection.
-#[derive(Clone)]
-struct Conn {
+// An idle HTTP/1.1 connection stored in the client pool.
+struct IdleConn {
     key: String,
-    stream: NetStream,
-    r: &mut BufReader<NetStream>,
-    // When it was put in the pool.
-    since: Instant,
+    conn: BufReader<NetStream>,
+    idle_since: Instant,
+    idle_timeout: Option<Duration>,
 }
 
-/// An HTTP client, to send requests with.
+// Per-client connection pools (HTTP/1.1 idle connections and HTTP/2
+// multiplexed connections), shared across all clones of a `Client`.
+struct Pool {
+    idle: Vec<IdleConn>,
+    h2: Vec<ClientConn>,
+    max_idle: usize,
+    idle_timeout: Option<Duration>,
+}
+
+impl Pool {
+    fn new(max_idle: usize, idle_timeout: Option<Duration>) -> Pool {
+        Pool {
+            idle: Vec::new(),
+            h2: Vec::new(),
+            max_idle,
+            idle_timeout,
+        }
+    }
+
+    // Removes and returns expired idle HTTP/1.1 connections so the caller can
+    // drop (close) them outside the pool lock.
+    fn take_expired(&mut self) -> Vec<IdleConn> {
+        let mut out: Vec<IdleConn> = Vec::new();
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.idle.len() {
+            let expired = match self.idle[i].idle_timeout {
+                Some(limit) => now.duration_since(self.idle[i].idle_since) >= limit,
+                None => false,
+            };
+            if expired {
+                out.push(self.idle.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.idle.clear();
+        for cc in self.h2.iter() {
+            cc.close_if_idle();
+        }
+        self.h2.clear();
+    }
+}
+
+fn lock_pool<'a>(m: &'a Mutex<Pool>) -> MutexGuard<'a, Pool> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+// Returns a keep-alive HTTP/1.1 connection to `pool`, pruning expired entries
+// and closing dropped connections outside the mutex lock.
+fn put_idle(pool: &Arc<Mutex<Pool>>, key: String, conn: BufReader<NetStream>) {
+    let (expired, rejected) = {
+        let mut g = lock_pool(pool);
+        let expired = g.take_expired();
+        let rejected = if g.idle.len() < g.max_idle {
+            let idle_timeout = g.idle_timeout;
+            g.idle.push(IdleConn {
+                key,
+                conn,
+                idle_since: Instant::now(),
+                idle_timeout,
+            });
+            None
+        } else {
+            Some(conn)
+        };
+        (expired, rejected)
+    };
+    drop(rejected);
+    drop(expired);
+}
+
+struct ClientInner {
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    tcp_keepalive: Option<Duration>,
+    max_redirects: usize,
+    user_agent: String,
+    headers: HeaderMap,
+    tls_roots: Vec<Certificate>,
+    tls_built_in_roots: bool,
+    tls_invalid_certs: bool,
+    tls_invalid_hostnames: bool,
+    http1_only: bool,
+    h2_prior: bool,
+    pool: Arc<Mutex<Pool>>,
+}
+
+/// An asynchronous HTTP client, to send requests with.
 ///
 /// A client keeps the connections it opened and reuses them for later
-/// requests to the same host (a connection goes back to the pool once a
-/// response's body has been read to the end; a response whose body is not
-/// read keeps its connection, and the next request opens a new one).
-/// Over https it speaks HTTP/2 when the server chooses it, and then sends
-/// all its requests to that host on one connection. Clones of a client
-/// share its connections, so a client is cheap to clone and to share
-/// between threads.
+/// requests to the same origin (an HTTP/1.1 connection goes back to the pool
+/// once a response's body has been read to the end; a response whose body is
+/// not read keeps its connection until dropped, and the next request opens a
+/// new one). Over https it speaks HTTP/2 when the server chooses it by ALPN,
+/// multiplexing concurrent requests over one connection.
+///
+/// Clones of a `Client` share its configuration and connection pools via an
+/// `Arc`, so a `Client` is cheap to clone and share across tasks and threads.
 ///
 /// `Client::new()` makes a client with the default settings;
 /// [`Client::builder`] configures one. Its methods [`Client::get`],
 /// [`Client::post`], ... start a [`RequestBuilder`], which sets the
-/// request's headers and body and sends it.
-///
-/// This is reqwest's `blocking::Client`; it has no proxy support, cookie
-/// store or response decompression.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::{Client, Response, Server};
-///
-/// # let server = Server::bind("127.0.0.1:0").unwrap();
-/// # let addr = server.local_addr();
-/// # let srv = server.clone();
-/// # let handle = std::thread::spawn(|| {
-/// #     srv.serve(|req| Response::from_string(`${req.method()} ${req.uri()}`.to_string()))
-/// # });
-/// // A server is listening at `addr`.
-/// let client = Client::new();
-/// let base = `http://${addr}`.to_string();
-///
-/// let resp = client
-///     .get(`${base}/items`.to_string())
-///     .query(&[("page", "2")])
-///     .send()
-///     .unwrap();
-/// assert(resp.status().is_success());
-/// assert_eq(resp.text().unwrap(), "GET /items?page=2");
-///
-/// let resp = client
-///     .post(`${base}/items`.to_string())
-///     .body("new item")
-///     .send()
-///     .unwrap();
-/// assert_eq(resp.text().unwrap(), "POST /items");
-/// # server.close();
-/// # handle.join().unwrap().unwrap();
-/// ```
-// Connections kept for reuse, and the lock that guards them (shared by the
-// clones of a client).
-struct Pool<T> {
-    mu: Mutex,
-    items: Vec<T>,
-}
-
-fn new_pool<T>() -> &Pool<T> {
-    &Pool {
-        mu: Mutex::new(),
-        items: Vec::new(),
-    }
-}
-
+/// request's headers and body and sends it asynchronously.
 #[derive(Clone)]
 pub struct Client {
+    inner: Arc<ClientInner>,
+}
+
+/// A consuming builder to configure a [`Client`], made by [`Client::builder`].
+///
+/// Each method consumes `self` and returns the updated builder, matching
+/// `reqwest::ClientBuilder`; [`ClientBuilder::build`] builds the [`Client`].
+#[derive(Clone)]
+pub struct ClientBuilder {
     timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
     tcp_keepalive: Option<Duration>,
@@ -195,44 +238,18 @@ pub struct Client {
     headers: HeaderMap,
     pool_max_idle: usize,
     pool_idle_timeout: Option<Duration>,
-    pool: &Pool<Conn>,
     tls_roots: Vec<Certificate>,
     tls_built_in_roots: bool,
     tls_invalid_certs: bool,
     tls_invalid_hostnames: bool,
-    // HTTP/2 connections (shared by clones): each takes many requests.
-    h2: &Pool<&mut ClientConn>,
     http1_only: bool,
     h2_prior: bool,
 }
 
-/// A builder to configure a [`Client`], made by [`Client::builder`].
-///
-/// Each method returns a changed copy of the builder, so the calls chain;
-/// [`ClientBuilder::build`] makes the client.
-///
-/// # Examples
-///
-/// ```
-/// use std::{
-///     http::{Client, HeaderMap},
-///     time::Duration,
-/// };
-///
-/// let mut headers = HeaderMap::new();
-/// headers.insert("X-Api-Key", "secret");
-///
-/// let client = Client::builder()
-///     .timeout(Duration::from_secs(10))
-///     .user_agent("my-app/1.0")
-///     .default_headers(headers)
-///     .max_redirects(3)
-///     .build()
-///     .unwrap();
-/// ```
-#[derive(Clone)]
-pub struct ClientBuilder {
-    c: Client,
+impl Default for ClientBuilder {
+    fn default() -> ClientBuilder {
+        Client::builder()
+    }
 }
 
 impl ClientBuilder {
@@ -247,67 +264,26 @@ impl ClientBuilder {
     /// [`RequestBuilder::timeout`] takes its place. Over HTTP/1.1 the
     /// connection of a request that timed out is closed; over HTTP/2 only
     /// its stream is reset.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Client, time::Duration};
-    ///
-    /// let client = Client::builder()
-    ///     .timeout(Duration::from_secs(30))
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn timeout(&self, d: Duration) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.timeout = Some(d);
-        b
+    pub fn timeout(mut self, d: Duration) -> ClientBuilder {
+        self.timeout = Some(d);
+        self
     }
 
-    /// Sets the time connecting to a server may take: the TCP connection
-    /// (all the addresses its name has, as [`Dialer`]'s timeout) and the
-    /// TLS handshake.
+    /// Sets the time connecting to a server may take: DNS resolution, the
+    /// TCP connection, and the TLS handshake.
     ///
     /// There is none by default; connecting is bounded by
     /// [`ClientBuilder::timeout`] too, if set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Client, time::Duration};
-    ///
-    /// let client = Client::builder()
-    ///     .connect_timeout(Duration::from_secs(5))
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn connect_timeout(&self, d: Duration) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.connect_timeout = Some(d);
-        b
+    pub fn connect_timeout(mut self, d: Duration) -> ClientBuilder {
+        self.connect_timeout = Some(d);
+        self
     }
 
-    /// Sets the keep-alive probes of the client's TCP connections: sent
-    /// after a connection has been idle for `period`, then every `period`
-    /// (`None`: off). On by default, every 30 seconds (Go's
-    /// `DefaultTransport`).
-    ///
-    /// They find a connection whose server went away without closing it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Client, time::Duration};
-    ///
-    /// let client = Client::builder()
-    ///     .tcp_keepalive(Some(Duration::from_secs(60)))
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn tcp_keepalive(&self, period: Option<Duration>) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.tcp_keepalive = period;
-        b
+    /// Sets the keep-alive probe period for the client's TCP connections
+    /// (`None`: off; default 30 seconds).
+    pub fn tcp_keepalive(mut self, period: Option<Duration>) -> ClientBuilder {
+        self.tcp_keepalive = period;
+        self
     }
 
     /// Sets how many redirects a request follows (10 by default).
@@ -319,22 +295,12 @@ impl ClientBuilder {
     /// The client follows 301, 302, 303, 307 and 308 responses with a
     /// `Location` header. After 301, 302 and 303 it sends a `GET` without
     /// a body (a `HEAD` stays a `HEAD`); after 307 and 308 the same method
-    /// and body (a body made with [`Body::from_reader`] cannot be sent
-    /// again: the 3xx response is returned). `Authorization` and `Cookie`
-    /// headers are not sent to another host.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// // A client that returns redirects instead of following them.
-    /// let client = Client::builder().max_redirects(0).build().unwrap();
-    /// ```
-    pub fn max_redirects(&self, n: usize) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.max_redirects = n;
-        b
+    /// and body (a streaming body cannot be sent again, so the 3xx response
+    /// is returned). `Authorization` and `Cookie` headers are stripped on
+    /// cross-host redirects.
+    pub fn max_redirects(mut self, n: usize) -> ClientBuilder {
+        self.max_redirects = n;
+        self
     }
 
     /// Sets the `User-Agent` header sent with each request
@@ -342,101 +308,39 @@ impl ClientBuilder {
     ///
     /// A `User-Agent` in the default headers or in the request takes its
     /// place.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let client = Client::builder()
-    ///     .user_agent("my-crawler/0.1")
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn user_agent(&self, ua: &str) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.user_agent = ua.to_string();
-        b
+    pub fn user_agent(mut self, ua: &str) -> ClientBuilder {
+        self.user_agent = ua.to_string();
+        self
     }
 
     /// Sets headers sent with every request.
     ///
     /// A header the request sets itself is sent instead of the default
     /// one of the same name.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Client, HeaderMap};
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// headers.insert("Accept", "application/json");
-    /// let client = Client::builder().default_headers(headers).build().unwrap();
-    /// ```
-    pub fn default_headers(&self, h: HeaderMap) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.headers = h;
-        b
+    pub fn default_headers(mut self, h: HeaderMap) -> ClientBuilder {
+        self.headers = h;
+        self
     }
 
     /// Sets how many idle HTTP/1.1 connections the client keeps open for
     /// reuse (32 by default; 0 keeps none).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// // A new connection for each request.
-    /// let client = Client::builder().pool_max_idle(0).build().unwrap();
-    /// ```
-    pub fn pool_max_idle(&self, n: usize) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.pool_max_idle = n;
-        b
+    pub fn pool_max_idle(mut self, n: usize) -> ClientBuilder {
+        self.pool_max_idle = n;
+        self
     }
 
-    /// Sets how long an idle connection is kept for reuse (90 seconds by
-    /// default; `None`: until the server closes it). One idle longer is
-    /// closed when the client next takes or returns a connection.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Client, time::Duration};
-    ///
-    /// let client = Client::builder()
-    ///     .pool_idle_timeout(Some(Duration::from_secs(10)))
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn pool_idle_timeout(&self, d: Option<Duration>) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.pool_idle_timeout = d;
-        b
+    /// Sets how long an idle HTTP/1.1 connection is kept for reuse (90
+    /// seconds by default; `None`: until the server closes it). One idle
+    /// longer is closed when the client next takes or returns a connection.
+    pub fn pool_idle_timeout(mut self, d: Option<Duration>) -> ClientBuilder {
+        self.pool_idle_timeout = d;
+        self
     }
 
     /// Adds a root certificate to trust for https, besides the system's.
-    ///
-    /// This lets a client talk to a server whose certificate is signed by
-    /// a private certificate authority.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::http::{Certificate, Client};
-    ///
-    /// let pem = std::fs::read("my-ca.pem").unwrap();
-    /// let cert = Certificate::from_pem(pem.as_slice()).unwrap();
-    /// let client = Client::builder()
-    ///     .add_root_certificate(cert)
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn add_root_certificate(&self, cert: Certificate) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.tls_roots.push(cert);
-        b
+    pub fn add_root_certificate(mut self, cert: Certificate) -> ClientBuilder {
+        self.tls_roots.push(cert);
+        self
     }
 
     /// Sets whether https trusts the system's root certificates (`true`
@@ -444,10 +348,9 @@ impl ClientBuilder {
     ///
     /// With `false`, only the certificates added with
     /// [`ClientBuilder::add_root_certificate`] are trusted.
-    pub fn tls_built_in_root_certs(&self, on: bool) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.tls_built_in_roots = on;
-        b
+    pub fn tls_built_in_root_certs(mut self, on: bool) -> ClientBuilder {
+        self.tls_built_in_roots = on;
+        self
     }
 
     /// Sets whether https accepts any server certificate (`false` by
@@ -455,88 +358,59 @@ impl ClientBuilder {
     ///
     /// # Warning
     ///
-    /// With `true`, the server's certificate is not checked at all: anyone
-    /// in the middle can read and change the traffic. Use it only for
-    /// tests.
-    pub fn danger_accept_invalid_certs(&self, accept: bool) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.tls_invalid_certs = accept;
-        b
+    /// With `true`, the server's certificate is not checked at all. Use it
+    /// only for tests.
+    pub fn danger_accept_invalid_certs(mut self, accept: bool) -> ClientBuilder {
+        self.tls_invalid_certs = accept;
+        self
     }
 
     /// Sets whether https accepts a server certificate made for another
     /// host name (`false` by default).
-    ///
-    /// # Warning
-    ///
-    /// With `true`, any server with a trusted certificate can pretend to
-    /// be the one asked for.
-    pub fn danger_accept_invalid_hostnames(&self, accept: bool) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.tls_invalid_hostnames = accept;
-        b
+    pub fn danger_accept_invalid_hostnames(mut self, accept: bool) -> ClientBuilder {
+        self.tls_invalid_hostnames = accept;
+        self
     }
 
     /// Makes the client speak only HTTP/1.1: it does not offer HTTP/2 to
     /// https servers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let client = Client::builder().http1_only().build().unwrap();
-    /// ```
-    pub fn http1_only(&self) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.http1_only = true;
-        b
+    pub fn http1_only(mut self) -> ClientBuilder {
+        self.http1_only = true;
+        self
     }
 
     /// Makes the client speak HTTP/2 to `http://` servers too, from the
     /// first byte ("prior knowledge", RFC 9113 section 3.3).
     ///
-    /// The server must speak HTTP/2 without TLS (for a navi
-    /// [`Server`](crate::http::Server):
-    /// [`Protocols::set_unencrypted_http2`](crate::http::Protocols::set_unencrypted_http2)).
     /// Over https, HTTP/2 is chosen by ALPN without this.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Client, Protocols, Response, Server, Version};
-    ///
-    /// let mut protocols = Protocols::new();
-    /// protocols.set_unencrypted_http2(true);
-    /// let server = Server::bind("127.0.0.1:0").unwrap().protocols(protocols);
-    /// let addr = server.local_addr();
-    /// let srv = server.clone();
-    /// let handle = std::thread::spawn(|| {
-    ///     srv.serve(|req| Response::from_string(`${req.version():?}`.to_string()))
-    /// });
-    ///
-    /// let client = Client::builder().http2_prior_knowledge().build().unwrap();
-    /// let resp = client.get(`http://${addr}/`.to_string()).send().unwrap();
-    /// assert_eq(resp.version(), Version::HTTP_2);
-    /// assert_eq(resp.text().unwrap(), "HTTP/2.0");
-    ///
-    /// server.close();
-    /// handle.join().unwrap().unwrap();
-    /// ```
-    pub fn http2_prior_knowledge(&self) -> ClientBuilder {
-        let mut b = self.clone();
-        b.c.h2_prior = true;
-        b
+    pub fn http2_prior_knowledge(mut self) -> ClientBuilder {
+        self.h2_prior = true;
+        self
     }
 
-    /// Makes the [`Client`].
-    ///
-    /// # Errors
-    ///
-    /// None for now: the result is always `Ok` (it is a `Result` as
-    /// reqwest's is).
-    pub fn build(&self) -> Result<Client, Error> {
-        Ok(self.c.clone())
+    /// Builds the [`Client`].
+    pub fn build(self) -> Result<Client, Error> {
+        let pool = Arc::new(Mutex::new(Pool::new(
+            self.pool_max_idle,
+            self.pool_idle_timeout,
+        )));
+        Ok(Client {
+            inner: Arc::new(ClientInner {
+                timeout: self.timeout,
+                connect_timeout: self.connect_timeout,
+                tcp_keepalive: self.tcp_keepalive,
+                max_redirects: self.max_redirects,
+                user_agent: self.user_agent,
+                headers: self.headers,
+                tls_roots: self.tls_roots,
+                tls_built_in_roots: self.tls_built_in_roots,
+                tls_invalid_certs: self.tls_invalid_certs,
+                tls_invalid_hostnames: self.tls_invalid_hostnames,
+                http1_only: self.http1_only,
+                h2_prior: self.h2_prior,
+                pool,
+            }),
+        })
     }
 }
 
@@ -549,20 +423,17 @@ impl Default for Client {
 impl Client {
     /// Creates a client with the default settings.
     ///
-    /// It has no timeouts, sends TCP keep-alive probes every 30 seconds,
-    /// follows up to 10 redirects, sends
-    /// `User-Agent: navi-http/1.0` and trusts the system's root
-    /// certificates. Use [`Client::builder`] to change these.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let client = Client::new();
-    /// ```
+    /// It has no timeouts, follows up to 10 redirects, sends
+    /// `User-Agent: navi-http/1.0`, pools up to 32 idle HTTP/1.1 connections
+    /// for 90 seconds, and trusts the system's root certificates. Use
+    /// [`Client::builder`] to change these.
     pub fn new() -> Client {
-        Client {
+        Client::builder().build().unwrap()
+    }
+
+    /// Returns a [`ClientBuilder`] to configure a client.
+    pub fn builder() -> ClientBuilder {
+        ClientBuilder {
             timeout: None,
             connect_timeout: None,
             tcp_keepalive: Some(Duration::from_secs(30)),
@@ -571,67 +442,24 @@ impl Client {
             headers: HeaderMap::new(),
             pool_max_idle: 32,
             pool_idle_timeout: Some(Duration::from_secs(90)),
-            pool: new_pool(),
             tls_roots: Vec::new(),
             tls_built_in_roots: true,
             tls_invalid_certs: false,
             tls_invalid_hostnames: false,
-            h2: new_pool(),
             http1_only: false,
             h2_prior: false,
         }
-    }
-
-    /// Returns a [`ClientBuilder`], to configure a client.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Client, time::Duration};
-    ///
-    /// let client = Client::builder()
-    ///     .timeout(Duration::from_secs(5))
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn builder() -> ClientBuilder {
-        ClientBuilder { c: Client::new() }
     }
 
     /// Starts a `GET` request to `url`.
     ///
     /// Nothing is sent until [`RequestBuilder::send`]. An invalid URL is
     /// reported by `send` (or [`RequestBuilder::build`]).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::http::Client;
-    ///
-    /// let resp = Client::new()
-    ///     .get("https://www.rust-lang.org")
-    ///     .send()
-    ///     .unwrap();
-    /// println(`status: ${resp.status()}`);
-    /// ```
     pub fn get<U: IntoUrl>(&self, url: U) -> RequestBuilder {
         self.request(Method::GET, url)
     }
 
     /// Starts a `POST` request to `url`.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::http::Client;
-    ///
-    /// let resp = Client::new()
-    ///     .post("https://httpbin.org/post")
-    ///     .header("Content-Type", "application/json")
-    ///     .body(r#"{"a": 1}"#)
-    ///     .send()
-    ///     .unwrap();
-    /// ```
     pub fn post<U: IntoUrl>(&self, url: U) -> RequestBuilder {
         self.request(Method::POST, url)
     }
@@ -658,19 +486,7 @@ impl Client {
         self.request(Method::HEAD, url)
     }
 
-    /// Starts a request with the method to `url`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Client, Method};
-    ///
-    /// let req = Client::new()
-    ///     .request(Method::OPTIONS, "http://example.com/")
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(*req.method(), Method::OPTIONS);
-    /// ```
+    /// Starts a request with `method` to `url`.
     pub fn request<U: IntoUrl>(&self, method: Method, url: U) -> RequestBuilder {
         match url.into_url() {
             Ok(u) => RequestBuilder {
@@ -688,71 +504,73 @@ impl Client {
         }
     }
 
-    /// Sends a request and returns the response, following redirects (see
-    /// [`ClientBuilder::max_redirects`]).
+    /// Sends `req` asynchronously and returns the response, following
+    /// redirects (see [`ClientBuilder::max_redirects`]).
     ///
-    /// The function returns once the response's head has arrived; its
-    /// body is read from the connection as the response is read, within
-    /// what is left of the client's [`ClientBuilder::timeout`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the URL's scheme is not `http` or `https`, if
-    /// connecting, sending the request or reading the response's head fails
-    /// or times out, or if there are too many redirects. A response with
-    /// an error status is not an error (see [`Response::error_for_status`]).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::{
-    ///     http::{Client, Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("https://www.rust-lang.org").unwrap(),
-    /// );
-    /// let resp = Client::new().execute(req).unwrap();
-    /// ```
-    pub fn execute(&self, req: Request) -> Result<Response, Error> {
-        self.execute_timeout(req, self.timeout)
+    /// Returns once the response's head has arrived; its body is read
+    /// asynchronously from the connection within what is left of the client's
+    /// [`ClientBuilder::timeout`].
+    pub async fn execute(&self, req: Request) -> Result<Response, Error> {
+        self.execute_timeout(req, self.inner.timeout).await
     }
 
-    // The request and its redirects, all before the deadline of timeout.
-    fn execute_timeout(&self, req: Request, timeout: Option<Duration>) -> Result<Response, Error> {
+    /// Closes the idle connections this client (and its clones) keep for
+    /// reuse.
+    ///
+    /// Responses still being read keep their connections until finished or
+    /// dropped; HTTP/2 connections with active streams stay open.
+    pub fn close_idle_connections(&self) {
+        let (idle, h2_conns) = {
+            let mut g = lock_pool(&self.inner.pool);
+            let idle = crate::mem::take(&mut g.idle);
+            let h2_conns = g.h2.clone();
+            g.h2.retain(|c: &ClientConn| -> bool { !c.dead() });
+            (idle, h2_conns)
+        };
+        drop(idle);
+        for cc in h2_conns.iter() {
+            cc.close_if_idle();
+        }
+    }
+
+    // Sends a request and follows redirects under one shared deadline.
+    async fn execute_timeout(
+        &self,
+        mut req: Request,
+        timeout: Option<Duration>,
+    ) -> Result<Response, Error> {
         let deadline = wire::after(timeout);
-        let mut req = req;
-        let mut redirects = 0;
+        let mut redirects = 0usize;
         loop {
-            let resp = self.send_once(&mut req, deadline)?;
+            let resp = self.send_once(&mut req, deadline).await?;
             let code = resp.status.as_u16();
-            let location = resp.headers.get("location");
+            let loc_opt = match resp.headers.get("location") {
+                Some(l) => Some(l.to_string()),
+                None => None,
+            };
             if !(code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
-                || location.is_none()
-                || self.max_redirects == 0
+                || loc_opt.is_none()
+                || self.inner.max_redirects == 0
             {
                 return Ok(resp);
             }
-            let next = match req.url.join(location.unwrap()) {
+            let loc = loc_opt.unwrap();
+            let next = match req.url.join(loc.as_str()) {
                 Ok(u) => u,
                 Err(_) => return Ok(resp),
             };
-            if redirects == self.max_redirects {
-                let mut e = Error::new(ErrorKind::Redirect, "too many redirects");
-                e.url = Some(next);
-                return Err(e);
+            if redirects == self.inner.max_redirects {
+                return Err(Error::new(ErrorKind::Redirect, "too many redirects").with_url(next));
             }
             redirects += 1;
             let keep_body = code == 307 || code == 308;
             if keep_body && req.body.as_bytes().is_none() {
                 return Ok(resp);
             }
-            // Frees the connection when the body is short.
-            let mut r = resp;
-            if r.content_length().unwrap_or(1 << 20) < 65536 {
-                let _ = r.clone().bytes();
+            // Drain a short redirect body so the connection returns to the
+            // pool.
+            if resp.content_length().unwrap_or(1 << 20) < 65536 {
+                let _ = resp.bytes().await;
             }
             if !keep_body {
                 if req.method != Method::HEAD {
@@ -763,7 +581,6 @@ impl Client {
                 req.headers.remove("content-type");
                 req.headers.remove("transfer-encoding");
             } else {
-                // Sends the same bytes again.
                 let b = req.body.as_bytes().unwrap().to_vec();
                 req.body = Body::from(b);
             }
@@ -778,27 +595,21 @@ impl Client {
         }
     }
 
-    // One request and its response's head.
-    // js-wasm32: the browser's fetch does the rest (as Go's net/http on js:
-    // connections, TLS, redirects and cookies are its).
-    #[cfg(target_os = "js")]
-    fn send_once(&self, req: &mut Request, deadline: Option<Instant>) -> Result<Response, Error> {
-        crate::http::fetch::round_trip(req, &self.headers, deadline)
-    }
-
-    // One request and its response's head, before the deadline (which
-    // then bounds reading the body).
-    #[cfg(not(target_os = "js"))]
-    fn send_once(&self, req: &mut Request, deadline: Option<Instant>) -> Result<Response, Error> {
+    // One request and its response head, bounded by `deadline` (which then
+    // bounds reading the response body as well).
+    async fn send_once(
+        &self,
+        req: &mut Request,
+        deadline: Option<Instant>,
+    ) -> Result<Response, Error> {
         let url = req.url.clone();
         let https = url.scheme() == "https";
         if url.scheme() != "http" && !https {
-            let mut e = Error::new(
+            return Err(Error::new(
                 ErrorKind::Builder,
                 `unsupported URL scheme ${url.scheme()}`.to_string(),
-            );
-            e.url = Some(url);
-            return Err(e);
+            )
+            .with_url(url));
         }
         let host = match url.host_str() {
             Some(h) => h.to_string(),
@@ -807,66 +618,73 @@ impl Client {
         let port = url
             .port_or_known_default()
             .unwrap_or(if https { 443 } else { 80 });
-        // (Pooled by scheme too: http and https to one port differ.)
+        // Pooled by scheme too: http and https to the same port differ.
         let key = `${url.scheme()}://${host}:${port}`.to_string();
-        let h2_ok = (https && !self.http1_only) || (!https && self.h2_prior);
-        // An HTTP/2 connection to the host: the request on it. (Refused, as
-        // when the server is going away: again on a new connection.)
+        let h2_ok = (https && !self.inner.http1_only) || (!https && self.inner.h2_prior);
         let resendable = req.body.as_bytes().is_some();
+
+        // Reuse an existing HTTP/2 connection to this origin if available.
         if h2_ok {
             if let Some(cc) = self.find_h2(key.as_str()) {
-                match self.h2_trip(cc, req, &url, deadline) {
+                match self.h2_trip(&cc, req, &url, deadline).await {
                     Ok(r) => return Ok(r),
                     Err(Some(e)) => return Err(e),
                     Err(None) => {
                         if !resendable {
-                            return Err(Error::new(ErrorKind::Connect, "http2: stream refused"));
+                            return Err(Error::new(ErrorKind::Connect, "http2: stream refused")
+                                .with_url(url));
                         }
                     }
                 }
             }
         }
-        let head = self.request_head(req, url.port().is_some(), host.as_str(), port);
-        // A pooled connection may have been closed by the server: then the
-        // request is sent again on a new one (if its body can be).
-        let mut attempt = 0;
+
+        // Prior-knowledge unencrypted HTTP/2 skips the HTTP/1.1 idle pool.
+        let h2_prior_plain = !https && self.inner.h2_prior;
+        let head = if h2_prior_plain {
+            String::new()
+        } else {
+            self.request_head(req, url.port().is_some(), host.as_str(), port)
+        };
+
+        // A pooled HTTP/1.1 connection may have been closed by the server:
+        // retry once on a fresh connection if the request is replayable.
+        let mut attempt = 0usize;
         loop {
-            let (mut conn, reused) = match self.take_idle(key.as_str()) {
-                Some(c) => (c, true),
-                None => (
-                    self.connect(key.as_str(), url.host(), port, deadline, &url)?,
-                    false,
-                ),
+            let (conn, reused) = if !h2_prior_plain {
+                match self.take_idle(key.as_str()) {
+                    Some(c) => (c, true),
+                    None => {
+                        let net = self.connect(key.as_str(), &url, port, deadline).await?;
+                        let is_h2 = h2_ok
+                            && match net.alpn_protocol() {
+                                Some(p) => p == b"h2",
+                                None => false,
+                            };
+                        if is_h2 {
+                            return self
+                                .start_and_trip_h2(net, key.as_str(), req, &url, deadline)
+                                .await;
+                        }
+                        (BufReader::new(net), false)
+                    }
+                }
+            } else {
+                let net = self.connect(key.as_str(), &url, port, deadline).await?;
+                return self
+                    .start_and_trip_h2(net, key.as_str(), req, &url, deadline)
+                    .await;
             };
-            let is_h2 = h2_ok
-                && (!https
-                    || match conn.stream.alpn() {
-                        Some(p) => p.as_slice() == b"h2",
-                        None => false,
-                    });
-            if is_h2 {
-                let cc = h2c::start(conn.stream.clone(), key.as_str());
-                self.h2.mu.lock();
-                let mut v = self.h2.items;
-                v.push(cc);
-                self.h2.mu.unlock();
-                return match self.h2_trip(cc, req, &url, deadline) {
-                    Ok(r) => Ok(r),
-                    Err(Some(e)) => Err(e),
-                    Err(None) => Err(Error::new(ErrorKind::Connect, "http2: stream refused")),
-                };
-            }
-            // The connection is the request's until its response's body
-            // has been read (put_idle): its deadline is the request's.
-            let mut stream = conn.stream.clone();
-            let _ = stream.set_deadline(deadline);
-            let r = self.round_trip(&mut conn, req, head.as_str(), &url);
-            match r {
+
+            match self
+                .round_trip(conn, key.as_str(), req, head.as_str(), &url, deadline)
+                .await
+            {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
-                    stream.close();
                     attempt += 1;
-                    if !reused || attempt > 1 || !replayable(req) || e.kind == ErrorKind::Timeout {
+                    if !reused || attempt > 1 || !replayable(req) || e.kind() == ErrorKind::Timeout
+                    {
                         return Err(e);
                     }
                 }
@@ -874,53 +692,88 @@ impl Client {
         }
     }
 
-    // An HTTP/2 connection to key that takes another request (the closed
-    // ones dropped).
-    fn find_h2(&self, key: &str) -> Option<&mut ClientConn> {
-        self.h2.mu.lock();
-        defer self.h2.mu.unlock();
-        let mut v = self.h2.items;
-        v.retain(|c: &&mut ClientConn| -> bool { !c.dead() });
-        for c in v.iter() {
+    async fn start_and_trip_h2(
+        &self,
+        net: NetStream,
+        key: &str,
+        req: &mut Request,
+        url: &Url,
+        deadline: Option<Instant>,
+    ) -> Result<Response, Error> {
+        let cc = match wire::with_deadline(deadline, h2c::start(net, key)).await {
+            Ok(cc) => cc,
+            Err(e) => {
+                let x = if e.kind() == io::ErrorKind::TimedOut {
+                    Error::new(ErrorKind::Timeout, "request timed out")
+                        .with_cause(Cause::Io(e))
+                        .with_url(url.clone())
+                } else {
+                    Error::from(e).with_url(url.clone())
+                };
+                return Err(x);
+            }
+        };
+        self.add_h2(cc.clone());
+        match self.h2_trip(&cc, req, url, deadline).await {
+            Ok(r) => Ok(r),
+            Err(Some(e)) => Err(e),
+            Err(None) => {
+                Err(Error::new(ErrorKind::Connect, "http2: stream refused").with_url(url.clone()))
+            }
+        }
+    }
+
+    // Finds a usable HTTP/2 connection to `key`, pruning dead ones.
+    fn find_h2(&self, key: &str) -> Option<ClientConn> {
+        let mut g = lock_pool(&self.inner.pool);
+        g.h2.retain(|c: &ClientConn| -> bool { !c.dead() });
+        for c in g.h2.iter() {
             if c.key.as_str() == key && c.usable() {
-                return Some(*c);
+                return Some(c.clone());
             }
         }
         None
     }
 
-    // req on an HTTP/2 connection: Err(None) if it was refused (sent
-    // nowhere: it may go again).
-    fn h2_trip(
+    fn add_h2(&self, cc: ClientConn) {
+        let mut g = lock_pool(&self.inner.pool);
+        g.h2.retain(|c: &ClientConn| -> bool { !c.dead() });
+        g.h2.push(cc);
+    }
+
+    // Executes `req` on an HTTP/2 connection: `Err(None)` means the stream was
+    // refused before processing and may be retried on a new connection.
+    async fn h2_trip(
         &self,
-        cc: &mut ClientConn,
+        cc: &ClientConn,
         req: &mut Request,
         url: &Url,
         deadline: Option<Instant>,
     ) -> Result<Response, Option<Error>> {
         let mut defaults = HeaderMap::new();
         if !req.headers.contains_key("user-agent")
-            && !self.headers.contains_key("user-agent")
-            && self.user_agent.len() > 0
+            && !self.inner.headers.contains_key("user-agent")
+            && self.inner.user_agent.len() > 0
         {
-            defaults.append("user-agent", self.user_agent.as_str());
+            defaults.append("user-agent", self.inner.user_agent.as_str());
         }
-        if !req.headers.contains_key("accept") && !self.headers.contains_key("accept") {
+        if !req.headers.contains_key("accept") && !self.inner.headers.contains_key("accept") {
             defaults.append("accept", "*/*");
         }
-        for (k, v) in self.headers.iter() {
+        for (k, v) in self.inner.headers.iter() {
             defaults.append(k.as_str(), v.as_str());
         }
-        match cc.round_trip(req, url, &defaults, deadline) {
+        match cc.round_trip(req, url, &defaults, deadline).await {
             Ok(r) => Ok(r),
             Err(TripError::Refused(_)) => Err(None),
             Err(TripError::Io(e)) => {
-                let mut x = if e.kind() == io::ErrorKind::TimedOut {
+                let x = if e.kind() == io::ErrorKind::TimedOut {
                     Error::new(ErrorKind::Timeout, "request timed out")
+                        .with_cause(Cause::Io(e))
+                        .with_url(url.clone())
                 } else {
-                    Error::from(e)
+                    Error::from(e).with_url(url.clone())
                 };
-                x.url = Some(url.clone());
                 Err(Some(x))
             }
         }
@@ -941,16 +794,20 @@ impl Client {
             h.push_str("\r\n");
         }
         if !req.headers.contains_key("user-agent")
-            && !self.headers.contains_key("user-agent")
-            && self.user_agent.len() > 0
+            && !self.inner.headers.contains_key("user-agent")
+            && self.inner.user_agent.len() > 0
         {
-            h.push_str(`User-Agent: ${self.user_agent}\r\n`.to_string().as_str());
+            h.push_str(
+                `User-Agent: ${self.inner.user_agent}\r\n`
+                    .to_string()
+                    .as_str(),
+            );
         }
-        if !req.headers.contains_key("accept") && !self.headers.contains_key("accept") {
+        if !req.headers.contains_key("accept") && !self.inner.headers.contains_key("accept") {
             h.push_str("Accept: */*\r\n");
         }
         let mut defaults = HeaderMap::new();
-        for (k, v) in self.headers.iter() {
+        for (k, v) in self.inner.headers.iter() {
             if !req.headers.contains_key(k.as_str()) {
                 defaults.append(k.as_str(), v.as_str());
             }
@@ -973,300 +830,226 @@ impl Client {
         h
     }
 
-    fn take_idle(&self, key: &str) -> Option<Conn> {
-        let old = self.expired();
-        self.pool.mu.lock();
-        let mut v = self.pool.items;
-        let mut found: Option<Conn> = None;
-        let mut i = v.len();
-        while i > 0 {
-            i -= 1;
-            if v[i].key == key {
-                found = Some(v.remove(i));
-                break;
+    fn take_idle(&self, key: &str) -> Option<BufReader<NetStream>> {
+        let (expired, found) = {
+            let mut g = lock_pool(&self.inner.pool);
+            let expired = g.take_expired();
+            let mut found: Option<BufReader<NetStream>> = None;
+            let mut i = g.idle.len();
+            while i > 0 {
+                i -= 1;
+                if g.idle[i].key == key {
+                    found = Some(g.idle.remove(i).conn);
+                    break;
+                }
             }
-        }
-        self.pool.mu.unlock();
-        for c in old.iter() {
-            c.stream.close();
-        }
+            (expired, found)
+        };
+        drop(expired);
         found
     }
 
-    fn put_idle(&self, c: Conn) {
-        let old = self.expired();
-        let mut c = c;
-        c.since = Instant::now();
-        let _ = c.stream.set_deadline(None);
-        self.pool.mu.lock();
-        let kept = self.pool.items.len() < self.pool_max_idle;
-        if kept {
-            let mut v = self.pool.items;
-            v.push(c);
-        }
-        self.pool.mu.unlock();
-        if !kept {
-            c.stream.close();
-        }
-        for x in old.iter() {
-            x.stream.close();
-        }
-    }
-
-    // Takes out the idle connections kept longer than pool_idle_timeout
-    // (to be closed by the caller, without the lock).
-    fn expired(&self) -> Vec<Conn> {
-        let mut out: Vec<Conn> = Vec::new();
-        let limit = match self.pool_idle_timeout {
-            Some(d) => d,
-            None => return out,
-        };
-        self.pool.mu.lock();
-        defer self.pool.mu.unlock();
-        let mut v = self.pool.items;
-        let now = Instant::now();
-        let mut i = 0;
-        while i < v.len() {
-            if now.duration_since(v[i].since) >= limit {
-                out.push(v.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        out
-    }
-
-    /// Closes the connections this client (and its clones) keep for reuse.
-    ///
-    /// navi has no destructor to close them when the last clone goes away:
-    /// a program done with a client can close them here (as Go's
-    /// `Client.CloseIdleConnections`); otherwise they are closed after
-    /// idling for [`ClientBuilder::pool_idle_timeout`] or by the server.
-    /// Responses still being read keep their connections.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let client = Client::new();
-    /// client.close_idle_connections();
-    /// ```
-    pub fn close_idle_connections(&self) {
-        self.pool.mu.lock();
-        let all = self.pool.items.clone();
-        let mut v = self.pool.items;
-        v.clear();
-        self.pool.mu.unlock();
-        for c in all.iter() {
-            c.stream.close();
-        }
-        // (HTTP/2 connections with streams open stay; closed ones leave
-        // the pool when it is next looked at.)
-        self.h2.mu.lock();
-        let conns = self.h2.items.clone();
-        self.h2.mu.unlock();
-        for cc in conns.iter() {
-            cc.close_if_idle();
-        }
-    }
-
-    fn connect(
+    async fn connect(
         &self,
         key: &str,
-        host: Option<crate::url::Host>,
+        url: &Url,
         port: u16,
         deadline: Option<Instant>,
-        url: &Url,
-    ) -> Result<Conn, Error> {
-        let addrs = match host {
-            Some(crate::url::Host::Domain(d)) => (d.as_str(), port).to_socket_addrs(),
-            Some(crate::url::Host::Ipv4(a)) => {
-                crate::net::SocketAddr::new(crate::net::IpAddr::V4(a), port).to_socket_addrs()
+    ) -> Result<NetStream, Error> {
+        // Connecting (DNS + TCP + TLS) ends at the earlier of connect_timeout
+        // and the overall request deadline.
+        let cdl = match self.inner.connect_timeout {
+            Some(d) => {
+                let ct = Instant::now() + d;
+                match deadline {
+                    Some(t) if t < ct => Some(t),
+                    _ => Some(ct),
+                }
             }
-            Some(crate::url::Host::Ipv6(a)) => {
-                crate::net::SocketAddr::new(crate::net::IpAddr::V6(a), port).to_socket_addrs()
-            }
-            None => return Err(Error::new(ErrorKind::Builder, "URL without a host")),
-        };
-        let addrs = match addrs {
-            Ok(a) => a,
-            Err(e) => {
-                let mut x = Error::new(
-                    ErrorKind::Connect,
-                    `cannot resolve ${key}: ${e}`.to_string(),
-                );
-                x.url = Some(url.clone());
-                return Err(x);
-            }
-        };
-        // Connecting (TCP and TLS) ends at the earlier of the connect
-        // timeout and the request's deadline (as Go's Transport: the
-        // dialer's timeout, and the request's context).
-        let cdl = match self.connect_timeout {
-            Some(d) => match &deadline {
-                Some(t) if *t < Instant::now() + d => Some(t.clone()),
-                _ => Some(Instant::now() + d),
-            },
             None => deadline,
         };
-        let dialer = Dialer::new().deadline(cdl).keepalive(self.tcp_keepalive);
-        let addrs: Vec<crate::net::SocketAddr> = addrs.collect();
-        let last = match dialer.connect(addrs.as_slice()) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                let stream = if url.scheme() == "https" {
-                    self.tls_handshake(s, url, cdl)?
-                } else {
-                    NetStream::plain(s)
-                };
-                return Ok(Conn {
-                    key: key.to_string(),
-                    stream: stream.clone(),
-                    r: &mut BufReader::new(stream),
-                    since: Instant::now(),
-                });
-            }
-            Err(e) => Some(e),
-        };
-        let msg = match last {
-            Some(e) => {
-                if e.kind() == io::ErrorKind::TimedOut {
-                    let mut x = Error::new(
-                        ErrorKind::Timeout,
-                        `connect to ${key} timed out`.to_string(),
-                    );
-                    x.url = Some(url.clone());
-                    x.source = Some(e.into());
-                    return Err(x);
+        let addrs: Vec<SocketAddr> = match url.host() {
+            Some(Host::Domain(d)) => match wire::with_deadline(cdl, lookup_host((d, port))).await {
+                Ok(iter) => iter.collect(),
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        return Err(Error::new(
+                            ErrorKind::Timeout,
+                            `connect to ${key} timed out`.to_string(),
+                        )
+                        .with_url(url.clone())
+                        .with_cause(Cause::Io(e)));
+                    }
+                    return Err(Error::new(
+                        ErrorKind::Connect,
+                        `cannot resolve ${key}: ${e}`.to_string(),
+                    )
+                    .with_url(url.clone())
+                    .with_cause(Cause::Io(e)));
                 }
-                `cannot connect to ${key}: ${e}`.to_string()
-            }
-            None => `no addresses for ${key}`.to_string(),
+            },
+            Some(Host::Ipv4(a)) => Vec::from([SocketAddr::new(IpAddr::V4(a), port)]),
+            Some(Host::Ipv6(a)) => Vec::from([SocketAddr::new(IpAddr::V6(a), port)]),
+            None => return Err(Error::new(ErrorKind::Builder, "URL without a host")),
         };
-        let mut x = Error::new(ErrorKind::Connect, msg);
-        x.url = Some(url.clone());
-        if let Some(e) = last {
-            x.source = Some(e.into());
+
+        let mut connected: Option<TcpStream> = None;
+        let mut last_err: Option<io::Error> = None;
+        for addr in addrs.iter() {
+            match wire::with_deadline(cdl, TcpStream::connect(*addr)).await {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    let timed = e.kind() == io::ErrorKind::TimedOut;
+                    last_err = Some(e);
+                    if timed {
+                        break;
+                    }
+                }
+            }
         }
-        Err(x)
+        let tcp = match connected {
+            Some(s) => s,
+            None => {
+                return match last_err {
+                    Some(e) => {
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            Err(Error::new(
+                                ErrorKind::Timeout,
+                                `connect to ${key} timed out`.to_string(),
+                            )
+                            .with_url(url.clone())
+                            .with_cause(Cause::Io(e)))
+                        } else {
+                            Err(Error::new(
+                                ErrorKind::Connect,
+                                `cannot connect to ${key}: ${e}`.to_string(),
+                            )
+                            .with_url(url.clone())
+                            .with_cause(Cause::Io(e)))
+                        }
+                    }
+                    None => Err(Error::new(
+                        ErrorKind::Connect,
+                        `no addresses for ${key}`.to_string(),
+                    )
+                    .with_url(url.clone())),
+                };
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        if url.scheme() == "https" {
+            self.tls_handshake(tcp, url, cdl).await
+        } else {
+            Ok(NetStream::plain(tcp))
+        }
     }
 
-    // The TLS handshake over s for url's host.
-    fn tls_handshake(
+    // Runs the async TLS handshake over `s` for `url`'s host, bounded by
+    // `deadline`.
+    async fn tls_handshake(
         &self,
         s: TcpStream,
         url: &Url,
         deadline: Option<Instant>,
     ) -> Result<NetStream, Error> {
         let mut b = TlsConnector::builder();
-        for c in self.tls_roots.iter() {
+        for c in self.inner.tls_roots.iter() {
             b.add_root_certificate(c.clone());
         }
-        b.disable_built_in_roots(!self.tls_built_in_roots);
-        b.danger_accept_invalid_certs(self.tls_invalid_certs);
-        b.danger_accept_invalid_hostnames(self.tls_invalid_hostnames);
-        if self.http1_only {
+        b.disable_built_in_roots(!self.inner.tls_built_in_roots);
+        b.danger_accept_invalid_certs(self.inner.tls_invalid_certs);
+        b.danger_accept_invalid_hostnames(self.inner.tls_invalid_hostnames);
+        if self.inner.http1_only {
             b.request_alpns(&["http/1.1"]);
         } else {
             b.request_alpns(&["h2", "http/1.1"]);
         }
-        let fail = |e: crate::tls::Error| -> Error {
-            // (A handshake past the deadline is a timeout.)
-            let timed = io::Error::from(e.clone()).kind() == io::ErrorKind::TimedOut;
-            let kind = if timed {
-                ErrorKind::Timeout
-            } else {
-                ErrorKind::Connect
-            };
-            let mut x = Error::new(kind, e.to_string());
-            x.url = Some(url.clone());
-            x.source = Some(e.into());
-            x
-        };
-        let c = match b.build() {
+        let connector = match b.build() {
             Ok(c) => c,
-            Err(e) => return Err(fail(e)),
+            Err(e) => return Err(Error::from(e).with_url(url.clone())),
         };
         let host = match url.host() {
-            Some(crate::url::Host::Domain(d)) => d,
-            Some(crate::url::Host::Ipv4(a)) => a.to_string(),
-            Some(crate::url::Host::Ipv6(a)) => a.to_string(),
+            Some(Host::Domain(d)) => d.to_string(),
+            Some(Host::Ipv4(a)) => a.to_string(),
+            Some(Host::Ipv6(a)) => a.to_string(),
             None => String::new(),
         };
-        let _ = s.set_deadline(deadline);
-        match c.connect(host.as_str(), s.clone()) {
+        let hs = match deadline {
+            Some(t) => match timeout_at(t, connector.connect(host.as_str(), s)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(Error::new(ErrorKind::Timeout, "TLS handshake timed out")
+                        .with_url(url.clone())
+                        .with_cause(Cause::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out",
+                        ))));
+                }
+            },
+            None => connector.connect(host.as_str(), s).await,
+        };
+        match hs {
             Ok(t) => Ok(NetStream::tls(t)),
-            Err(e) => {
-                s.close();
-                Err(fail(e))
-            }
+            Err(e) => Err(Error::from(e).with_url(url.clone())),
         }
     }
 
-    fn round_trip(
+    // Executes one HTTP/1.1 request/response exchange on `conn`, returning the
+    // connection to the pool when the response body reaches clean EOF.
+    async fn round_trip(
         &self,
-        conn: &mut Conn,
+        mut conn: BufReader<NetStream>,
+        key: &str,
         req: &mut Request,
         head: &str,
         url: &Url,
+        deadline: Option<Instant>,
     ) -> Result<Response, Error> {
-        let mut w = conn.stream.clone();
-        let with_err_url = |e: Error| -> Error {
-            let mut x = e;
-            x.url = Some(url.clone());
-            x
-        };
-        let chunked = req.body.len().is_none() && !req.headers.contains_key("content-length");
-        // The head and a short body in one write.
-        match req.body.as_bytes() {
-            Some(b) if b.len() <= 16384 && !chunked => {
-                let mut all: Vec<u8> = Vec::with_capacity(head.len() + b.len());
-                all.extend_from_slice(head.as_bytes());
-                all.extend_from_slice(b);
-                if let Err(e) = w.write_all(all.as_slice()) {
-                    return Err(with_err_url(Error::from(e)));
-                }
-            }
-            _ => {
-                if let Err(e) = w.write_all(head.as_bytes()) {
-                    return Err(with_err_url(Error::from(e)));
-                }
-                if let Err(e) = wire::write_body(&mut w, &mut req.body, chunked) {
-                    return Err(with_err_url(Error::from(e)));
-                }
-            }
+        let write_res =
+            wire::with_deadline(deadline, write_request(conn.get_mut(), head, req)).await;
+        if let Err(e) = write_res {
+            return Err(Error::from(e).with_url(url.clone()));
         }
-        // The status line, skipping 1xx responses.
+
+        // Read the status line and headers, skipping 1xx responses except 101.
         let (version, code, headers) = loop {
-            let line = match wire::read_line(conn.r, 65536) {
-                Ok(Some(l)) => l,
-                Ok(None) => {
-                    return Err(with_err_url(Error::new(
-                        ErrorKind::Connect,
-                        "connection closed before the response",
-                    )));
-                }
-                Err(e) => return Err(with_err_url(head_error(e))),
-            };
+            let line =
+                match wire::with_head_deadline(deadline, wire::read_line(&mut conn, 65536)).await {
+                    Ok(Some(l)) => l,
+                    Ok(None) => {
+                        return Err(Error::new(
+                            ErrorKind::Connect,
+                            "connection closed before the response",
+                        )
+                        .with_url(url.clone()));
+                    }
+                    Err(e) => return Err(head_error(e).with_url(url.clone())),
+                };
             let (v, c) = match parse_status_line(line.as_str()) {
                 Some(x) => x,
                 None => {
-                    return Err(with_err_url(Error::new(
+                    return Err(Error::new(
                         ErrorKind::Protocol,
                         `malformed status line ${line:?}`.to_string(),
-                    )));
+                    )
+                    .with_url(url.clone()));
                 }
             };
-            let h = match wire::read_headers(conn.r, 1 << 20) {
+            let h = match wire::with_head_deadline(deadline, wire::read_headers(&mut conn, 1 << 20))
+                .await
+            {
                 Ok(h) => h,
-                Err(e) => return Err(with_err_url(head_error(e))),
+                Err(e) => return Err(head_error(e).with_url(url.clone())),
             };
             if c >= 100 && c < 200 && c != 101 {
                 continue;
             }
             break (v, c, h);
         };
+
         let no_body =
             req.method == Method::HEAD || code == 204 || code == 304 || (code >= 100 && code < 200);
         let (mode, len) = if no_body {
@@ -1274,46 +1057,80 @@ impl Client {
         } else {
             match wire::framing(&headers) {
                 Ok(f) => f,
-                Err(e) => return Err(with_err_url(head_error(e))),
+                Err(e) => return Err(head_error(e).with_url(url.clone())),
             }
         };
         let keep = mode != wire::TO_CLOSE
             && !headers.has_token("connection", "close")
             && !req.headers.has_token("connection", "close")
             && (version == Version::HTTP_11 || headers.has_token("connection", "keep-alive"));
-        let inc = wire::incoming(conn.r, mode, len);
-        let me = self.clone();
-        let c = (*conn).clone();
+
+        let mut inc = Incoming::new(conn, mode, len).with_deadline(deadline);
         if keep {
-            inc.set_on_done(|| me.put_idle(c));
+            let weak_pool: Weak<Mutex<Pool>> = Arc::downgrade(&self.inner.pool);
+            let pool_key = key.to_string();
+            inc = inc.with_on_done(move |c: BufReader<NetStream>| {
+                if let Some(pool) = weak_pool.upgrade() {
+                    put_idle(&pool, pool_key, c);
+                }
+            });
         }
         let body_len = if mode == wire::LEN { Some(len) } else { None };
         let mut resp = Response::new(StatusCode(code));
         resp.version = version;
         resp.headers = headers;
-        resp.body = Body::from_reader(inc, body_len);
+        resp.body = Body::from_reader_with_len(inc, body_len);
         resp.url = Some(url.clone());
         Ok(resp)
     }
 }
 
-// Whether req may be sent again after failing on a reused connection (the
-// server may have acted on it: as Go's, only for idempotent methods or
-// with an idempotency key, and a body that can be sent again).
+// Writes an HTTP/1.1 request head and body to `w` and flushes.
+async fn write_request(w: &mut NetStream, head: &str, req: &mut Request) -> io::Result<()> {
+    let chunked = req.body.len().is_none() && !req.headers.contains_key("content-length");
+    // Coalesce the head and a short in-memory body into one write.
+    let coalesced: Option<Vec<u8>> = if !chunked {
+        match req.body.as_bytes() {
+            Some(b) if b.len() <= 16384 => {
+                let mut all: Vec<u8> = Vec::with_capacity(head.len() + b.len());
+                all.extend_from_slice(head.as_bytes());
+                all.extend_from_slice(b);
+                Some(all)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match coalesced {
+        Some(all) => {
+            w.write_all(all.as_slice()).await?;
+        }
+        None => {
+            w.write_all(head.as_bytes()).await?;
+            wire::write_body(w, &mut req.body, chunked).await?;
+        }
+    }
+    w.flush().await
+}
+
+// Whether `req` may be sent again after failing on a reused connection:
+// only for idempotent methods (or with an idempotency key) and a replayable
+// in-memory body.
 fn replayable(req: &Request) -> bool {
-    let m = req.method.clone();
-    let idempotent = m == Method::GET
-        || m == Method::HEAD
-        || m == Method::OPTIONS
-        || m == Method::TRACE
-        || m == Method::PUT
-        || m == Method::DELETE
+    let m = req.method.as_str();
+    let idempotent = m == "GET"
+        || m == "HEAD"
+        || m == "OPTIONS"
+        || m == "TRACE"
+        || m == "PUT"
+        || m == "DELETE"
         || req.headers.contains_key("idempotency-key")
         || req.headers.contains_key("x-idempotency-key");
     idempotent && req.body.as_bytes().is_some()
 }
 
-// "HTTP/1.1 200 OK" -> (version, code).
+// Parses `"HTTP/1.1 200 OK"` -> `(version, code)`.
 fn parse_status_line(line: &str) -> Option<(Version, u16)> {
     let version = if line.starts_with("HTTP/1.1 ") {
         Version::HTTP_11
@@ -1336,32 +1153,13 @@ fn parse_status_line(line: &str) -> Option<(Version, u16)> {
     Some((version, code))
 }
 
-/// A request being built, made by [`Client::get`], [`Client::post`],
-/// [`Client::request`] and the like.
+/// A consuming builder for an HTTP request, made by [`Client::get`],
+/// [`Client::post`], [`Client::request`] and the like.
 ///
-/// Each method returns a changed copy of the builder, so the calls chain;
-/// [`RequestBuilder::send`] sends the request with the client that made
-/// the builder, and [`RequestBuilder::build`] returns it as a
-/// [`Request`] instead.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::Client;
-///
-/// let req = Client::new()
-///     .post("http://example.com/api")
-///     .query(&[("v", "2")])
-///     .header("Accept", "application/json")
-///     .bearer_auth("token123")
-///     .body("payload")
-///     .build()
-///     .unwrap();
-/// assert_eq(req.uri(), "/api?v=2");
-/// assert_eq(req.header("authorization"), Some("Bearer token123"));
-/// assert_eq(req.body().len(), Some(7));
-/// ```
-#[derive(Clone)]
+/// Each method consumes `self` and returns the updated builder;
+/// [`RequestBuilder::send`] sends the request asynchronously with the client
+/// that created the builder, and [`RequestBuilder::build`] returns the built
+/// [`Request`] without sending it.
 pub struct RequestBuilder {
     client: Client,
     req: Request,
@@ -1370,174 +1168,62 @@ pub struct RequestBuilder {
 }
 
 impl RequestBuilder {
-    /// Adds a value to the header `name` of the request (after any it
-    /// has).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let req = Client::new()
-    ///     .get("http://example.com/")
-    ///     .header("Accept", "text/html")
-    ///     .header("Accept", "text/plain")
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(
-    ///     req.headers().get_all("accept"),
-    ///     Vec::from(["text/html", "text/plain"]),
-    /// );
-    /// ```
-    pub fn header(&self, name: &str, value: &str) -> RequestBuilder {
-        let mut b = self.clone();
-        b.req.headers.append(name, value);
-        b
+    /// Appends a value to the header `name` of the request.
+    pub fn header(mut self, name: &str, value: &str) -> RequestBuilder {
+        self.req.headers.append(name, value);
+        self
     }
 
-    /// Adds all the values of `h` to the request's headers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Client, HeaderMap};
-    ///
-    /// let mut h = HeaderMap::new();
-    /// h.insert("X-Trace", "1");
-    /// h.insert("X-Debug", "on");
-    /// let req = Client::new()
-    ///     .get("http://example.com/")
-    ///     .headers(h)
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(req.header("x-debug"), Some("on"));
-    /// ```
-    pub fn headers(&self, h: HeaderMap) -> RequestBuilder {
-        let mut b = self.clone();
+    /// Appends all the header pairs of `h` to the request's headers.
+    pub fn headers(mut self, h: HeaderMap) -> RequestBuilder {
         for (k, v) in h.iter() {
-            b.req.headers.append(k.as_str(), v.as_str());
+            self.req.headers.append(k.as_str(), v.as_str());
         }
-        b
+        self
     }
 
     /// Appends the name-value pairs to the query of the request's URL,
     /// percent-encoding them.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let req = Client::new()
-    ///     .get("http://example.com/search?lang=en")
-    ///     .query(&[("q", "navi lang"), ("page", "2")])
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(req.uri(), "/search?lang=en&q=navi+lang&page=2");
-    /// ```
-    pub fn query(&self, pairs: &[(&str, &str)]) -> RequestBuilder {
-        let mut b = self.clone();
+    pub fn query(mut self, pairs: &[(&str, &str)]) -> RequestBuilder {
         {
-            let mut q = b.req.url.query_pairs_mut();
+            let mut q = self.req.url.query_pairs_mut();
             for (k, v) in pairs.iter() {
                 q.append_pair(*k, *v);
             }
         }
-        b.req.target = wire::target_of(&b.req.url);
-        b
+        self.req.target = wire::target_of(&self.req.url);
+        self
     }
 
     /// Adds an `Authorization` header for HTTP basic authentication with
-    /// the user name and password.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let req = Client::new()
-    ///     .get("http://example.com/")
-    ///     .basic_auth("aladdin", Some("opensesame"))
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(
-    ///     req.header("authorization"),
-    ///     Some("Basic YWxhZGRpbjpvcGVuc2VzYW1l"),
-    /// );
-    /// ```
-    pub fn basic_auth(&self, user: &str, password: Option<&str>) -> RequestBuilder {
+    /// `user` and optional `password`.
+    pub fn basic_auth(self, user: &str, password: Option<&str>) -> RequestBuilder {
         let cred = match password {
             Some(p) => `${user}:${p}`.to_string(),
             None => `${user}:`.to_string(),
         };
-        self.header(
-            "Authorization",
-            `Basic ${base64(cred.as_bytes())}`.to_string().as_str(),
-        )
+        let encoded = BASE64_STANDARD.encode(cred.as_bytes());
+        self.header("Authorization", `Basic ${encoded}`.to_string().as_str())
     }
 
     /// Adds an `Authorization` header with the bearer token.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let req = Client::new()
-    ///     .get("http://example.com/")
-    ///     .bearer_auth("abc")
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(req.header("authorization"), Some("Bearer abc"));
-    /// ```
-    pub fn bearer_auth(&self, token: &str) -> RequestBuilder {
+    pub fn bearer_auth(self, token: &str) -> RequestBuilder {
         self.header("Authorization", `Bearer ${token}`.to_string().as_str())
     }
 
     /// Sets the request's body.
     ///
     /// No `Content-Type` is set. A body of known length is sent with a
-    /// `Content-Length`; a [`Body::from_reader`] of unknown length is sent
-    /// chunked (over HTTP/1.1).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let req = Client::new()
-    ///     .put("http://example.com/file.txt")
-    ///     .body("contents")
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(req.body().as_bytes(), Some(b"contents"));
-    /// ```
-    pub fn body<B: Into<Body>>(&self, body: B) -> RequestBuilder {
-        let mut b = self.clone();
-        b.req.body = body.into();
-        b
+    /// `Content-Length`; a streaming body of unknown length is sent chunked
+    /// over HTTP/1.1.
+    pub fn body<B: Into<Body>>(mut self, body: B) -> RequestBuilder {
+        self.req.body = body.into();
+        self
     }
 
-    /// Sets the request's body to the pairs, encoded as an HTML form, and
-    /// its `Content-Type` to `application/x-www-form-urlencoded`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let req = Client::new()
-    ///     .post("http://example.com/login")
-    ///     .form(&[("user", "navi"), ("note", "a&b c")])
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(
-    ///     req.header("content-type"),
-    ///     Some("application/x-www-form-urlencoded"),
-    /// );
-    /// assert_eq(req.body().as_bytes(), Some(b"user=navi&note=a%26b+c"));
-    /// ```
-    pub fn form(&self, pairs: &[(&str, &str)]) -> RequestBuilder {
+    /// Sets the request's body to the pairs encoded as an HTML form, and its
+    /// `Content-Type` to `application/x-www-form-urlencoded`.
+    pub fn form(self, pairs: &[(&str, &str)]) -> RequestBuilder {
         let mut s = crate::url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in pairs.iter() {
             s.append_pair(*k, *v);
@@ -1553,171 +1239,65 @@ impl RequestBuilder {
     /// [`crate::json::to_string`]), and its `Content-Type` to
     /// `application/json` unless the request already has one.
     ///
-    /// If `x` cannot be serialized, [`RequestBuilder::send`] returns an
-    /// error of kind [`ErrorKind::Builder`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Client, serde::Serialize};
-    ///
-    /// #[derive(Serialize)]
-    /// struct NewUser {
-    ///     name: String,
-    /// }
-    ///
-    /// let mut req = Client::new()
-    ///     .post("http://example.com/users")
-    ///     .json(&NewUser {
-    ///         name: "navi".to_string(),
-    ///     })
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(req.header("content-type"), Some("application/json"));
-    /// assert_eq(req.text().unwrap(), r#"{"name":"navi"}"#);
-    /// ```
-    pub fn json<T: crate::serde::Serialize>(&self, x: &T) -> RequestBuilder {
-        let mut b = self.clone();
+    /// If `x` cannot be serialized, [`RequestBuilder::send`] or
+    /// [`RequestBuilder::build`] returns an error of kind
+    /// [`ErrorKind::Builder`].
+    pub fn json<T: crate::serde::Serialize>(mut self, x: &T) -> RequestBuilder {
         match crate::json::to_string(x) {
             Ok(s) => {
-                b.req.body = Body::from(s);
-                if !b.req.headers.contains_key("content-type") {
-                    b.req.headers.insert("Content-Type", "application/json");
+                self.req.body = Body::from(s);
+                if !self.req.headers.contains_key("content-type") {
+                    self.req.headers.insert("Content-Type", "application/json");
                 }
             }
-            Err(e) => b.err = Some(Error::new(ErrorKind::Builder, e.to_string())),
+            Err(e) => {
+                if self.err.is_none() {
+                    self.err = Some(Error::new(ErrorKind::Builder, e.to_string()));
+                }
+            }
         }
-        b
+        self
     }
 
-    /// Sets the time this request may take, from connecting until its
-    /// response's body has been read, in place of the client's
-    /// ([`ClientBuilder::timeout`]: see there).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::{http::Client, time::Duration};
-    ///
-    /// let resp = Client::new()
-    ///     .get("https://www.rust-lang.org")
-    ///     .timeout(Duration::from_secs(3))
-    ///     .send();
-    /// ```
-    pub fn timeout(&self, d: Duration) -> RequestBuilder {
-        let mut b = self.clone();
-        b.timeout = Some(d);
-        b
+    /// Sets the total timeout for this request, overriding the client's
+    /// [`ClientBuilder::timeout`].
+    pub fn timeout(mut self, d: Duration) -> RequestBuilder {
+        self.timeout = Some(d);
+        self
     }
 
-    /// Sets the HTTP version of the request.
-    ///
-    /// The version is only recorded in the [`Request`]: which version is
-    /// spoken is decided by the client's settings and the server
-    /// (HTTP/1.1, or HTTP/2 when it is negotiated).
-    pub fn version(&self, v: Version) -> RequestBuilder {
-        let mut b = self.clone();
-        b.req.version = v;
-        b
+    /// Sets the HTTP version recorded on the request.
+    pub fn version(mut self, v: Version) -> RequestBuilder {
+        self.req.version = v;
+        self
     }
 
-    /// Returns the request that was built, without sending it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error of kind [`ErrorKind::Builder`] if the URL was not
-    /// valid or the JSON body could not be serialized.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Client, Method};
-    ///
-    /// let req = Client::new()
-    ///     .delete("http://example.com/items/3")
-    ///     .build()
-    ///     .unwrap();
-    /// assert_eq(*req.method(), Method::DELETE);
-    /// assert_eq(req.uri(), "/items/3");
-    ///
-    /// assert(
-    ///     Client::new()
-    ///         .get("no scheme")
-    ///         .build()
-    ///         .unwrap_err()
-    ///         .is_builder(),
-    /// );
-    /// ```
-    pub fn build(&self) -> Result<Request, Error> {
-        match &self.err {
-            Some(e) => Err(e.clone()),
-            None => Ok(self.req.clone()),
+    /// Consumes the builder and returns the built [`Request`], without
+    /// sending it.
+    pub fn build(self) -> Result<Request, Error> {
+        match self.err {
+            Some(e) => Err(e),
+            None => Ok(self.req),
         }
     }
 
-    /// Sends the request with the client and returns the response.
-    ///
-    /// This is [`Client::execute`] with the built request, and this
-    /// builder's timeout if it has one. It returns once the response's
-    /// head has arrived; the body is read with [`Response::text`] and the
-    /// like.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the request could not be built
-    /// ([`RequestBuilder::build`]), or if sending it fails as described
-    /// for [`Client::execute`].
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # fn main() -> Result<(), std::http::Error> {
-    /// use std::http::Client;
-    ///
-    /// let resp = Client::new().get("https://www.rust-lang.org").send()?;
-    /// assert(resp.status().is_success());
-    /// let html = resp.text()?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn send(&self) -> Result<Response, Error> {
-        let req = self.build()?;
-        let t = match self.timeout {
+    /// Sends the request asynchronously with the client and returns the
+    /// response once its head has arrived.
+    pub async fn send(self) -> Result<Response, Error> {
+        let client = self.client;
+        let timeout = match self.timeout {
             Some(d) => Some(d),
-            None => self.client.timeout,
+            None => client.inner.timeout,
         };
-        self.client.execute_timeout(req, t)
+        let req = match self.err {
+            Some(e) => return Err(e),
+            None => self.req,
+        };
+        client.execute_timeout(req, timeout).await
     }
 }
 
-fn base64(b: &[u8]) -> String {
-    let t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
-    let mut s = String::with_capacity((b.len() + 2) / 3 * 4);
-    let mut i = 0;
-    while i < b.len() {
-        let n = b.len() - i;
-        let x = (b[i] as u32) << 16
-            | (if n > 1 { b[i + 1] as u32 } else { 0 }) << 8
-            | (if n > 2 { b[i + 2] as u32 } else { 0 });
-        s.push(t[(x >> 18 & 63) as usize] as char);
-        s.push(t[(x >> 12 & 63) as usize] as char);
-        s.push(if n > 1 {
-            t[(x >> 6 & 63) as usize] as char
-        } else {
-            '='
-        });
-        s.push(if n > 2 {
-            t[(x & 63) as usize] as char
-        } else {
-            '='
-        });
-        i += 3;
-    }
-    s
-}
-
-// The error of a response head not read: the stream's, or a protocol
-// error for a head that breaks the rules.
+// Converts a `wire::HeadError` into an HTTP client `Error`.
 fn head_error(e: wire::HeadError) -> Error {
     match e {
         wire::HeadError::Io(x) => Error::from(x),

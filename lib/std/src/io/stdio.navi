@@ -1,421 +1,209 @@
-//! Standard input (buffered, shared by every Stdin), locks of the
-//! standard streams and IsTerminal.
+//! The standard output streams, as Rust's: Stdout (line buffered) and
+//! Stderr (unbuffered), each behind a lock a thread may take again (a
+//! reentrant mutex: print within a Display of print's works). (Reading the
+//! standard input is I/O: async, phase F.)
 
 use crate::{
-    io::{self, BufRead, Lines, Read, Stderr, Stdout, Write},
+    cell::{Cell, RefCell},
+    fmt::{self, Display},
+    io::{LineWriter, Result, Write},
+    marker::{Send, Sync},
+    ops::{Deref, DerefMut, Drop},
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
     string::String,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        futex::RawMutex,
+    },
+    vec::Vec,
 };
 
-// The buffer of standard input: every Stdin and StdinLock reads through
-// it, so that what one read ahead the next one sees. Each read (a whole
-// line for read_line and read_until) holds MU.
-static MU: crate::sync::Mutex = crate::sync::Mutex::new();
-static mut BUF: Vec<u8> = Vec::new();
-static mut POS: usize = 0;
-static mut FILLED: usize = 0;
+// A mutex its holder may lock again (Rust's ReentrantLock): the owner's
+// thread id (0: none) and how many times it locked.
+struct ReentrantLock<T> {
+    mutex: RawMutex,
+    owner: AtomicU64,
+    count: Cell<u32>,
+    data: T,
+}
 
-fn fill() -> io::Result<&[u8]> {
-    if POS >= FILLED {
-        if BUF.len() == 0 {
-            BUF = crate::sys::zeroed(8192);
+unsafe impl<T: Send> Sync for ReentrantLock<T> {}
+
+unsafe impl<T: Send> Send for ReentrantLock<T> {}
+
+struct ReentrantGuard<'a, T> {
+    lock: &'a ReentrantLock<T>,
+}
+
+impl<T> ReentrantLock<T> {
+    const fn new(data: T) -> ReentrantLock<T> {
+        ReentrantLock {
+            mutex: RawMutex::new(),
+            owner: AtomicU64::new(0),
+            count: Cell::new(0),
+            data,
         }
-        let n = match crate::sys::read(crate::sys::stdio_fd(0), BUF.as_mut_slice()) {
-            Ok(n) => n,
-            // A closed standard input reads as empty (as in Rust).
-            Err(e) => {
-                if e.raw_os_error() == Some(crate::sys::EBADF) {
-                    0
-                } else {
-                    return Err(e);
-                }
-            }
-        };
-        POS = 0;
-        FILLED = n;
-    }
-    Ok(&BUF[POS..FILLED])
-}
-
-fn consume(amt: usize) {
-    POS = if POS + amt > FILLED {
-        FILLED
-    } else {
-        POS + amt
-    };
-}
-
-fn read_buffered(out: &mut [u8]) -> io::Result<usize> {
-    MU.lock();
-    defer MU.unlock();
-    let avail = fill()?;
-    let n = if avail.len() < out.len() {
-        avail.len()
-    } else {
-        out.len()
-    };
-    out[0..n].copy_from_slice(&avail[0..n]);
-    consume(n);
-    Ok(n)
-}
-
-/// A handle to the standard input stream of a process.
-///
-/// Each handle is a shared reference to a global buffer of input data to this
-/// process (8 KiB): what one `Stdin` or [`StdinLock`] read ahead, the next read
-/// through any of them sees. Created by the [`stdin`] function. `Stdin`
-/// implements [`Read`]; for [`BufRead`]'s methods call [`Stdin::lock`], or use
-/// [`Stdin::read_line`] and [`Stdin::lines`].
-///
-/// Each read holds a lock (a whole line for [`read_line`](Stdin::read_line)
-/// and `read_until`), so green threads reading standard input at once each
-/// get whole reads and lines. Unlike Rust's, [`StdinLock`] does not hold the
-/// lock between reads (there is no Drop to release it). A closed standard
-/// input reads as empty.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::io::Read;
-///
-/// fn main() -> std::io::Result<()> {
-///     let mut buffer = String::new();
-///     std::io::stdin().read_to_string(&mut buffer)?;
-///     println(`read ${buffer.len()} bytes`);
-///     Ok(())
-/// }
-/// ```
-#[derive(Clone)]
-pub struct Stdin {}
-
-/// Constructs a new handle to the standard input of the current process.
-///
-/// Every handle reads through the same global buffer (see [`Stdin`]).
-///
-/// # Examples
-///
-/// ```no_run
-/// fn main() -> std::io::Result<()> {
-///     let mut name = String::new();
-///     println("What is your name?");
-///     std::io::stdin().read_line(&mut name)?;
-///     println(`Hello, ${name.trim()}!`);
-///     Ok(())
-/// }
-/// ```
-pub fn stdin() -> Stdin {
-    Stdin {}
-}
-
-impl Stdin {
-    /// Locks this handle and reads a line of input, appending it to the
-    /// specified buffer.
-    ///
-    /// This is [`BufRead::read_line`] on the standard input: the line is
-    /// appended with its newline (if any), and the number of bytes read is
-    /// returned; `Ok(0)` means the input has ended.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`BufRead::read_line`]: an error reading the standard
-    /// input, or [`ErrorKind::InvalidData`](crate::io::ErrorKind::InvalidData)
-    /// if the line is not valid UTF-8.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// fn main() -> std::io::Result<()> {
-    ///     let mut input = String::new();
-    ///     while std::io::stdin().read_line(&mut input)? > 0 {
-    ///         print(`echo: ${input}`);
-    ///         input.clear();
-    ///     }
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn read_line(&self, buf: &mut String) -> io::Result<usize> {
-        self.lock().read_line(buf)
     }
 
-    /// Locks this handle to the standard input stream, returning a readable
-    /// guard that implements [`BufRead`].
-    ///
-    /// There is no lock in navi: a [`StdinLock`] reads through the shared
-    /// buffer and does not keep other threads from reading (see
-    /// spec/std-diff.md).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::io::BufRead;
-    ///
-    /// fn main() -> std::io::Result<()> {
-    ///     let mut handle = std::io::stdin().lock();
-    ///     let mut first = String::new();
-    ///     handle.read_line(&mut first)?;
-    ///     println(`first line: ${first.trim_end()}`);
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn lock(&self) -> StdinLock {
-        StdinLock {}
-    }
-
-    /// Consumes this handle and returns an iterator over input lines.
-    ///
-    /// This is [`BufRead::lines`] on the standard input: each line comes
-    /// without its newline, as an `io::Result<String>`.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// fn main() {
-    ///     let mut count = 0;
-    ///     for line in std::io::stdin().lines() {
-    ///         let line = line.unwrap();
-    ///         if !line.is_empty() {
-    ///             count += 1;
-    ///         }
-    ///     }
-    ///     println(`${count} non-empty lines`);
-    /// }
-    /// ```
-    pub fn lines(self) -> Lines<StdinLock> {
-        self.lock().lines()
+    fn lock(&self) -> ReentrantGuard<T> {
+        let me = crate::thread::current().id().as_u64();
+        if self.owner.load(Ordering::Relaxed) == me {
+            self.count.set(self.count.get() + 1);
+        } else {
+            self.mutex.lock();
+            self.owner.store(me, Ordering::Relaxed);
+            self.count.set(1);
+        }
+        ReentrantGuard { lock: self }
     }
 }
 
-impl Read for Stdin {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        read_buffered(buf)
+impl<'a, T> Deref for ReentrantGuard<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.lock.data
     }
 }
 
-/// A "locked" reference to the [`Stdin`] handle, which implements [`Read`] and
-/// [`BufRead`].
-///
-/// This handle is returned by [`Stdin::lock`]. It reads through the global
-/// buffer every [`Stdin`] shares; unlike Rust's, it locks nothing (see
-/// spec/std-diff.md).
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::io::BufRead;
-///
-/// fn main() -> std::io::Result<()> {
-///     let mut words = 0;
-///     for line in std::io::stdin().lock().lines() {
-///         words += line?.split_whitespace().count();
-///     }
-///     println(`${words} words`);
-///     Ok(())
-/// }
-/// ```
-#[derive(Clone)]
-pub struct StdinLock {}
-
-impl Read for StdinLock {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        read_buffered(buf)
-    }
-}
-
-impl BufRead for StdinLock {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        MU.lock();
-        defer MU.unlock();
-        fill()
-    }
-
-    fn consume(&mut self, amt: usize) {
-        MU.lock();
-        defer MU.unlock();
-        consume(amt);
-    }
-
-    /// As BufRead's, holding the lock throughout: the bytes up to `byte`
-    /// are one read's.
-    fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
-        MU.lock();
-        defer MU.unlock();
-        let mut total = 0;
-        loop {
-            let available = match fill() {
-                Ok(b) => b,
-                Err(e) => {
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(e);
-                }
-            };
-            let n = available.len();
-            let i = crate::rt::native::mem_find(available.as_ptr(), byte, n);
-            let found = i < n;
-            let used = if found { i + 1 } else { n };
-            buf.extend_from_slice(&available[0..used]);
-            consume(used);
-            total += used;
-            if found || used == 0 {
-                return Ok(total);
-            }
+impl<'a, T> Drop for ReentrantGuard<'a, T> {
+    fn drop(&mut self) {
+        let c = self.lock.count.get() - 1;
+        self.lock.count.set(c);
+        if c == 0 {
+            self.lock.owner.store(0, Ordering::Relaxed);
+            self.lock.mutex.unlock();
         }
     }
 }
 
-/// A "locked" handle to the standard output, returned by [`Stdout::lock`].
-///
-/// It does not hold the lock (navi has no Drop to release it): a `StdoutLock`
-/// forwards each write to [`Stdout`], so writes of different threads are not
-/// interleaved within one `write` call, but may be between calls.
-///
-/// # Examples
-///
-/// ```
-/// use std::io::Write;
-///
-/// fn main() -> std::io::Result<()> {
-///     let mut out = std::io::stdout().lock();
-///     out.write_all(b"one\n")?;
-///     out.write_all(b"two\n")?;
-///     Ok(())
-/// }
-/// ```
-pub struct StdoutLock {
-    out: Stdout,
+// A standard stream's file descriptor (handle).
+struct Raw(u32);
+
+impl Write for Raw {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        // (A closed stream takes everything: Rust's EBADF handling.)
+        match crate::sys::write(crate::sys::stdio_fd(self.0 as i32), buf) {
+            Err(e) if e.raw_os_error() == crate::option::Option::Some(9) => Ok(buf.len()),
+            r => r,
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
-/// A "locked" handle to the standard error, returned by [`Stderr::lock`].
-///
-/// There is no lock in navi: a `StderrLock` forwards each write to [`Stderr`].
-///
-/// # Examples
-///
-/// ```
-/// use std::io::Write;
-///
-/// fn main() -> std::io::Result<()> {
-///     let mut err = std::io::stderr().lock();
-///     err.write_all(b"a diagnostic\n")?;
-///     Ok(())
-/// }
-/// ```
-pub struct StderrLock {
-    out: Stderr,
+static STDOUT: OnceLock<ReentrantLock<RefCell<LineWriter<Raw>>>> = OnceLock::new();
+static STDERR: ReentrantLock<RefCell<Raw>> = ReentrantLock::new(RefCell::new(Raw(2)));
+
+/// A handle to the standard output (line buffered, shared).
+pub struct Stdout {
+    _p: (),
+}
+
+/// The standard output locked.
+pub struct StdoutLock<'a> {
+    inner: ReentrantGuard<'a, RefCell<LineWriter<Raw>>>,
+}
+
+fn stdout_lock() -> &'static ReentrantLock<RefCell<LineWriter<Raw>>> {
+    STDOUT.get_or_init(|| ReentrantLock::new(RefCell::new(LineWriter::new(Raw(1)))))
+}
+
+/// The standard output.
+pub fn stdout() -> Stdout {
+    Stdout { _p: () }
 }
 
 impl Stdout {
-    /// Locks this handle to the standard output stream, returning a writable
-    /// guard.
-    ///
-    /// There is no lock in navi: the returned [`StdoutLock`] forwards its
-    /// writes to the standard output (see spec/std-diff.md).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::io::Write;
-    ///
-    /// fn main() -> std::io::Result<()> {
-    ///     let stdout = std::io::stdout();
-    ///     let mut handle = stdout.lock();
-    ///     handle.write_all(b"hello world\n")?;
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn lock(&self) -> StdoutLock {
+    pub fn lock(&self) -> StdoutLock<'static> {
         StdoutLock {
-            out: crate::io::stdout(),
+            inner: stdout_lock().lock(),
         }
     }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.lock().write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.lock().write_all(buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.lock().flush()
+    }
+}
+
+impl<'a> Write for StdoutLock<'a> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.inner.borrow_mut().write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.inner.borrow_mut().write_all(buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.inner.borrow_mut().flush()
+    }
+}
+
+/// A handle to the standard error (unbuffered, shared).
+pub struct Stderr {
+    _p: (),
+}
+
+/// The standard error locked.
+pub struct StderrLock<'a> {
+    inner: ReentrantGuard<'a, RefCell<Raw>>,
+}
+
+/// The standard error.
+pub fn stderr() -> Stderr {
+    Stderr { _p: () }
 }
 
 impl Stderr {
-    /// Locks this handle to the standard error stream, returning a writable
-    /// guard.
-    ///
-    /// There is no lock in navi: the returned [`StderrLock`] forwards its
-    /// writes to the standard error.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::io::Write;
-    ///
-    /// fn main() -> std::io::Result<()> {
-    ///     let stderr = std::io::stderr();
-    ///     let mut handle = stderr.lock();
-    ///     handle.write_all(b"hello world\n")?;
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn lock(&self) -> StderrLock {
+    pub fn lock(&self) -> StderrLock<'static> {
         StderrLock {
-            out: crate::io::stderr(),
+            inner: STDERR.lock(),
         }
     }
 }
 
-impl Write for StdoutLock {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.out.write(buf)
+impl Write for Stderr {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.lock().write(buf)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.lock().write_all(buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
         Ok(())
     }
 }
 
-impl Write for StderrLock {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.out.write(buf)
+impl<'a> Write for StderrLock<'a> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.inner.borrow_mut().write(buf)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> Result<()> {
         Ok(())
     }
 }
 
-/// Trait to determine if a descriptor/handle refers to a terminal/tty.
-///
-/// [`Stdin`], [`Stdout`], [`Stderr`] and [`File`](crate::fs::File) implement
-/// it. A program can use it to decide whether to color its output or to show
-/// prompts.
-///
-/// # Examples
-///
-/// ```
-/// use std::io::IsTerminal;
-///
-/// let colored = std::io::stdout().is_terminal();
-/// if colored {
-///     println("\x1b[1mbold\x1b[0m");
-/// } else {
-///     println("plain");
-/// }
-/// ```
+/// Whether a stream is a terminal.
 pub trait IsTerminal {
-    /// Returns `true` if the descriptor/handle refers to a terminal/tty.
-    ///
-    /// On Windows, it is `true` for a console; an MSYS or Cygwin terminal (a
-    /// pipe) gives `false`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::io::IsTerminal;
-    ///
-    /// if std::io::stdin().is_terminal() {
-    ///     println("interactive");
-    /// }
-    /// ```
     fn is_terminal(&self) -> bool;
-}
-
-impl IsTerminal for Stdin {
-    fn is_terminal(&self) -> bool {
-        crate::sys::isatty(crate::sys::stdio_fd(0))
-    }
 }
 
 impl IsTerminal for Stdout {
@@ -427,5 +215,132 @@ impl IsTerminal for Stdout {
 impl IsTerminal for Stderr {
     fn is_terminal(&self) -> bool {
         crate::sys::isatty(crate::sys::stdio_fd(2))
+    }
+}
+
+// Whether any thread has captured its output (Rust's
+// OUTPUT_CAPTURE_USED: the thread local is not looked at before).
+static OUTPUT_CAPTURE_USED: AtomicBool = AtomicBool::new(false);
+
+#[thread_local]
+static OUTPUT_CAPTURE: Cell<Option<Arc<crate::sync::Mutex<Vec<u8>>>>> = Cell::new(None);
+
+/// Where this thread's print, eprint and panic messages go instead of the
+/// standard streams (None: back to them); the one before. (Rust's
+/// io::set_output_capture, what the test harness uses; threads this
+/// thread starts get it too.)
+#[doc(hidden)]
+pub fn set_output_capture(
+    sink: Option<Arc<crate::sync::Mutex<Vec<u8>>>>,
+) -> Option<Arc<crate::sync::Mutex<Vec<u8>>>> {
+    if sink.is_none() && !OUTPUT_CAPTURE_USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    OUTPUT_CAPTURE_USED.store(true, Ordering::Relaxed);
+    OUTPUT_CAPTURE.replace(sink)
+}
+
+/// This thread's capture (a new thread's start: it inherits it).
+pub(crate) fn output_capture() -> Option<Arc<crate::sync::Mutex<Vec<u8>>>> {
+    if !OUTPUT_CAPTURE_USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let c = OUTPUT_CAPTURE.take();
+    OUTPUT_CAPTURE.set(c.clone());
+    c
+}
+
+// print's: x (and a newline) to the stream, its lock held, or to the
+// thread's capture; a failure panics (Rust's "failed printing to stdout").
+pub(crate) fn print_to<T: Display>(err: bool, x: T, nl: bool) {
+    if let Some(c) = output_capture() {
+        let mut v = match c.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let _ = write_display(&mut *v, x, nl);
+        return;
+    }
+    let r = if err {
+        let mut l = stderr().lock();
+        write_display(&mut l, x, nl)
+    } else {
+        let mut l = stdout().lock();
+        write_display(&mut l, x, nl)
+    };
+    if let Err(e) = r {
+        crate::panic::panic(`failed printing to ${if err { "stderr" } else { "stdout" }}: ${e}`);
+    }
+}
+
+fn write_display<W: Write, T: Display>(w: &mut W, x: T, nl: bool) -> Result<()> {
+    if nl {
+        w.write_fmt(`${x}\n`)
+    } else {
+        w.write_fmt(`${x}`)
+    }
+}
+
+/// Flushes the standard output (at the program's end).
+pub(crate) fn flush_stdout() {
+    if let crate::option::Option::Some(l) = STDOUT.get() {
+        let g = l.lock();
+        let _ = g.borrow_mut().flush();
+    }
+}
+
+impl fmt::Debug for Stdout {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Stdout { .. }")
+    }
+}
+
+impl fmt::Debug for Stderr {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Stderr { .. }")
+    }
+}
+
+// --- The standard input (asynchronous only: docs/async.md) ------------------
+
+// The standard input's descriptor, read blocking (on the blocking pool).
+struct StdinRaw;
+
+impl crate::io::Read for StdinRaw {
+    fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+        crate::sys::read(crate::sys::stdio_fd(0), buf)
+    }
+}
+
+/// The standard input, read asynchronously (as tokio's: each read runs on
+/// the blocking pool). Wrap it in io::aio::BufReader for lines.
+pub struct Stdin {
+    inner: crate::io::blocking::Blocking<StdinRaw>,
+}
+
+/// The standard input.
+pub fn stdin() -> Stdin {
+    Stdin {
+        inner: crate::io::blocking::Blocking::new(StdinRaw),
+    }
+}
+
+impl crate::io::AsyncRead for Stdin {
+    fn poll_read(
+        self: crate::pin::Pin<&mut Self>,
+        cx: &mut crate::task::Context,
+        buf: &mut crate::io::ReadBuf,
+    ) -> crate::task::Poll<crate::io::Result<()>> {
+        crate::io::AsyncRead::poll_read(
+            crate::pin::Pin::new(&mut crate::pin::Pin::get_mut(self).inner),
+            cx,
+            buf,
+        )
+    }
+}
+
+impl fmt::Debug for Stdin {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Stdin { .. }")
     }
 }

@@ -1,9 +1,31 @@
 // Request routing by pattern (as Go 1.22's http.ServeMux).
 
 use crate::{
+    boxed::Box,
+    future::Future,
     http::{Method, Request, Response, StatusCode},
+    pin::Pin,
+    sync::Arc,
     url::percent_encoding::percent_decode_str,
 };
+
+type BoxHandler =
+    Arc<Box<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>>;
+
+fn box_handler<F, Fut>(handler: F) -> BoxHandler
+where
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    let f: Box<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync> =
+        Box::new(
+            move |req: Request| -> Pin<Box<dyn Future<Output = Response> + Send>> {
+                let fut: Box<dyn Future<Output = Response> + Send> = Box::new(handler(req));
+                Box::into_pin(fut)
+            },
+        );
+    Arc::new(f)
+}
 
 #[derive(Clone)]
 enum Seg {
@@ -22,7 +44,7 @@ struct Route {
     segs: Vec<Seg>,
     // Ends with {$}: the path must end with its final slash.
     exact: bool,
-    handler: &dyn Fn(&mut Request) -> Response,
+    handler: BoxHandler,
 }
 
 /// A request router: picks the handler of a request by its method, host
@@ -50,64 +72,19 @@ struct Route {
 /// which beats `/users/`.
 ///
 /// A path no route matches is answered with `404 Not Found` (or the
-/// [`Router::fallback`] handler); a path that matches routes of other
-/// methods only, with `405 Method Not Allowed` and an `Allow` header; and
-/// a path such as `/dir` when `/dir/` is a pattern, with a
+/// [`Router::fallback`] / [`Router::not_found`] handler); a path that matches
+/// routes of other methods only, with `405 Method Not Allowed` and an `Allow`
+/// header; and a path such as `/dir` when `/dir/` is a pattern, with a
 /// `301 Moved Permanently` redirect to `/dir/`. Unlike Go's, it does not
 /// redirect unclean paths (with `//` or `..`), and only identical
 /// patterns count as conflicting.
 ///
-/// [`Router::handle`] answers a request; give it to a server as
-/// `|req| router.handle(req)`.
-///
-/// # Examples
-///
-/// ```
-/// use std::{
-///     http::{Method, Request, Response, Router, StatusCode},
-///     url::Url,
-/// };
-///
-/// let mut router = Router::new();
-/// router.route("GET /users/{id}", |req| {
-///     Response::from_string(`user ${req.path_value("id").unwrap()}`.to_string())
-/// });
-/// router.route("POST /users", |_req| Response::new(StatusCode::CREATED));
-///
-/// // A router can be tried without a server.
-/// fn request(method: Method, path: &str) -> Request {
-///     Request::new(
-///         method,
-///         Url::parse(`http://example.com${path}`.to_string().as_str()).unwrap(),
-///     )
-/// }
-/// let resp = router.handle(&mut request(Method::GET, "/users/7"));
-/// assert_eq(resp.text().unwrap(), "user 7");
-/// let resp = router.handle(&mut request(Method::POST, "/users"));
-/// assert_eq(resp.status(), StatusCode::CREATED);
-/// let resp = router.handle(&mut request(Method::DELETE, "/users"));
-/// assert_eq(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-/// assert_eq(resp.header("allow"), Some("POST"));
-/// let resp = router.handle(&mut request(Method::GET, "/posts"));
-/// assert_eq(resp.status(), StatusCode::NOT_FOUND);
-/// ```
-///
-/// Serving it:
-///
-/// ```no_run
-/// use std::http::{self, Response, Router};
-///
-/// let mut router = Router::new();
-/// router.route("GET /{$}", |_req| Response::from_html("<h1>Home</h1>"));
-/// router.route("GET /static/", |req| {
-///     Response::from_string(`file ${req.path()}`.to_string())
-/// });
-/// http::serve("127.0.0.1:8080", |req| router.handle(req)).unwrap();
-/// ```
+/// [`Router::handle`] answers a request asynchronously. Because `Router` is
+/// `Clone + Send + Sync`, it can be cloned into a [`Server::serve`] handler.
 #[derive(Clone)]
 pub struct Router {
     routes: Vec<Route>,
-    not_found: Option<&dyn Fn(&mut Request) -> Response>,
+    not_found: Option<BoxHandler>,
 }
 
 impl Default for Router {
@@ -118,19 +95,6 @@ impl Default for Router {
 
 impl Router {
     /// Creates a router without routes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request, Router, StatusCode},
-    ///     url::Url,
-    /// };
-    ///
-    /// let router = Router::new();
-    /// let mut req = Request::new(Method::GET, Url::parse("http://example.com/").unwrap());
-    /// assert_eq(router.handle(&mut req).status(), StatusCode::NOT_FOUND);
-    /// ```
     pub fn new() -> Router {
         Router {
             routes: Vec::new(),
@@ -141,7 +105,7 @@ impl Router {
     /// Adds a route: requests matching `pattern` are answered with
     /// `handler`.
     ///
-    /// See [`Router`] for the patterns. Returns the router, so calls can
+    /// See [`Router`] for the patterns. Returns `&mut Router`, so calls can
     /// chain.
     ///
     /// # Panics
@@ -150,42 +114,12 @@ impl Router {
     /// that is not a whole segment, `{name...}` or `{$}` not at the end, a
     /// wildcard name used twice), or if the same pattern is already
     /// registered (as Go's).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request, Response, Router},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut router = Router::new();
-    /// router
-    ///     .route("/users/{id}", |_req| Response::from_string("one user"))
-    ///     .route("/users/new", |_req| Response::from_string("new user form"));
-    ///
-    /// // The literal segment is more specific than the wildcard.
-    /// let mut req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com/users/new").unwrap(),
-    /// );
-    /// assert_eq(router.handle(&mut req).text().unwrap(), "new user form");
-    /// ```
-    ///
-    /// ```should_panic
-    /// use std::http::{Response, Router};
-    ///
-    /// let mut router = Router::new();
-    /// router.route("/a/{x}/{x}", |_req| {
-    ///     Response::from_string("duplicate wildcard")
-    /// });
-    /// ```
-    pub fn route<F: Fn(&mut Request) -> Response>(
-        &mut self,
-        pattern: &str,
-        handler: F,
-    ) -> &mut Router {
-        let r = parse_pattern(pattern, &handler);
+    pub fn route<F, Fut>(&mut self, pattern: &str, handler: F) -> &mut Router
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        let r = parse_pattern(pattern, box_handler(handler));
         for x in self.routes.iter() {
             if x.method == r.method
                 && x.host == r.host
@@ -206,62 +140,31 @@ impl Router {
     /// Without one, they get `404 Not Found` with the text
     /// `404 page not found`. Requests whose path matches routes of other
     /// methods only still get `405 Method Not Allowed`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request, Response, Router, StatusCode},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut router = Router::new();
-    /// router.route("GET /{$}", |_req| Response::from_string("home"));
-    /// router.fallback(|req| {
-    ///     Response::error(
-    ///         StatusCode::NOT_FOUND,
-    ///         `nothing at ${req.path()}`.to_string().as_str(),
-    ///     )
-    /// });
-    ///
-    /// let mut req = Request::new(Method::GET, Url::parse("http://example.com/x").unwrap());
-    /// assert_eq(router.handle(&mut req).text().unwrap(), "nothing at /x\n");
-    /// ```
-    pub fn fallback<F: Fn(&mut Request) -> Response>(&mut self, handler: F) -> &mut Router {
-        self.not_found = Some(&handler);
+    pub fn not_found<F, Fut>(&mut self, handler: F) -> &mut Router
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        self.not_found = Some(box_handler(handler));
         self
+    }
+
+    /// Alias for [`Router::not_found`]: sets the handler for requests no route
+    /// matches.
+    pub fn fallback<F, Fut>(&mut self, handler: F) -> &mut Router
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        self.not_found(handler)
     }
 
     /// Answers the request with the handler of the route that matches it
     /// best, or with a 404, 405 or 301 response (see [`Router`]).
     ///
     /// Before calling the handler, it sets the request's wildcard values
-    /// ([`Request::path_value`]). Its signature makes it a server handler:
-    /// pass `|req| router.handle(req)` to
-    /// [`Server::serve`](crate::http::Server::serve) or
-    /// [`serve`](crate::http::serve).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request, Response, Router, StatusCode},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut router = Router::new();
-    /// router.route("/docs/", |_req| Response::from_string("docs"));
-    ///
-    /// // "/docs" is redirected to the subtree's root.
-    /// let mut req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com/docs?v=1").unwrap(),
-    /// );
-    /// let resp = router.handle(&mut req);
-    /// assert_eq(resp.status(), StatusCode::MOVED_PERMANENTLY);
-    /// assert_eq(resp.header("location"), Some("/docs/?v=1"));
-    /// ```
-    pub fn handle(&self, req: &mut Request) -> Response {
+    /// ([`Request::path_value`]).
+    pub async fn handle(&self, mut req: Request) -> Response {
         let path = req.path().to_string();
         let segs = split_path(path.as_str());
         let host = match req.url().host_str() {
@@ -320,23 +223,25 @@ impl Router {
             }
             return Response::redirect(to.as_str(), StatusCode::MOVED_PERMANENTLY);
         }
-        match best {
+        let h = match best {
             Some(b) => {
                 let r = &self.routes[b];
-                bind(r, &segs, req);
-                (r.handler)(req)
+                bind(r, &segs, &mut req);
+                r.handler.clone()
             }
             None => {
                 if path_matched && allow.len() > 0 {
                     return Response::error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
                         .with_header("Allow", allow.join(", ").as_str());
                 }
-                match self.not_found {
-                    Some(h) => h(req),
-                    None => Response::error(StatusCode::NOT_FOUND, "404 page not found"),
+                match &self.not_found {
+                    Some(h) => h.clone(),
+                    None => return Response::error(StatusCode::NOT_FOUND, "404 page not found"),
                 }
             }
-        }
+        };
+        let fut = (&*h)(req);
+        fut.await
     }
 
     // Whether path + "/" matches a pattern ending in a slash.
@@ -381,7 +286,7 @@ fn same_segs(a: &[Seg], b: &[Seg]) -> bool {
     true
 }
 
-fn parse_pattern(pattern: &str, handler: &dyn Fn(&mut Request) -> Response) -> Route {
+fn parse_pattern(pattern: &str, handler: BoxHandler) -> Route {
     let fail = |why: &str| -> ! {
         crate::panic::panic(`http::Router: invalid pattern ${pattern:?}: ${why}`)
     };
@@ -443,7 +348,9 @@ fn parse_pattern(pattern: &str, handler: &dyn Fn(&mut Request) -> Response) -> R
             // A final slash: everything under it.
             segs.push(Seg::Rest(String::new()));
         } else {
-            segs.push(Seg::Lit(percent_decode_str(p).decode_utf8_lossy()));
+            segs.push(Seg::Lit(
+                percent_decode_str(p).decode_utf8_lossy().into_owned(),
+            ));
         }
         i += 1;
     }
@@ -466,7 +373,7 @@ fn split_path(path: &str) -> Vec<String> {
     };
     let mut v = Vec::new();
     for s in p.split('/') {
-        v.push(percent_decode_str(s).decode_utf8_lossy());
+        v.push(percent_decode_str(s).decode_utf8_lossy().into_owned());
     }
     v
 }

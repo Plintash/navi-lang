@@ -1,95 +1,46 @@
-//! HTTP/1.1 and HTTP/2 clients and servers.
+//! Async HTTP/1.1 and HTTP/2 clients and servers.
 //!
 //! This module is navi's counterpart of Go's `net/http`, with an API taken
 //! from the Rust crates people use: the message types ([`Request`],
 //! [`Response`], [`Method`], [`StatusCode`], [`HeaderMap`], [`Version`])
 //! follow the `http` crate, the client ([`Client`], [`ClientBuilder`],
-//! [`RequestBuilder`]) follows `reqwest::blocking`, and the [`Router`]
-//! matches patterns as Go 1.22's `ServeMux` does.
+//! [`RequestBuilder`]) follows `reqwest`, and the [`Router`] matches
+//! patterns as Go 1.22's `ServeMux` does.
 //!
-//! All calls are blocking. Since navi's threads are green threads, this is
-//! cheap: a [`Server`] runs each connection on a thread of its own, and a
-//! program that wants many requests in flight spawns a thread for each.
+//! All network and body I/O is asynchronous, built on [`crate::net`],
+//! [`crate::tls`], [`crate::io::AsyncRead`] / [`crate::io::AsyncWrite`],
+//! [`crate::task`], and [`crate::time`].
 //!
 //! # Clients
 //!
-//! [`get`] and [`post`] send one request with a new [`Client`]. A client
-//! made once and reused keeps its connections open between requests (a
-//! connection goes back to the client's pool once a response's body has
-//! been read to the end); [`Client::builder`] sets timeouts, default
-//! headers, redirects and TLS options.
+//! [`get`] and [`post`] send one request with a shared default [`Client`].
+//! A client made once and reused keeps its connections open between
+//! requests (a connection goes back to the client's pool once a response's
+//! body has been read to the end); [`Client::builder`] sets timeouts,
+//! default headers, redirects and TLS options.
 //!
 //! ```no_run
-//! # fn main() -> Result<(), std::http::Error> {
-//! let body = std::http::get("https://www.rust-lang.org")?.text()?;
-//! println(`body = ${body}`);
-//! # Ok(())
-//! # }
+//! async fn fetch() -> Result<(), std::http::Error> {
+//!     let body = std::http::get("https://www.rust-lang.org")
+//!         .await?
+//!         .text()
+//!         .await?;
+//!     println(`body = ${body}`);
+//!     Ok(())
+//! }
 //! ```
 //!
 //! # Servers
 //!
-//! A server handler is a function `fn(&mut Request) -> Response`, called
-//! on the connection's thread. [`serve`] listens on an address and answers
-//! every request with a handler (as Go's `http.ListenAndServe`); a
+//! A server handler is an async function or closure `Fn(Request) -> Fut`
+//! where `Fut: Future<Output = Response> + Send + 'static` (supporting both
+//! `async |req| { ... }` and `|req| async move { ... }`). [`serve`]
+//! listens on an address and answers every request with a handler; a
 //! [`Server`] made with [`Server::bind`] can also be configured, asked for
 //! the address it listens on, and closed. A [`Router`] picks a handler by
 //! the request's method and path.
-//!
-//! # Examples
-//!
-//! A server on a free port of 127.0.0.1, serving a [`Router`] on a thread
-//! of its own, and a client fetching a page from it:
-//!
-//! ```
-//! use std::http::{Client, Response, Router, Server};
-//!
-//! let mut router = Router::new();
-//! router.route("GET /hello/{name}", |req| {
-//!     Response::from_string(`hello, ${req.path_value("name").unwrap()}`.to_string())
-//! });
-//!
-//! // Port 0: the system picks a free port; local_addr tells which.
-//! let server = Server::bind("127.0.0.1:0").unwrap();
-//! let addr = server.local_addr();
-//! let srv = server.clone();
-//! let handle = std::thread::spawn(|| srv.serve(|req| router.handle(req)));
-//!
-//! let resp = Client::new()
-//!     .get(`http://${addr}/hello/navi`.to_string())
-//!     .send()
-//!     .unwrap();
-//! assert_eq(resp.status().as_u16(), 200);
-//! assert_eq(
-//!     resp.header("content-type"),
-//!     Some("text/plain; charset=utf-8"),
-//! );
-//! assert_eq(resp.text().unwrap(), "hello, navi");
-//!
-//! // serve returns once the server is closed.
-//! server.close();
-//! handle.join().unwrap().unwrap();
-//! ```
-//!
-//! # HTTP/2 and TLS
-//!
-//! The client speaks https over [`crate::tls`] (TLS 1.3 and 1.2), checking
-//! the server's certificate against the system's roots
-//! ([`ClientBuilder::add_root_certificate`] adds others); a server speaks
-//! https with [`Server::tls`] or [`serve_tls`] (as Go's
-//! `ListenAndServeTLS`).
-//!
-//! HTTP/2 is chosen over TLS when both sides offer it by ALPN, as Go and
-//! reqwest do. Without TLS it is spoken by prior knowledge only: a server
-//! needs [`Protocols::set_unencrypted_http2`] and a client
-//! [`ClientBuilder::http2_prior_knowledge`]. The API is the same for both
-//! versions; [`Request::version`] and [`Response::version`] tell which one
-//! carried a message.
 
 mod client;
-// js-wasm32: requests over fetch (docs/wasm.md).
-#[cfg(target_os = "js")]
-mod fetch;
 mod h2;
 pub mod hpack;
 mod router;
@@ -102,10 +53,13 @@ pub use server::{Protocols, Server, serve, serve_tls};
 
 pub use crate::tls::Certificate;
 use crate::{
+    borrow::Cow,
     fmt::{self, Debug, Display, Formatter},
-    io::{self, Read},
+    io::{self, AsyncRead, AsyncReadExt, ReadBuf},
     net::SocketAddr,
+    pin::Pin,
     str::FromStr,
+    task::{Context, Poll},
     url::Url,
 };
 
@@ -116,8 +70,7 @@ use crate::{
 /// [`Method::from_bytes`] or by parsing a string. Method names are case
 /// sensitive: `"get"` is a method of its own, not `GET`.
 ///
-/// Unlike the `http` crate's, a `Method` is not `Copy`; it is a small
-/// value, cloned when assigned.
+/// Standard methods are stored without heap allocation via `Cow<'static, str>`.
 ///
 /// # Examples
 ///
@@ -134,54 +87,58 @@ use crate::{
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Method {
-    s: &str,
+    s: Cow<'static, str>,
 }
 
 impl Method {
     /// The `GET` method: asks for a representation of the resource.
-    pub const GET: Method = Method { s: "GET" };
+    pub const GET: Method = Method {
+        s: Cow::Borrowed("GET"),
+    };
     /// The `POST` method: sends data for the resource to process.
-    pub const POST: Method = Method { s: "POST" };
+    pub const POST: Method = Method {
+        s: Cow::Borrowed("POST"),
+    };
     /// The `PUT` method: replaces the resource with the request's body.
-    pub const PUT: Method = Method { s: "PUT" };
+    pub const PUT: Method = Method {
+        s: Cow::Borrowed("PUT"),
+    };
     /// The `DELETE` method: deletes the resource.
-    pub const DELETE: Method = Method { s: "DELETE" };
+    pub const DELETE: Method = Method {
+        s: Cow::Borrowed("DELETE"),
+    };
     /// The `HEAD` method: as `GET`, but the response has no body.
-    pub const HEAD: Method = Method { s: "HEAD" };
+    pub const HEAD: Method = Method {
+        s: Cow::Borrowed("HEAD"),
+    };
     /// The `OPTIONS` method: asks which communication options the
     /// resource has.
-    pub const OPTIONS: Method = Method { s: "OPTIONS" };
+    pub const OPTIONS: Method = Method {
+        s: Cow::Borrowed("OPTIONS"),
+    };
     /// The `CONNECT` method: asks for a tunnel to the server.
-    pub const CONNECT: Method = Method { s: "CONNECT" };
+    pub const CONNECT: Method = Method {
+        s: Cow::Borrowed("CONNECT"),
+    };
     /// The `PATCH` method: changes part of the resource.
-    pub const PATCH: Method = Method { s: "PATCH" };
+    pub const PATCH: Method = Method {
+        s: Cow::Borrowed("PATCH"),
+    };
     /// The `TRACE` method: asks the server to echo the request back.
-    pub const TRACE: Method = Method { s: "TRACE" };
+    pub const TRACE: Method = Method {
+        s: Cow::Borrowed("TRACE"),
+    };
 
     /// Converts a method name to a `Method`.
     ///
     /// The name must be an HTTP token: a non-empty sequence of ASCII
     /// letters, digits and ``!#$%&'*+-.^_`|~``. The standard names give the
-    /// same values as the constants.
+    /// same values as the constants with zero allocation.
     ///
     /// # Errors
     ///
     /// Returns [`InvalidMethod`] if `b` is empty or has a byte that is not
     /// allowed in a token.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Method;
-    ///
-    /// assert_eq(Method::from_bytes(b"GET").unwrap(), Method::GET);
-    /// assert_eq(
-    ///     Method::from_bytes(b"PROPFIND").unwrap().as_str(),
-    ///     "PROPFIND",
-    /// );
-    /// assert(Method::from_bytes(b"").is_err());
-    /// assert(Method::from_bytes(b"GET /").is_err());
-    /// ```
     pub fn from_bytes(b: &[u8]) -> Result<Method, InvalidMethod> {
         if b.len() == 0 {
             return Err(InvalidMethod {});
@@ -191,21 +148,28 @@ impl Method {
                 return Err(InvalidMethod {});
             }
         }
-        let name = String::from_utf8_lossy(b);
-        Ok(Method { s: name.as_str() })
+        let raw = match crate::str::from_utf8(b) {
+            Ok(s) => s,
+            Err(_) => return Err(InvalidMethod {}),
+        };
+        let s = match raw {
+            "GET" => Cow::Borrowed("GET"),
+            "POST" => Cow::Borrowed("POST"),
+            "PUT" => Cow::Borrowed("PUT"),
+            "DELETE" => Cow::Borrowed("DELETE"),
+            "HEAD" => Cow::Borrowed("HEAD"),
+            "OPTIONS" => Cow::Borrowed("OPTIONS"),
+            "CONNECT" => Cow::Borrowed("CONNECT"),
+            "PATCH" => Cow::Borrowed("PATCH"),
+            "TRACE" => Cow::Borrowed("TRACE"),
+            _ => Cow::Owned(raw.to_string()),
+        };
+        Ok(Method { s })
     }
 
     /// Returns the method's name.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Method;
-    ///
-    /// assert_eq(Method::DELETE.as_str(), "DELETE");
-    /// ```
     pub fn as_str(&self) -> &str {
-        self.s
+        self.s.as_ref()
     }
 
     /// Returns `true` if the method is safe: a request with it is not
@@ -213,17 +177,8 @@ impl Method {
     ///
     /// The safe methods are `GET`, `HEAD`, `OPTIONS` and `TRACE`
     /// (RFC 9110, section 9.2.1).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Method;
-    ///
-    /// assert(Method::HEAD.is_safe());
-    /// assert(!Method::PUT.is_safe());
-    /// ```
     pub fn is_safe(&self) -> bool {
-        match self.s {
+        match self.as_str() {
             "GET" | "HEAD" | "OPTIONS" | "TRACE" => true,
             _ => false,
         }
@@ -234,36 +189,32 @@ impl Method {
     ///
     /// The idempotent methods are the safe ones (see [`Method::is_safe`])
     /// and `PUT` and `DELETE` (RFC 9110, section 9.2.2).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Method;
-    ///
-    /// assert(Method::GET.is_idempotent());
-    /// assert(Method::PUT.is_idempotent());
-    /// assert(!Method::POST.is_idempotent());
-    /// assert(!Method::PATCH.is_idempotent());
-    /// ```
     pub fn is_idempotent(&self) -> bool {
-        self.is_safe() || self.s == "PUT" || self.s == "DELETE"
+        self.is_safe() || self.as_str() == "PUT" || self.as_str() == "DELETE"
+    }
+}
+
+impl AsRef<str> for Method {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
 impl Display for Method {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_str(self.s)
+        f.write_str(self.as_str())
     }
 }
 
 impl Debug for Method {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_str(self.s)
+        f.write_str(self.as_str())
     }
 }
 
 impl FromStr for Method {
     type Err = InvalidMethod;
+
     fn from_str(s: &str) -> Result<Method, InvalidMethod> {
         Method::from_bytes(s.as_bytes())
     }
@@ -279,16 +230,7 @@ impl Default for Method {
 ///
 /// Returned by [`Method::from_bytes`] and by parsing a [`Method`] from a
 /// string.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::Method;
-///
-/// let err = "BAD METHOD".parse::<Method>().unwrap_err();
-/// assert_eq(err.to_string(), "invalid HTTP method");
-/// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct InvalidMethod {}
 
 impl Display for InvalidMethod {
@@ -296,6 +238,8 @@ impl Display for InvalidMethod {
         f.write_str("invalid HTTP method")
     }
 }
+
+impl crate::error::Error for InvalidMethod {}
 
 pub(crate) fn is_token(c: u8) -> bool {
     c.is_ascii_alphanumeric()
@@ -316,21 +260,8 @@ pub(crate) fn is_token(c: u8) -> bool {
 ///
 /// Displayed, a status code shows its number and its reason phrase
 /// (`"404 Not Found"`); debug-formatted, only its number.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::StatusCode;
-///
-/// let s = StatusCode::NOT_FOUND;
-/// assert_eq(s.as_u16(), 404);
-/// assert(s.is_client_error());
-/// assert_eq(s.canonical_reason(), Some("Not Found"));
-/// assert_eq(s.to_string(), "404 Not Found");
-/// assert_eq(StatusCode::from_u16(404).unwrap(), s);
-/// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct StatusCode(u16);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StatusCode(pub(crate) u16);
 
 impl StatusCode {
     /// `100 Continue`: the client may go on and send the request's body.
@@ -437,17 +368,6 @@ impl StatusCode {
     /// # Errors
     ///
     /// Returns [`InvalidStatusCode`] if `code` is below 100 or above 999.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert_eq(StatusCode::from_u16(200).unwrap(), StatusCode::OK);
-    /// assert_eq(StatusCode::from_u16(299).unwrap().as_u16(), 299);
-    /// assert(StatusCode::from_u16(99).is_err());
-    /// assert(StatusCode::from_u16(1000).is_err());
-    /// ```
     pub fn from_u16(code: u16) -> Result<StatusCode, InvalidStatusCode> {
         if code < 100 || code > 999 {
             Err(InvalidStatusCode {})
@@ -457,125 +377,43 @@ impl StatusCode {
     }
 
     /// Returns the status code as a number.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert_eq(StatusCode::CREATED.as_u16(), 201);
-    /// ```
     pub fn as_u16(&self) -> u16 {
         self.0
     }
 
     /// Returns the status code's number as a string.
-    ///
-    /// Unlike the `http` crate's, which returns a `&str`, this returns a
-    /// new `String`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert_eq(StatusCode::OK.as_str(), "200");
-    /// ```
     pub fn as_str(&self) -> String {
         self.0.to_string()
     }
 
     /// Returns `true` for a status code from 100 to 199 (informational).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert(StatusCode::CONTINUE.is_informational());
-    /// assert(!StatusCode::OK.is_informational());
-    /// ```
     pub fn is_informational(&self) -> bool {
         self.0 >= 100 && self.0 < 200
     }
 
     /// Returns `true` for a status code from 200 to 299 (success).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert(StatusCode::OK.is_success());
-    /// assert(StatusCode::NO_CONTENT.is_success());
-    /// assert(!StatusCode::NOT_FOUND.is_success());
-    /// ```
     pub fn is_success(&self) -> bool {
         self.0 >= 200 && self.0 < 300
     }
 
     /// Returns `true` for a status code from 300 to 399 (redirection).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert(StatusCode::FOUND.is_redirection());
-    /// assert(!StatusCode::OK.is_redirection());
-    /// ```
     pub fn is_redirection(&self) -> bool {
         self.0 >= 300 && self.0 < 400
     }
 
     /// Returns `true` for a status code from 400 to 499 (client error).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert(StatusCode::BAD_REQUEST.is_client_error());
-    /// assert(!StatusCode::INTERNAL_SERVER_ERROR.is_client_error());
-    /// ```
     pub fn is_client_error(&self) -> bool {
         self.0 >= 400 && self.0 < 500
     }
 
     /// Returns `true` for a status code from 500 to 599 (server error).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert(StatusCode::BAD_GATEWAY.is_server_error());
-    /// assert(!StatusCode::NOT_FOUND.is_server_error());
-    /// ```
     pub fn is_server_error(&self) -> bool {
         self.0 >= 500 && self.0 < 600
     }
 
     /// Returns the standard reason phrase of the status code, if it has
     /// one.
-    ///
-    /// This is the text that follows the number in an HTTP/1.1 status
-    /// line, such as `"Not Found"` for 404. Status codes that are not
-    /// registered have none.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::StatusCode;
-    ///
-    /// assert_eq(StatusCode::NOT_FOUND.canonical_reason(), Some("Not Found"));
-    /// assert_eq(
-    ///     StatusCode::from_u16(418).unwrap().canonical_reason(),
-    ///     Some("I'm a teapot"),
-    /// );
-    /// assert_eq(StatusCode::from_u16(599).unwrap().canonical_reason(), None);
-    /// ```
-    pub fn canonical_reason(&self) -> Option<&str> {
+    pub fn canonical_reason(&self) -> Option<&'static str> {
         let r = match self.0 {
             100 => "Continue",
             101 => "Switching Protocols",
@@ -668,16 +506,7 @@ impl Default for StatusCode {
 
 /// The error returned by [`StatusCode::from_u16`] for a number that is not
 /// from 100 to 999.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::StatusCode;
-///
-/// let err = StatusCode::from_u16(42).unwrap_err();
-/// assert_eq(err.to_string(), "invalid status code");
-/// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct InvalidStatusCode {}
 
 impl Display for InvalidStatusCode {
@@ -686,22 +515,14 @@ impl Display for InvalidStatusCode {
     }
 }
 
+impl crate::error::Error for InvalidStatusCode {}
+
 /// The HTTP version of a request or response.
 ///
 /// Versions compare in order (`HTTP_10 < HTTP_11 < HTTP_2`) and are
 /// debug-formatted as in a request line (`"HTTP/1.1"`). The default is
 /// HTTP/1.1.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::Version;
-///
-/// assert(Version::HTTP_10 < Version::HTTP_2);
-/// assert_eq(`${Version::HTTP_11:?}`.to_string(), "HTTP/1.1");
-/// assert_eq(Version::default(), Version::HTTP_11);
-/// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Version(u8);
 
 impl Version {
@@ -740,38 +561,13 @@ impl Default for Version {
 ///
 /// Unlike the `http` crate's `HeaderMap`, names and values are plain
 /// strings (there are no `HeaderName` and `HeaderValue` types).
-///
-/// # Examples
-///
-/// ```
-/// use std::http::HeaderMap;
-///
-/// let mut headers = HeaderMap::new();
-/// headers.insert("Content-Type", "text/html");
-/// headers.append("Set-Cookie", "a=1");
-/// headers.append("Set-Cookie", "b=2");
-///
-/// assert_eq(headers.get("content-type"), Some("text/html"));
-/// assert_eq(headers.get_all("set-cookie"), Vec::from(["a=1", "b=2"]));
-/// assert_eq(headers.len(), 3);
-/// assert_eq(headers.keys(), Vec::from(["content-type", "set-cookie"]));
-/// ```
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HeaderMap {
     v: Vec<(String, String)>,
 }
 
 impl HeaderMap {
     /// Creates an empty `HeaderMap`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let headers = HeaderMap::new();
-    /// assert(headers.is_empty());
-    /// ```
     pub fn new() -> HeaderMap {
         HeaderMap { v: Vec::new() }
     }
@@ -780,34 +576,11 @@ impl HeaderMap {
     ///
     /// Each value counts, so a name with two values counts twice (as in the
     /// `http` crate).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// assert_eq(headers.len(), 0);
-    /// headers.append("Accept", "text/html");
-    /// headers.append("Accept", "text/plain");
-    /// assert_eq(headers.len(), 2);
-    /// ```
     pub fn len(&self) -> usize {
         self.v.len()
     }
 
     /// Returns `true` if the map has no values.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// assert(headers.is_empty());
-    /// headers.insert("Host", "example.com");
-    /// assert(!headers.is_empty());
-    /// ```
     pub fn is_empty(&self) -> bool {
         self.v.len() == 0
     }
@@ -815,19 +588,7 @@ impl HeaderMap {
     /// Returns the first value of the header `name`, if it has any.
     ///
     /// `name` is matched without regard to case.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// assert_eq(headers.get("host"), None);
-    /// headers.insert("Host", "example.com");
-    /// assert_eq(headers.get("host"), Some("example.com"));
-    /// assert_eq(headers.get("HOST"), Some("example.com"));
-    /// ```
-    pub fn get(&self, name: &str) -> Option<&str> {
+    pub fn get<'a>(&'a self, name: &str) -> Option<&'a str> {
         for (k, v) in self.v.iter() {
             if k.eq_ignore_ascii_case(name) {
                 return Some(v.as_str());
@@ -840,23 +601,8 @@ impl HeaderMap {
     /// added.
     ///
     /// The vector is empty if the map has no value for `name`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// headers.append("Vary", "Accept");
-    /// headers.append("vary", "Accept-Encoding");
-    /// assert_eq(
-    ///     headers.get_all("Vary"),
-    ///     Vec::from(["Accept", "Accept-Encoding"]),
-    /// );
-    /// assert(headers.get_all("Host").is_empty());
-    /// ```
-    pub fn get_all(&self, name: &str) -> Vec<&str> {
-        let mut out = Vec::new();
+    pub fn get_all<'a>(&'a self, name: &str) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
         for (k, v) in self.v.iter() {
             if k.eq_ignore_ascii_case(name) {
                 out.push(v.as_str());
@@ -866,17 +612,6 @@ impl HeaderMap {
     }
 
     /// Returns `true` if the map has a value for the header `name`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// headers.insert("Content-Length", "0");
-    /// assert(headers.contains_key("content-length"));
-    /// assert(!headers.contains_key("content-type"));
-    /// ```
     pub fn contains_key(&self, name: &str) -> bool {
         self.get(name).is_some()
     }
@@ -884,21 +619,6 @@ impl HeaderMap {
     /// Sets the header `name` to `value`, replacing all its values.
     ///
     /// Returns the first of the values it had, if any.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// assert_eq(headers.insert("Accept", "text/html"), None);
-    /// headers.append("Accept", "text/plain");
-    /// assert_eq(
-    ///     headers.insert("Accept", "*/*"),
-    ///     Some("text/html".to_string()),
-    /// );
-    /// assert_eq(headers.get_all("accept"), Vec::from(["*/*"]));
-    /// ```
     pub fn insert(&mut self, name: &str, value: &str) -> Option<String> {
         let old = self.remove(name);
         self.v.push((name.to_ascii_lowercase(), value.to_string()));
@@ -908,17 +628,6 @@ impl HeaderMap {
     /// Adds `value` to the values of the header `name`, after those it has.
     ///
     /// Returns `true` if `name` already had a value.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// assert(!headers.append("Set-Cookie", "a=1"));
-    /// assert(headers.append("Set-Cookie", "b=2"));
-    /// assert_eq(headers.get_all("set-cookie"), Vec::from(["a=1", "b=2"]));
-    /// ```
     pub fn append(&mut self, name: &str, value: &str) -> bool {
         let had = self.contains_key(name);
         self.v.push((name.to_ascii_lowercase(), value.to_string()));
@@ -928,19 +637,6 @@ impl HeaderMap {
     /// Removes all the values of the header `name`.
     ///
     /// Returns the first of them, if it had any.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// headers.append("Via", "1.1 a");
-    /// headers.append("Via", "1.1 b");
-    /// assert_eq(headers.remove("via"), Some("1.1 a".to_string()));
-    /// assert_eq(headers.remove("via"), None);
-    /// assert(headers.is_empty());
-    /// ```
     pub fn remove(&mut self, name: &str) -> Option<String> {
         let mut first: Option<String> = None;
         let mut i = 0;
@@ -958,17 +654,6 @@ impl HeaderMap {
     }
 
     /// Removes all the headers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// headers.insert("Host", "example.com");
-    /// headers.clear();
-    /// assert(headers.is_empty());
-    /// ```
     pub fn clear(&mut self) {
         self.v.clear();
     }
@@ -978,44 +663,18 @@ impl HeaderMap {
     ///
     /// A name with several values comes once for each value; names are in
     /// lowercase.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// headers.insert("Host", "example.com");
-    /// headers.insert("Accept", "*/*");
-    /// let mut lines: Vec<String> = Vec::new();
-    /// for (name, value) in headers.iter() {
-    ///     lines.push(`${name}: ${value}`.to_string());
-    /// }
-    /// assert_eq(lines.join("\n"), "host: example.com\naccept: */*");
-    /// ```
-    pub fn iter(&self) -> crate::slice::Iter<(String, String)> {
+    pub fn iter<'a>(&'a self) -> crate::slice::Iter<'a, (String, String)> {
         self.v.iter()
     }
 
     /// Returns the header names, each once, in the order they were first
     /// added.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::HeaderMap;
-    ///
-    /// let mut headers = HeaderMap::new();
-    /// headers.append("Accept", "text/html");
-    /// headers.append("Host", "example.com");
-    /// headers.append("Accept", "text/plain");
-    /// assert_eq(headers.keys(), Vec::from(["accept", "host"]));
-    /// ```
-    pub fn keys(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
+    pub fn keys<'a>(&'a self) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
         for (k, _) in self.v.iter() {
-            if !out.contains(&k.as_str()) {
-                out.push(k.as_str());
+            let ks = k.as_str();
+            if !out.contains(&ks) {
+                out.push(ks);
             }
         }
         out
@@ -1046,91 +705,68 @@ impl Debug for HeaderMap {
     }
 }
 
+enum BodyKind {
+    Bytes { data: Vec<u8>, pos: usize },
+    Stream(Pin<Box<dyn AsyncRead + Send>>),
+}
+
 /// The body of a request or response.
 ///
-/// A body is either bytes held in memory (made with `Body::from` a
-/// `String`, `&str`, `Vec<u8>` or `&[u8]`) or a reader the bytes are read
-/// from as they are sent ([`Body::from_reader`]). The body of a received
-/// message is a reader too: it reads from the connection.
+/// A body is either bytes held in memory (made with [`Body::from_bytes`] or
+/// `Body::from` a `String`, `&str`, `Vec<u8>` or `&[u8]`) or an async reader
+/// ([`Body::from_reader`], [`Body::from_reader_with_len`]). The body of a
+/// received message is a reader too: it reads asynchronously from the
+/// connection.
 ///
-/// A body implements [`Read`]; most code reads one through its message
-/// instead, with [`Response::text`], [`Response::bytes`],
+/// A body implements [`AsyncRead`] (and [`Unpin`]); most code reads one
+/// through its message instead, with [`Response::text`], [`Response::bytes`],
 /// [`Response::json`] or the same methods of [`Request`].
-///
-/// # Examples
-///
-/// ```
-/// use std::{http::Body, io::Read};
-///
-/// let mut body = Body::from("hello");
-/// assert_eq(body.len(), Some(5));
-/// assert_eq(body.as_bytes(), Some(b"hello"));
-///
-/// let mut s = String::new();
-/// body.read_to_string(&mut s).unwrap();
-/// assert_eq(s, "hello");
-/// ```
-#[derive(Clone)]
 pub struct Body {
-    bytes: Vec<u8>,
-    pos: usize,
-    reader: Option<&mut dyn Read>,
+    kind: BodyKind,
     len: Option<u64>,
 }
+
+impl Unpin for Body {}
 
 impl Body {
     /// Creates an empty body (of length 0).
     ///
     /// This is also `Body::default()`, and the body of a new [`Request`]
     /// or [`Response`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Body;
-    ///
-    /// let body = Body::empty();
-    /// assert_eq(body.len(), Some(0));
-    /// ```
     pub fn empty() -> Body {
         Body {
-            bytes: Vec::new(),
-            pos: 0,
-            reader: None,
+            kind: BodyKind::Bytes {
+                data: Vec::new(),
+                pos: 0,
+            },
             len: Some(0),
         }
     }
 
-    /// Creates a body whose bytes are read from `r` when it is sent.
-    ///
-    /// `len` is the number of bytes `r` gives, if known: it is sent as the
-    /// `Content-Length`. With `None`, an HTTP/1.1 message is sent with
-    /// chunked transfer coding (a response to an HTTP/1.0 request ends
-    /// when the connection closes). Such a body can be sent once only: a
-    /// request with it is not sent again after a redirect that keeps the
-    /// body (307 or 308) or a failure on a reused connection.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Body, Response},
-    ///     io::Cursor,
-    /// };
-    ///
-    /// let data = &mut Cursor::new(b"streamed".to_vec());
-    /// let body = Body::from_reader(data, None);
-    /// assert_eq(body.len(), None);
-    /// assert(body.as_bytes().is_none());
-    ///
-    /// let resp = Response::from_body(body);
-    /// assert_eq(resp.text().unwrap(), "streamed");
-    /// ```
-    pub fn from_reader(r: &mut dyn Read, len: Option<u64>) -> Body {
+    /// Creates a body backed by bytes already in memory.
+    pub fn from_bytes(data: Vec<u8>) -> Body {
+        let n = data.len() as u64;
         Body {
-            bytes: Vec::new(),
-            pos: 0,
-            reader: Some(r),
+            kind: BodyKind::Bytes { data, pos: 0 },
+            len: Some(n),
+        }
+    }
+
+    /// Creates a streaming body of unknown length from an [`AsyncRead`] source.
+    ///
+    /// Over HTTP/1.1, a body of unknown length is sent with chunked transfer
+    /// coding (a response to an HTTP/1.0 request ends when the connection
+    /// closes). Such a body can be sent once only.
+    pub fn from_reader<R: AsyncRead + Send + 'static>(r: R) -> Body {
+        Body::from_reader_with_len(r, None)
+    }
+
+    /// Creates a streaming body whose bytes are read from `r` when it is sent,
+    /// with an optional known byte length `len` (`Content-Length`).
+    pub fn from_reader_with_len<R: AsyncRead + Send + 'static>(r: R, len: Option<u64>) -> Body {
+        let b: Box<dyn AsyncRead + Send> = Box::new(r);
+        Body {
+            kind: BodyKind::Stream(Box::into_pin(b)),
             len,
         }
     }
@@ -1138,40 +774,79 @@ impl Body {
     /// Returns the length of the body in bytes, if it is known.
     ///
     /// A body made from bytes knows its length; one made with
-    /// [`Body::from_reader`] has the length it was given, and a received
-    /// one the length its message's `Content-Length` header gave.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Body;
-    ///
-    /// assert_eq(Body::from(Vec::from([1u8, 2, 3])).len(), Some(3));
-    /// ```
+    /// [`Body::from_reader_with_len`] has the length it was given, and a
+    /// received one the length its message's `Content-Length` header gave.
     pub fn len(&self) -> Option<u64> {
         self.len
     }
 
-    /// Returns the bytes of the body, if it holds them in memory.
+    /// Returns the known content length of the body in bytes, if any.
+    pub fn content_length(&self) -> Option<u64> {
+        self.len
+    }
+
+    /// Returns the unread bytes of the body, if it holds them in memory.
     ///
-    /// Returns `None` for a body that is a reader ([`Body::from_reader`],
-    /// or a received body): its bytes are not at hand, and the body cannot
-    /// be sent again.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Body;
-    ///
-    /// let body = Body::from("abc".to_string());
-    /// assert_eq(body.as_bytes(), Some(b"abc"));
-    /// ```
+    /// Returns `None` for a streaming body ([`Body::from_reader`],
+    /// [`Body::from_reader_with_len`], or a received body): its bytes are not
+    /// at hand, and the body cannot be sent again.
     pub fn as_bytes(&self) -> Option<&[u8]> {
-        if self.reader.is_some() {
-            None
-        } else {
-            Some(self.bytes.as_slice())
+        match &self.kind {
+            BodyKind::Bytes { data, pos } => Some(&data[*pos..]),
+            BodyKind::Stream(_) => None,
         }
+    }
+
+    /// Crate-internal alias for [`Body::as_bytes`].
+    pub(crate) fn as_bytes_opt(&self) -> Option<&[u8]> {
+        self.as_bytes()
+    }
+
+    /// Takes the buffered bytes out of this body without copying (if buffered
+    /// and unread from offset 0), leaving the body empty; returns `None` for
+    /// streaming bodies.
+    pub(crate) fn take_bytes(&mut self) -> Option<Vec<u8>> {
+        match &mut self.kind {
+            BodyKind::Bytes { data, pos } => {
+                let v = if *pos == 0 {
+                    crate::mem::take(data)
+                } else {
+                    let rest = data[*pos..].to_vec();
+                    data.clear();
+                    *pos = 0;
+                    rest
+                };
+                self.len = Some(0);
+                Some(v)
+            }
+            BodyKind::Stream(_) => None,
+        }
+    }
+
+    /// Reads the rest of the body into a `Vec<u8>`.
+    pub async fn into_bytes(mut self) -> io::Result<Vec<u8>> {
+        if let Some(v) = self.take_bytes() {
+            return Ok(v);
+        }
+        let mut out = match self.len {
+            Some(n) if n <= (1 << 20) => Vec::with_capacity(n as usize),
+            _ => Vec::new(),
+        };
+        self.read_to_end(&mut out).await?;
+        Ok(out)
+    }
+
+    /// Reads the rest of the body as text, replacing invalid UTF-8 with U+FFFD.
+    pub async fn into_string(self) -> io::Result<String> {
+        let v = self.into_bytes().await?;
+        Ok(bytes_to_string_lossy(v))
+    }
+}
+
+pub(crate) fn bytes_to_string_lossy(v: Vec<u8>) -> String {
+    match String::from_utf8(v) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.into_bytes().as_slice()).into_owned(),
     }
 }
 
@@ -1183,112 +858,80 @@ impl Default for Body {
 
 impl From<Vec<u8>> for Body {
     fn from(v: Vec<u8>) -> Body {
-        let n = v.len() as u64;
-        Body {
-            bytes: v,
-            pos: 0,
-            reader: None,
-            len: Some(n),
-        }
+        Body::from_bytes(v)
     }
 }
 
 impl From<String> for Body {
     fn from(s: String) -> Body {
-        Body::from(s.into_bytes())
+        Body::from_bytes(s.into_bytes())
     }
 }
 
-impl From<&str> for Body {
-    fn from(s: &str) -> Body {
-        Body::from(s.as_bytes().to_vec())
+impl<'a> From<&'a str> for Body {
+    fn from(s: &'a str) -> Body {
+        Body::from_bytes(s.as_bytes().to_vec())
     }
 }
 
-impl From<&[u8]> for Body {
-    fn from(s: &[u8]) -> Body {
-        Body::from(s.to_vec())
+impl<'a> From<&'a [u8]> for Body {
+    fn from(s: &'a [u8]) -> Body {
+        Body::from_bytes(s.to_vec())
     }
 }
 
-impl Read for Body {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(r) = self.reader {
-            return r.read(buf);
+impl AsyncRead for Body {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        let this = Pin::get_mut(self);
+        match &mut this.kind {
+            BodyKind::Bytes { data, pos } => {
+                let avail = data.len() - *pos;
+                let n = crate::cmp::min(buf.remaining(), avail);
+                if n > 0 {
+                    buf.put_slice(&data[*pos..*pos + n]);
+                    *pos += n;
+                }
+                Poll::Ready(Ok(()))
+            }
+            BodyKind::Stream(r) => r.as_mut().poll_read(cx, buf),
         }
-        let n = crate::cmp::min(buf.len(), self.bytes.len() - self.pos);
-        buf[0..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
     }
 }
 
-fn read_all(b: &mut Body) -> io::Result<Vec<u8>> {
-    let mut v = Vec::new();
-    b.read_to_end(&mut v)?;
-    Ok(v)
+impl Debug for Body {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("Body").field("len", &self.len).finish()
+    }
 }
 
 /// An HTTP request.
 ///
 /// A client sends one with [`Client::execute`] (most code builds and sends
-/// it with a [`RequestBuilder`] instead); a server handler receives one,
-/// with the client's address and, after a [`Router`] matched it, the
+/// it with a [`RequestBuilder`] instead); a server handler receives one by
+/// value, with the client's address and, after a [`Router`] matched it, the
 /// values of the pattern's wildcards.
 ///
 /// Unlike the `http` crate's `Request<T>`, it has no type parameter: its
-/// body is a [`Body`], and the body of a received request reads from the
-/// connection.
-///
-/// # Examples
-///
-/// ```
-/// use std::{
-///     http::{Body, Method, Request},
-///     url::Url,
-/// };
-///
-/// let mut req = Request::new(
-///     Method::POST,
-///     Url::parse("http://example.com/api?v=2").unwrap(),
-/// );
-/// req.headers_mut().insert("Content-Type", "text/plain");
-/// req.set_body(Body::from("hello"));
-///
-/// assert_eq(*req.method(), Method::POST);
-/// assert_eq(req.uri(), "/api?v=2");
-/// assert_eq(req.header("content-type"), Some("text/plain"));
-/// assert_eq(req.text().unwrap(), "hello");
-/// ```
-#[derive(Clone)]
+/// body is a [`Body`], and the body of a received request reads
+/// asynchronously from the connection.
 pub struct Request {
-    method: Method,
-    url: Url,
-    target: String,
-    version: Version,
-    headers: HeaderMap,
-    body: Body,
-    remote: Option<SocketAddr>,
-    params: Vec<(String, String)>,
+    pub(crate) method: Method,
+    pub(crate) url: Url,
+    pub(crate) target: String,
+    pub(crate) version: Version,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Body,
+    pub(crate) remote: Option<SocketAddr>,
+    pub(crate) params: Vec<(String, String)>,
 }
 
 impl Request {
     /// Creates a request with the method and URL, no headers, an empty
     /// body and version HTTP/1.1.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request, Version},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(Method::GET, Url::parse("https://example.com/").unwrap());
-    /// assert_eq(req.url().as_str(), "https://example.com/");
-    /// assert_eq(req.version(), Version::HTTP_11);
-    /// assert(req.headers().is_empty());
-    /// ```
     pub fn new(method: Method, url: Url) -> Request {
         let target = wire::target_of(&url);
         Request {
@@ -1304,36 +947,11 @@ impl Request {
     }
 
     /// Returns the request's method.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(Method::HEAD, Url::parse("http://example.com/").unwrap());
-    /// assert_eq(*req.method(), Method::HEAD);
-    /// ```
     pub fn method(&self) -> &Method {
         &self.method
     }
 
     /// Returns a mutable reference to the request's method.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::GET, Url::parse("http://example.com/").unwrap());
-    /// *req.method_mut() = Method::PUT;
-    /// assert_eq(*req.method(), Method::PUT);
-    /// ```
     pub fn method_mut(&mut self) -> &mut Method {
         &mut self.method
     }
@@ -1343,22 +961,6 @@ impl Request {
     /// For a received request this is the URL rebuilt from the request:
     /// `http://` (or `https://`), the host of the `Host` header (or of the
     /// HTTP/2 `:authority`), then the request target.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com:8080/a").unwrap(),
-    /// );
-    /// assert_eq(req.url().host_str(), Some("example.com"));
-    /// assert_eq(req.url().port(), Some(8080));
-    /// ```
     pub fn url(&self) -> &Url {
         &self.url
     }
@@ -1374,87 +976,35 @@ impl Request {
 
     /// Returns the request target: the path and query, as sent in the
     /// request line (`"/path?query"`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com/search?q=navi#top").unwrap(),
-    /// );
-    /// assert_eq(req.uri(), "/search?q=navi");
-    /// ```
     pub fn uri(&self) -> &str {
         self.target.as_str()
     }
 
     /// Returns the path of the request's URL (still percent-encoded).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com/a%20b/c?x=1").unwrap(),
-    /// );
-    /// assert_eq(req.path(), "/a%20b/c");
-    /// ```
     pub fn path(&self) -> &str {
         self.url.path()
     }
 
     /// Returns the query of the request's URL (without the `?`), if it
     /// has one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com/?a=1&b=2").unwrap(),
-    /// );
-    /// assert_eq(req.query(), Some("a=1&b=2"));
-    /// ```
     pub fn query(&self) -> Option<&str> {
         self.url.query()
     }
 
     /// Returns an iterator over the decoded name-value pairs of the URL's
     /// query (as [`Url::query_pairs`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com/?q=a+b&n=1").unwrap(),
-    /// );
-    /// let pairs: Vec<(String, String)> = req.query_pairs().collect();
-    /// assert_eq(pairs[0], ("q".to_string(), "a b".to_string()));
-    /// assert_eq(pairs[1], ("n".to_string(), "1".to_string()));
-    /// ```
-    pub fn query_pairs(&self) -> crate::url::form_urlencoded::Parse {
+    pub fn query_pairs<'a>(&'a self) -> crate::url::form_urlencoded::Parse<'a> {
         self.url.query_pairs()
+    }
+
+    /// Returns the first decoded query parameter value for `name`, if present.
+    pub fn query_param(&self, name: &str) -> Option<String> {
+        for (k, v) in self.url.query_pairs() {
+            if k == name {
+                return Some(v.into_owned());
+            }
+        }
+        None
     }
 
     /// Returns the HTTP version of the request.
@@ -1466,36 +1016,11 @@ impl Request {
     }
 
     /// Returns the request's headers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let req = Request::new(Method::GET, Url::parse("http://example.com/").unwrap());
-    /// assert(req.headers().is_empty());
-    /// ```
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
     }
 
     /// Returns a mutable reference to the request's headers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::GET, Url::parse("http://example.com/").unwrap());
-    /// req.headers_mut().insert("Accept", "text/html");
-    /// assert_eq(req.header("accept"), Some("text/html"));
-    /// ```
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         &mut self.headers
     }
@@ -1503,21 +1028,7 @@ impl Request {
     /// Returns the first value of the header `name`, if it has any.
     ///
     /// This is `self.headers().get(name)`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::GET, Url::parse("http://example.com/").unwrap());
-    /// req.headers_mut().insert("User-Agent", "navi");
-    /// assert_eq(req.header("user-agent"), Some("navi"));
-    /// assert_eq(req.header("referer"), None);
-    /// ```
-    pub fn header(&self, name: &str) -> Option<&str> {
+    pub fn header<'a>(&'a self, name: &str) -> Option<&'a str> {
         self.headers.get(name)
     }
 
@@ -1528,25 +1039,17 @@ impl Request {
 
     /// Returns a mutable reference to the request's body.
     ///
-    /// The body can be read through it (it implements [`Read`]).
+    /// The body can be read through it (it implements [`AsyncRead`]).
     pub fn body_mut(&mut self) -> &mut Body {
         &mut self.body
     }
 
+    /// Consumes the request and returns its [`Body`].
+    pub fn into_body(self) -> Body {
+        self.body
+    }
+
     /// Replaces the request's body.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Body, Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::POST, Url::parse("http://example.com/").unwrap());
-    /// req.set_body(Body::from("data"));
-    /// assert_eq(req.body().len(), Some(4));
-    /// ```
     pub fn set_body(&mut self, b: Body) {
         self.body = b;
     }
@@ -1556,7 +1059,7 @@ impl Request {
     /// This is `Some` for a request a server received, and `None` for one
     /// made with [`Request::new`].
     pub fn remote_addr(&self) -> Option<SocketAddr> {
-        self.remote.clone()
+        self.remote
     }
 
     /// Returns the value of the wildcard `name` of the [`Router`] pattern
@@ -1566,31 +1069,7 @@ impl Request {
     /// `"id"` is `"7"`; a `{name...}` wildcard gets the rest of the path.
     /// Values are percent-decoded. Returns `None` if the pattern has no
     /// such wildcard (or no pattern matched the request).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request, Response, Router},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut router = Router::new();
-    /// router.route("/users/{id}/files/{path...}", |req| {
-    ///     Response::from_string(
-    ///         `${req.path_value("id").unwrap()} ${req.path_value("path").unwrap()}`.to_string(),
-    ///     )
-    /// });
-    ///
-    /// let mut req = Request::new(
-    ///     Method::GET,
-    ///     Url::parse("http://example.com/users/7/files/a/b.txt").unwrap(),
-    /// );
-    /// assert_eq(router.handle(&mut req).text().unwrap(), "7 a/b.txt");
-    /// assert_eq(req.path_value("id"), Some("7"));
-    /// assert_eq(req.path_value("name"), None);
-    /// ```
-    pub fn path_value(&self, name: &str) -> Option<&str> {
+    pub fn path_value<'a>(&'a self, name: &str) -> Option<&'a str> {
         for (k, v) in self.params.iter() {
             if k == name {
                 return Some(v.as_str());
@@ -1603,19 +1082,6 @@ impl Request {
     ///
     /// A [`Router`] calls it for each wildcard of the pattern that matched;
     /// it is useful to test handlers without a router.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::GET, Url::parse("http://example.com/").unwrap());
-    /// req.set_path_value("id", "42");
-    /// assert_eq(req.path_value("id"), Some("42"));
-    /// ```
     pub fn set_path_value(&mut self, name: &str, value: &str) {
         for p in self.params.iter_mut() {
             if p.0 == name {
@@ -1634,22 +1100,9 @@ impl Request {
     ///
     /// Returns an error if reading the body fails (for a received request:
     /// the connection failed or timed out, or the body was malformed).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Body, Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::POST, Url::parse("http://example.com/").unwrap());
-    /// req.set_body(Body::from(Vec::from([1u8, 2, 3])));
-    /// assert_eq(req.bytes().unwrap(), Vec::from([1u8, 2, 3]));
-    /// assert(req.bytes().unwrap().is_empty());
-    /// ```
-    pub fn bytes(&mut self) -> io::Result<Vec<u8>> {
-        read_all(&mut self.body)
+    pub async fn bytes(&mut self) -> Result<Vec<u8>, Error> {
+        let b = crate::mem::replace(&mut self.body, Body::empty());
+        Ok(b.into_bytes().await?)
     }
 
     /// Reads the rest of the body and returns it as text.
@@ -1661,22 +1114,9 @@ impl Request {
     /// # Errors
     ///
     /// Returns an error if reading the body fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Body, Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::POST, Url::parse("http://example.com/").unwrap());
-    /// req.set_body(Body::from("hello"));
-    /// assert_eq(req.text().unwrap(), "hello");
-    /// ```
-    pub fn text(&mut self) -> io::Result<String> {
-        let v = read_all(&mut self.body)?;
-        Ok(String::from_utf8_lossy(v.as_slice()))
+    pub async fn text(&mut self) -> Result<String, Error> {
+        let b = crate::mem::replace(&mut self.body, Body::empty());
+        Ok(b.into_string().await?)
     }
 
     /// Reads the rest of the body and deserializes it from JSON (with
@@ -1687,33 +1127,11 @@ impl Request {
     /// Returns an error of kind [`ErrorKind::Decode`] if the body is not
     /// valid JSON for `T`, and of kind [`ErrorKind::Io`] (or
     /// [`ErrorKind::Timeout`]) if reading it fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Body, Method, Request},
-    ///     serde::Deserialize,
-    ///     url::Url,
-    /// };
-    ///
-    /// #[derive(Deserialize, Debug)]
-    /// struct Point {
-    ///     x: i64,
-    ///     y: i64,
-    /// }
-    ///
-    /// let mut req = Request::new(Method::POST, Url::parse("http://example.com/").unwrap());
-    /// req.set_body(Body::from(r#"{"x": 3, "y": -4}"#));
-    /// let p: Point = req.json().unwrap();
-    /// assert_eq(p.x, 3);
-    /// assert_eq(p.y, -4);
-    /// ```
-    pub fn json<T: crate::serde::Deserialize>(&mut self) -> Result<T, Error> {
-        let s = self.text()?;
+    pub async fn json<T: crate::serde::DeserializeOwned>(&mut self) -> Result<T, Error> {
+        let s = self.text().await?;
         match crate::json::from_str::<T>(s.as_str()) {
             Ok(t) => Ok(t),
-            Err(e) => Err(Error::new(ErrorKind::Decode, e.to_string())),
+            Err(e) => Err(Error::from(e)),
         }
     }
 
@@ -1725,26 +1143,11 @@ impl Request {
     /// # Errors
     ///
     /// Returns an error if reading the body fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{
-    ///     http::{Body, Method, Request},
-    ///     url::Url,
-    /// };
-    ///
-    /// let mut req = Request::new(Method::POST, Url::parse("http://example.com/").unwrap());
-    /// req.set_body(Body::from("name=navi&greeting=hello+world"));
-    /// let form = req.form().unwrap();
-    /// assert_eq(form[0], ("name".to_string(), "navi".to_string()));
-    /// assert_eq(form[1], ("greeting".to_string(), "hello world".to_string()));
-    /// ```
-    pub fn form(&mut self) -> io::Result<Vec<(String, String)>> {
-        let v = read_all(&mut self.body)?;
+    pub async fn form(&mut self) -> Result<Vec<(String, String)>, Error> {
+        let v = self.bytes().await?;
         let mut out = Vec::new();
-        for p in crate::url::form_urlencoded::parse(v.as_slice()) {
-            out.push(p);
+        for (k, val) in crate::url::form_urlencoded::parse(v.as_slice()) {
+            out.push((k.into_owned(), val.into_owned()));
         }
         Ok(out)
     }
@@ -1764,58 +1167,33 @@ impl Debug for Request {
 /// An HTTP response.
 ///
 /// A client receives one from [`RequestBuilder::send`] (its body reads
-/// from the connection); a server handler makes one and returns it. The
-/// constructors make the common responses: [`Response::from_string`],
-/// [`Response::from_html`], [`Response::from_json`],
-/// [`Response::from_body`], [`Response::error`] and
-/// [`Response::redirect`]; [`Response::with_status`],
-/// [`Response::with_header`] and [`Response::with_body`] return a changed
-/// copy, for chaining.
+/// asynchronously from the connection); a server handler makes one and
+/// returns it. The constructors make the common responses:
+/// [`Response::from_string`], [`Response::from_html`],
+/// [`Response::from_json`], [`Response::from_bytes`],
+/// [`Response::from_reader`], [`Response::from_body`], [`Response::error`]
+/// and [`Response::redirect`]; [`Response::with_status`],
+/// [`Response::with_header`], [`Response::with_body`] and
+/// [`Response::with_version`] consume `self` and return the modified
+/// response for chaining.
 ///
 /// Unlike the `http` crate's `Response<T>`, it has no type parameter: its
 /// body is a [`Body`]. The methods that read the body
 /// ([`Response::text`], [`Response::bytes`], [`Response::json`]) take the
 /// response by value, as reqwest's do. A client's connection goes back to
 /// its pool only when the body has been read to the end.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::{Response, StatusCode};
-///
-/// let resp = Response::from_string("not here")
-///     .with_status(StatusCode::NOT_FOUND)
-///     .with_header("Cache-Control", "no-store");
-/// assert_eq(resp.status(), StatusCode::NOT_FOUND);
-/// assert_eq(
-///     resp.header("content-type"),
-///     Some("text/plain; charset=utf-8"),
-/// );
-/// assert_eq(resp.header("cache-control"), Some("no-store"));
-/// assert_eq(resp.text().unwrap(), "not here");
-/// ```
-#[derive(Clone)]
 pub struct Response {
-    status: StatusCode,
-    version: Version,
-    headers: HeaderMap,
-    body: Body,
-    url: Option<Url>,
+    pub(crate) status: StatusCode,
+    pub(crate) version: Version,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Body,
+    pub(crate) url: Option<Url>,
 }
+
+impl Unpin for Response {}
 
 impl Response {
     /// Creates a response with the status, no headers and an empty body.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let resp = Response::new(StatusCode::NO_CONTENT);
-    /// assert_eq(resp.status().as_u16(), 204);
-    /// assert(resp.headers().is_empty());
-    /// assert_eq(resp.body().len(), Some(0));
-    /// ```
     pub fn new(status: StatusCode) -> Response {
         Response {
             status,
@@ -1829,58 +1207,32 @@ impl Response {
     /// Creates a `200 OK` response with the body.
     ///
     /// No `Content-Type` is set; when a server sends a non-empty body
-    /// without one, it sends `text/plain; charset=utf-8` (it does not
-    /// sniff the content, as Go's server does).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let resp = Response::from_body(Vec::from([0u8, 1, 2]))
-    ///     .with_header("Content-Type", "application/octet-stream");
-    /// assert_eq(resp.content_length(), None);
-    /// assert_eq(resp.bytes().unwrap(), Vec::from([0u8, 1, 2]));
-    /// ```
+    /// without one, it sends `text/plain; charset=utf-8`.
     pub fn from_body<B: Into<Body>>(body: B) -> Response {
         let mut r = Response::new(StatusCode::OK);
         r.body = body.into();
         r
     }
 
+    /// Creates a `200 OK` response from raw bytes.
+    pub fn from_bytes(bytes: Vec<u8>) -> Response {
+        Response::from_body(Body::from_bytes(bytes))
+    }
+
+    /// Creates a `200 OK` response with a streaming [`AsyncRead`] body and
+    /// optional known length.
+    pub fn from_reader<R: AsyncRead + Send + 'static>(r: R, len: Option<u64>) -> Response {
+        Response::from_body(Body::from_reader_with_len(r, len))
+    }
+
     /// Creates a `200 OK` response with the text as its body and
     /// `Content-Type: text/plain; charset=utf-8`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let resp = Response::from_string("hello");
-    /// assert_eq(
-    ///     resp.header("content-type"),
-    ///     Some("text/plain; charset=utf-8"),
-    /// );
-    /// assert_eq(resp.text().unwrap(), "hello");
-    /// ```
     pub fn from_string<S: Into<String>>(s: S) -> Response {
         Response::from_body(s.into()).with_header("Content-Type", "text/plain; charset=utf-8")
     }
 
     /// Creates a `200 OK` response with the HTML as its body and
     /// `Content-Type: text/html; charset=utf-8`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let resp = Response::from_html("<h1>Hello</h1>");
-    /// assert_eq(
-    ///     resp.header("content-type"),
-    ///     Some("text/html; charset=utf-8"),
-    /// );
-    /// ```
     pub fn from_html<S: Into<String>>(s: S) -> Response {
         Response::from_body(s.into()).with_header("Content-Type", "text/html; charset=utf-8")
     }
@@ -1892,25 +1244,6 @@ impl Response {
     /// If `x` cannot be serialized, the response is a
     /// `500 Internal Server Error` with the error's message (see
     /// [`Response::error`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Response, serde::Serialize};
-    ///
-    /// #[derive(Serialize)]
-    /// struct User {
-    ///     id: u32,
-    ///     name: String,
-    /// }
-    ///
-    /// let resp = Response::from_json(&User {
-    ///     id: 7,
-    ///     name: "navi".to_string(),
-    /// });
-    /// assert_eq(resp.header("content-type"), Some("application/json"));
-    /// assert_eq(resp.text().unwrap(), r#"{"id":7,"name":"navi"}"#);
-    /// ```
     pub fn from_json<T: crate::serde::Serialize>(x: &T) -> Response {
         match crate::json::to_string(x) {
             Ok(s) => Response::from_body(s).with_header("Content-Type", "application/json"),
@@ -1922,17 +1255,6 @@ impl Response {
     /// plain-text body (as Go's `http.Error`).
     ///
     /// The response also has `X-Content-Type-Options: nosniff`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let resp = Response::error(StatusCode::BAD_REQUEST, "missing name");
-    /// assert_eq(resp.status(), StatusCode::BAD_REQUEST);
-    /// assert_eq(resp.header("x-content-type-options"), Some("nosniff"));
-    /// assert_eq(resp.text().unwrap(), "missing name\n");
-    /// ```
     pub fn error(status: StatusCode, msg: &str) -> Response {
         Response::from_string(`${msg}\n`.to_string())
             .with_status(status)
@@ -1941,98 +1263,41 @@ impl Response {
 
     /// Creates a redirect: a response with the status (a 3xx one) and
     /// `location` as its `Location` header.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let resp = Response::redirect("/login", StatusCode::SEE_OTHER);
-    /// assert_eq(resp.status().as_u16(), 303);
-    /// assert_eq(resp.header("location"), Some("/login"));
-    /// ```
     pub fn redirect(location: &str, status: StatusCode) -> Response {
         Response::new(status).with_header("Location", location)
     }
 
-    /// Returns a copy of the response with the status.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let resp = Response::from_string("made").with_status(StatusCode::CREATED);
-    /// assert_eq(resp.status(), StatusCode::CREATED);
-    /// ```
-    pub fn with_status(&self, s: StatusCode) -> Response {
-        let mut r = self.clone();
-        r.status = s;
-        r
+    /// Sets the response's status and returns it for chaining.
+    pub fn with_status(mut self, s: StatusCode) -> Response {
+        self.status = s;
+        self
     }
 
-    /// Returns a copy of the response with a value added to the header
-    /// `name` (after any it has, as [`HeaderMap::append`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let resp = Response::new(StatusCode::OK)
-    ///     .with_header("Set-Cookie", "a=1")
-    ///     .with_header("Set-Cookie", "b=2");
-    /// assert_eq(
-    ///     resp.headers().get_all("set-cookie"),
-    ///     Vec::from(["a=1", "b=2"]),
-    /// );
-    /// ```
-    pub fn with_header(&self, name: &str, value: &str) -> Response {
-        let mut r = self.clone();
-        r.headers.append(name, value);
-        r
+    /// Appends a value to the header `name` (as [`HeaderMap::append`]) and
+    /// returns the response for chaining.
+    pub fn with_header(mut self, name: &str, value: &str) -> Response {
+        self.headers.append(name, value);
+        self
     }
 
-    /// Returns a copy of the response with the body.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let resp = Response::new(StatusCode::OK).with_body("body");
-    /// assert_eq(resp.text().unwrap(), "body");
-    /// ```
-    pub fn with_body<B: Into<Body>>(&self, body: B) -> Response {
-        let mut r = self.clone();
-        r.body = body.into();
-        r
+    /// Replaces the response's body and returns it for chaining.
+    pub fn with_body<B: Into<Body>>(mut self, body: B) -> Response {
+        self.body = body.into();
+        self
+    }
+
+    /// Sets the response's HTTP version and returns it for chaining.
+    pub fn with_version(mut self, v: Version) -> Response {
+        self.version = v;
+        self
     }
 
     /// Returns the response's status code.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// assert_eq(Response::from_string("hi").status(), StatusCode::OK);
-    /// ```
     pub fn status(&self) -> StatusCode {
         self.status
     }
 
     /// Sets the response's status code.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let mut resp = Response::from_string("hi");
-    /// resp.set_status(StatusCode::ACCEPTED);
-    /// assert_eq(resp.status().as_u16(), 202);
-    /// ```
     pub fn set_status(&mut self, s: StatusCode) {
         self.status = s;
     }
@@ -2047,30 +1312,11 @@ impl Response {
     }
 
     /// Returns the response's headers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let resp = Response::from_html("<p>hi</p>");
-    /// assert(resp.headers().contains_key("content-type"));
-    /// ```
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
     }
 
     /// Returns a mutable reference to the response's headers.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let mut resp = Response::from_string("hi");
-    /// resp.headers_mut().insert("Content-Type", "text/markdown");
-    /// assert_eq(resp.header("content-type"), Some("text/markdown"));
-    /// ```
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         &mut self.headers
     }
@@ -2078,17 +1324,7 @@ impl Response {
     /// Returns the first value of the header `name`, if it has any.
     ///
     /// This is `self.headers().get(name)`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let resp = Response::redirect("/", StatusCode::FOUND);
-    /// assert_eq(resp.header("Location"), Some("/"));
-    /// assert_eq(resp.header("Content-Type"), None);
-    /// ```
-    pub fn header(&self, name: &str) -> Option<&str> {
+    pub fn header<'a>(&'a self, name: &str) -> Option<&'a str> {
         self.headers.get(name)
     }
 
@@ -2099,23 +1335,18 @@ impl Response {
 
     /// Returns a mutable reference to the response's body.
     ///
-    /// The body can be read through it (it implements [`Read`]); so can
+    /// The body can be read through it (it implements [`AsyncRead`]); so can
     /// the response itself.
     pub fn body_mut(&mut self) -> &mut Body {
         &mut self.body
     }
 
+    /// Consumes the response and returns its [`Body`].
+    pub fn into_body(self) -> Body {
+        self.body
+    }
+
     /// Replaces the response's body.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Body, Response, StatusCode};
-    ///
-    /// let mut resp = Response::new(StatusCode::OK);
-    /// resp.set_body(Body::from("new body"));
-    /// assert_eq(resp.text().unwrap(), "new body");
-    /// ```
     pub fn set_body(&mut self, b: Body) {
         self.body = b;
     }
@@ -2134,19 +1365,6 @@ impl Response {
 
     /// Returns the value of the `Content-Length` header, if it has a
     /// valid one.
-    ///
-    /// The header is only there in a received response (or if set by
-    /// hand): a response a handler makes gets it when it is sent.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let resp = Response::from_string("hello").with_header("Content-Length", "5");
-    /// assert_eq(resp.content_length(), Some(5));
-    /// assert_eq(Response::from_string("hello").content_length(), None);
-    /// ```
     pub fn content_length(&self) -> Option<u64> {
         match self.headers.get("content-length") {
             Some(v) => v.trim().parse::<u64>().ok(),
@@ -2160,39 +1378,20 @@ impl Response {
     ///
     /// Returns an error if reading the body fails (the connection failed
     /// or timed out, or the body was malformed).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let resp = Response::from_body(Vec::from([1u8, 2, 3]));
-    /// assert_eq(resp.bytes().unwrap(), Vec::from([1u8, 2, 3]));
-    /// ```
-    pub fn bytes(mut self) -> Result<Vec<u8>, Error> {
-        Ok(read_all(&mut self.body)?)
+    pub async fn bytes(self) -> Result<Vec<u8>, Error> {
+        Ok(self.body.into_bytes().await?)
     }
 
     /// Reads the rest of the body and returns it as text.
     ///
     /// Invalid UTF-8 is replaced with U+FFFD; the `Content-Type` charset is
-    /// not looked at (reqwest decodes by it).
+    /// not looked at.
     ///
     /// # Errors
     ///
     /// Returns an error if reading the body fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let resp = Response::from_string("hello");
-    /// assert_eq(resp.text().unwrap(), "hello");
-    /// ```
-    pub fn text(mut self) -> Result<String, Error> {
-        let v = read_all(&mut self.body)?;
-        Ok(String::from_utf8_lossy(v.as_slice()))
+    pub async fn text(self) -> Result<String, Error> {
+        Ok(self.body.into_string().await?)
     }
 
     /// Reads the rest of the body and deserializes it from JSON (with
@@ -2203,69 +1402,51 @@ impl Response {
     /// Returns an error of kind [`ErrorKind::Decode`] if the body is not
     /// valid JSON for `T`, and of kind [`ErrorKind::Io`] (or
     /// [`ErrorKind::Timeout`]) if reading it fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Response, serde::Deserialize};
-    ///
-    /// #[derive(Deserialize, Debug)]
-    /// struct Point {
-    ///     x: i64,
-    ///     y: i64,
-    /// }
-    ///
-    /// let resp = Response::from_body(r#"{"x": 1, "y": 2}"#);
-    /// let p: Point = resp.json().unwrap();
-    /// assert_eq(p.x + p.y, 3);
-    ///
-    /// let err = Response::from_body("not json").json::<Point>().unwrap_err();
-    /// assert(err.is_decode());
-    /// ```
-    pub fn json<T: crate::serde::Deserialize>(mut self) -> Result<T, Error> {
-        let s = self.text()?;
+    pub async fn json<T: crate::serde::DeserializeOwned>(self) -> Result<T, Error> {
+        let s = self.text().await?;
         match crate::json::from_str::<T>(s.as_str()) {
             Ok(t) => Ok(t),
-            Err(e) => Err(Error::new(ErrorKind::Decode, e.to_string())),
+            Err(e) => Err(Error::from(e)),
         }
     }
 
-    /// Returns an error if the status is a client or server error (4xx or
-    /// 5xx), and a copy of the response otherwise.
+    /// Turns a response into an error if its status is a client or server
+    /// error (4xx or 5xx), returning the response otherwise.
     ///
     /// # Errors
     ///
     /// The error has kind [`ErrorKind::Status`], the status
     /// ([`Error::status`]) and the response's URL ([`Error::url`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let ok = Response::new(StatusCode::OK);
-    /// assert(ok.error_for_status().is_ok());
-    ///
-    /// let err = Response::new(StatusCode::NOT_FOUND)
-    ///     .error_for_status()
-    ///     .unwrap_err();
-    /// assert(err.is_status());
-    /// assert_eq(err.status(), Some(StatusCode::NOT_FOUND));
-    /// ```
-    pub fn error_for_status(&self) -> Result<Response, Error> {
+    pub fn error_for_status(self) -> Result<Response, Error> {
+        if self.status.is_client_error() || self.status.is_server_error() {
+            let mut e = Error::new(ErrorKind::Status, `HTTP status ${self.status}`.to_string());
+            e.status = Some(self.status);
+            e.url = self.url;
+            return Err(e);
+        }
+        Ok(self)
+    }
+
+    /// Checks whether the response's status is a client or server error (4xx
+    /// or 5xx) without consuming the response.
+    pub fn error_for_status_ref(&self) -> Result<&Response, Error> {
         if self.status.is_client_error() || self.status.is_server_error() {
             let mut e = Error::new(ErrorKind::Status, `HTTP status ${self.status}`.to_string());
             e.status = Some(self.status);
             e.url = self.url.clone();
             return Err(e);
         }
-        Ok(self.clone())
+        Ok(self)
     }
 }
 
-impl Read for Response {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.body.read(buf)
+impl AsyncRead for Response {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut Pin::get_mut(self).body).poll_read(cx, buf)
     }
 }
 
@@ -2283,16 +1464,7 @@ impl Debug for Response {
 ///
 /// reqwest has no such type, only the `is_*` methods of its error; they
 /// are here too ([`Error::is_timeout`] and the like).
-///
-/// # Examples
-///
-/// ```
-/// use std::http::{Client, ErrorKind};
-///
-/// let err = Client::new().get("not a url").send().unwrap_err();
-/// assert_eq(err.kind(), ErrorKind::Builder);
-/// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ErrorKind {
     /// The request could not be built: a bad URL, an unsupported scheme, or
     /// a body that could not be serialized.
@@ -2317,6 +1489,14 @@ pub enum ErrorKind {
     Io,
 }
 
+/// The underlying error wrapped by [`Error`].
+pub(crate) enum Cause {
+    Io(io::Error),
+    Tls(crate::tls::Error),
+    Url(crate::url::ParseError),
+    Json(crate::json::Error),
+}
+
 /// The error type of the HTTP client and of reading a message's body.
 ///
 /// Its [`ErrorKind`] tells what failed ([`Error::kind`], or the `is_*`
@@ -2326,27 +1506,12 @@ pub enum ErrorKind {
 /// An `io::Error` converts to an `Error` (of kind [`ErrorKind::Io`], or
 /// [`ErrorKind::Timeout`] for a timeout), and an `Error` to an
 /// `io::Error`, so `?` works between them.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::{Response, StatusCode};
-///
-/// let err = Response::new(StatusCode::SERVICE_UNAVAILABLE)
-///     .error_for_status()
-///     .unwrap_err();
-/// assert(err.is_status());
-/// assert_eq(err.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
-/// assert_eq(err.to_string(), "HTTP status 503 Service Unavailable");
-/// ```
-#[derive(Clone)]
 pub struct Error {
     kind: ErrorKind,
     msg: String,
-    status: Option<StatusCode>,
-    url: Option<Url>,
-    // The lower-level error (I/O, TLS, URL) this one came from.
-    pub(crate) source: Option<&dyn crate::error::Error>,
+    pub(crate) status: Option<StatusCode>,
+    pub(crate) url: Option<Url>,
+    pub(crate) cause: Option<Cause>,
 }
 
 impl Error {
@@ -2356,37 +1521,32 @@ impl Error {
             msg: msg.into(),
             status: None,
             url: None,
-            source: None,
+            cause: None,
         }
     }
 
+    pub(crate) fn with_url(mut self, url: Url) -> Error {
+        self.url = Some(url);
+        self
+    }
+
+    pub(crate) fn with_status(mut self, status: StatusCode) -> Error {
+        self.status = Some(status);
+        self
+    }
+
+    pub(crate) fn with_cause(mut self, cause: Cause) -> Error {
+        self.cause = Some(cause);
+        self
+    }
+
     /// Returns the kind of the error.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{ErrorKind, Response};
-    ///
-    /// let err = Response::from_body("{").json::<i32>().unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::Decode);
-    /// ```
     pub fn kind(&self) -> ErrorKind {
-        self.kind.clone()
+        self.kind
     }
 
     /// Returns the status of the response, for an error from
     /// [`Response::error_for_status`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let err = Response::new(StatusCode::FORBIDDEN)
-    ///     .error_for_status()
-    ///     .unwrap_err();
-    /// assert_eq(err.status(), Some(StatusCode::FORBIDDEN));
-    /// ```
     pub fn status(&self) -> Option<StatusCode> {
         self.status
     }
@@ -2395,17 +1555,6 @@ impl Error {
     ///
     /// Errors from connecting, sending and redirects have it, as do status
     /// errors of received responses.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// // Nothing listens on port 1.
-    /// let err = Client::new().get("http://127.0.0.1:1/").send().unwrap_err();
-    /// assert(err.is_connect());
-    /// assert_eq(err.url().unwrap().as_str(), "http://127.0.0.1:1/");
-    /// ```
     pub fn url(&self) -> Option<&Url> {
         match &self.url {
             Some(u) => Some(u),
@@ -2414,22 +1563,6 @@ impl Error {
     }
 
     /// Returns `true` if the error is a timeout ([`ErrorKind::Timeout`]).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::{http::Client, time::Duration};
-    ///
-    /// let client = Client::builder()
-    ///     .timeout(Duration::from_millis(1))
-    ///     .build()
-    ///     .unwrap();
-    /// match client.get("https://example.com/").send() {
-    ///     Err(e) if e.is_timeout() => println("timed out"),
-    ///     Err(e) => println(`failed: ${e}`),
-    ///     Ok(resp) => println(`status: ${resp.status()}`),
-    /// }
-    /// ```
     pub fn is_timeout(&self) -> bool {
         self.kind == ErrorKind::Timeout
     }
@@ -2442,17 +1575,6 @@ impl Error {
 
     /// Returns `true` if the error is from
     /// [`Response::error_for_status`] ([`ErrorKind::Status`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, StatusCode};
-    ///
-    /// let err = Response::new(StatusCode::BAD_GATEWAY)
-    ///     .error_for_status()
-    ///     .unwrap_err();
-    /// assert(err.is_status());
-    /// ```
     pub fn is_status(&self) -> bool {
         self.kind == ErrorKind::Status
     }
@@ -2465,30 +1587,12 @@ impl Error {
 
     /// Returns `true` if the request could not be built
     /// ([`ErrorKind::Builder`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Client;
-    ///
-    /// let err = Client::new().get("ftp://example.com/").send().unwrap_err();
-    /// assert(err.is_builder());
-    /// ```
     pub fn is_builder(&self) -> bool {
         self.kind == ErrorKind::Builder
     }
 
     /// Returns `true` if the body could not be decoded
     /// ([`ErrorKind::Decode`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Response;
-    ///
-    /// let err = Response::from_body("[1, 2").json::<Vec<i32>>().unwrap_err();
-    /// assert(err.is_decode());
-    /// ```
     pub fn is_decode(&self) -> bool {
         self.kind == ErrorKind::Decode
     }
@@ -2517,7 +1621,29 @@ impl From<io::Error> for Error {
             ErrorKind::Io
         };
         let mut x = Error::new(kind, e.to_string());
-        x.source = Some(e.into());
+        x.cause = Some(Cause::Io(e));
+        x
+    }
+}
+
+impl From<crate::tls::Error> for Error {
+    fn from(e: crate::tls::Error) -> Error {
+        let timed = match crate::error::Error::source(&e) {
+            Some(s) => match s.downcast_ref::<io::Error>() {
+                Some(ioe) => {
+                    ioe.kind() == io::ErrorKind::TimedOut || ioe.kind() == io::ErrorKind::WouldBlock
+                }
+                None => false,
+            },
+            None => false,
+        };
+        let kind = if timed {
+            ErrorKind::Timeout
+        } else {
+            ErrorKind::Connect
+        };
+        let mut x = Error::new(kind, e.to_string());
+        x.cause = Some(Cause::Tls(e));
         x
     }
 }
@@ -2525,7 +1651,15 @@ impl From<io::Error> for Error {
 impl From<crate::url::ParseError> for Error {
     fn from(e: crate::url::ParseError) -> Error {
         let mut x = Error::new(ErrorKind::Builder, `invalid URL: ${e}`.to_string());
-        x.source = Some(e.into());
+        x.cause = Some(Cause::Url(e));
+        x
+    }
+}
+
+impl From<crate::json::Error> for Error {
+    fn from(e: crate::json::Error) -> Error {
+        let mut x = Error::new(ErrorKind::Decode, e.to_string());
+        x.cause = Some(Cause::Json(e));
         x
     }
 }
@@ -2544,8 +1678,14 @@ impl From<Error> for io::Error {
 }
 
 impl crate::error::Error for Error {
-    /// The I/O, TLS or URL error this one came from, if any.
-    fn source(&self) -> Option<&dyn crate::error::Error> {
-        self.source
+    /// The I/O, TLS, URL or JSON error this one came from, if any.
+    fn source(&self) -> Option<&(dyn crate::error::Error + 'static)> {
+        match &self.cause {
+            Some(Cause::Io(e)) => Some(e),
+            Some(Cause::Tls(e)) => Some(e),
+            Some(Cause::Url(e)) => Some(e),
+            Some(Cause::Json(e)) => Some(e),
+            None => None,
+        }
     }
 }

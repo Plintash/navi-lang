@@ -7,6 +7,7 @@
 //! ([`FileTypeExt`]: devices, FIFOs and sockets).
 
 use crate::{
+    convert::AsRef,
     fs::{DirBuilder, FileType, Metadata, OpenOptions, Permissions},
     io,
     path::Path,
@@ -36,13 +37,17 @@ use crate::{
 ///     fs::write(dir.join("a.txt"), "hello")?;
 ///     symlink("a.txt", dir.join("b.txt"))?;
 ///     assert_eq(fs::read_to_string(dir.join("b.txt"))?, "hello");
-///     assert_eq(fs::read_link(dir.join("b.txt"))?.as_str(), "a.txt");
+///     assert_eq(fs::read_link(dir.join("b.txt"))?.to_str(), Some("a.txt"));
 ///     fs::remove_dir_all(&dir)?;
 ///     Ok(())
 /// }
 /// ```
 pub fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
-    crate::sys::symlink(original.as_ref().as_str(), link.as_ref().as_str(), false)
+    crate::sys::symlink(
+        original.as_ref().as_os_str(),
+        link.as_ref().as_os_str(),
+        false,
+    )
 }
 
 /// Unix-specific extensions to [`Permissions`].
@@ -83,9 +88,9 @@ pub trait PermissionsExt {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let path = std::env::temp_dir().join("navi-doc-unix-permissions-mode.txt");
-    ///     let mut f = File::create(&path)?;
+    ///     let f = File::create(&path)?;
     ///     let metadata = f.metadata()?;
-    ///     f.close();
+    ///     drop(f);
     ///     let permissions = metadata.permissions();
     ///     // The owner may read and write the file it created.
     ///     assert_eq(permissions.mode() & 0o600, 0o600);
@@ -161,12 +166,12 @@ impl PermissionsExt for Permissions {
 /// fn main() -> std::io::Result<()> {
 ///     let path = std::env::temp_dir().join("navi-doc-unix-open-options-ext.txt");
 ///     let _ = fs::remove_file(&path);
-///     let mut file = OpenOptions::new()
+///     let file = OpenOptions::new()
 ///         .write(true)
 ///         .create(true)
 ///         .mode(0o600)
 ///         .open(&path)?;
-///     file.close();
+///     drop(file);
 ///     assert_eq(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
 ///     fs::remove_file(&path)?;
 ///     Ok(())
@@ -194,8 +199,8 @@ pub trait OpenOptionsExt {
     ///     let _ = fs::remove_file(&path);
     ///     let mut options = OpenOptions::new();
     ///     options.mode(0o600); // only the owner can read and write
-    ///     let mut file = options.write(true).create(true).open(&path)?;
-    ///     file.close();
+    ///     let file = options.write(true).create(true).open(&path)?;
+    ///     drop(file);
     ///     assert_eq(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
@@ -476,9 +481,9 @@ pub trait MetadataExt {
     /// fn main() -> std::io::Result<()> {
     ///     let path = std::env::temp_dir().join("navi-doc-unix-metadata-atime.txt");
     ///     fs::write(&path, "x")?;
-    ///     let mut f = File::options().write(true).open(&path)?;
+    ///     let f = File::options().write(true).open(&path)?;
     ///     f.set_times(FileTimes::new().set_accessed(UNIX_EPOCH + Duration::from_secs(1000)))?;
-    ///     f.close();
+    ///     drop(f);
     ///     assert_eq(fs::metadata(&path)?.atime(), 1000);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
@@ -517,9 +522,9 @@ pub trait MetadataExt {
     /// fn main() -> std::io::Result<()> {
     ///     let path = std::env::temp_dir().join("navi-doc-unix-metadata-mtime.txt");
     ///     fs::write(&path, "x")?;
-    ///     let mut f = File::options().write(true).open(&path)?;
+    ///     let f = File::options().write(true).open(&path)?;
     ///     f.set_modified(UNIX_EPOCH + Duration::from_secs(1500000000))?;
-    ///     f.close();
+    ///     drop(f);
     ///     let meta = fs::metadata(&path)?;
     ///     assert_eq(meta.mtime(), 1500000000);
     ///     assert_eq(meta.mtime_nsec(), 0);
@@ -778,18 +783,18 @@ pub trait FileTypeExt {
 
 impl FileTypeExt for FileType {
     fn is_block_device(&self) -> bool {
-        self.mode & crate::sys::S_IFMT == crate::sys::S_IFBLK
+        self.mode() & crate::sys::S_IFMT == crate::sys::S_IFBLK
     }
 
     fn is_char_device(&self) -> bool {
-        self.mode & crate::sys::S_IFMT == crate::sys::S_IFCHR
+        self.mode() & crate::sys::S_IFMT == crate::sys::S_IFCHR
     }
 
     fn is_fifo(&self) -> bool {
-        self.mode & crate::sys::S_IFMT == crate::sys::S_IFIFO
+        self.mode() & crate::sys::S_IFMT == crate::sys::S_IFIFO
     }
 
     fn is_socket(&self) -> bool {
-        self.mode & crate::sys::S_IFMT == crate::sys::S_IFSOCK
+        self.mode() & crate::sys::S_IFMT == crate::sys::S_IFSOCK
     }
 }

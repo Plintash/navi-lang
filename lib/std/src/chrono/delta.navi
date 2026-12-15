@@ -4,7 +4,7 @@
 use crate::{
     cmp::Ordering,
     fmt::{self, Debug, Display, Formatter},
-    ops::{Add, Div, Mul, Neg, Sub},
+    ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign},
 };
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
@@ -33,7 +33,7 @@ const MAX_NANOS: i32 = 807_000_000;
 /// assert_eq(TimeDelta::milliseconds(-1500).to_string(), "-PT1.5S");
 /// assert(TimeDelta::seconds(1) > TimeDelta::milliseconds(999));
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TimeDelta {
     secs: i64,
     // 0..1e9, also for negative spans.
@@ -42,14 +42,6 @@ pub struct TimeDelta {
 
 /// The name of [`TimeDelta`] in chrono before 0.4.35.
 pub type Duration = TimeDelta;
-
-fn in_range(secs: i64, nanos: i32) -> bool {
-    !(secs > MAX_SECS
-        || (secs == MAX_SECS && nanos > MAX_NANOS)
-        || secs < -MAX_SECS
-        || (secs == -MAX_SECS && nanos < 1_000_000_000 - MAX_NANOS)
-        || secs < -MAX_SECS - 1)
-}
 
 impl TimeDelta {
     /// The most negative span, `-i64::MAX` milliseconds.
@@ -288,11 +280,7 @@ impl TimeDelta {
 
     /// Returns the span's absolute value.
     pub fn abs(&self) -> TimeDelta {
-        if self.secs < 0 {
-            -self.clone()
-        } else {
-            self.clone()
-        }
+        if self.secs < 0 { -*self } else { *self }
     }
 
     /// Adds two spans, or returns `None` if the sum is out of range.
@@ -471,6 +459,18 @@ impl Sub for TimeDelta {
     }
 }
 
+impl AddAssign for TimeDelta {
+    fn add_assign(&mut self, rhs: TimeDelta) {
+        *self = *self + rhs;
+    }
+}
+
+impl SubAssign for TimeDelta {
+    fn sub_assign(&mut self, rhs: TimeDelta) {
+        *self = *self - rhs;
+    }
+}
+
 impl Mul<i32> for TimeDelta {
     type Output = TimeDelta;
     fn mul(self, rhs: i32) -> TimeDelta {
@@ -489,9 +489,9 @@ impl Div<i32> for TimeDelta {
 impl Display for TimeDelta {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let (abs, sign) = if self.secs < 0 {
-            (-self.clone(), "-")
+            (-*self, "-")
         } else {
-            (self.clone(), "")
+            (*self, "")
         };
         f.write_str(sign)?;
         f.write_str("P")?;
@@ -527,7 +527,7 @@ impl Debug for TimeDelta {
 
 /// The error of [`TimeDelta::to_std`] for a negative span, and of
 /// [`TimeDelta::from_std`] for one that is too long.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutOfRangeError {}
 
 impl Display for OutOfRangeError {

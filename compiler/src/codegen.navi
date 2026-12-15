@@ -299,10 +299,6 @@ pub struct Plan {
     pending: Vec<Mut<Inst>>,
     /// Stable descriptions of types, for symbol names (crate::symbols).
     canon: Mut<crate::symbols::Canon>,
-    /// The program has ownership semantics: its code has no runtime beside
-    /// it (no G register, stack checks, polls, write barriers or stack
-    /// maps; docs/codegen-own.md).
-    pub own: bool,
     /// [profile] panic = "abort": the entry's _navi_panic_abort says so to
     /// std's panics.
     pub panic_abort: bool,
@@ -376,18 +372,10 @@ fn new_plan(mut prog: Mut<Program>) -> Mut<Plan> {
         pending: Vec::new(),
         canon: crate::symbols::new_canon(),
         depth: 0,
-        own: prog.own,
         panic_abort: false,
     });
     p.find_native();
-    let mut roots: Vec<&str> = Vec::new();
-    if p.own {
-        roots.extend_from_slice(&crate::mir::build::OWN_RUNTIME_ROOTS);
-    } else {
-        p.find_rt_abi();
-        roots.extend_from_slice(&crate::mir::build::RUNTIME_ROOTS);
-    }
-    for name in roots.iter() {
+    for name in crate::mir::build::OWN_RUNTIME_ROOTS.iter() {
         match p.native_fn(*name) {
             Some(d) => {
                 let f = prog.func(d).unwrap();
@@ -421,24 +409,21 @@ pub fn build_plan(
     };
     let main_inst = p.inst(mdef, Vec::new(), None, mf);
     p.main = Some(main_inst);
-    // (Ownership semantics: the global allocator's functions, the
-    // #[global_allocator]'s or std's; the entry defines the symbols std's
-    // code calls them by.)
-    if p.own {
-        for name in crate::mir::build::ALLOCATOR_FNS.iter() {
-            let d = match crate::mir::build::allocator_fn(p.info, *name) {
-                Some(d) => Some(d),
-                None => p.native_fn(*name),
-            };
-            if let Some(d) = d {
-                if let Some(f) = prog.func(d) {
-                    let i = p.inst(Some(d), Vec::new(), None, f);
-                    p.runtime.insert(name.to_string(), i);
-                }
+    // The global allocator's functions, the #[global_allocator]'s or std's;
+    // the entry defines the symbols std's code calls them by.
+    for name in crate::mir::build::ALLOCATOR_FNS.iter() {
+        let d = match crate::mir::build::allocator_fn(p.info, *name) {
+            Some(d) => Some(d),
+            None => p.native_fn(*name),
+        };
+        if let Some(d) = d {
+            if let Some(f) = prog.func(d) {
+                let i = p.inst(Some(d), Vec::new(), None, f);
+                p.runtime.insert(name.to_string(), i);
             }
         }
-        p.walk_pending();
     }
+    p.walk_pending();
     // (Statics kept whatever uses them: #[register]'s.)
     for d in statics.iter() {
         p.static_def(*d);
@@ -563,146 +548,6 @@ impl Plan {
         if let Some(n) = resolve::std_item(&self.info.res.crates, "rt::native", resolve::TYPE_NS) {
             self.native = n.module;
         }
-    }
-
-    /// Sets crate::backend::machine::RT_ABI from the layouts of std::rt::
-    /// sched's G and M (an error if a field it names is gone, or G's
-    /// stack limit is not its first word).
-    fn find_rt_abi(&mut self) {
-        let sched = match self.native {
-            Some(n) => match n.parent {
-                Some(rt) => match rt.lookup("sched", resolve::TYPE_NS) {
-                    Some(b) => match b.res.def {
-                        Some(d) => d.module,
-                        None => None,
-                    },
-                    None => None,
-                },
-                None => None,
-            },
-            None => None,
-        };
-        let m = match sched {
-            Some(m) => m,
-            None => return,
-        };
-        let g_off = self.field_offsets(
-            m,
-            "G",
-            &[
-                "guard",
-                "nopreempt",
-                "need",
-                "entry_sp",
-                "ms_depth",
-                "c_stack",
-                "c_sp",
-                "cb_stack",
-                "last_error",
-            ],
-        );
-        let m_off = self.field_offsets(m, "M", &["cb", "gsignal"]);
-        if g_off.len() != 9 || m_off.len() != 2 {
-            return;
-        }
-        // The stack maps' format (std::rt::stackmap reads them): the head's
-        // words in the order frame::stack_meta writes them, and its flags.
-        if let Some(rt) = self.native.unwrap().parent {
-            if let Some(sm) = rt
-                .lookup("stackmap", resolve::TYPE_NS)
-                .and_then(|b| b.res.def)
-                .and_then(|d| d.module)
-            {
-                let h = self.field_offsets(sm, "MapHead", &["frame", "flags", "any", "nbits"]);
-                if h.len() == 4 && (h[0] != 0 || h[1] != 8 || h[2] != 16 || h[3] != 24) {
-                    self.errors.push("std::rt::stackmap::MapHead: its fields are not the words the compiler writes (frame, flags, any, nbits)".to_string());
-                }
-                for (name, v) in [
-                    ("MAP_RUNTIME", crate::backend::frame::MAP_RUNTIME),
-                    ("MAP_OLD_STD", crate::backend::frame::MAP_OLD_STD),
-                    ("MAP_EXT", crate::backend::frame::MAP_EXT),
-                    ("MAP_LIVE", crate::backend::frame::MAP_LIVE),
-                    ("MAP_WHOLE", crate::backend::frame::MAP_WHOLE),
-                    ("MAP_OBJS", crate::backend::frame::MAP_OBJS),
-                    ("MAP_ENTRY", crate::backend::frame::MAP_ENTRY),
-                    ("MAP_ENTRY_WORD", crate::backend::frame::MAP_ENTRY_WORD),
-                    ("MAP_POLLS", crate::backend::frame::MAP_POLLS),
-                    ("MAP_ENTRY_SPILL", crate::backend::frame::MAP_ENTRY_SPILL),
-                    ("MAP_RET", crate::backend::frame::MAP_RET),
-                ]
-                .iter()
-                {
-                    if self.rt_const(sm, name) != Some(*v as i64) {
-                        self.errors.push(
-                            `std::rt::stackmap::${name} is not the compiler's (${*v})`.to_string(),
-                        );
-                    }
-                }
-            }
-        }
-        if g_off[0] != 0 {
-            self.errors.push("std::rt::sched::G: guard must be the first field (prologues compare with it there)".to_string());
-            return;
-        }
-        crate::backend::machine::set_rt_abi(crate::backend::machine::RtAbi {
-            g_nopreempt: g_off[1],
-            g_need: g_off[2],
-            g_entry_sp: g_off[3],
-            g_ms_depth: g_off[4],
-            g_c_stack: g_off[5],
-            g_c_sp: g_off[6],
-            g_cb_stack: g_off[7],
-            g_last_error: g_off[8],
-            m_cb: m_off[0],
-            m_gsignal: m_off[1],
-        });
-    }
-
-    // The value of integer const name in module m.
-    fn rt_const(&mut self, m: Mut<resolve::Module>, name: &str) -> Option<i64> {
-        let d = m.lookup(name, resolve::VALUE_NS)?.res.def?;
-        let mut c = self.info.c?;
-        let (v, ok) = c.const_value(d);
-        if ok { Some(v) } else { None }
-    }
-
-    // The offsets of struct name's fields names in module m (empty, and an
-    // error, if one is missing).
-    fn field_offsets(&mut self, m: Mut<resolve::Module>, name: &str, names: &[&str]) -> Vec<i64> {
-        let mut out: Vec<i64> = Vec::new();
-        let d = match m.lookup(name, resolve::TYPE_NS) {
-            Some(b) => match b.res.def {
-                Some(d) => d,
-                None => return out,
-            },
-            None => return out,
-        };
-        let ai = match self.info.adts.get(&d.id) {
-            Some(a) => *a,
-            None => return out,
-        };
-        let t = self.info.ctx.adt(d, Vec::new());
-        let l = self.lay.of(t);
-        for want in names.iter() {
-            let mut found = false;
-            let mut i = 0;
-            while i < ai.fields.len() {
-                if ai.fields[i].name.as_str() == *want {
-                    out.push(l.fields[i]);
-                    found = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !found {
-                self.errors.push(
-                    `std::rt::${m.name}::${name} has no field ${*want} (generated code uses it)`
-                        .to_string(),
-                );
-                return Vec::new();
-            }
-        }
-        out
     }
 
     fn native_fn(&mut self, name: &str) -> Option<Mut<Def>> {
@@ -857,7 +702,6 @@ impl Plan {
             pending: Vec::new(),
             canon: crate::symbols::new_canon(),
             depth: 0,
-            own: self.own,
             panic_abort: self.panic_abort,
         })
     }
@@ -913,16 +757,9 @@ impl Plan {
             | Rvalue::Cast { x, .. }
             | Rvalue::Unsize { x, .. }
             | Rvalue::MakeDyn { x, .. } => self.visit_op(inst, x),
-            Rvalue::Aggregate { ops, closure, .. } => {
+            Rvalue::Aggregate { ops, .. } => {
                 for o in ops.iter() {
                     self.visit_op(inst, o);
-                }
-                // (Ownership semantics: a closure is an instance of its own,
-                // made where it is called: mir::mono.)
-                if let Some(cf) = closure {
-                    if !self.own {
-                        self.walk(inst, *cf);
-                    }
                 }
             }
             _ => {}
@@ -959,12 +796,6 @@ impl Plan {
                                 self.dyn_seen.insert(key.clone(), true);
                             }
                             self.evs.push(Ev::Dyn(key, c, mir::pointee(t)));
-                        }
-                    }
-                    Stmt::PushDefer { fn_op, args } => {
-                        self.visit_op(inst, fn_op);
-                        for a in args.iter() {
-                            self.visit_op(inst, a);
                         }
                     }
                     _ => {}
@@ -1233,10 +1064,10 @@ impl Plan {
                     );
                 }
             }
-            // (Ownership semantics: the global allocator's functions are
-            // called by a symbol the program's entry defines, gen_main_own:
-            // its #[global_allocator]'s or std's.)
-            if self.own && def.name.starts_with("global_") {
+            // The global allocator's functions are called by a symbol the
+            // program's entry defines (gen_main_own): its #[global_allocator]'s
+            // or std's.
+            if def.name.starts_with("global_") {
                 return intrinsic_target("asm", def);
             }
             if !is_inline(def.name.as_str()) {
@@ -1456,14 +1287,12 @@ impl Plan {
         });
         self.vtables.insert(key, v);
         self.vtable_list.push(v);
-        if self.own {
-            let g = self.mir.drop_glue(concrete);
-            let i = self.inst(None, Vec::new(), None, g);
-            v.drop = Some(inst_target(i, dyn_ty.bounds[0].trait_def()));
-            let l = self.lay.of(concrete);
-            v.size = l.size;
-            v.align = l.align;
-        }
+        let g = self.mir.drop_glue(concrete);
+        let i = self.inst(None, Vec::new(), None, g);
+        v.drop = Some(inst_target(i, dyn_ty.bounds[0].trait_def()));
+        let l = self.lay.of(concrete);
+        v.size = l.size;
+        v.align = l.align;
         for (m, targs) in crate::mir::mono::dyn_methods_args(self.info, dyn_ty).iter() {
             v.keys.push(dyn_key(*m));
             match self.info.resolve_method(*m, concrete, targs) {

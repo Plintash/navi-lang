@@ -16,7 +16,7 @@
 
 use crate::{
     arena::{Mut, alloc_mut},
-    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RT_ABI, RtRoutines},
+    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
     enc::amd64::{
         self as e, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
     },
@@ -67,8 +67,6 @@ pub struct Amd64 {
     win64: bool,
     /// Where the function's (first) prologue starts (-1: none yet).
     frame: i64,
-    /// C calls save the thread's last error for the G (see save_c_errors).
-    save_errors: bool,
 }
 
 pub fn new_machine(win64: bool) -> Mut<Amd64> {
@@ -84,7 +82,6 @@ pub fn new_machine(win64: bool) -> Mut<Amd64> {
         a,
         win64,
         frame: -1,
-        save_errors: false,
     })
 }
 
@@ -93,12 +90,6 @@ const REGS: [R; 54] = [
     RBX, RBX, RBX, RBX, R14, RBX, RBX, RBX, RBX, RBX, RBX, RBX, 2, 3, 4, 5, 15, 15, 15, 15, 15, 15,
     15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
 ];
-
-// The registers the morestack stub saves and where (the first 14).
-const MS_REGS: [R; 15] = [
-    RDI, RAX, RCX, RDX, RSI, R8, R9, R10, R13, R15, R11, RBX, R12, R14, RBP,
-];
-const MS_OFFS: [i64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 128, 136, 200, 208];
 
 fn r(x: lm::Reg) -> R {
     REGS[x as usize]
@@ -146,13 +137,6 @@ impl Asm {
     /// Appends an instruction.
     fn put(&mut self, i: &e::Inst) {
         i.put(&mut self.code);
-    }
-
-    /// dst = the 32-bit word at gs:[off] (zero-extended).
-    fn load_gs32(&mut self, dst: R, off: u32) {
-        let mut i = e::rm(false, e::MOV_R_RM, dst, &e::mem(e::NONE, off as i64));
-        i.prefix(0x65);
-        self.put(&i);
     }
 
     fn new_label(&mut self) -> usize {
@@ -563,22 +547,6 @@ impl Asm {
 }
 
 impl Amd64 {
-    /// Loads the C argument registers of a 6-argument internal routine
-    /// (scan_heap) into rax, rsi, rdx, rcx, r8, r9.
-    fn routine_args6(&mut self) {
-        let mut a = self.a;
-        if self.win64 {
-            a.mov_rr(RAX, RCX);
-            a.mov_rr(RSI, RDX);
-            a.mov_rr(RDX, R8);
-            a.mov_rr(RCX, R9);
-            a.load(8, R8, RSP, 40);
-            a.load(8, R9, RSP, 48);
-        } else {
-            a.mov_rr(RAX, RDI);
-        }
-    }
-
     // dst = a op b for add, sub, and, or, xor and mul.
     fn alu(&mut self, op: lm::Op, d: R, x: R, y: R) {
         let mut a = self.a;
@@ -761,15 +729,10 @@ impl Machine for Amd64 {
             ops_keep_flags: false,
             ovf_imm: true,
             ovf32: false,
-            loop_polls: true,
             c_int_regs: if self.win64 { 4 } else { 6 },
             c_float_regs: if self.win64 { 4 } else { 8 },
             c_shared_regs: self.win64,
         }
-    }
-
-    fn save_c_errors(&mut self, on: bool) {
-        self.save_errors = on;
     }
 
     // The buffers are reused from one function to the next.
@@ -1424,7 +1387,6 @@ impl Machine for Amd64 {
         args: &Vec<CArg>,
         float_ret: bool,
         f64: bool,
-        sys: bool,
         ret: i64,
     ) {
         let _ = ret;
@@ -1432,20 +1394,6 @@ impl Machine for Amd64 {
         let win = self.win64;
         if sym.len() == 0 && r(fn_reg) != R11 {
             a.mov_rr(R11, r(fn_reg));
-        }
-        // The arguments are read from the outgoing area: at rsp, or (sys)
-        // at r10, keeping the G's rsp while rsp moves to the C stack.
-        let mut base = RSP;
-        if sys {
-            a.mov_rr(R10, RSP);
-            a.store(8, RSP, R14, unsafe { RT_ABI.g_c_sp });
-            a.load(8, RAX, R14, unsafe { RT_ABI.g_c_stack });
-            a.test(RAX, RAX);
-            let same = a.new_label();
-            a.jcc(CE, same);
-            a.mov_rr(RSP, RAX);
-            a.bind(same);
-            base = R10;
         }
         // Where each argument goes: a register (>= 0) or a stack slot.
         let mut nstack = 0;
@@ -1487,24 +1435,20 @@ impl Machine for Amd64 {
         self.sub_rsp(reserve);
         i = 0;
         while i < args.len() {
-            let src = if sys {
-                (8 * i) as i64
-            } else {
-                reserve + (8 * i) as i64
-            };
+            let src = reserve + (8 * i) as i64;
             let p = place[i];
             if p < 0 {
-                a.load(8, RAX, base, src);
+                a.load(8, RAX, RSP, src);
                 a.store(8, RAX, RSP, shadow + 8 * (-1 - p));
             } else if args[i].float {
-                a.load(8, RAX, base, src);
+                a.load(8, RAX, RSP, src);
                 a.movq_to_x(p as R, RAX, args[i].f64);
                 // Windows: a variadic float goes in the integer register too.
                 if win && args[i].variadic {
                     a.mov_rr(c_arg(win, p as usize), RAX);
                 }
             } else {
-                a.load(8, c_arg(win, p as usize), base, src);
+                a.load(8, c_arg(win, p as usize), RSP, src);
             }
             i += 1;
         }
@@ -1516,21 +1460,7 @@ impl Machine for Amd64 {
         } else {
             a.call_r(R11);
         }
-        if win && self.save_errors {
-            // The thread's last error for the G, on the thread that made
-            // the call (as Go's asmstdcall): the TEB's LastErrorValue.
-            a.load_gs32(R10, 0x68);
-            // (Bit 32: saved, see std::rt::sched::last_error.)
-            a.op_ri(true, e::BT_IMM8, 5, R10, 32, 1);
-            a.store(8, R10, R14, unsafe { RT_ABI.g_last_error });
-        }
-        if sys {
-            // Back on the G's stack (r14, the G register, is kept by C).
-            a.load(8, RSP, R14, unsafe { RT_ABI.g_c_sp });
-            a.store_zero(8, R14, unsafe { RT_ABI.g_c_sp });
-        } else {
-            self.add_rsp(reserve);
-        }
+        self.add_rsp(reserve);
         if float_ret {
             a.movq_from_x(RAX, 0, f64);
         }
@@ -1568,27 +1498,12 @@ impl Machine for Amd64 {
             a.sse_mem(0xF2, 0x11, k as R, RSP, (272 + 8 * k) as i64);
             k += 1;
         }
-        let bad = a.new_label();
-        if cb.own {
-            // (On C's stack: rbx keeps it.)
-            a.mov_rr(RBX, RSP);
-        } else {
-            self.c_callback_g(cb, bad);
-        }
-        let mut a = self.a;
+        // On C's stack: rbx keeps it.
+        a.mov_rr(RBX, RSP);
         let n = if cb.args.len() > 0 { cb.args.len() } else { 1 };
         let res = (8 * n) as i64;
         a.imm81(e::SUB, RSP, (res + 16 + 15) / 16 * 16);
-        // cb_enter(m), the function (arguments in words), cb_exit(). The
-        // navi registers: CTX rdi, RET r13, LOC r15.
-        a.store(8, R12, RSP, 0);
-        a.lea(R13, RSP, res);
-        if !cb.signal && !cb.own {
-            a.op_sym(0x8D, R15, &cb.loc);
-            a.mov_imm(RDI, 0);
-            a.call(&cb.enter);
-        }
-        self.c_callback_rest(cb, res, bad);
+        self.c_callback_rest(cb, res);
     }
 
     fn copy_words(&mut self, dst: lm::Reg, src: lm::Reg, n: i64) {
@@ -1641,201 +1556,10 @@ impl Machine for Amd64 {
     fn fence(&mut self) {
         self.a.mfence();
     }
-
-    // The entering function has not pushed its frame record yet: [rbp, the
-    // return address to its caller] becomes one here, as arm64's.
-    fn call_morestack(&mut self) {
-        self.a.push(RBP);
-        self.a.call(&"_navi_morestack".to_string());
-        self.a.pop(RBP);
-    }
-
-    fn call_poll(&mut self) {
-        self.a.call(&"_navi_poll".to_string());
-    }
-
-    // The stub's slots (morestack_slots).
-    fn ms_slot(&self, x: lm::Reg) -> i64 {
-        let p = r(x);
-        let mut i = 0;
-        while i < 14 {
-            if MS_REGS[i] == p {
-                return MS_OFFS[i] / 8;
-            }
-            i += 1;
-        }
-        -1
-    }
-
-    // cmp rsp, [r14]; jb slow.
-    fn poll_check(&mut self, slow: LLabel) {
-        self.a.op_rm(true, e::CMP * 8 + 3, RSP, R14, 0, false);
-        self.a.jcc(CB, slow);
-    }
 }
 
-// _navi_rundefers' frame below its record, and where it saves the two
-// callee-saved registers it keeps the records in (rbx, r12: S0, S1).
-const RUNDEFERS_FRAME: i64 = 48;
-const RUNDEFERS_RBX: i64 = -8;
-const RUNDEFERS_R12: i64 = -16;
-
 impl RtRoutines for Amd64 {
-    fn run_defers_frame(&self) -> Option<(i64, Vec<(u64, i64)>)> {
-        let mut saved: Vec<(u64, i64)> = Vec::new();
-        saved.push((0, RUNDEFERS_RBX));
-        saved.push((1, RUNDEFERS_R12));
-        Some((RUNDEFERS_FRAME, saved))
-    }
-
-    // rdi (CTX) = list head. Uses rbx/r12 (saved) to survive the calls;
-    // the frame has the standard fixed slots, with an empty defer list at
-    // rbp-32 so unwinding can walk through it. The unused slots and each
-    // call's result area start zeroed (arm64's).
-    fn run_defers(&mut self) {
-        let mut a = self.a;
-        a.push(RBP);
-        a.mov_rr(RBP, RSP);
-        a.imm81(e::SUB, RSP, RUNDEFERS_FRAME);
-        a.store(8, RBX, RBP, RUNDEFERS_RBX);
-        a.store(8, R12, RBP, RUNDEFERS_R12);
-        a.store_zero(8, RBP, -24);
-        a.store_zero(8, RBP, -32);
-        a.store_zero(8, RBP, -40);
-        a.store_zero(8, RBP, -48);
-        a.mov_rr(RBX, RDI);
-        let lp = a.new_label();
-        let done = a.new_label();
-        let copy_loop = a.new_label();
-        let copied = a.new_label();
-        a.bind(lp);
-        a.test(RBX, RBX);
-        a.jcc(CE, done);
-        a.load(8, R10, RBX, 24); // argsize
-        a.load(8, R11, RBX, 32); // retsize
-        a.mov_rr(RAX, R10);
-        a.add(RAX, R11);
-        a.add_imm(RAX, 15);
-        a.imm81(e::AND, RAX, -16);
-        a.sub(RSP, RAX);
-        a.mov_rr(RDI, RSP);
-        a.lea(RSI, RBX, 48);
-        a.mov_rr(RCX, R10);
-        a.shift_imm(e::SHR, RCX, 3);
-        a.jcc(CE, copied);
-        a.bind(copy_loop);
-        a.load(8, RDX, RSI, 0);
-        a.store(8, RDX, RDI, 0);
-        a.add_imm(RSI, 8);
-        a.add_imm(RDI, 8);
-        a.imm81(e::SUB, RCX, 1);
-        a.jcc(CNE, copy_loop);
-        a.bind(copied);
-        a.mov_rr(R13, RSP);
-        a.add(R13, R10);
-        let zeroed = a.new_label();
-        let zero_loop = a.new_label();
-        a.mov_rr(RDI, R13);
-        a.mov_rr(RCX, R11);
-        a.shift_imm(e::SHR, RCX, 3);
-        a.jcc(CE, zeroed);
-        a.bind(zero_loop);
-        a.store_zero(8, RDI, 0);
-        a.add_imm(RDI, 8);
-        a.imm81(e::SUB, RCX, 1);
-        a.jcc(CNE, zero_loop);
-        a.bind(zeroed);
-        a.load(8, R15, RBX, 40);
-        a.load(8, RDI, RBX, 16);
-        a.load(8, RAX, RBX, 8);
-        a.load(8, R12, RBX, 0);
-        a.call_r(RAX);
-        a.lea(RSP, RBP, -RUNDEFERS_FRAME);
-        a.mov_rr(RBX, R12);
-        a.jmp(lp);
-        a.bind(done);
-        a.load(8, RBX, RBP, RUNDEFERS_RBX);
-        a.load(8, R12, RBP, RUNDEFERS_R12);
-        a.mov_rr(RSP, RBP);
-        a.pop(RBP);
-        a.ret();
-    }
-
-    // Saves every general register in arm64's slots (see the top), records
-    // the stub's SP in the G (fourth word), clears the G's limit and calls
-    // sym; then moves SP and FP by the result and restores.
-    fn morestack(&mut self, sym: &str, loc: &str) {
-        let mut a = self.a;
-        a.push(RBP);
-        a.mov_rr(RBP, RSP);
-        a.imm81(e::SUB, RSP, 256);
-        self.morestack_slots(true);
-        // The G's fifth word counts the morestacks it is in (see arm64's).
-        let nested = a.new_label();
-        a.load(8, RAX, R14, unsafe { RT_ABI.g_ms_depth });
-        a.lea(RCX, RAX, 1);
-        a.store(8, RCX, R14, unsafe { RT_ABI.g_ms_depth });
-        a.test(RAX, RAX);
-        a.jcc(CNE, nested);
-        a.store(8, RSP, R14, unsafe { RT_ABI.g_entry_sp });
-        a.store(8, R8, R14, unsafe { RT_ABI.g_need }); // the need (r8 = I1)
-        a.bind(nested);
-        a.store_zero(8, R14, 0);
-        a.lea(R13, RSP, 240); // result slot: how far the stack moved
-        a.op_sym(0x8D, R15, &loc.to_string());
-        a.mov_imm(RDI, 0);
-        a.call(&sym.to_string());
-        a.load(8, RCX, R14, unsafe { RT_ABI.g_ms_depth });
-        a.add_imm(RCX, -1);
-        a.store(8, RCX, R14, unsafe { RT_ABI.g_ms_depth });
-        a.load(8, RAX, RSP, 240);
-        a.add(RSP, RAX);
-        a.add(RBP, RAX);
-        self.morestack_slots(false);
-        a.mov_rr(RSP, RBP);
-        a.pop(RBP);
-        a.ret();
-    }
-
-    // xmm2-xmm5 (and 8 bytes keeping the stub's calls aligned), then a copy
-    // of the return address under the pushed rbp: a frame record.
-    fn poll_stub(&mut self) {
-        let mut a = self.a;
-        a.imm81(e::SUB, RSP, 40);
-        let mut k = 0;
-        while k < 4 {
-            a.sse_mem(0xF2, 0x11, (2 + k) as R, RSP, 8 * k as i64); // movsd [rsp+8k], xmm
-            k += 1;
-        }
-        a.op_rm(false, e::GROUP5, 6, RSP, 40, false); // push qword [rsp+40]
-        a.push(RBP);
-        a.mov_imm(R8, 0); // the need (a poll)
-        a.call(&"_navi_morestack".to_string());
-        a.pop(RBP);
-        a.add_imm(RSP, 8);
-        k = 0;
-        while k < 4 {
-            a.sse_mem(0xF2, 0x10, (2 + k) as R, RSP, 8 * k as i64);
-            k += 1;
-        }
-        a.add_imm(RSP, 40);
-        a.ret();
-    }
-
-    fn mstart(&mut self, sym: &str, loc: &str) {
-        let mut a = self.a;
-        a.push(RBP);
-        a.mov_rr(RBP, RSP);
-        a.imm81(e::SUB, RSP, 64);
-        a.mov_rr(R14, c_arg(self.win64, 0));
-        a.mov_rr(R13, RSP);
-        a.op_sym(0x8D, R15, &loc.to_string());
-        a.mov_imm(RDI, 0);
-        a.call(&sym.to_string());
-        a.ud2();
-    }
-
-    // buf: S k at 8k, G at 72, FP at 80, the return address at 88, SP (the
+    // buf: S k at 8k, r14 at 72, FP at 80, the return address at 88, SP (the
     // caller's) at 96; returns 0.
     fn set_jmp(&mut self) {
         let mut a = self.a;
@@ -1852,7 +1576,6 @@ impl RtRoutines for Amd64 {
         a.ret();
     }
 
-    // buf saved by set_jmp, v the value set_jmp returns again.
     fn unw_jump(&mut self) {
         let mut a = self.a;
         a.mov_rr(RBP, c_arg(self.win64, 1));
@@ -1860,6 +1583,7 @@ impl RtRoutines for Amd64 {
         a.jmp_r(c_arg(self.win64, 0));
     }
 
+    // buf saved by set_jmp, v the value set_jmp returns again.
     fn long_jmp(&mut self) {
         let mut a = self.a;
         let buf = c_arg(self.win64, 0);
@@ -1872,259 +1596,11 @@ impl RtRoutines for Amd64 {
         a.load(8, RSP, buf, 96);
         a.jmp_r(R11);
     }
-
-    // std::rt::scan_heap(p, hi, index, nidx, limit, offs): returns the
-    // position after the next word in [p, hi) that points to an allocated,
-    // unmarked object of a span made before limit, or 0 (the span: by the
-    // arena index, as Go's spanOf). A leaf routine; rbx and r12 are pushed.
-    fn scan_heap(&mut self) {
-        self.routine_args6();
-        let mut a = self.a;
-        // rax p, rsi hi, rdx index, rcx nidx, r8 limit, r9 offs.
-        a.push(RBX);
-        a.push(R12);
-        a.mov_rr(R13, R9);
-        a.movzx(R13, R13, 1); // offsetof start
-        a.mov_rr(R15, R9);
-        a.shift_imm(e::SHR, R15, 8);
-        a.movzx(R15, R15, 1); // offsetof nelems
-        a.mov_rr(RBX, R9);
-        a.shift_imm(e::SHR, RBX, 24);
-        a.movzx(RBX, RBX, 1); // offsetof bits
-        a.shift_imm(e::SHR, R9, 16);
-        a.movzx(R9, R9, 1); // offsetof div_mul
-        let lp = a.new_label();
-        let one = a.new_label();
-        let have = a.new_label();
-        let done = a.new_label();
-        a.bind(lp);
-        a.lea(R10, RAX, 8);
-        a.cmp(R10, RSI);
-        a.jcc(CA, done);
-        a.load(8, R11, RAX, 0); // w
-        a.mov_rr(RAX, R10);
-        a.mov_rr(R10, R11);
-        a.shift_imm(e::SHR, R10, 26); // its arena
-        a.cmp(R10, RCX);
-        a.jcc(CAE, lp);
-        a.op_rx(true, e::MOV_R_RM, R10, RDX, R10, 3); // the arena's span table
-        a.test(R10, R10);
-        a.jcc(CE, lp);
-        a.mov_rr(RDI, R11);
-        a.shift_imm(e::SHL, RDI, 38);
-        a.shift_imm(e::SHR, RDI, 51); // the page in the arena
-        a.op_rx(true, e::MOV_R_RM, R10, R10, RDI, 3); // the span
-        a.test(R10, R10);
-        a.jcc(CE, lp);
-        a.load(8, RDI, R10, 0); // its seq (offset 0)
-        a.cmp(RDI, R8);
-        a.jcc(CAE, lp);
-        a.op_rx(true, e::MOV_R_RM, RDI, R10, R15, 0); // n
-        a.imm81(e::CMP, RDI, 1);
-        a.jcc(CE, one);
-        a.op_rx(true, e::SUB * 8 + 3, R11, R10, R13, 0); // w - start
-        a.op_rx(true, e::IMUL, R11, R10, R9, 0); // * div_mul
-        a.shift_imm(e::SHR, R11, 32); // the index
-        a.jmp(have);
-        a.bind(one);
-        a.mov_imm(R11, 0);
-        a.bind(have);
-        a.cmp(R11, RDI);
-        a.jcc(CAE, lp);
-        a.op_rx(true, e::MOV_R_RM, R10, R10, RBX, 0); // bits
-        a.op_rx(true, e::MOVZX8, R12, R10, R11, 0);
-        a.test(R12, R12);
-        a.jcc(CE, lp); // free
-        a.add(R10, RDI);
-        a.op_rx(true, e::MOVZX8, R12, R10, R11, 0);
-        a.test(R12, R12);
-        a.jcc(CNE, lp); // marked
-        a.pop(R12);
-        a.pop(RBX);
-        a.ret();
-        a.bind(done);
-        a.mov_imm(RAX, 0);
-        a.pop(R12);
-        a.pop(RBX);
-        a.ret();
-    }
-
-    // std::rt::scan_heap_bits(p, m, index, nidx, limit, offs): scan_heap
-    // over the words p + 8k whose bit k of m is set (each found with bsf and
-    // cleared with btr). A leaf routine; rbx, r12 and rbp are pushed.
-    fn scan_heap_bits(&mut self) {
-        self.routine_args6();
-        let mut a = self.a;
-        // rax p, rsi m, rdx index, rcx nidx, r8 limit, r9 offs.
-        a.push(RBX);
-        a.push(R12);
-        a.push(RBP);
-        a.mov_rr(R13, R9);
-        a.movzx(R13, R13, 1); // offsetof start
-        a.mov_rr(R15, R9);
-        a.shift_imm(e::SHR, R15, 8);
-        a.movzx(R15, R15, 1); // offsetof nelems
-        a.mov_rr(RBX, R9);
-        a.shift_imm(e::SHR, RBX, 24);
-        a.movzx(RBX, RBX, 1); // offsetof bits
-        a.shift_imm(e::SHR, R9, 16);
-        a.movzx(R9, R9, 1); // offsetof div_mul
-        let lp = a.new_label();
-        let one = a.new_label();
-        let have = a.new_label();
-        let done = a.new_label();
-        a.bind(lp);
-        a.test(RSI, RSI);
-        a.jcc(CE, done);
-        a.op_rr(true, 0x0FBC, RDI, RSI); // bsf rdi, rsi
-        a.op_rr(true, 0x0FB3, RDI, RSI); // btr rsi, rdi
-        a.op_rx(true, e::LEA, RDI, RAX, RDI, 3); // the word's address
-        a.load(8, R11, RDI, 0); // w
-        a.add_imm(RDI, 8);
-        a.mov_rr(R10, R11);
-        a.shift_imm(e::SHR, R10, 26); // its arena
-        a.cmp(R10, RCX);
-        a.jcc(CAE, lp);
-        a.op_rx(true, e::MOV_R_RM, R10, RDX, R10, 3); // the arena's span table
-        a.test(R10, R10);
-        a.jcc(CE, lp);
-        a.mov_rr(RBP, R11);
-        a.shift_imm(e::SHL, RBP, 38);
-        a.shift_imm(e::SHR, RBP, 51); // the page in the arena
-        a.op_rx(true, e::MOV_R_RM, R10, R10, RBP, 3); // the span
-        a.test(R10, R10);
-        a.jcc(CE, lp);
-        a.load(8, RBP, R10, 0); // its seq (offset 0)
-        a.cmp(RBP, R8);
-        a.jcc(CAE, lp);
-        a.op_rx(true, e::MOV_R_RM, RBP, R10, R15, 0); // n
-        a.imm81(e::CMP, RBP, 1);
-        a.jcc(CE, one);
-        a.op_rx(true, e::SUB * 8 + 3, R11, R10, R13, 0); // w - start
-        a.op_rx(true, e::IMUL, R11, R10, R9, 0); // * div_mul
-        a.shift_imm(e::SHR, R11, 32); // the index
-        a.jmp(have);
-        a.bind(one);
-        a.mov_imm(R11, 0);
-        a.bind(have);
-        a.cmp(R11, RBP);
-        a.jcc(CAE, lp);
-        a.op_rx(true, e::MOV_R_RM, R10, R10, RBX, 0); // bits
-        a.op_rx(true, e::MOVZX8, R12, R10, R11, 0);
-        a.test(R12, R12);
-        a.jcc(CE, lp); // free
-        a.add(R10, RBP);
-        a.op_rx(true, e::MOVZX8, R12, R10, R11, 0);
-        a.test(R12, R12);
-        a.jcc(CNE, lp); // marked
-        a.mov_rr(RAX, RDI);
-        a.pop(RBP);
-        a.pop(R12);
-        a.pop(RBX);
-        a.ret();
-        a.bind(done);
-        a.mov_imm(RAX, 0);
-        a.pop(RBP);
-        a.pop(R12);
-        a.pop(RBX);
-        a.ret();
-    }
-
-    // save, load: (sp, fp, pc). The saved registers and the G register are
-    // kept in an 80-byte area on the stack being left and taken from the
-    // one resumed (a new thread starts with it reserved below its stack
-    // top, the G in its last word).
-    fn swap_context(&mut self) {
-        let mut a = self.a;
-        let save = c_arg(self.win64, 0);
-        let load = c_arg(self.win64, 1);
-        a.pop(RAX);
-        a.imm81(e::SUB, RSP, 80);
-        a.store(8, RBX, RSP, 0);
-        a.store(8, R12, RSP, 8);
-        a.store(8, R14, RSP, 72);
-        a.store(8, RSP, save, 0);
-        a.store(8, RBP, save, 8);
-        a.store(8, RAX, save, 16);
-        a.load(8, RSP, load, 0);
-        a.load(8, RBP, load, 8);
-        a.load(8, RAX, load, 16);
-        a.load(8, RBX, RSP, 0);
-        a.load(8, R12, RSP, 8);
-        a.load(8, R14, RSP, 72);
-        a.imm81(e::ADD, RSP, 80);
-        a.jmp_r(RAX);
-    }
 }
 
 impl Amd64 {
-    // The morestack stub's register slots (as arm64's x0-x17, x19-x28).
-    fn morestack_slots(&mut self, save: bool) {
-        let mut i = 0;
-        while i < 14 {
-            if save {
-                self.a.store(8, MS_REGS[i], RSP, MS_OFFS[i]);
-            } else {
-                self.a.load(8, MS_REGS[i], RSP, MS_OFFS[i]);
-            }
-            i += 1;
-        }
-    }
-}
-
-impl Amd64 {
-    // c_callback's switch to the thread's M and its callback G (r14, the G
-    // register), whose stack the rest runs on; rbx keeps the C stack, r12
-    // the M (navi code keeps both).
-    fn c_callback_g(&mut self, cb: &lm::CCallback, bad: usize) {
-        let mut a = self.a;
-        let win = self.win64;
-        a.op_sym(0x8B, c_arg(win, 0), &"_navi_tls_key".to_string());
-        if win {
-            a.imm81(e::SUB, RSP, 32);
-        }
-        a.call(&cb.tls_get);
-        if win {
-            a.imm81(e::ADD, RSP, 32);
-        }
-        a.test(RAX, RAX);
-        a.jcc(CE, bad);
-        a.load(
-            8,
-            R14,
-            RAX,
-            if cb.signal {
-                unsafe { RT_ABI.m_gsignal }
-            } else {
-                unsafe { RT_ABI.m_cb }
-            },
-        );
-        a.test(R14, R14);
-        a.jcc(CE, bad);
-        a.mov_rr(RBX, RSP);
-        a.mov_rr(R12, RAX);
-        // Below C's frames: the callback G's system stack (G.c_stack: its
-        // C calls and systemstack run there, as Go's g0 on a C thread).
-        a.store(8, RBX, R14, unsafe { RT_ABI.g_c_stack });
-        a.load(8, RSP, R14, unsafe { RT_ABI.g_cb_stack });
-        if cb.signal {
-            // A fault's handler as the gsignal: on its stack already (a
-            // Unix handler on the signal stack), on below; else from its
-            // top. (rbx is 16-aligned.)
-            let top = a.new_label();
-            a.load(8, RAX, R14, 0);
-            a.cmp(RBX, RAX);
-            a.jcc(CB, top);
-            a.cmp(RBX, RSP);
-            a.jcc(CAE, top);
-            a.mov_rr(RSP, RBX);
-            a.imm81(e::SUB, RSP, 256);
-            a.bind(top);
-        }
-    }
-
     // c_callback from the arguments on: copied, the call, the result, back.
-    fn c_callback_rest(&mut self, cb: &lm::CCallback, res: i64, bad: usize) {
+    fn c_callback_rest(&mut self, cb: &lm::CCallback, res: i64) {
         let mut a = self.a;
         let win = self.win64;
         let saved: [R; 7] = [RBX, R12, R13, R14, R15, RDI, RSI];
@@ -2161,17 +1637,9 @@ impl Amd64 {
         a.op_sym(0x8D, R15, &cb.loc);
         a.mov_imm(RDI, 0);
         a.call(&cb.sym);
-        // The result to the first integer argument's slot (the stack may
-        // have moved: from rsp).
         if cb.ret != 0 {
             a.load(8, RAX, RSP, res);
             a.store(8, RAX, RBX, 224);
-        }
-        if !cb.signal && !cb.own {
-            a.lea(R13, RSP, res);
-            a.op_sym(0x8D, R15, &cb.loc);
-            a.mov_imm(RDI, 0);
-            a.call(&cb.exit);
         }
         a.mov_rr(RSP, RBX);
         if cb.ret == 1 {
@@ -2193,24 +1661,5 @@ impl Amd64 {
         a.imm81(e::ADD, RSP, 352);
         a.pop(RBP);
         a.ret();
-        // A thread navi did not start (no M), or no callback G.
-        a.bind(bad);
-        if cb.signal && win {
-            // A vectored exception handler sees every thread's exceptions:
-            // not navi's (EXCEPTION_CONTINUE_SEARCH, as Go's).
-            a.mov_imm(RAX, 0);
-            k = 0;
-            while k < 7 {
-                a.load(8, saved[k], RSP, (8 * k) as i64);
-                k += 1;
-            }
-            a.imm81(e::ADD, RSP, 352);
-            a.pop(RBP);
-            a.ret();
-        }
-        if !cb.own {
-            a.call(&cb.abort);
-        }
-        a.ud2();
     }
 }

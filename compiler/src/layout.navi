@@ -73,9 +73,6 @@ pub struct Computer {
     pub info: Mut<Info>,
     cache: HashMap<u32, Mut<Layout>>,
     fields: HashMap<u64, Vec<Ref<Type>>>,
-    /// The program has ownership semantics: a fn pointer is its code's
-    /// address, a closure value its environment (docs/codegen-own.md).
-    own: bool,
 }
 
 pub fn new_computer(info: Mut<Info>) -> Mut<Computer> {
@@ -83,7 +80,6 @@ pub fn new_computer(info: Mut<Info>) -> Mut<Computer> {
         info,
         cache: HashMap::new(),
         fields: HashMap::new(),
-        own: crate::mir::own::is_owned(info),
     })
 }
 
@@ -183,7 +179,7 @@ impl Computer {
                 l
             }
             types::K_CLOSURE => {
-                if self.own && !t.is_self {
+                if !t.is_self {
                     match self.info.closure_env(t) {
                         Some(e) => return self.of(e),
                         None => panic(
@@ -193,16 +189,7 @@ impl Computer {
                 }
                 return self.of(t.el());
             }
-            types::K_FN => {
-                if t.abi == "C" || self.own {
-                    return lay(8, 8);
-                }
-                // A closure: code pointer and environment pointer.
-                let mut l = lay(16, 8);
-                l.fields = ints(&[0, 8]);
-                l.ptrs = ints(&[8]);
-                l
-            }
+            types::K_FN => lay(8, 8),
             types::K_TUPLE if t.len > 0 => self.overlapping(&t.elems, t.len as usize),
             types::K_TUPLE => self.record(&t.elems),
             types::K_ARRAY if t.ret.is_none() => {
@@ -411,7 +398,7 @@ impl Computer {
                 if ai.variants[unit].fields.len() == 0 && ai.variants[other].fields.len() == 1 {
                     let ft = self.field_types(t, other as i64)[0];
                     if ft.kind == types::K_REF
-                        || ft.kind == types::K_CLOSURE && !(self.own && !ft.is_self)
+                        || ft.kind == types::K_CLOSURE && ft.is_self
                         || ft.kind == types::K_FN && ft.abi.len() == 0
                     {
                         let fl = self.of(ft);

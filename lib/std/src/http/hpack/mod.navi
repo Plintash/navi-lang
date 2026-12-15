@@ -20,8 +20,8 @@
 //! let mut d = Decoder::new(4096);
 //! let fields = d.decode_full(block.as_slice()).unwrap();
 //! assert_eq(fields.len(), 2);
-//! assert_eq(fields[0], HeaderField::new(":method", "GET"));
-//! assert_eq(fields[1].value, "navi");
+//! assert_eq(&fields[0], &HeaderField::new(":method", "GET"));
+//! assert_eq(fields[1].value.as_str(), "navi");
 //! ```
 
 mod huffman;
@@ -97,9 +97,9 @@ impl Debug for HeaderField {
 /// // An index of the static table that does not exist.
 /// assert(Decoder::new(4096).decode_full(&[0xFF, 0x7F]).is_err());
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DecodingError {
-    msg: &str,
+    msg: &'static str,
 }
 
 impl Display for DecodingError {
@@ -108,12 +108,12 @@ impl Display for DecodingError {
     }
 }
 
-fn bad(msg: &str) -> DecodingError {
+fn bad(msg: &'static str) -> DecodingError {
     DecodingError { msg }
 }
 
 // The static table (RFC 7541 Appendix A): index 1 is the first.
-const STATIC: [(&str, &str); 61] = [
+const STATIC: [(&'static str, &'static str); 61] = [
     (":authority", ""),
     (":method", "GET"),
     (":method", "POST"),
@@ -592,7 +592,7 @@ impl Decoder {
         if self.max_string > 0 && bytes.len() > self.max_string {
             return Err(bad("string too long"));
         }
-        Ok(String::from_utf8_lossy(bytes.as_slice()).to_string())
+        Ok(String::from_utf8_lossy(bytes.as_slice()).into_owned())
     }
 }
 

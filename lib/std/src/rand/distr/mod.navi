@@ -37,7 +37,7 @@ pub use self::{uniform::Uniform, weighted::WeightedIndex};
 use crate::{
     fmt::{self, Debug, Display, Formatter},
     marker::PhantomData,
-    rand::{Rng, RngCore},
+    rand::Rng,
 };
 
 /// A probability distribution: something values of type `T` can be drawn
@@ -57,10 +57,9 @@ use crate::{
 /// ```
 pub trait Distribution<T> {
     /// Draws a value with `rng`.
-    fn sample<R: Rng>(&self, rng: &mut R) -> T;
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> T;
 
-    /// Returns an endless iterator of values drawn with `rng` (which the
-    /// iterator borrows).
+    /// Returns an endless iterator of values drawn with `rng`.
     ///
     /// # Examples
     ///
@@ -78,7 +77,10 @@ pub trait Distribution<T> {
     ///     .collect();
     /// assert_eq(v.len(), 10);
     /// ```
-    fn sample_iter<R: Rng>(self, rng: &mut R) -> DistIter<Self, R, T> {
+    fn sample_iter<R: Rng>(self, rng: R) -> DistIter<Self, R, T>
+    where
+        Self: Sized,
+    {
         DistIter {
             distr: self,
             rng,
@@ -102,8 +104,21 @@ pub trait Distribution<T> {
     /// let n = even.sample(&mut rand::rng());
     /// assert(n % 2 == 0 && n < 100);
     /// ```
-    fn map<U, F: Fn(T) -> U>(self, f: F) -> DistMap<Self, T, U> {
-        DistMap { distr: self, f: &f }
+    fn map<U, F: Fn(T) -> U>(self, f: F) -> DistMap<Self, F, T, U>
+    where
+        Self: Sized,
+    {
+        DistMap {
+            distr: self,
+            f,
+            t: PhantomData,
+        }
+    }
+}
+
+impl<'a, T, D: Distribution<T> + ?Sized> Distribution<T> for &'a D {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> T {
+        (*self).sample(rng)
     }
 }
 
@@ -111,7 +126,7 @@ pub trait Distribution<T> {
 /// [`Rng::sample_iter`].
 pub struct DistIter<D, R, T> {
     distr: D,
-    rng: &mut R,
+    rng: R,
     t: PhantomData<T>,
 }
 
@@ -122,21 +137,23 @@ where
 {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        Some(self.distr.sample(self.rng))
+        Some(self.distr.sample(&mut self.rng))
     }
 }
 
 /// The distribution returned by [`Distribution::map`].
-pub struct DistMap<D, T, U> {
+pub struct DistMap<D, F, T, U> {
     distr: D,
-    f: &dyn Fn(T) -> U,
+    f: F,
+    t: PhantomData<fn(T) -> U>,
 }
 
-impl<D, T, U> Distribution<U> for DistMap<D, T, U>
+impl<D, F, T, U> Distribution<U> for DistMap<D, F, T, U>
 where
     D: Distribution<T>,
+    F: Fn(T) -> U,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> U {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> U {
         (self.f)(self.distr.sample(rng))
     }
 }
@@ -159,7 +176,7 @@ where
 /// assert(x >= 0.0 && x < 1.0);
 /// let pair: (u8, bool) = StandardUniform.sample(&mut rng);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct StandardUniform;
 
 /// rand 0.8's name of [`StandardUniform`].
@@ -179,7 +196,7 @@ pub type Standard = StandardUniform;
 /// let x: f64 = Open01.sample(&mut rand::rng());
 /// assert(x > 0.0 && x < 1.0);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Open01;
 
 /// Floats (`f32`, `f64`) uniform in the half-open interval `(0, 1]`:
@@ -196,7 +213,7 @@ pub struct Open01;
 /// let x: f64 = OpenClosed01.sample(&mut rand::rng());
 /// assert(x > 0.0 && x <= 1.0);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OpenClosed01;
 
 /// ASCII letters and digits: a `u8` uniform over `A-Z`, `a-z` and `0-9`.
@@ -216,32 +233,32 @@ pub struct OpenClosed01;
 ///         .all(|c: char| -> bool { c.is_ascii_alphanumeric() }),
 /// );
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Alphanumeric;
 
 impl Distribution<bool> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> bool {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> bool {
         (rng.next_u32() as i32) < 0
     }
 }
 
 impl Distribution<f64> for StandardUniform {
     // 53 random bits.
-    fn sample<R: Rng>(&self, rng: &mut R) -> f64 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
         (rng.next_u64() >> 11) as f64 * (1.0 / 9007199254740992.0)
     }
 }
 
 impl Distribution<f32> for StandardUniform {
     // 24 random bits.
-    fn sample<R: Rng>(&self, rng: &mut R) -> f32 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f32 {
         (rng.next_u32() >> 8) as f32 * (1.0f32 / 16777216.0)
     }
 }
 
 impl Distribution<char> for StandardUniform {
     // Uniform over [0, 0x110000) without the surrogates.
-    fn sample<R: Rng>(&self, rng: &mut R) -> char {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> char {
         let gap: u32 = 0xdfff - 0xd800 + 1;
         let mut n: u32 = rng.random_range(gap..0x110000);
         if n <= 0xdfff {
@@ -252,7 +269,7 @@ impl Distribution<char> for StandardUniform {
 }
 
 impl Distribution<()> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> () {
+    fn sample<R: Rng + ?Sized>(&self, _rng: &mut R) -> () {
         ()
     }
 }
@@ -261,7 +278,7 @@ impl<A> Distribution<(A,)> for StandardUniform
 where
     StandardUniform: Distribution<A>,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> (A,) {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (A,) {
         (self.sample(rng),)
     }
 }
@@ -271,7 +288,7 @@ where
     StandardUniform: Distribution<A>,
     StandardUniform: Distribution<B>,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> (A, B) {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (A, B) {
         let a: A = self.sample(rng);
         let b: B = self.sample(rng);
         (a, b)
@@ -284,7 +301,7 @@ where
     StandardUniform: Distribution<B>,
     StandardUniform: Distribution<C>,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> (A, B, C) {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (A, B, C) {
         let a: A = self.sample(rng);
         let b: B = self.sample(rng);
         let c: C = self.sample(rng);
@@ -299,7 +316,7 @@ where
     StandardUniform: Distribution<C>,
     StandardUniform: Distribution<D>,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> (A, B, C, D) {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (A, B, C, D) {
         let a: A = self.sample(rng);
         let b: B = self.sample(rng);
         let c: C = self.sample(rng);
@@ -316,7 +333,7 @@ where
     StandardUniform: Distribution<D>,
     StandardUniform: Distribution<E>,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> (A, B, C, D, E) {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (A, B, C, D, E) {
         let a: A = self.sample(rng);
         let b: B = self.sample(rng);
         let c: C = self.sample(rng);
@@ -335,7 +352,7 @@ where
     StandardUniform: Distribution<E>,
     StandardUniform: Distribution<F>,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> (A, B, C, D, E, F) {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (A, B, C, D, E, F) {
         let a: A = self.sample(rng);
         let b: B = self.sample(rng);
         let c: C = self.sample(rng);
@@ -350,49 +367,50 @@ impl<T, const N: usize> Distribution<[T; N]> for StandardUniform
 where
     StandardUniform: Distribution<T>,
 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> [T; N] {
-        let p = crate::rt::alloc_array::<T>(if N == 0 { 1 } else { N });
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> [T; N] {
+        let mut out: crate::mem::MaybeUninit<[T; N]> = crate::mem::MaybeUninit::uninit();
+        let p = out.as_mut_ptr() as *mut T;
         let mut i = 0;
         while i < N {
             let x: T = self.sample(rng);
             unsafe {
-                p.add(i).write(x);
+                crate::ptr::write(p.add(i), x);
             }
             i += 1;
         }
-        unsafe { *(p as *const [T; N]) }
+        unsafe { out.assume_init() }
     }
 }
 
 impl Distribution<f64> for Open01 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> f64 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
         f64::from_bits((rng.next_u64() >> 12) | 0x3ff0000000000000) - (1.0 - f64::EPSILON / 2.0)
     }
 }
 
 impl Distribution<f32> for Open01 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> f32 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f32 {
         f32::from_bits((rng.next_u32() >> 9) | 0x3f800000) - (1.0f32 - f32::EPSILON / 2.0)
     }
 }
 
 impl Distribution<f64> for OpenClosed01 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> f64 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
         ((rng.next_u64() >> 11) + 1) as f64 * (1.0 / 9007199254740992.0)
     }
 }
 
 impl Distribution<f32> for OpenClosed01 {
-    fn sample<R: Rng>(&self, rng: &mut R) -> f32 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f32 {
         ((rng.next_u32() >> 8) + 1) as f32 * (1.0f32 / 16777216.0)
     }
 }
 
-const ALPHANUMERIC: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const ALPHANUMERIC: &'static str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 impl Distribution<u8> for Alphanumeric {
     // 6 bits, rejecting 62 and 63.
-    fn sample<R: Rng>(&self, rng: &mut R) -> u8 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u8 {
         loop {
             let v = rng.next_u32() >> 26;
             if v < 62 {
@@ -419,10 +437,10 @@ impl Distribution<u8> for Alphanumeric {
 /// ```
 pub trait SampleString {
     /// Appends `len` random characters to `s`.
-    fn append_string<R: Rng>(&self, rng: &mut R, s: &mut String, len: usize);
+    fn append_string<R: Rng + ?Sized>(&self, rng: &mut R, s: &mut String, len: usize);
 
     /// Returns a string of `len` random characters.
-    fn sample_string<R: Rng>(&self, rng: &mut R, len: usize) -> String {
+    fn sample_string<R: Rng + ?Sized>(&self, rng: &mut R, len: usize) -> String {
         let mut s = String::new();
         self.append_string(rng, &mut s, len);
         s
@@ -430,7 +448,7 @@ pub trait SampleString {
 }
 
 impl SampleString for Alphanumeric {
-    fn append_string<R: Rng>(&self, rng: &mut R, s: &mut String, len: usize) {
+    fn append_string<R: Rng + ?Sized>(&self, rng: &mut R, s: &mut String, len: usize) {
         let mut i = 0;
         while i < len {
             let b: u8 = self.sample(rng);
@@ -441,7 +459,7 @@ impl SampleString for Alphanumeric {
 }
 
 impl SampleString for StandardUniform {
-    fn append_string<R: Rng>(&self, rng: &mut R, s: &mut String, len: usize) {
+    fn append_string<R: Rng + ?Sized>(&self, rng: &mut R, s: &mut String, len: usize) {
         let mut i = 0;
         while i < len {
             let c: char = self.sample(rng);
@@ -465,7 +483,7 @@ impl SampleString for StandardUniform {
 /// let v: bool = d.sample(&mut rand::rng());
 /// assert(Bernoulli::new(1.0).unwrap().sample(&mut rand::rng()));
 /// ```
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bernoulli {
     // true when a u64 is below p_int (u64::MAX: always).
     p_int: u64,
@@ -473,7 +491,7 @@ pub struct Bernoulli {
 
 /// The error returned by [`Bernoulli::new`] and [`Bernoulli::from_ratio`]
 /// for a probability outside `[0, 1]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BernoulliError {
     /// The probability is not in `[0, 1]`.
     InvalidProbability,
@@ -557,7 +575,7 @@ impl Bernoulli {
 }
 
 impl Distribution<bool> for Bernoulli {
-    fn sample<R: Rng>(&self, rng: &mut R) -> bool {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> bool {
         if self.p_int == ALWAYS_TRUE {
             return true;
         }
@@ -569,73 +587,73 @@ impl Distribution<bool> for Bernoulli {
 // u8, u16, i8, i16: the low bits of a u32; u128: two u64s, the first low.
 
 impl Distribution<u8> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> u8 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u8 {
         rng.next_u32() as u8
     }
 }
 
 impl Distribution<u16> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> u16 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u16 {
         rng.next_u32() as u16
     }
 }
 
 impl Distribution<u32> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> u32 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u32 {
         rng.next_u32()
     }
 }
 
 impl Distribution<u64> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> u64 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u64 {
         rng.next_u64()
     }
 }
 
 impl Distribution<usize> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> usize {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> usize {
         rng.next_u64() as usize
     }
 }
 
 impl Distribution<u128> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> u128 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> u128 {
         self::uniform::random_u128(rng)
     }
 }
 
 impl Distribution<i8> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> i8 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i8 {
         rng.next_u32() as i8
     }
 }
 
 impl Distribution<i16> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> i16 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i16 {
         rng.next_u32() as i16
     }
 }
 
 impl Distribution<i32> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> i32 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i32 {
         rng.next_u32() as i32
     }
 }
 
 impl Distribution<i64> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> i64 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i64 {
         rng.next_u64() as i64
     }
 }
 
 impl Distribution<isize> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> isize {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> isize {
         rng.next_u64() as isize
     }
 }
 
 impl Distribution<i128> for StandardUniform {
-    fn sample<R: Rng>(&self, rng: &mut R) -> i128 {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> i128 {
         self::uniform::random_u128(rng) as i128
     }
 }

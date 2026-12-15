@@ -62,14 +62,21 @@
 //! );
 //! ```
 
-use crate::fmt::{self, Display, Formatter};
+use crate::{
+    convert::{From, Into},
+    error,
+    fmt::{self, Display, Formatter},
+    marker::Sized,
+    result::Result::{self, Err, Ok},
+    vec::Vec,
+};
 
 /// The error of encryption or decryption: a nonce of the wrong length, or
 /// a ciphertext that does not authenticate.
 ///
 /// As the crate's, it has no detail, so that a failed decryption tells an
 /// attacker nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error;
 
 impl Display for Error {
@@ -78,8 +85,10 @@ impl Display for Error {
     }
 }
 
+impl error::Error for Error {}
+
 /// The error returned for a key of the wrong length.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidLength;
 
 impl Display for InvalidLength {
@@ -88,6 +97,8 @@ impl Display for InvalidLength {
     }
 }
 
+impl error::Error for InvalidLength {}
+
 /// A message and its associated data, for [`Aead::encrypt`] and
 /// [`Aead::decrypt`].
 ///
@@ -95,22 +106,23 @@ impl Display for InvalidLength {
 /// not encrypted: decryption fails unless it is the same as when
 /// encrypting. A plain `&[u8]` or `&Vec<u8>` converts into a `Payload`
 /// with no associated data.
-pub struct Payload {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Payload<'msg, 'aad> {
     /// The message: the plaintext to encrypt, or the ciphertext (with the
     /// tag) to decrypt.
-    pub msg: &[u8],
+    pub msg: &'msg [u8],
     /// The associated data.
-    pub aad: &[u8],
+    pub aad: &'aad [u8],
 }
 
-impl From<&[u8]> for Payload {
-    fn from(msg: &[u8]) -> Payload {
+impl<'msg, 'aad> From<&'msg [u8]> for Payload<'msg, 'aad> {
+    fn from(msg: &'msg [u8]) -> Payload<'msg, 'aad> {
         Payload { msg, aad: &[] }
     }
 }
 
-impl From<&Vec<u8>> for Payload {
-    fn from(msg: &Vec<u8>) -> Payload {
+impl<'msg, 'aad> From<&'msg Vec<u8>> for Payload<'msg, 'aad> {
+    fn from(msg: &'msg Vec<u8>) -> Payload<'msg, 'aad> {
         Payload {
             msg: msg.as_slice(),
             aad: &[],
@@ -119,7 +131,7 @@ impl From<&Vec<u8>> for Payload {
 }
 
 /// A cipher made from a key.
-pub trait KeyInit {
+pub trait KeyInit: Sized {
     /// The key's length in bytes.
     const KEY_SIZE: usize;
     /// Creates the cipher with `key`.
@@ -234,7 +246,11 @@ pub trait Aead {
     /// let ct = cipher.encrypt(&[0u8; 12], b"hello").unwrap();
     /// assert_eq(ct.len(), 5 + 16);
     /// ```
-    fn encrypt<P: Into<Payload>>(&self, nonce: &[u8], plaintext: P) -> Result<Vec<u8>, Error>;
+    fn encrypt<'msg, 'aad, P: Into<Payload<'msg, 'aad>>>(
+        &self,
+        nonce: &[u8],
+        plaintext: P,
+    ) -> Result<Vec<u8>, Error>;
     /// Decrypts `ciphertext` (the ciphertext followed by the tag, as a
     /// byte slice or a [`Payload`] with associated data) with `nonce`,
     /// returning the plaintext.
@@ -259,20 +275,32 @@ pub trait Aead {
     /// ct[0] ^= 1;
     /// assert(cipher.decrypt(&[0u8; 12], ct.as_slice()).is_err());
     /// ```
-    fn decrypt<P: Into<Payload>>(&self, nonce: &[u8], ciphertext: P) -> Result<Vec<u8>, Error>;
+    fn decrypt<'msg, 'aad, P: Into<Payload<'msg, 'aad>>>(
+        &self,
+        nonce: &[u8],
+        ciphertext: P,
+    ) -> Result<Vec<u8>, Error>;
 }
 
 impl<C: AeadInPlace> Aead for C {
-    fn encrypt<P: Into<Payload>>(&self, nonce: &[u8], plaintext: P) -> Result<Vec<u8>, Error> {
-        let p: Payload = plaintext.into();
+    fn encrypt<'msg, 'aad, P: Into<Payload<'msg, 'aad>>>(
+        &self,
+        nonce: &[u8],
+        plaintext: P,
+    ) -> Result<Vec<u8>, Error> {
+        let p: Payload<'msg, 'aad> = plaintext.into();
         let mut buf = p.msg.to_vec();
         let tag = self.encrypt_in_place_detached(nonce, p.aad, buf.as_mut_slice())?;
         buf.extend_from_slice(tag.as_slice());
         Ok(buf)
     }
 
-    fn decrypt<P: Into<Payload>>(&self, nonce: &[u8], ciphertext: P) -> Result<Vec<u8>, Error> {
-        let p: Payload = ciphertext.into();
+    fn decrypt<'msg, 'aad, P: Into<Payload<'msg, 'aad>>>(
+        &self,
+        nonce: &[u8],
+        ciphertext: P,
+    ) -> Result<Vec<u8>, Error> {
+        let p: Payload<'msg, 'aad> = ciphertext.into();
         if p.msg.len() < C::TAG_SIZE {
             return Err(Error);
         }
@@ -282,5 +310,3 @@ impl<C: AeadInPlace> Aead for C {
         Ok(buf)
     }
 }
-
-impl crate::error::Error for Error {}

@@ -23,7 +23,7 @@
 //! assert_eq(u.scheme(), "https");
 //! assert_eq(u.username(), "user");
 //! assert_eq(u.host_str(), Some("example.com"));
-//! assert_eq(u.host(), Some(Host::Domain("example.com".to_string())));
+//! assert_eq(u.host(), Some(Host::Domain("example.com")));
 //! assert_eq(u.port(), Some(8443));
 //! assert_eq(u.path(), "/a/b");
 //! assert_eq(u.query(), Some("x=1"));
@@ -37,12 +37,14 @@
 //! Reading and building a query string:
 //!
 //! ```
-//! use std::url::Url;
+//! use std::{borrow::Cow, url::Url};
 //!
 //! let mut u = Url::parse("https://example.com/search?q=navi+lang&page=2").unwrap();
-//! let pairs: Vec<(String, String)> = u.query_pairs().collect();
-//! assert_eq(pairs[0], ("q".to_string(), "navi lang".to_string()));
-//! assert_eq(pairs[1], ("page".to_string(), "2".to_string()));
+//! let pairs: Vec<(Cow<str>, Cow<str>)> = u.query_pairs().collect();
+//! assert_eq(pairs[0].0, "q");
+//! assert_eq(pairs[0].1, "navi lang");
+//! assert_eq(pairs[1].0, "page");
+//! assert_eq(pairs[1].1, "2");
 //!
 //! u.query_pairs_mut().append_pair("lang", "en & fr");
 //! assert_eq(
@@ -84,7 +86,7 @@ use crate::{
 /// );
 /// assert_eq(ParseError::EmptyHost.to_string(), "empty host");
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParseError {
     /// A special URL (such as `http:`) has no host, as in `http://`.
     EmptyHost,
@@ -132,8 +134,9 @@ impl Display for ParseError {
 
 /// The host name of a URL.
 ///
-/// Unlike the url crate's `Host<S>`, the domain is always a `String`.
-/// `Display` writes it as in a URL (an IPv6 address in brackets).
+/// `Host<String>` (the default `Host`) owns the domain name; [`Url::host`]
+/// returns `Option<Host<&str>>`, borrowing from the URL. `Display` writes it
+/// as in a URL (an IPv6 address in brackets).
 ///
 /// # Examples
 ///
@@ -149,18 +152,18 @@ impl Display for ParseError {
 /// let u = Url::parse("http://[::1]/").unwrap();
 /// assert_eq(u.host().unwrap().to_string(), "[::1]");
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum Host {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Host<S = String> {
     /// A DNS domain name (lowercased in special URLs), as `.` separated
     /// labels.
-    Domain(String),
+    Domain(S),
     /// An IPv4 address.
     Ipv4(Ipv4Addr),
     /// An IPv6 address.
     Ipv6(Ipv6Addr),
 }
 
-impl Host {
+impl Host<String> {
     /// Parses a host as in a special URL (`http`, `https`, `ws`, `wss`,
     /// `ftp`, `file`).
     ///
@@ -191,7 +194,7 @@ impl Host {
     /// );
     /// assert_eq(Host::parse("[::1"), Err(ParseError::InvalidIpv6Address));
     /// ```
-    pub fn parse(input: &str) -> Result<Host, ParseError> {
+    pub fn parse(input: &str) -> Result<Host<String>, ParseError> {
         parse_host(input, true)
     }
 
@@ -216,15 +219,26 @@ impl Host {
     /// );
     /// assert_eq(Host::parse_opaque("[::1]").unwrap().to_string(), "[::1]");
     /// ```
-    pub fn parse_opaque(input: &str) -> Result<Host, ParseError> {
+    pub fn parse_opaque(input: &str) -> Result<Host<String>, ParseError> {
         parse_host(input, false)
     }
 }
 
-impl Display for Host {
+impl<'a> Host<&'a str> {
+    /// Converts a borrowed `Host<&str>` into an owned `Host<String>`.
+    pub fn to_owned(&self) -> Host<String> {
+        match *self {
+            Host::Domain(d) => Host::Domain(String::from(d)),
+            Host::Ipv4(a) => Host::Ipv4(a),
+            Host::Ipv6(a) => Host::Ipv6(a),
+        }
+    }
+}
+
+impl<S: AsRef<str>> Display for Host<S> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            Host::Domain(d) => f.write_str(d.as_str()),
+            Host::Domain(d) => f.write_str(d.as_ref()),
             Host::Ipv4(a) => f.write_fmt(`${a}`),
             Host::Ipv6(a) => f.write_fmt(`[${a}]`),
         }
@@ -263,7 +277,7 @@ impl Display for Host {
 ///     "https://user:pw@example.com:8080/a/b",
 /// );
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Position {
     /// The start of the URL.
     BeforeScheme,
@@ -361,7 +375,7 @@ pub struct Url {
 }
 
 // What the host of a URL is (its text is in the serialization).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HostInternal {
     None,
     Domain,
@@ -555,7 +569,7 @@ impl Url {
     ///     .unwrap();
     /// assert_eq(u.as_str(), "https://example.net/api/v1/items");
     /// ```
-    pub fn options() -> ParseOptions {
+    pub fn options() -> ParseOptions<'static> {
         ParseOptions { base: None }
     }
 
@@ -819,10 +833,7 @@ impl Url {
         }
     }
 
-    /// Returns the parsed host of this URL, if it has one.
-    ///
-    /// Unlike the url crate, which returns `Option<Host<&str>>`, this
-    /// returns a copy.
+    /// Returns the parsed host of this URL, borrowing the domain from it.
     ///
     /// # Examples
     ///
@@ -836,18 +847,18 @@ impl Url {
     /// assert_eq(u.host(), Some(Host::Ipv4(Ipv4Addr::new(127, 0, 0, 1))));
     ///
     /// let u = Url::parse("https://Example.com/").unwrap();
-    /// assert_eq(u.host(), Some(Host::Domain("example.com".to_string())));
+    /// assert_eq(u.host(), Some(Host::Domain("example.com")));
     ///
     /// assert_eq(Url::parse("data:text/plain,Stuff").unwrap().host(), None);
     /// ```
-    pub fn host(&self) -> Option<Host> {
-        match &self.host {
+    pub fn host(&self) -> Option<Host<&str>> {
+        match self.host {
             HostInternal::None => None,
             HostInternal::Domain => Some(Host::Domain(
-                self.serialization[self.host_start as usize..self.host_end as usize].to_string(),
+                &self.serialization[self.host_start as usize..self.host_end as usize],
             )),
-            HostInternal::Ipv4(a) => Some(Host::Ipv4(a.clone())),
-            HostInternal::Ipv6(a) => Some(Host::Ipv6(a.clone())),
+            HostInternal::Ipv4(a) => Some(Host::Ipv4(a)),
+            HostInternal::Ipv6(a) => Some(Host::Ipv6(a)),
         }
     }
 
@@ -867,7 +878,7 @@ impl Url {
     /// assert_eq(Url::parse("mailto:rms@example.net").unwrap().domain(), None);
     /// ```
     pub fn domain(&self) -> Option<&str> {
-        match &self.host {
+        match self.host {
             HostInternal::Domain => self.host_str(),
             _ => None,
         }
@@ -923,11 +934,11 @@ impl Url {
         }
     }
 
-    /// Resolves the host of this URL to socket addresses.
+    /// Resolves the host of this URL to socket addresses asynchronously.
     ///
     /// The port is the URL's, else the default port of its scheme, else
-    /// what `default_port` returns. An IP address is used as it is; a
-    /// domain is looked up (which may block).
+    /// what `default_port_number` returns. An IP address is used as it is; a
+    /// domain is looked up via [`crate::net::lookup_host`].
     ///
     /// # Errors
     ///
@@ -938,26 +949,31 @@ impl Url {
     /// # Examples
     ///
     /// ```
-    /// use std::url::Url;
+    /// use std::{task::block_on, url::Url};
     ///
-    /// let u = Url::parse("http://127.0.0.1/").unwrap();
-    /// let addrs = u.socket_addrs(|| None).unwrap();
-    /// assert_eq(addrs[0].to_string(), "127.0.0.1:80");
+    /// block_on(async {
+    ///     let u = Url::parse("http://127.0.0.1/").unwrap();
+    ///     let addrs = u.socket_addrs(|| None).await.unwrap();
+    ///     assert_eq(addrs[0].to_string(), "127.0.0.1:80");
     ///
-    /// let u = Url::parse("myproto://[::1]/").unwrap();
-    /// assert(u.socket_addrs(|| None).is_err());
-    /// assert_eq(
-    ///     u.socket_addrs(|| Some(7000)).unwrap()[0].to_string(),
-    ///     "[::1]:7000",
-    /// );
+    ///     let u = Url::parse("myproto://[::1]/").unwrap();
+    ///     assert(u.socket_addrs(|| None).await.is_err());
+    ///     assert_eq(
+    ///         u.socket_addrs(|| Some(7000)).await.unwrap()[0].to_string(),
+    ///         "[::1]:7000",
+    ///     );
+    /// });
     /// ```
-    pub fn socket_addrs(
+    pub async fn socket_addrs<F>(
         &self,
-        default_port: fn() -> Option<u16>,
-    ) -> crate::io::Result<Vec<crate::net::SocketAddr>> {
+        default_port_number: F,
+    ) -> crate::io::Result<Vec<crate::net::SocketAddr>>
+    where
+        F: Fn() -> Option<u16>,
+    {
         let port = match self.port_or_known_default() {
             Some(p) => p,
-            None => match default_port() {
+            None => match default_port_number() {
                 Some(p) => p,
                 None => {
                     return Err(crate::io::Error::new(
@@ -968,24 +984,22 @@ impl Url {
             },
         };
         let mut v = Vec::new();
-        match &self.host {
+        match self.host {
             HostInternal::None => {
                 return Err(crate::io::Error::new(
                     crate::io::ErrorKind::InvalidInput,
                     "no host",
                 ));
             }
-            HostInternal::Ipv4(a) => v.push(crate::net::SocketAddr::new(
-                crate::net::IpAddr::V4(a.clone()),
-                port,
-            )),
-            HostInternal::Ipv6(a) => v.push(crate::net::SocketAddr::new(
-                crate::net::IpAddr::V6(a.clone()),
-                port,
-            )),
+            HostInternal::Ipv4(a) => {
+                v.push(crate::net::SocketAddr::new(crate::net::IpAddr::V4(a), port))
+            }
+            HostInternal::Ipv6(a) => {
+                v.push(crate::net::SocketAddr::new(crate::net::IpAddr::V6(a), port))
+            }
             HostInternal::Domain => {
                 let d = self.host_str().unwrap_or("");
-                for a in crate::net::ToSocketAddrs::to_socket_addrs(&(d, port))? {
+                for a in crate::net::lookup_host((d, port)).await? {
                     v.push(a);
                 }
             }
@@ -1059,7 +1073,7 @@ impl Url {
     ///         .is_none(),
     /// );
     /// ```
-    pub fn path_segments(&self) -> Option<crate::str::Split<char>> {
+    pub fn path_segments<'a>(&'a self) -> Option<crate::str::Split<'a, char>> {
         let p = self.path();
         if self.opaque || !p.starts_with("/") {
             return None;
@@ -1104,10 +1118,10 @@ impl Url {
     }
 
     /// Parses the query as `application/x-www-form-urlencoded` and returns an
-    /// iterator over its decoded name/value pairs.
+    /// iterator over its decoded name/value pairs as `(Cow<'_, str>, Cow<'_,
+    /// str>)`.
     ///
-    /// The pairs are `(String, String)` (the url crate's are
-    /// `(Cow<str>, Cow<str>)`). A URL without a query has no pairs.
+    /// A URL without a query has no pairs.
     ///
     /// # Examples
     ///
@@ -1116,12 +1130,18 @@ impl Url {
     ///
     /// let u = Url::parse("https://example.com/products?page=2&sort=desc&q=a+b%21").unwrap();
     /// let mut pairs = u.query_pairs();
-    /// assert_eq(pairs.next(), Some(("page".to_string(), "2".to_string())));
-    /// assert_eq(pairs.next(), Some(("sort".to_string(), "desc".to_string())));
-    /// assert_eq(pairs.next(), Some(("q".to_string(), "a b!".to_string())));
+    /// let (k, v) = pairs.next().unwrap();
+    /// assert_eq(k, "page");
+    /// assert_eq(v, "2");
+    /// let (k, v) = pairs.next().unwrap();
+    /// assert_eq(k, "sort");
+    /// assert_eq(v, "desc");
+    /// let (k, v) = pairs.next().unwrap();
+    /// assert_eq(k, "q");
+    /// assert_eq(v, "a b!");
     /// assert_eq(pairs.next(), None);
     /// ```
-    pub fn query_pairs(&self) -> form_urlencoded::Parse {
+    pub fn query_pairs<'a>(&'a self) -> form_urlencoded::Parse<'a> {
         match self.query() {
             Some(q) => form_urlencoded::parse(q.as_bytes()),
             None => form_urlencoded::parse(b""),
@@ -1189,13 +1209,12 @@ impl Url {
     ///     "https://example.net/?foo=bar+%26+baz&saisons=%C3%89t%C3%A9%2Bhiver#nav",
     /// );
     /// ```
-    pub fn query_pairs_mut(&mut self) -> form_urlencoded::Serializer {
+    pub fn query_pairs_mut<'a>(&'a mut self) -> form_urlencoded::Serializer<'a> {
         let start = match self.query() {
             Some(q) => q.to_string(),
             None => String::new(),
         };
-        let u: &mut Url = self;
-        form_urlencoded::Serializer::for_url(start, u)
+        form_urlencoded::Serializer::for_url(start, self)
     }
 
     // The serializer's result as the query (already encoded).
@@ -1543,7 +1562,7 @@ impl Url {
 
     // Changes the credentials, keeping the host and the port.
     fn set_credentials(&mut self, username: &str, password: Option<&str>) {
-        let host = self.host.clone();
+        let host = self.host;
         let text = self.host_str().unwrap_or("").to_string();
         let port = self.port;
         self.replace_authority(username, password, text.as_str(), host, port);
@@ -1670,7 +1689,7 @@ impl Url {
     }
 
     fn can_have_credentials(&self) -> bool {
-        match &self.host {
+        match self.host {
             HostInternal::None => false,
             HostInternal::Domain => self.host_start < self.host_end && self.scheme() != "file",
             _ => self.scheme() != "file",
@@ -1769,7 +1788,7 @@ impl Url {
                 return Origin {
                     tuple: true,
                     scheme: s.to_string(),
-                    host: h,
+                    host: h.to_owned(),
                     port: self.port_or_known_default().unwrap_or(0),
                 };
             }
@@ -1932,12 +1951,12 @@ impl Url {
 ///     "https://other.org/",
 /// );
 /// ```
-#[derive(Clone)]
-pub struct ParseOptions {
-    base: Option<Url>,
+#[derive(Clone, Copy)]
+pub struct ParseOptions<'a> {
+    base: Option<&'a Url>,
 }
 
-impl ParseOptions {
+impl<'a> ParseOptions<'a> {
     /// Returns these options with a base URL to resolve relative URLs
     /// against (`None`: no base URL).
     ///
@@ -1960,13 +1979,8 @@ impl ParseOptions {
     ///     Err(ParseError::RelativeUrlWithoutBase),
     /// );
     /// ```
-    pub fn base_url(&self, base: Option<&Url>) -> ParseOptions {
-        ParseOptions {
-            base: match base {
-                Some(b) => Some(b.clone()),
-                None => None,
-            },
-        }
+    pub fn base_url<'b>(&self, base: Option<&'b Url>) -> ParseOptions<'b> {
+        ParseOptions { base }
     }
 
     /// Parses a URL with these options: as [`Url::join`] on the base URL,
@@ -1989,10 +2003,7 @@ impl ParseOptions {
     /// assert_eq(u.as_str(), "https://example.org/c?x");
     /// ```
     pub fn parse(&self, input: &str) -> Result<Url, ParseError> {
-        match &self.base {
-            Some(b) => parse_url(input, Some(b)),
-            None => parse_url(input, None),
-        }
+        parse_url(input, self.base)
     }
 }
 
@@ -2013,11 +2024,11 @@ impl ParseOptions {
 /// assert_eq(a, b);
 /// assert_ne(a, c);
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Origin {
     tuple: bool,
     scheme: String,
-    host: Host,
+    host: Host<String>,
     port: u16,
 }
 
@@ -2133,6 +2144,7 @@ impl Hash for Url {
 
 impl FromStr for Url {
     type Err = ParseError;
+
     fn from_str(s: &str) -> Result<Url, ParseError> {
         Url::parse(s)
     }
@@ -2321,7 +2333,7 @@ fn copy_prefix(base: &Url, end: usize, extra: usize) -> Url {
         username_end: base.username_end,
         host_start: base.host_start,
         host_end: base.host_end,
-        host: base.host.clone(),
+        host: base.host,
         port: base.port,
         path_start: if base.path_start > e {
             e
@@ -2425,7 +2437,7 @@ fn absolute(u: &mut Url, rest: &str, base: Option<&Url>) -> Result<(), ParseErro
 
 // The path, query and fragment of s (the query and fragment without their
 // '?' and '#').
-fn split_qf(s: &str) -> (&str, Option<&str>, Option<&str>) {
+fn split_qf<'a>(s: &'a str) -> (&'a str, Option<&'a str>, Option<&'a str>) {
     let (before, frag) = match find_byte(s, b'#') {
         Some(i) => (&s[0..i], Some(&s[i + 1..])),
         None => (s, None),
@@ -2438,7 +2450,7 @@ fn split_qf(s: &str) -> (&str, Option<&str>, Option<&str>) {
 
 // Parses "userinfo@host:port" up to the path, query or fragment, appending
 // "//" and the authority; returns the rest.
-fn parse_authority(u: &mut Url, s: &str, special: bool) -> Result<&str, ParseError> {
+fn parse_authority<'a>(u: &mut Url, s: &'a str, special: bool) -> Result<&'a str, ParseError> {
     let b = s.as_bytes();
     let mut end = 0;
     while end < b.len() && !(is_slash(b[end], special) || b[end] == b'?' || b[end] == b'#') {
@@ -2501,7 +2513,7 @@ fn parse_authority(u: &mut Url, s: &str, special: bool) -> Result<&str, ParseErr
 }
 
 // "host:port" into the host and the port (None when absent or empty).
-fn split_port(s: &str) -> Result<(&str, Option<u16>), ParseError> {
+fn split_port<'a>(s: &'a str) -> Result<(&'a str, Option<u16>), ParseError> {
     let b = s.as_bytes();
     let colon = if b.len() > 0 && b[0] == b'[' {
         match find_byte(s, b']') {
@@ -2593,7 +2605,7 @@ fn rfind_byte(s: &str, c: u8) -> Option<usize> {
     None
 }
 
-fn parse_host(s: &str, special: bool) -> Result<Host, ParseError> {
+fn parse_host(s: &str, special: bool) -> Result<Host<String>, ParseError> {
     let mut t = String::new();
     Ok(match write_host(&mut t, s, special)? {
         HostInternal::Ipv4(a) => Host::Ipv4(a),
@@ -2923,7 +2935,7 @@ fn parse_file(u: &mut Url, s: &str, base: Option<&Url>) -> Result<(), ParseError
     match base {
         Some(b) => {
             u.serialization.push_str(b.host_str().unwrap_or(""));
-            u.host = b.host.clone();
+            u.host = b.host;
             u.host_end = u.serialization.len() as u32;
             u.path_start = u.host_end;
             let c = s.as_bytes();

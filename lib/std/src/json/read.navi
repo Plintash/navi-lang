@@ -4,28 +4,88 @@
 //! [`io::Read`](crate::io::Read) read in chunks as the parsing goes
 //! ([`IoRead`]) — and a [`StreamDeserializer`] reads a sequence of values
 //! from it.
+//!
+//! When deserializing from `&'de str` or `&'de [u8]`, strings without escape
+//! sequences are borrowed directly from the input (`Reference::Borrowed`) and
+//! delivered to visitors via `visit_borrowed_str` for zero-copy
+//! deserialization.
 
-use super::{Category, Error, Name, error};
+use super::{Category, Error, Result, error};
 use crate::{
     io,
+    iter::Iterator,
     marker::PhantomData,
-    serde::de::{self, Deserialize, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor},
+    ops::Deref,
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    serde::de::{
+        self, Deserialize, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess,
+        Visitor,
+    },
+    string::{String, ToString},
+    vec::Vec,
 };
+
+// --- Zero-copy string reference ---------------------------------------------
+
+/// A string slice read from JSON input (as serde_json's `de::Reference`):
+/// either borrowed directly from the input buffer for `'de` (zero-copy, when
+/// there are no escape sequences), or copied/unescaped into a scratch buffer
+/// for `'s`.
+pub enum Reference<'de, 's> {
+    /// Borrowed directly from the `'de` input.
+    Borrowed(&'de str),
+    /// Copied or unescaped into a transient buffer.
+    Copied(&'s str),
+}
+
+impl<'de, 's> Reference<'de, 's> {
+    /// Returns the string slice regardless of whether it was borrowed or
+    /// copied.
+    pub fn as_str(&self) -> &str {
+        match *self {
+            Reference::Borrowed(s) => s,
+            Reference::Copied(s) => s,
+        }
+    }
+}
+
+impl<'de, 's> Deref for Reference<'de, 's> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
 
 // --- Where the text comes from ----------------------------------------------
 
-/// Where a [`Deserializer`] reads its text from (serde_json's `de::Read`):
-/// [`StrRead`] for a `&str`, [`SliceRead`] for bytes, [`IoRead`] for an
-/// [`io::Read`](crate::io::Read).
+/// Where a [`Deserializer`] reads its text from (serde_json's `de::Read<'de>`):
+/// [`StrRead`] for a `&'de str`, [`SliceRead`] for `&'de [u8]`, [`IoRead`] for
+/// an [`io::Read`](crate::io::Read).
 ///
 /// The input comes in parts (a `&str` or a slice is one part); the
 /// deserializer is done with a part when it asks for the next, and copies
 /// what it still needs of it (a string or number that goes on in the next
 /// part).
-pub trait Read {
-    /// The next part of the input, empty at its end. It may be in a buffer
-    /// that the call after the next one reuses.
-    fn next_part(&mut self) -> Result<&[u8], Error>;
+pub trait Read<'de> {
+    /// The current chunk of input bytes (empty before the first `next_part`
+    /// call or at EOF).
+    fn slice(&self) -> &[u8];
+
+    /// Returns `self.slice()[start..end]` as a [`Reference`]:
+    /// [`Reference::Borrowed`] when the bytes live for `'de` (`StrRead`,
+    /// `SliceRead`), or [`Reference::Copied`] when they live in a reader buffer
+    /// (`IoRead`).
+    ///
+    /// # Safety
+    ///
+    /// `self.slice()[start..end]` must be in bounds and valid UTF-8.
+    unsafe fn str_slice<'s>(&'s self, start: usize, end: usize) -> Reference<'de, 's>;
+
+    /// Loads the next part of the input. Returns `Ok(true)` if a non-empty part
+    /// was loaded, `Ok(false)` at EOF, or `Err(e)` on error.
+    fn next_part(&mut self) -> Result<bool>;
 
     /// Whether the input is known to be UTF-8; if not, the deserializer
     /// checks each string it reads.
@@ -33,26 +93,43 @@ pub trait Read {
 }
 
 /// The text of a `&str` (serde_json's `de::StrRead`): strings without
-/// escapes are read as slices of it, not copied.
-pub struct StrRead {
-    s: &str,
-    done: bool,
+/// escapes are borrowed directly from it with zero copying.
+pub struct StrRead<'a> {
+    s: &'a [u8],
+    // 0: before first next_part, 1: active, 2: eof.
+    state: u8,
 }
 
-impl StrRead {
+impl<'a> StrRead<'a> {
     /// Reads `s`.
-    pub fn new(s: &str) -> StrRead {
-        StrRead { s, done: false }
+    pub fn new(s: &'a str) -> StrRead<'a> {
+        StrRead {
+            s: s.as_bytes(),
+            state: 0,
+        }
     }
 }
 
-impl Read for StrRead {
-    fn next_part(&mut self) -> Result<&[u8], Error> {
-        if self.done {
-            return Ok(&self.s.as_bytes()[0..0]);
+impl<'a> Read<'a> for StrRead<'a> {
+    fn slice(&self) -> &[u8] {
+        if self.state == 1 { self.s } else { &b""[..] }
+    }
+
+    unsafe fn str_slice<'s>(&'s self, start: usize, end: usize) -> Reference<'a, 's> {
+        Reference::Borrowed(crate::str::from_utf8_unchecked(&self.s[start..end]))
+    }
+
+    fn next_part(&mut self) -> Result<bool> {
+        if self.state == 0 {
+            if self.s.len() > 0 {
+                self.state = 1;
+                return Ok(true);
+            }
+            self.state = 2;
+            return Ok(false);
         }
-        self.done = true;
-        Ok(self.s.as_bytes())
+        self.state = 2;
+        Ok(false)
     }
 
     fn is_utf8(&self) -> bool {
@@ -61,33 +138,49 @@ impl Read for StrRead {
 }
 
 /// Bytes of JSON text (serde_json's `de::SliceRead`); bytes that are not
-/// UTF-8 are an error (all of them are checked before reading).
-pub struct SliceRead {
-    b: &[u8],
-    done: bool,
+/// UTF-8 are an error (all of them are checked before reading). Strings
+/// without escapes are borrowed directly from the slice with zero copying.
+pub struct SliceRead<'a> {
+    b: &'a [u8],
+    // 0: before first next_part, 1: active, 2: eof.
+    state: u8,
 }
 
-impl SliceRead {
+impl<'a> SliceRead<'a> {
     /// Reads `b`.
-    pub fn new(b: &[u8]) -> SliceRead {
-        SliceRead { b, done: false }
+    pub fn new(b: &'a [u8]) -> SliceRead<'a> {
+        SliceRead { b, state: 0 }
     }
 }
 
-impl Read for SliceRead {
-    fn next_part(&mut self) -> Result<&[u8], Error> {
-        if self.done {
-            return Ok(&self.b[0..0]);
+impl<'a> Read<'a> for SliceRead<'a> {
+    fn slice(&self) -> &[u8] {
+        if self.state == 1 { self.b } else { &b""[..] }
+    }
+
+    unsafe fn str_slice<'s>(&'s self, start: usize, end: usize) -> Reference<'a, 's> {
+        Reference::Borrowed(crate::str::from_utf8_unchecked(&self.b[start..end]))
+    }
+
+    fn next_part(&mut self) -> Result<bool> {
+        if self.state == 0 {
+            if crate::str::from_utf8(self.b).is_err() {
+                self.state = 2;
+                return Err(error(
+                    "json: invalid UTF-8".to_string(),
+                    usize::MAX,
+                    Category::Syntax,
+                ));
+            }
+            if self.b.len() > 0 {
+                self.state = 1;
+                return Ok(true);
+            }
+            self.state = 2;
+            return Ok(false);
         }
-        self.done = true;
-        if !crate::str::utf8_valid(self.b) {
-            return Err(error(
-                "json: invalid UTF-8".to_string(),
-                usize::MAX,
-                Category::Syntax,
-            ));
-        }
-        Ok(self.b)
+        self.state = 2;
+        Ok(false)
     }
 
     fn is_utf8(&self) -> bool {
@@ -110,10 +203,8 @@ const CHUNK: usize = 32 * 1024;
 /// [`StreamDeserializer`] or its JSON taken out first.
 pub struct IoRead<R> {
     r: R,
-    // Two buffers, used in turn: the part before the current one is still
-    // whole while the next is read.
-    bufs: [Vec<u8>; 2],
-    which: usize,
+    buf: Vec<u8>,
+    len: usize,
 }
 
 impl<R: io::Read> IoRead<R> {
@@ -121,22 +212,35 @@ impl<R: io::Read> IoRead<R> {
     pub fn new(r: R) -> IoRead<R> {
         IoRead {
             r,
-            bufs: [Vec::new(), Vec::new()],
-            which: 0,
+            buf: Vec::new(),
+            len: 0,
         }
     }
 }
 
-impl<R: io::Read> Read for IoRead<R> {
-    fn next_part(&mut self) -> Result<&[u8], Error> {
-        self.which = 1 - self.which;
-        let buf = &mut self.bufs[self.which];
-        if buf.len() == 0 {
-            buf.resize(CHUNK, 0);
+impl<'de, R: io::Read> Read<'de> for IoRead<R> {
+    fn slice(&self) -> &[u8] {
+        &self.buf.as_slice()[0..self.len]
+    }
+
+    unsafe fn str_slice<'s>(&'s self, start: usize, end: usize) -> Reference<'de, 's> {
+        Reference::Copied(crate::str::from_utf8_unchecked(
+            &self.buf.as_slice()[start..end],
+        ))
+    }
+
+    fn next_part(&mut self) -> Result<bool> {
+        self.len = 0;
+        if self.buf.len() == 0 {
+            self.buf.resize(CHUNK, 0);
         }
         loop {
-            match self.r.read(buf.as_mut_slice()) {
-                Ok(n) => return Ok(&buf.as_slice()[0..n]),
+            match self.r.read(self.buf.as_mut_slice()) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    self.len = n;
+                    return Ok(true);
+                }
                 Err(e) => {
                     if e.kind() != io::ErrorKind::Interrupted {
                         return Err(Error::io(e));
@@ -155,7 +259,7 @@ impl<R: io::Read> Read for IoRead<R> {
 
 /// A JSON deserializer, as serde_json's `Deserializer`: `&mut
 /// Deserializer<R>` implements serde's
-/// [`Deserializer`](crate::serde::Deserializer).
+/// [`Deserializer<'de>`](crate::serde::Deserializer).
 ///
 /// [`from_str`](crate::json::from_str), [`from_slice`](crate::json::from_slice)
 /// and [`from_reader`](crate::json::from_reader) read one value with it and
@@ -163,9 +267,10 @@ impl<R: io::Read> Read for IoRead<R> {
 /// read a value and then go on with the input, or read a sequence of values
 /// with [`into_iter`](Deserializer::into_iter).
 ///
-/// Strings without escapes are given to the visitor as slices of the input
-/// when it is a `&str` or bytes; from a reader they are slices of its
-/// buffer. An error has the offset, line and column where it was found.
+/// Strings without escapes are given to the visitor via `visit_borrowed_str`
+/// as zero-copy slices of the input when it is a `&str` or `&[u8]`; from a
+/// reader they are passed transiently via `visit_str`. An error has the
+/// offset, line and column where it was found.
 ///
 /// # Examples
 ///
@@ -189,15 +294,14 @@ impl<R: io::Read> Read for IoRead<R> {
 /// ```
 pub struct Deserializer<R> {
     read: R,
-    // The part of the input being read, and the place in it.
-    b: &[u8],
+    // The offset within the current chunk read.slice().
     i: usize,
-    // The offset in the input of b[0]; the line (from 1) it is on and the
-    // offset where that line starts.
+    // The offset in the input of read.slice()[0]; the line (from 1) it is on
+    // and the offset where that line starts.
     base: usize,
     line: usize,
     line_start: usize,
-    // There is no more input after b (or reading it failed: err).
+    // There is no more input after read.slice() (or reading it failed: err).
     eof: bool,
     err: Option<Error>,
     // The strings need checking (not from a &str or checked bytes).
@@ -207,7 +311,7 @@ pub struct Deserializer<R> {
     // A number's text from earlier parts (see at), or a string with escapes
     // or over parts.
     scratch: Vec<u8>,
-    // Where in b the number being read starts (or goes on).
+    // Where in read.slice() the number being read starts (or goes on).
     tok: usize,
 }
 
@@ -215,13 +319,12 @@ pub struct Deserializer<R> {
 // overflow.
 const MAX_DEPTH: usize = 128;
 
-impl<R: Read> Deserializer<R> {
+impl<'de, R: Read<'de>> Deserializer<R> {
     /// A deserializer of the text `read` gives.
     pub fn new(read: R) -> Deserializer<R> {
         let check_utf8 = !read.is_utf8();
         Deserializer {
             read,
-            b: &"".as_bytes()[0..0],
             i: 0,
             base: 0,
             line: 1,
@@ -242,20 +345,20 @@ impl<R: Read> Deserializer<R> {
     ///
     /// "trailing characters" if there is something else, or an error of
     /// the reader's.
-    pub fn end(&mut self) -> Result<(), Error> {
+    pub fn end(&mut self) -> Result<()> {
         self.ws();
-        if self.i < self.b.len() {
+        if self.i < self.cur_len() {
             return self.fail("trailing characters");
         }
-        match &self.err {
-            Some(e) => Err(e.clone()),
+        match self.err.take() {
+            Some(e) => Err(e),
             None => Ok(()),
         }
     }
 
     /// The values of type `T` in the input, one after another (a
     /// [`StreamDeserializer`]).
-    pub fn into_iter<T: Deserialize>(self) -> StreamDeserializer<R, T> {
+    pub fn into_iter<T: Deserialize<'de>>(self) -> StreamDeserializer<'de, R, T> {
         StreamDeserializer {
             de: self,
             offset: 0,
@@ -264,29 +367,32 @@ impl<R: Read> Deserializer<R> {
         }
     }
 
+    fn cur_len(&self) -> usize {
+        self.read.slice().len()
+    }
+
     // The offset in the input of the next byte.
     fn pos(&self) -> usize {
         self.base + self.i
     }
 
     // Moves to the next part of the input; false at the end of the input
-    // (or when reading fails: err), b staying the last part.
+    // (or when reading fails: err).
     fn more(&mut self) -> bool {
         if self.eof {
             return false;
         }
+        let n = self.cur_len();
+        if n > 0 {
+            self.count_lines();
+            self.base += n;
+        }
+        self.i = 0;
         match self.read.next_part() {
-            Ok(next) => {
-                if next.len() == 0 {
-                    self.eof = true;
-                    return false;
-                }
-                let n = self.b.len();
-                self.count_lines();
-                self.base += n;
-                self.b = next;
-                self.i = 0;
-                true
+            Ok(true) => true,
+            Ok(false) => {
+                self.eof = true;
+                false
             }
             Err(e) => {
                 self.eof = true;
@@ -296,39 +402,46 @@ impl<R: Read> Deserializer<R> {
         }
     }
 
-    // The lines of b (before leaving it), eight bytes at a time where there
-    // is no newline.
+    // The lines of read.slice() (before leaving it), eight bytes at a time
+    // where there is no newline.
     fn count_lines(&mut self) {
-        let b = self.b;
-        let n = b.len();
-        let p = crate::rt::slice_ptr(b);
-        let mut k = 0;
-        while k < n {
-            if k + 8 <= n {
-                let x = unsafe { *(p.add(k) as *const u64) } ^ 0x0a0a_0a0a_0a0a_0a0a;
-                let zero = crate::intrinsics::wrapping_sub(x, 0x0101_0101_0101_0101)
-                    & !x
-                    & 0x8080_8080_8080_8080;
-                if zero == 0 {
-                    k += 8;
-                    continue;
+        let base = self.base;
+        let mut line = self.line;
+        let mut line_start = self.line_start;
+        {
+            let b = self.read.slice();
+            let n = b.len();
+            let p = b.as_ptr();
+            let mut k = 0;
+            while k < n {
+                if k + 8 <= n {
+                    let x = unsafe { *(p.add(k) as *const u64) } ^ 0x0a0a_0a0a_0a0a_0a0a;
+                    let zero = crate::intrinsics::wrapping_sub(x, 0x0101_0101_0101_0101)
+                        & !x
+                        & 0x8080_8080_8080_8080;
+                    if zero == 0 {
+                        k += 8;
+                        continue;
+                    }
                 }
+                if b[k] == b'\n' {
+                    line += 1;
+                    line_start = base + k + 1;
+                }
+                k += 1;
             }
-            if b[k] == b'\n' {
-                self.line += 1;
-                self.line_start = self.base + k + 1;
-            }
-            k += 1;
         }
+        self.line = line;
+        self.line_start = line_start;
     }
 
     // The error at offset pos (after a failed read: that error).
-    fn error_at(&self, msg: &str, pos: usize) -> Error {
-        if let Some(e) = &self.err {
-            return e.clone();
+    fn error_at(&mut self, msg: &str, pos: usize) -> Error {
+        if let Some(e) = self.err.take() {
+            return e;
         }
         // (At the end of the input: it ended in the middle of a value.)
-        let category = if self.eof && pos == self.base + self.b.len() {
+        let category = if self.eof && pos == self.base + self.cur_len() {
             Category::Eof
         } else {
             Category::Syntax
@@ -336,28 +449,30 @@ impl<R: Read> Deserializer<R> {
         self.locate(error(`json: ${msg}`.to_string(), pos, category))
     }
 
-    fn error(&self, msg: &str) -> Error {
-        self.error_at(msg, self.pos())
+    fn error(&mut self, msg: &str) -> Error {
+        let p = self.pos();
+        self.error_at(msg, p)
     }
 
-    fn fail<T>(&self, msg: &str) -> Result<T, Error> {
+    fn fail<T>(&mut self, msg: &str) -> Result<T> {
         Err(self.error(msg))
     }
 
-    // e with the line and column of its offset (which is in b, or before
-    // it on the line b starts on).
+    // e with the line and column of its offset (which is in read.slice(), or
+    // before it on the line read.slice() starts on).
     fn locate(&self, e: Error) -> Error {
         let mut x = e;
         let mut line = self.line;
         let mut start = self.line_start;
         if x.pos > self.base {
+            let b = self.read.slice();
             let mut end = x.pos - self.base;
-            if end > self.b.len() {
-                end = self.b.len();
+            if end > b.len() {
+                end = b.len();
             }
             let mut k = 0;
             while k < end {
-                if self.b[k] == b'\n' {
+                if b[k] == b'\n' {
                     line += 1;
                     start = self.base + k + 1;
                 }
@@ -371,20 +486,18 @@ impl<R: Read> Deserializer<R> {
 
     // An error of a visitor's or a Deserialize impl's (which has no
     // offset): where the reading is.
-    fn fix(&self, e: Error) -> Error {
-        if let Some(x) = &self.err {
-            return x.clone();
+    fn fix(&mut self, e: Error) -> Error {
+        if let Some(x) = self.err.take() {
+            return x;
         }
         if e.pos != usize::MAX || e.category == Category::Io {
             return e;
         }
-        self.locate(Error {
-            pos: self.pos(),
-            ..e
-        })
+        let pos = self.pos();
+        self.locate(Error { pos, ..e })
     }
 
-    fn enter(&mut self) -> Result<(), Error> {
+    fn enter(&mut self) -> Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return self.fail("recursion limit exceeded");
@@ -394,15 +507,21 @@ impl<R: Read> Deserializer<R> {
 
     fn ws(&mut self) {
         loop {
-            let n = self.b.len();
-            while self.i < n {
-                let c = self.b[self.i];
-                if c != b' ' && c != b'\n' && c != b'\r' && c != b'\t' {
-                    return;
+            let mut i = self.i;
+            let hit = {
+                let b = self.read.slice();
+                let n = b.len();
+                while i < n {
+                    let c = b[i];
+                    if c != b' ' && c != b'\n' && c != b'\r' && c != b'\t' {
+                        break;
+                    }
+                    i += 1;
                 }
-                self.i += 1;
-            }
-            if !self.more() {
+                i < n
+            };
+            self.i = i;
+            if hit || !self.more() {
                 return;
             }
         }
@@ -411,17 +530,14 @@ impl<R: Read> Deserializer<R> {
     // The next byte after whitespace (not taken), 0 at the end.
     fn peek(&mut self) -> u8 {
         self.ws();
-        if self.i < self.b.len() {
-            self.b[self.i]
-        } else {
-            0
-        }
+        let b = self.read.slice();
+        if self.i < b.len() { b[self.i] } else { 0 }
     }
 
     // The next byte (not taken, whitespace or not), None at the end.
     fn peek_raw(&mut self) -> Option<u8> {
-        if self.i < self.b.len() || self.more() {
-            Some(self.b[self.i])
+        if self.i < self.cur_len() || self.more() {
+            Some(self.read.slice()[self.i])
         } else {
             None
         }
@@ -429,15 +545,16 @@ impl<R: Read> Deserializer<R> {
 
     // The next byte, taken (0 at the end).
     fn next(&mut self) -> u8 {
-        if self.i < self.b.len() || self.more() {
+        if self.i < self.cur_len() || self.more() {
+            let c = self.read.slice()[self.i];
             self.i += 1;
-            self.b[self.i - 1]
+            c
         } else {
             0
         }
     }
 
-    fn expect(&mut self, c: u8) -> Result<(), Error> {
+    fn expect(&mut self, c: u8) -> Result<()> {
         if self.peek() != c {
             return self.fail(`expected '${c as char}'`.to_string().as_str());
         }
@@ -446,7 +563,7 @@ impl<R: Read> Deserializer<R> {
     }
 
     // The , between elements (close: what ends them).
-    fn separator(&mut self, close: u8) -> Result<(), Error> {
+    fn separator(&mut self, close: u8) -> Result<()> {
         let c = self.peek();
         if c == b',' {
             self.i += 1;
@@ -460,21 +577,29 @@ impl<R: Read> Deserializer<R> {
 
     // The literal w (true, false or null), at the next byte; msg if it is
     // not there (at its start).
-    fn lit(&mut self, w: &str, msg: &str) -> Result<(), Error> {
+    fn lit(&mut self, w: &str, msg: &str) -> Result<()> {
         let at = self.pos();
         let wb = w.as_bytes();
-        if self.i + wb.len() <= self.b.len() {
-            let mut j = 0;
-            while j < wb.len() {
-                if self.b[self.i + j] != wb[j] {
-                    return Err(self.error_at(msg, at));
+        if self.i + wb.len() <= self.cur_len() {
+            let mut matched = true;
+            {
+                let b = self.read.slice();
+                let mut j = 0;
+                while j < wb.len() {
+                    if b[self.i + j] != wb[j] {
+                        matched = false;
+                        break;
+                    }
+                    j += 1;
                 }
-                j += 1;
+            }
+            if !matched {
+                return Err(self.error_at(msg, at));
             }
             self.i += wb.len();
             return Ok(());
         }
-        // (Over the end of b.)
+        // (Over the end of read.slice().)
         let mut j = 0;
         while j < wb.len() {
             if self.peek_raw() != Some(wb[j]) {
@@ -486,51 +611,66 @@ impl<R: Read> Deserializer<R> {
         Ok(())
     }
 
-    // A string's text: a slice of the input when it has no escapes and is
-    // in one part (no copy), else in scratch. (Either is valid until the
-    // next read.)
-    fn str_ref(&mut self) -> Result<&str, Error> {
+    // A string's text: borrowed directly from the input (`Reference::Borrowed`)
+    // when it has no escapes and is in one part of a `StrRead`/`SliceRead`,
+    // else `Reference::Copied` (from the reader's buffer or `scratch`).
+    fn str_ref<'s>(&'s mut self) -> Result<Reference<'de, 's>> {
         self.expect(b'"')?;
         let start = self.i;
-        let n = self.b.len();
+        let mut found_end = false;
+        let mut bad_utf8 = false;
         let mut j = start;
-        // (The bytes' high bits: a string of ASCII needs no UTF-8 check.)
-        let mut high = 0u8;
-        while j < n {
-            let c = self.b[j];
-            high |= c;
-            if c == b'"' {
-                self.i = j + 1;
-                let s = &self.b[start..j];
-                if self.check_utf8 && high >= 0x80 && !crate::str::utf8_valid(s) {
-                    return Err(self.error_at("invalid UTF-8", self.base + start - 1));
+        {
+            let b = self.read.slice();
+            let n = b.len();
+            // (The bytes' high bits: a string of ASCII needs no UTF-8 check.)
+            let mut high = 0u8;
+            while j < n {
+                let c = b[j];
+                high |= c;
+                if c == b'"' {
+                    if self.check_utf8
+                        && high >= 0x80
+                        && crate::str::from_utf8(&b[start..j]).is_err()
+                    {
+                        bad_utf8 = true;
+                    }
+                    found_end = true;
+                    break;
                 }
-                return Ok(unsafe { crate::str::from_utf8_unchecked(s) });
+                if c == b'\\' || c < 0x20 {
+                    break;
+                }
+                j += 1;
             }
-            if c == b'\\' || c < 0x20 {
-                break;
-            }
-            j += 1;
         }
-        self.unescape(start, j)
-    }
-
-    fn string(&mut self) -> Result<String, Error> {
-        Ok(self.str_ref()?.to_string())
+        if found_end {
+            if bad_utf8 {
+                let at = self.base + start - 1;
+                return Err(self.error_at("invalid UTF-8", at));
+            }
+            self.i = j + 1;
+            Ok(unsafe { self.read.str_slice(start, j) })
+        } else {
+            self.unescape(start, j)
+        }
     }
 
     // The string from start (after the quote), with escapes or going on in
-    // the next part, into scratch: b[start..j] has neither.
-    fn unescape(&mut self, start: usize, j: usize) -> Result<&str, Error> {
+    // the next part, into scratch: read.slice()[start..j] has neither.
+    fn unescape<'s>(&'s mut self, start: usize, j: usize) -> Result<Reference<'de, 's>> {
         let at = self.base + start - 1;
         self.scratch.clear();
-        self.scratch.extend_from_slice(&self.b[start..j]);
+        {
+            let b = self.read.slice();
+            self.scratch.extend_from_slice(&b[start..j]);
+        }
         self.i = j;
         loop {
-            if self.i >= self.b.len() && !self.more() {
+            if self.i >= self.cur_len() && !self.more() {
                 return self.fail("unterminated string");
             }
-            let c = self.b[self.i];
+            let c = self.read.slice()[self.i];
             self.i += 1;
             if c == b'"' {
                 break;
@@ -539,23 +679,28 @@ impl<R: Read> Deserializer<R> {
                 return self.fail("control character in string");
             }
             if c != b'\\' {
-                // The bytes up to the next quote, escape or end of b.
+                // The bytes up to the next quote, escape or end of chunk.
                 let from = self.i - 1;
-                let n = self.b.len();
-                while self.i < n {
-                    let d = self.b[self.i];
-                    if d == b'"' || d == b'\\' || d < 0x20 {
-                        break;
+                let mut i = self.i;
+                {
+                    let b = self.read.slice();
+                    let n = b.len();
+                    while i < n {
+                        let d = b[i];
+                        if d == b'"' || d == b'\\' || d < 0x20 {
+                            break;
+                        }
+                        i += 1;
                     }
-                    self.i += 1;
+                    self.scratch.extend_from_slice(&b[from..i]);
                 }
-                self.scratch.extend_from_slice(&self.b[from..self.i]);
+                self.i = i;
                 continue;
             }
-            if self.i >= self.b.len() && !self.more() {
+            if self.i >= self.cur_len() && !self.more() {
                 return self.fail("unterminated string");
             }
-            let e = self.b[self.i];
+            let e = self.read.slice()[self.i];
             self.i += 1;
             match e {
                 b'"' => self.scratch.push(b'"'),
@@ -584,29 +729,31 @@ impl<R: Read> Deserializer<R> {
                         Some(x) => x,
                         None => return self.fail("invalid \\u escape"),
                     };
-                    let mut s = String::new();
-                    s.push(ch);
-                    self.scratch.extend_from_slice(s.as_bytes());
+                    let mut buf = [0u8; 4];
+                    self.scratch
+                        .extend_from_slice(ch.encode_utf8(&mut buf[..]).as_bytes());
                 }
                 _ => return self.fail("invalid escape"),
             }
         }
-        if self.check_utf8 && !crate::str::utf8_valid(self.scratch.as_slice()) {
+        if self.check_utf8 && crate::str::from_utf8(self.scratch.as_slice()).is_err() {
             return Err(self.error_at("invalid UTF-8", at));
         }
-        Ok(unsafe { crate::str::from_utf8_unchecked(self.scratch.as_slice()) })
+        Ok(Reference::Copied(unsafe {
+            crate::str::from_utf8_unchecked(self.scratch.as_slice())
+        }))
     }
 
     // The four hex digits of a \u escape.
-    fn hex(&mut self) -> Result<u32, Error> {
+    fn hex(&mut self) -> Result<u32> {
         let p = self.pos();
         let mut d = [0u8; 4];
         let mut j = 0;
         while j < 4 {
-            if self.i >= self.b.len() && !self.more() {
+            if self.i >= self.cur_len() && !self.more() {
                 return Err(self.error_at("short \\u escape", p));
             }
-            d[j] = self.b[self.i];
+            d[j] = self.read.slice()[self.i];
             self.i += 1;
             j += 1;
         }
@@ -630,24 +777,26 @@ impl<R: Read> Deserializer<R> {
     }
 
     // The byte at i of the number being read (0 at the end of the input):
-    // when b ends, the number's bytes in it go to scratch.
+    // when the chunk ends, the number's bytes in it go to scratch.
     fn at(&mut self) -> u8 {
-        if self.i < self.b.len() {
-            return self.b[self.i];
+        {
+            let b = self.read.slice();
+            if self.i < b.len() {
+                return b[self.i];
+            }
+            self.scratch.extend_from_slice(&b[self.tok..self.i]);
         }
-        self.scratch.extend_from_slice(&self.b[self.tok..self.i]);
-        self.tok = self.i;
+        self.tok = 0;
         if !self.more() {
             return 0;
         }
-        self.tok = 0;
-        self.b[0]
+        self.read.slice()[0]
     }
 
     // A number's text (RFC 8259:
-    // -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?), a slice of b or in
-    // scratch (valid until the next read).
-    fn number(&mut self) -> Result<&str, Error> {
+    // -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?), a slice of read.slice()
+    // or in scratch (valid until the next read).
+    fn number<'s>(&'s mut self) -> Result<&'s str> {
         self.ws();
         let start = self.pos();
         self.tok = self.i;
@@ -683,26 +832,34 @@ impl<R: Read> Deserializer<R> {
             }
         }
         if self.scratch.len() == 0 {
-            return Ok(crate::rt::str_from_raw(
-                crate::rt::ptr_offset(crate::rt::slice_ptr(self.b), self.tok),
-                self.i - self.tok,
-            ));
+            let b = self.read.slice();
+            Ok(unsafe { crate::str::from_utf8_unchecked(&b[self.tok..self.i]) })
+        } else {
+            {
+                let b = self.read.slice();
+                self.scratch.extend_from_slice(&b[self.tok..self.i]);
+            }
+            self.tok = self.i;
+            Ok(unsafe { crate::str::from_utf8_unchecked(self.scratch.as_slice()) })
         }
-        self.scratch.extend_from_slice(&self.b[self.tok..self.i]);
-        self.tok = self.i;
-        Ok(unsafe { crate::str::from_utf8_unchecked(self.scratch.as_slice()) })
     }
 
     // Skips decimal digits; how many.
     fn digits(&mut self) -> usize {
         let mut k = 0;
         loop {
-            let n = self.b.len();
-            while self.i < n && self.b[self.i] >= b'0' && self.b[self.i] <= b'9' {
-                self.i += 1;
-                k += 1;
-            }
-            if self.i < n {
+            let mut i = self.i;
+            let done = {
+                let b = self.read.slice();
+                let n = b.len();
+                while i < n && b[i] >= b'0' && b[i] <= b'9' {
+                    i += 1;
+                    k += 1;
+                }
+                i < n
+            };
+            self.i = i;
+            if done {
                 return k;
             }
             let c = self.at();
@@ -713,7 +870,7 @@ impl<R: Read> Deserializer<R> {
     }
 
     // A number to the visitor.
-    fn visit_number<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
+    fn visit_number<V: Visitor<'de>>(&mut self, v: V) -> Result<V::Value> {
         self.ws();
         let start = self.pos();
         let t = self.number()?;
@@ -721,7 +878,7 @@ impl<R: Read> Deserializer<R> {
     }
 
     // Skips a value of any type.
-    fn skip(&mut self) -> Result<(), Error> {
+    fn skip(&mut self) -> Result<()> {
         let c = self.peek();
         if c == b'"' {
             self.str_ref()?;
@@ -761,14 +918,17 @@ impl<R: Read> Deserializer<R> {
     }
 
     // [ ... ] to the visitor (which must take all of it).
-    fn seq<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
+    fn seq<V: Visitor<'de>>(&mut self, v: V) -> Result<V::Value> {
         self.expect(b'[')?;
         self.enter()?;
-        let st = &mut SeqState {
+        let mut st = SeqState {
             first: true,
             done: false,
         };
-        let out = v.visit_seq(Seq { r: self, st })?;
+        let out = v.visit_seq(Seq {
+            r: &mut *self,
+            st: &mut st,
+        })?;
         if !st.done {
             if self.peek() != b']' {
                 return self.fail("expected ']' (more elements than expected)");
@@ -780,14 +940,17 @@ impl<R: Read> Deserializer<R> {
     }
 
     // { ... } to the visitor.
-    fn map<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
+    fn map<V: Visitor<'de>>(&mut self, v: V) -> Result<V::Value> {
         self.expect(b'{')?;
         self.enter()?;
-        let st = &mut SeqState {
+        let mut st = SeqState {
             first: true,
             done: false,
         };
-        let out = v.visit_map(ObjectAccess { r: self, st })?;
+        let out = v.visit_map(ObjectAccess {
+            r: &mut *self,
+            st: &mut st,
+        })?;
         if !st.done {
             // (The visitor stopped early: the rest is skipped.)
             loop {
@@ -809,11 +972,13 @@ impl<R: Read> Deserializer<R> {
         Ok(out)
     }
 
-    fn any<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
+    fn any<V: Visitor<'de>>(&mut self, v: V) -> Result<V::Value> {
         let c = self.peek();
         if c == b'"' {
-            let s = self.str_ref()?;
-            return v.visit_str(s);
+            return match self.str_ref()? {
+                Reference::Borrowed(s) => v.visit_borrowed_str(s),
+                Reference::Copied(s) => v.visit_str(s),
+            };
         }
         if c == b'[' {
             return self.seq(v);
@@ -839,16 +1004,16 @@ impl<R: Read> Deserializer<R> {
         self.visit_number(v)
     }
 
-    fn enum_<V: Visitor>(&mut self, v: V) -> Result<V::Value, Error> {
+    fn enum_<V: Visitor<'de>>(&mut self, v: V) -> Result<V::Value> {
         let c = self.peek();
         if c == b'"' {
-            let s = self.string()?;
+            let s = self.str_ref()?;
             return v.visit_enum(UnitVariant { name: s });
         }
         if c == b'{' {
             self.i += 1;
             self.enter()?;
-            let out = v.visit_enum(Variant { r: self })?;
+            let out = v.visit_enum(Variant { r: &mut *self })?;
             self.expect(b'}')?;
             self.depth -= 1;
             return Ok(out);
@@ -860,7 +1025,7 @@ impl<R: Read> Deserializer<R> {
 // A number's text t (read at offset start) to the visitor: an integer if
 // it has no fraction or exponent (u64, else i64, else a float), else a
 // float.
-fn visit_number_text<V: Visitor>(t: &str, start: usize, v: V) -> Result<V::Value, Error> {
+fn visit_number_text<'de, V: Visitor<'de>>(t: &str, start: usize, v: V) -> Result<V::Value> {
     if !t.contains('.') && !t.contains('e') && !t.contains('E') {
         if let Ok(n) = t.parse::<u64>() {
             return v.visit_u64(n);
@@ -879,17 +1044,18 @@ fn visit_number_text<V: Visitor>(t: &str, start: usize, v: V) -> Result<V::Value
     }
 }
 
-impl Deserializer<StrRead> {
-    /// A deserializer of the text `s` (strings without escapes are read as
-    /// slices of it).
-    pub fn from_str(s: &str) -> Deserializer<StrRead> {
+impl<'a> Deserializer<StrRead<'a>> {
+    /// A deserializer of the text `s` (strings without escapes are borrowed
+    /// directly from it with zero copying).
+    pub fn from_str(s: &'a str) -> Deserializer<StrRead<'a>> {
         Deserializer::new(StrRead::new(s))
     }
 }
 
-impl Deserializer<SliceRead> {
-    /// A deserializer of the bytes `b` (an error if they are not UTF-8).
-    pub fn from_slice(b: &[u8]) -> Deserializer<SliceRead> {
+impl<'a> Deserializer<SliceRead<'a>> {
+    /// A deserializer of the bytes `b` (an error if they are not UTF-8;
+    /// strings without escapes are borrowed directly from it).
+    pub fn from_slice(b: &'a [u8]) -> Deserializer<SliceRead<'a>> {
         Deserializer::new(SliceRead::new(b))
     }
 }
@@ -915,7 +1081,7 @@ impl<R: io::Read> Deserializer<IoRead<R>> {
 
 // One value of type T from de, and then the end of the input (from_str's,
 // from_slice's and from_reader's).
-pub(crate) fn from_trait<R: Read, T: Deserialize>(de: Deserializer<R>) -> Result<T, Error> {
+pub(crate) fn from_trait<'de, R: Read<'de>, T: Deserialize<'de>>(de: Deserializer<R>) -> Result<T> {
     let mut d = de;
     let v = match T::deserialize(&mut d) {
         Ok(v) => v,
@@ -925,10 +1091,10 @@ pub(crate) fn from_trait<R: Read, T: Deserialize>(de: Deserializer<R>) -> Result
     Ok(v)
 }
 
-impl<R: Read> de::Deserializer for &mut Deserializer<R> {
+impl<'de, 'a, R: Read<'de>> de::Deserializer<'de> for &'a mut Deserializer<R> {
     type Error = Error;
 
-    fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         match self.any(v) {
             Ok(x) => Ok(x),
             Err(e) => Err(self.fix(e)),
@@ -936,9 +1102,9 @@ impl<R: Read> de::Deserializer for &mut Deserializer<R> {
     }
 
     // (An integer of any size up to 128 bits, read from its digits.)
-    fn deserialize_i128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        let t = self.number()?;
-        match t.parse::<i128>() {
+    fn deserialize_i128<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        let parsed = self.number()?.parse::<i128>();
+        match parsed {
             Ok(n) => match v.visit_i128(n) {
                 Ok(x) => Ok(x),
                 Err(e) => Err(self.fix(e)),
@@ -947,9 +1113,9 @@ impl<R: Read> de::Deserializer for &mut Deserializer<R> {
         }
     }
 
-    fn deserialize_u128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        let t = self.number()?;
-        match t.parse::<u128>() {
+    fn deserialize_u128<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        let parsed = self.number()?.parse::<u128>();
+        match parsed {
             Ok(n) => match v.visit_u128(n) {
                 Ok(x) => Ok(x),
                 Err(e) => Err(self.fix(e)),
@@ -958,7 +1124,7 @@ impl<R: Read> de::Deserializer for &mut Deserializer<R> {
         }
     }
 
-    fn deserialize_option<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         let r = if self.peek() == b'n' {
             match self.lit("null", "expected a value") {
                 Ok(()) => v.visit_none(),
@@ -973,33 +1139,33 @@ impl<R: Read> de::Deserializer for &mut Deserializer<R> {
         }
     }
 
-    fn deserialize_unit<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_unit<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         match self.any(v) {
             Ok(x) => Ok(x),
             Err(e) => Err(self.fix(e)),
         }
     }
 
-    fn deserialize_newtype_struct<V: Visitor>(self, name: &str, v: V) -> Result<V::Value, Error> {
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &str, v: V) -> Result<V::Value> {
         match v.visit_newtype_struct(&mut *self) {
             Ok(x) => Ok(x),
             Err(e) => Err(self.fix(e)),
         }
     }
 
-    fn deserialize_enum<V: Visitor>(
+    fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &str,
-        variants: &[&str],
+        _name: &str,
+        _variants: &[&str],
         v: V,
-    ) -> Result<V::Value, Error> {
+    ) -> Result<V::Value> {
         match self.enum_(v) {
             Ok(x) => Ok(x),
             Err(e) => Err(self.fix(e)),
         }
     }
 
-    fn deserialize_ignored_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.skip()?;
         match v.visit_unit() {
             Ok(x) => Ok(x),
@@ -1014,14 +1180,15 @@ struct SeqState {
 }
 
 // The elements of [ ... ].
-struct Seq<R> {
-    r: &mut Deserializer<R>,
-    st: &mut SeqState,
+struct Seq<'a, R> {
+    r: &'a mut Deserializer<R>,
+    st: &'a mut SeqState,
 }
 
-impl<R: Read> SeqAccess for Seq<R> {
+impl<'de, 'a, R: Read<'de>> SeqAccess<'de> for Seq<'a, R> {
     type Error = Error;
-    fn next_element<T: Deserialize>(&mut self) -> Result<Option<T>, Error> {
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
         if self.st.done {
             return Ok(None);
         }
@@ -1034,19 +1201,20 @@ impl<R: Read> SeqAccess for Seq<R> {
             self.r.separator(b']')?;
         }
         self.st.first = false;
-        Ok(Some(T::deserialize(&mut *self.r)?))
+        Ok(Some(seed.deserialize(&mut *self.r)?))
     }
 }
 
 // The entries of { ... }.
-struct ObjectAccess<R> {
-    r: &mut Deserializer<R>,
-    st: &mut SeqState,
+struct ObjectAccess<'a, R> {
+    r: &'a mut Deserializer<R>,
+    st: &'a mut SeqState,
 }
 
-impl<R: Read> MapAccess for ObjectAccess<R> {
+impl<'de, 'a, R: Read<'de>> MapAccess<'de> for ObjectAccess<'a, R> {
     type Error = Error;
-    fn next_key<K: Deserialize>(&mut self) -> Result<Option<K>, Error> {
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
         if self.st.done {
             return Ok(None);
         }
@@ -1061,8 +1229,11 @@ impl<R: Read> MapAccess for ObjectAccess<R> {
         self.st.first = false;
         self.r.ws();
         let at = self.r.pos();
-        let s = self.r.str_ref()?;
-        let k = match K::deserialize(MapKey { s, at }) {
+        let res = {
+            let s = self.r.str_ref()?;
+            seed.deserialize(MapKey { s, at })
+        };
+        let k = match res {
             Ok(k) => k,
             // (A key that is not the number its type asks for: where it
             // starts.)
@@ -1078,27 +1249,30 @@ impl<R: Read> MapAccess for ObjectAccess<R> {
         Ok(Some(k))
     }
 
-    fn next_value<V: Deserialize>(&mut self) -> Result<V, Error> {
-        V::deserialize(&mut *self.r)
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        seed.deserialize(&mut *self.r)
     }
 }
 
-// A map's key: the string, or parsed as the number or bool the key's type
-// asks for (at: where it is in the input, usize::MAX for a Value's).
-pub(crate) struct MapKey {
-    pub(crate) s: &str,
+// A map's key: the string (borrowed or copied), or parsed as the number or
+// bool the key's type asks for (at: where it is in the input, usize::MAX for
+// a Value's).
+pub(crate) struct MapKey<'de, 's> {
+    pub(crate) s: Reference<'de, 's>,
     pub(crate) at: usize,
 }
 
-impl MapKey {
-    fn number<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        let inner = &mut Deserializer::from_str(self.s);
+impl<'de, 's> MapKey<'de, 's> {
+    fn number<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        let s = self.s.as_str();
+        let mut inner = Deserializer::from_str(s);
         let r = match inner.number() {
             Ok(t) => {
-                if inner.pos() < self.s.len() {
+                let txt = t.to_string();
+                if inner.pos() < s.len() {
                     inner.fail("invalid number")
                 } else {
-                    visit_number_text(t, 0, v)
+                    visit_number_text(txt.as_str(), 0, v)
                 }
             }
             Err(e) => Err(e),
@@ -1115,54 +1289,58 @@ impl MapKey {
     }
 }
 
-impl de::Deserializer for MapKey {
+impl<'de, 's> de::Deserializer<'de> for MapKey<'de, 's> {
     type Error = Error;
-    fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        v.visit_str(self.s)
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self.s {
+            Reference::Borrowed(s) => v.visit_borrowed_str(s),
+            Reference::Copied(s) => v.visit_str(s),
+        }
     }
 
-    fn deserialize_i8<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_i8<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_i16<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_i16<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_i32<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_i32<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_i64<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_i64<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_u8<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_u8<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_u16<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_u16<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_u32<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_u32<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_u64<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_u64<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_f32<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_f32<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_f64<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_f64<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         self.number(v)
     }
 
-    fn deserialize_i128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        match self.s.parse::<i128>() {
+    fn deserialize_i128<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self.s.as_str().parse::<i128>() {
             Ok(n) => v.visit_i128(n),
             Err(_) => Err(error(
                 "json: invalid i128".to_string(),
@@ -1172,8 +1350,8 @@ impl de::Deserializer for MapKey {
         }
     }
 
-    fn deserialize_u128<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        match self.s.parse::<u128>() {
+    fn deserialize_u128<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self.s.as_str().parse::<u128>() {
             Ok(n) => v.visit_u128(n),
             Err(_) => Err(error(
                 "json: invalid u128".to_string(),
@@ -1183,46 +1361,65 @@ impl de::Deserializer for MapKey {
         }
     }
 
-    fn deserialize_bool<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
-        if self.s == "true" {
+    fn deserialize_bool<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        let s = self.s.as_str();
+        if s == "true" {
             return v.visit_bool(true);
         }
-        if self.s == "false" {
+        if s == "false" {
             return v.visit_bool(false);
         }
-        v.visit_str(self.s)
+        match self.s {
+            Reference::Borrowed(b) => v.visit_borrowed_str(b),
+            Reference::Copied(c) => v.visit_str(c),
+        }
     }
 
-    fn deserialize_option<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         v.visit_some(self)
     }
 
-    fn deserialize_newtype_struct<V: Visitor>(self, name: &str, v: V) -> Result<V::Value, Error> {
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &str, v: V) -> Result<V::Value> {
         v.visit_newtype_struct(self)
     }
 
-    fn deserialize_enum<V: Visitor>(
+    fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &str,
-        variants: &[&str],
+        _name: &str,
+        _variants: &[&str],
         v: V,
-    ) -> Result<V::Value, Error> {
-        v.visit_enum(UnitVariant {
-            name: self.s.to_string(),
-        })
+    ) -> Result<V::Value> {
+        v.visit_enum(UnitVariant { name: self.s })
+    }
+}
+
+// A variant's name as a Reference (zero-copy when borrowed).
+struct NameRef<'de, 's> {
+    s: Reference<'de, 's>,
+}
+
+impl<'de, 's> de::Deserializer<'de> for NameRef<'de, 's> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
+        match self.s {
+            Reference::Borrowed(s) => v.visit_borrowed_str(s),
+            Reference::Copied(s) => v.visit_str(s),
+        }
     }
 }
 
 // An enum written "Variant": only a unit variant.
-struct UnitVariant {
-    name: String,
+struct UnitVariant<'de, 's> {
+    name: Reference<'de, 's>,
 }
 
-impl EnumAccess for UnitVariant {
+impl<'de, 's> EnumAccess<'de> for UnitVariant<'de, 's> {
     type Error = Error;
     type Variant = UnitOnly;
-    fn variant<V: Deserialize>(self) -> Result<(V, UnitOnly), Error> {
-        let v = V::deserialize(Name { s: self.name })?;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, UnitOnly)> {
+        let v = seed.deserialize(NameRef { s: self.name })?;
         Ok((v, UnitOnly))
     }
 }
@@ -1237,59 +1434,74 @@ fn wants(what: &str) -> Error {
     )
 }
 
-impl VariantAccess for UnitOnly {
+impl<'de> VariantAccess<'de> for UnitOnly {
     type Error = Error;
-    fn unit_variant(self) -> Result<(), Error> {
+
+    fn unit_variant(self) -> Result<()> {
         Ok(())
     }
 
-    fn newtype_variant<T: Deserialize>(self) -> Result<T, Error> {
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, _seed: T) -> Result<T::Value> {
         Err(wants("newtype variant"))
     }
 
-    fn tuple_variant<V: Visitor>(self, len: usize, v: V) -> Result<V::Value, Error> {
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, _v: V) -> Result<V::Value> {
         Err(wants("tuple variant"))
     }
 
-    fn struct_variant<V: Visitor>(self, fields: &[&str], v: V) -> Result<V::Value, Error> {
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], _v: V) -> Result<V::Value> {
         Err(wants("struct variant"))
     }
 }
 
 // An enum written {"Variant": content}: the reader is after the {.
-struct Variant<R> {
-    r: &mut Deserializer<R>,
+struct Variant<'a, R> {
+    r: &'a mut Deserializer<R>,
 }
 
-impl<R: Read> EnumAccess for Variant<R> {
+impl<'de, 'a, R: Read<'de>> EnumAccess<'de> for Variant<'a, R> {
     type Error = Error;
-    type Variant = Variant<R>;
-    fn variant<V: Deserialize>(self) -> Result<(V, Variant<R>), Error> {
-        let s = self.r.string()?;
-        self.r.expect(b':')?;
-        let v = V::deserialize(Name { s })?;
+    type Variant = Variant<'a, R>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Variant<'a, R>)> {
+        let v = match self.r.str_ref()? {
+            Reference::Borrowed(s) => {
+                self.r.expect(b':')?;
+                seed.deserialize(NameRef {
+                    s: Reference::Borrowed(s),
+                })?
+            }
+            Reference::Copied(s) => {
+                let owned = s.to_string();
+                self.r.expect(b':')?;
+                seed.deserialize(NameRef {
+                    s: Reference::Copied(owned.as_str()),
+                })?
+            }
+        };
         Ok((v, self))
     }
 }
 
-impl<R: Read> VariantAccess for Variant<R> {
+impl<'de, 'a, R: Read<'de>> VariantAccess<'de> for Variant<'a, R> {
     type Error = Error;
-    fn unit_variant(self) -> Result<(), Error> {
+
+    fn unit_variant(self) -> Result<()> {
         if self.r.peek() == b'n' {
             return self.r.lit("null", "expected null (a unit variant)");
         }
         self.r.fail("expected null (a unit variant)")
     }
 
-    fn newtype_variant<T: Deserialize>(self) -> Result<T, Error> {
-        T::deserialize(self.r)
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        seed.deserialize(self.r)
     }
 
-    fn tuple_variant<V: Visitor>(self, len: usize, v: V) -> Result<V::Value, Error> {
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value> {
         self.r.seq(v)
     }
 
-    fn struct_variant<V: Visitor>(self, fields: &[&str], v: V) -> Result<V::Value, Error> {
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], v: V) -> Result<V::Value> {
         if self.r.peek() == b'[' {
             return self.r.seq(v);
         }
@@ -1326,16 +1538,16 @@ impl<R: Read> VariantAccess for Variant<R> {
 /// assert_eq(v.len(), 2);
 /// assert(v[1].is_err());
 /// ```
-pub struct StreamDeserializer<R, T> {
+pub struct StreamDeserializer<'de, R, T> {
     de: Deserializer<R>,
     offset: usize,
     failed: bool,
-    output: PhantomData<T>,
+    output: PhantomData<(&'de (), T)>,
 }
 
-impl<R: Read, T: Deserialize> StreamDeserializer<R, T> {
+impl<'de, R: Read<'de>, T: Deserialize<'de>> StreamDeserializer<'de, R, T> {
     /// The values `read` gives (as `Deserializer::new(read).into_iter()`).
-    pub fn new(read: R) -> StreamDeserializer<R, T> {
+    pub fn new(read: R) -> StreamDeserializer<'de, R, T> {
         Deserializer::new(read).into_iter()
     }
 
@@ -1346,17 +1558,18 @@ impl<R: Read, T: Deserialize> StreamDeserializer<R, T> {
     }
 }
 
-impl<R: Read, T: Deserialize> Iterator for StreamDeserializer<R, T> {
-    type Item = Result<T, Error>;
-    fn next(&mut self) -> Option<Result<T, Error>> {
+impl<'de, R: Read<'de>, T: Deserialize<'de>> Iterator for StreamDeserializer<'de, R, T> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Result<T>> {
         if self.failed {
             return None;
         }
         let c = self.de.peek();
-        if self.de.i >= self.de.b.len() {
-            if let Some(e) = &self.de.err {
+        if self.de.i >= self.de.cur_len() {
+            if let Some(e) = self.de.err.take() {
                 self.failed = true;
-                return Some(Err(e.clone()));
+                return Some(Err(e));
             }
             self.offset = self.de.pos();
             return None;

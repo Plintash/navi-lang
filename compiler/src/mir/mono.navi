@@ -154,18 +154,6 @@ pub fn instance(
     }
     let n = made.len();
     let f = crate::mir::inline::instantiate(p.info, tmpl, m, st, made);
-    if p.optimized && !p.own {
-        // Made by the code generator: what the template's escape analysis
-        // did not see (a shim made since) may keep a pointer, so every
-        // local whose address is taken goes to the heap (as without escape
-        // analysis).
-        crate::mir::boxing::box_address_taken(p.info.ctx, f);
-        let mut i = n;
-        while i < made.len() {
-            crate::mir::boxing::box_address_taken(p.info.ctx, made[i]);
-            i += 1;
-        }
-    }
     p.instances.insert(key, f);
     p.inst_depth.insert(f.id, depth);
     let mut i = n;
@@ -252,12 +240,10 @@ struct Mono {
 
 impl Mono {
     fn func(&mut self, f: Mut<Func>, depth: usize) {
-        if self.p.own {
-            self.closure_auto_bounds(f);
-            own_split_checks(f);
-            self.own_unwinds(f, depth);
-            self.own_drops(f, depth);
-        }
+        self.closure_auto_bounds(f);
+        own_split_checks(f);
+        self.own_unwinds(f, depth);
+        self.own_drops(f, depth);
         let mut bi = 0;
         while bi < f.blocks.len() {
             let mut b = f.blocks[bi];
@@ -320,14 +306,10 @@ impl Mono {
             }
             bi += 1;
         }
-        if self.p.own {
-            self.own_reify(f);
-            self.own_fn_trait_calls(f, depth);
-            self.dyn_receivers(f);
-        }
-        if !crate::dflags::on("noknown") || self.p.own {
-            self.known_closures(f, depth);
-        }
+        self.own_reify(f);
+        self.own_fn_trait_calls(f, depth);
+        self.dyn_receivers(f);
+        self.known_closures(f, depth);
     }
 
     // Ownership semantics: calls of a value whose type, substituted, is
@@ -510,64 +492,8 @@ impl Mono {
                 Some(c) => c,
                 None => continue,
             };
-            if self.p.own {
-                if own_closure_call(self.p, f, bi - 1, &fp, t, cf, moved) {
-                    dropped = true;
-                }
-                continue;
-            }
-            if !crate::mir::inline::closure_inlinable(cf) {
-                continue;
-            }
-            let mut ctx = self.p.info.ctx;
-            let mut tys: Vec<Ref<Type>> = Vec::new();
-            tys.push(ctx.usize_());
-            for c in cf.captures.iter() {
-                tys.push(*c);
-            }
-            let et = ctx.tuple(tys);
-            let ept = ctx.reference(true, et);
-            let envp = f.add_local(ept, "", b.depth);
-            let cv = f.add_local(t, "", b.depth);
-            b.stmts.push(Stmt::Assign {
-                place: local_place(envp),
-                rv: Rvalue::Cast {
-                    kind: CAST_FN_ENV,
-                    x: copy(fp.clone()),
-                    from: t,
-                    to: ept,
-                },
-            });
-            let mut ops: Vec<Operand> = Vec::new();
-            ops.push(copy(local_place(envp)));
-            b.stmts.push(Stmt::Assign {
-                place: local_place(cv),
-                rv: Rvalue::Aggregate {
-                    kind: AGG_CLOSURE,
-                    ty: t,
-                    variant: 0,
-                    ops,
-                    closure: Some(cf),
-                },
-            });
-            let call_info = match &b.term {
-                Term::Call {
-                    args,
-                    dest,
-                    target,
-                    pos,
-                    ..
-                } => Some((args.clone(), dest.clone(), *target, *pos)),
-                _ => None,
-            };
-            if let Some((args, dest, target, pos)) = call_info {
-                b.term = Term::Call {
-                    fn_op: copy(local_place(cv)),
-                    args,
-                    dest,
-                    target,
-                    pos,
-                };
+            if own_closure_call(self.p, f, bi - 1, &fp, t, cf, moved) {
+                dropped = true;
             }
         }
         // (The drops of the closures moved into their calls: own_drops'.)
@@ -1149,17 +1075,13 @@ impl Mono {
             return self.ctor_value(c, d, args);
         }
         if fn_has_attr(d, "intrinsic") {
-            // (Ownership semantics: a sized type's drop glue; a dyn value's
-            // is in its vtable, the backend's.)
-            if self.p.own
-                && d.name == "drop_in_place"
-                && args.len() == 1
-                && args[0].kind == crate::types::K_DYN
-            {
+            // A sized type's drop glue; a dyn value's is in its vtable,
+            // the backend's.
+            if d.name == "drop_in_place" && args.len() == 1 && args[0].kind == crate::types::K_DYN {
                 let dd = native_def_path(self.p, "ptr::drop_dyn")?;
                 return self.call_of(c, dd, args, None, depth);
             }
-            if self.p.own && d.name == "drop_in_place" && args.len() == 1 {
+            if d.name == "drop_in_place" && args.len() == 1 {
                 let key = `drop.${args[0].id}`.to_string();
                 let fresh = !self.p.shims.contains_key(&key);
                 let g = self.p.drop_glue(args[0]);
@@ -1289,9 +1211,9 @@ impl Mono {
         if crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::INLINE) {
             return None;
         }
-        // (Ownership semantics: the global allocator's are the program's to
-        // choose, a call of a symbol its entry defines.)
-        if self.p.own && d.name.starts_with("global_") {
+        // The global allocator's are the program's to choose, a call of a
+        // symbol its entry defines.
+        if d.name.starts_with("global_") {
             return None;
         }
         let nd = native_def(self.p, d.name.as_str())?;
@@ -1352,15 +1274,13 @@ impl Mono {
     // (the code generator finds them made).
     fn vtable(&mut self, t: Ref<Type>, dyn_ty: Ref<Type>, depth: usize) {
         let info = self.p.info;
-        // (Ownership semantics: the vtable's drop glue.)
-        if self.p.own {
-            let key = `drop.${t.id}`.to_string();
-            let fresh = !self.p.shims.contains_key(&key);
-            let g = self.p.drop_glue(t);
-            if fresh {
-                self.out.push(g);
-                self.work.push((g, depth));
-            }
+        // The vtable's drop glue.
+        let key = `drop.${t.id}`.to_string();
+        let fresh = !self.p.shims.contains_key(&key);
+        let g = self.p.drop_glue(t);
+        if fresh {
+            self.out.push(g);
+            self.work.push((g, depth));
         }
         for (m, targs) in dyn_methods_args(info, dyn_ty).iter() {
             let r = alloc(FnRef {

@@ -1,555 +1,289 @@
-//! A hash set implemented as a [`HashMap`] whose values are `()`.
-//!
-//! See [`HashSet`] for the set itself and [`Iter`] for its iterator.
-//!
-//! # Examples
-//!
-//! Removing duplicates from a list while keeping its order:
-//!
-//! ```
-//! use std::collections::HashSet;
-//!
-//! let words = Vec::from(["to", "be", "or", "not", "to", "be"]);
-//! let mut seen: HashSet<&str> = HashSet::new();
-//! let mut unique: Vec<&str> = Vec::new();
-//! for w in words.iter() {
-//!     if seen.insert(*w) {
-//!         unique.push(*w);
-//!     }
-//! }
-//! assert_eq(unique, Vec::from(["to", "be", "or", "not"]));
-//! ```
+//! A hash set, as Rust's std::collections::hash_set: a HashMap of keys to
+//! ().
 
 use crate::{
-    collections::hash_map::{self, HashMap},
-    fmt::{self, Debug, Formatter},
-    hash::Hash,
+    borrow::Borrow,
+    clone::Clone,
+    cmp::{Eq, PartialEq},
+    collections::hash_map::{self, HashMap, RandomState},
+    default::Default,
+    fmt,
+    hash::{BuildHasher, Hash},
+    iter::{Extend, FromIterator, IntoIterator, Iterator},
+    ops::{BitAnd, BitOr, BitXor, FnMut, Sub},
+    option::Option::{self, None, Some},
 };
 
-/// A hash set implemented as a [`HashMap`] where the value is `()`.
-///
-/// As with the [`HashMap`] type, a `HashSet` requires that the elements
-/// implement the [`Eq`] and [`Hash`](crate::hash::Hash) traits, and that
-/// `a == b` implies that the two elements hash equally.
-///
-/// What [`HashMap`] says about navi applies here too: elements are hashed with
-/// FxHash (fast, not HashDoS resistant); the iteration order is unspecified
-/// but deterministic (the same insertions and removals give the same order on
-/// every run); and a `HashSet` is a shared handle, so assigning or passing a
-/// set shares it, and [`clone`](Clone::clone) makes an independent copy.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashSet;
-///
-/// let mut books: HashSet<&str> = HashSet::new();
-///
-/// // Add some books.
-/// books.insert("A Dance With Dragons");
-/// books.insert("To Kill a Mockingbird");
-/// books.insert("The Odyssey");
-/// books.insert("The Great Gatsby");
-///
-/// // Check for a specific one.
-/// assert(!books.contains(&"The Winds of Winter"));
-///
-/// // Remove a book.
-/// books.remove(&"The Odyssey");
-/// assert_eq(books.len(), 3);
-///
-/// // Iterate over everything.
-/// for book in books.iter() {
-///     println(`${book}`);
-/// }
-/// ```
-///
-/// A set can be built from an iterator; duplicates are kept once:
-///
-/// ```
-/// use std::collections::HashSet;
-///
-/// let viking_names: HashSet<&str> = ["Einar", "Olaf", "Harald", "Olaf"].into_iter().collect();
-/// assert_eq(viking_names.len(), 3);
-/// assert(viking_names.contains(&"Harald"));
-/// ```
-///
-/// # Values and changes
-///
-/// A value is stored as it is given: a value that is a handle (a `String`,
-/// a `Vec`, a struct holding one) is shared with the caller, and changing it
-/// after inserting it breaks the set (it stays where its old value hashed,
-/// so it is not found). Insert a `clone()` of a value that is changed later.
-/// Inserting or removing values while iterating over the set is allowed,
-/// but the iteration may then skip values or visit some twice.
-pub struct HashSet<T> {
-    m: HashMap<T, ()>,
+/// A set of values, by hash: T must be Eq and Hash.
+pub struct HashSet<T, S = RandomState> {
+    map: HashMap<T, (), S>,
 }
 
-impl<T> HashSet<T>
-where
-    T: Hash + Eq,
-{
-    /// Creates an empty `HashSet`.
-    ///
-    /// The hash set is initially created with a capacity of 0, so it will not
-    /// allocate until it is first inserted into.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let set: HashSet<i32> = HashSet::new();
-    /// assert(set.is_empty());
-    /// ```
-    pub fn new() -> HashSet<T> {
-        HashSet { m: HashMap::new() }
-    }
-
-    /// Creates an empty `HashSet` with room for at least `capacity` elements.
-    ///
-    /// The hash set will be able to hold at least `capacity` elements without
-    /// reallocating. If `capacity` is 0, the hash set will not allocate.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let mut set: HashSet<i32> = HashSet::with_capacity(10);
-    /// set.insert(1);
-    /// assert_eq(set.len(), 1);
-    /// ```
-    pub fn with_capacity(capacity: usize) -> HashSet<T> {
+impl<T> HashSet<T, RandomState> {
+    /// An empty set (no allocation).
+    pub fn new() -> HashSet<T, RandomState> {
         HashSet {
-            m: HashMap::with_capacity(capacity),
+            map: HashMap::new(),
         }
     }
 
-    /// Returns the number of elements in the set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let mut v = HashSet::new();
-    /// assert_eq(v.len(), 0);
-    /// v.insert(1);
-    /// assert_eq(v.len(), 1);
-    /// ```
-    pub fn len(&self) -> usize {
-        self.m.len()
+    /// An empty set with room for capacity values.
+    pub fn with_capacity(capacity: usize) -> HashSet<T, RandomState> {
+        HashSet {
+            map: HashMap::with_capacity(capacity),
+        }
     }
+}
 
-    /// Returns `true` if the set contains no elements.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let mut v = HashSet::new();
-    /// assert(v.is_empty());
-    /// v.insert(1);
-    /// assert(!v.is_empty());
-    /// ```
-    pub fn is_empty(&self) -> bool {
-        self.m.is_empty()
-    }
-
-    /// Clears the set, removing all values.
-    ///
-    /// Every copy of the set sees it empty, since they share it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let mut v = HashSet::new();
-    /// v.insert(1);
-    /// v.clear();
-    /// assert(v.is_empty());
-    /// ```
-    pub fn clear(&mut self) {
-        self.m.clear();
-    }
-
-    /// Adds a value to the set.
-    ///
-    /// Returns whether the value was newly inserted. That is:
-    ///
-    /// - If the set did not previously contain this value, `true` is returned.
-    /// - If the set already contained this value, `false` is returned, and the
-    ///   set is not modified: the original value is kept.
-    ///
-    /// The value is stored as given: a value that is a handle (a `String`, a
-    /// `Vec`) is shared with the caller, and changing it afterwards breaks
-    /// the set. Insert a `clone()` of a value that is changed later.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let mut set = HashSet::new();
-    ///
-    /// assert_eq(set.insert(2), true);
-    /// assert_eq(set.insert(2), false);
-    /// assert_eq(set.len(), 1);
-    /// ```
-    pub fn insert(&mut self, v: T) -> bool {
-        self.m.insert(v, ()).is_none()
-    }
-
-    /// Returns `true` if the set contains a value.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let set: HashSet<i32> = [1, 2, 3].into_iter().collect();
-    /// assert_eq(set.contains(&1), true);
-    /// assert_eq(set.contains(&4), false);
-    /// ```
-    pub fn contains<Q: Hash + Eq>(&self, v: &Q) -> bool
-    where
-        T: crate::borrow::Borrow<Q>,
-    {
-        self.m.contains_key(v)
-    }
-
-    /// Removes a value from the set. Returns whether the value was present in
-    /// the set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let mut set = HashSet::new();
-    ///
-    /// set.insert(2);
-    /// assert_eq(set.remove(&2), true);
-    /// assert_eq(set.remove(&2), false);
-    /// ```
-    pub fn remove<Q: Hash + Eq>(&mut self, v: &Q) -> bool
-    where
-        T: crate::borrow::Borrow<Q>,
-    {
-        self.m.remove(v).is_some()
-    }
-
-    /// Returns a reference to the value in the set, if any, that is equal to
-    /// the given value.
-    ///
-    /// The value returned is the one stored in the set, which may differ from
-    /// the one given if the type's `==` is not identity.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let set: HashSet<i32> = [1, 2, 3].into_iter().collect();
-    /// assert_eq(set.get(&2), Some(&2));
-    /// assert_eq(set.get(&4), None);
-    /// ```
-    pub fn get<Q: Hash + Eq>(&self, v: &Q) -> Option<&T>
-    where
-        T: crate::borrow::Borrow<Q>,
-    {
-        match self.m.get_key_value(v) {
-            Some((k, _)) => Some(k),
-            None => None,
+impl<T, S> HashSet<T, S> {
+    /// An empty set whose hashers hash_builder makes.
+    pub fn with_hasher(hash_builder: S) -> HashSet<T, S> {
+        HashSet {
+            map: HashMap::with_hasher(hash_builder),
         }
     }
 
-    /// An iterator visiting all elements in arbitrary order. The iterator
-    /// element type is `&T`.
-    ///
-    /// The order is unspecified, but deterministic: the same insertions and
-    /// removals give the same order on every run.
-    ///
-    /// Inserting or removing values while iterating is allowed, but the
-    /// iteration may then skip values or visit some twice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let mut set = HashSet::new();
-    /// set.insert("a");
-    /// set.insert("b");
-    ///
-    /// let mut items: Vec<&str> = set.iter().copied().collect();
-    /// items.sort();
-    /// assert_eq(items, Vec::from(["a", "b"]));
-    /// ```
+    /// with_hasher, with room for capacity values.
+    pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> HashSet<T, S> {
+        HashSet {
+            map: HashMap::with_capacity_and_hasher(capacity, hash_builder),
+        }
+    }
+
+    /// How many values it holds without growing.
+    pub fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
+    /// The values, in no particular order.
     pub fn iter(&self) -> Iter<T> {
         Iter {
-            keys: self.m.keys(),
-        }
-    }
-    /// Visits the values representing the difference, i.e., the values that are
-    /// in `self` but not in `other`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let a = HashSet::from([1, 2, 3]);
-    /// let b = HashSet::from([4, 2, 3, 4]);
-    ///
-    /// let diff: HashSet<&i32> = a.difference(&b).collect();
-    /// assert_eq(diff, [&1].into_iter().collect());
-    /// ```
-    pub fn difference(&self, other: &HashSet<T>) -> Difference<T> {
-        Difference {
-            it: self.iter(),
-            other: *other,
+            inner: self.map.keys(),
         }
     }
 
-    /// Visits the values representing the symmetric difference, i.e., the
-    /// values that are in `self` or in `other` but not in both.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let a = HashSet::from([1, 2, 3]);
-    /// let b = HashSet::from([4, 2, 3, 4]);
-    ///
-    /// let diff: HashSet<&i32> = a.symmetric_difference(&b).collect();
-    /// assert_eq(diff, [&1, &4].into_iter().collect());
-    /// ```
-    pub fn symmetric_difference(&self, other: &HashSet<T>) -> SymmetricDifference<T> {
+    /// The number of values.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether it has no values.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Takes every value out.
+    pub fn drain(&mut self) -> Drain<T> {
+        Drain {
+            inner: self.map.drain(),
+        }
+    }
+
+    /// Keeps the values f holds for.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
+        self.map.retain(|k: &T, _v: &mut ()| f(k));
+    }
+
+    /// Removes every value.
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    /// The BuildHasher.
+    pub fn hasher(&self) -> &S {
+        self.map.hasher()
+    }
+}
+
+impl<T: Eq + Hash, S: BuildHasher> HashSet<T, S> {
+    /// Room for additional more values.
+    pub fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    /// As little room as holds the values.
+    pub fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit();
+    }
+
+    /// The values in self but not in other.
+    pub fn difference<'a>(&'a self, other: &'a HashSet<T, S>) -> Difference<'a, T, S> {
+        Difference {
+            iter: self.iter(),
+            other,
+        }
+    }
+
+    /// The values in one of the sets but not both.
+    pub fn symmetric_difference<'a>(
+        &'a self,
+        other: &'a HashSet<T, S>,
+    ) -> SymmetricDifference<'a, T, S> {
         SymmetricDifference {
             a: self.difference(other),
             b: other.difference(self),
         }
     }
 
-    /// Visits the values representing the intersection, i.e., the values that
-    /// are both in `self` and `other`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let a = HashSet::from([1, 2, 3]);
-    /// let b = HashSet::from([4, 2, 3, 4]);
-    ///
-    /// let inter: HashSet<&i32> = a.intersection(&b).collect();
-    /// assert_eq(inter, [&2, &3].into_iter().collect());
-    /// ```
-    pub fn intersection(&self, other: &HashSet<T>) -> Intersection<T> {
-        Intersection {
-            it: self.iter(),
-            other: *other,
-        }
-    }
-
-    /// Visits the values representing the union, i.e., all the values in `self`
-    /// or `other`, without duplicates.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let a = HashSet::from([1, 2, 3]);
-    /// let b = HashSet::from([4, 2, 3, 4]);
-    ///
-    /// let union: HashSet<&i32> = a.union(&b).collect();
-    /// assert_eq(union, [&1, &2, &3, &4].into_iter().collect());
-    /// ```
-    pub fn union(&self, other: &HashSet<T>) -> Union<T> {
-        Union {
-            a: self.iter(),
-            b: other.difference(self),
-        }
-    }
-
-    /// Returns `true` if `self` has no elements in common with `other`. This is
-    /// equivalent to checking for an empty intersection.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let a = HashSet::from([1, 2, 3]);
-    /// let mut b = HashSet::new();
-    ///
-    /// assert(a.is_disjoint(&b));
-    /// b.insert(4);
-    /// assert(a.is_disjoint(&b));
-    /// b.insert(1);
-    /// assert(!a.is_disjoint(&b));
-    /// ```
-    pub fn is_disjoint(&self, other: &HashSet<T>) -> bool {
-        for x in self.iter() {
-            if other.contains(x) {
-                return false;
+    /// The values in both sets.
+    pub fn intersection<'a>(&'a self, other: &'a HashSet<T, S>) -> Intersection<'a, T, S> {
+        // (Iterates the smaller.)
+        if self.len() <= other.len() {
+            Intersection {
+                iter: self.iter(),
+                other,
+            }
+        } else {
+            Intersection {
+                iter: other.iter(),
+                other: self,
             }
         }
-        true
     }
 
-    /// Returns `true` if the set is a subset of another, i.e., `other`
-    /// contains at least all the values in `self`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let sup = HashSet::from([1, 2, 3]);
-    /// let mut set = HashSet::new();
-    ///
-    /// assert(set.is_subset(&sup));
-    /// set.insert(2);
-    /// assert(set.is_subset(&sup));
-    /// set.insert(4);
-    /// assert(!set.is_subset(&sup));
-    /// ```
-    pub fn is_subset(&self, other: &HashSet<T>) -> bool {
-        if self.len() > other.len() {
-            return false;
-        }
-        for x in self.iter() {
-            if !other.contains(x) {
-                return false;
+    /// The values in either set.
+    pub fn union<'a>(&'a self, other: &'a HashSet<T, S>) -> Union<'a, T, S> {
+        // (The larger whole, then what the smaller adds.)
+        if self.len() >= other.len() {
+            Union {
+                a: self.iter(),
+                b: other.difference(self),
+            }
+        } else {
+            Union {
+                a: other.iter(),
+                b: self.difference(other),
             }
         }
-        true
     }
 
-    /// Returns `true` if the set is a superset of another, i.e., `self`
-    /// contains at least all the values in `other`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let sub = HashSet::from([1, 2]);
-    /// let mut set = HashSet::new();
-    ///
-    /// assert(!set.is_superset(&sub));
-    /// set.insert(0);
-    /// set.insert(1);
-    /// assert(!set.is_superset(&sub));
-    /// set.insert(2);
-    /// assert(set.is_superset(&sub));
-    /// ```
-    pub fn is_superset(&self, other: &HashSet<T>) -> bool {
+    /// Whether value is in it.
+    pub fn contains<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.map.contains_key(value)
+    }
+
+    /// The value in it equal to value.
+    pub fn get<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> Option<&T>
+    where
+        T: Borrow<Q>,
+    {
+        match self.map.get_key_value(value) {
+            Some((k, _)) => Some(k),
+            None => None,
+        }
+    }
+
+    /// The value equal to value, inserted if there is none.
+    pub fn get_or_insert(&mut self, value: T) -> &T {
+        let p = match self.map.entry(value) {
+            hash_map::Entry::Occupied(o) => o.key() as *const T,
+            hash_map::Entry::Vacant(v) => {
+                let e = v.insert_entry(());
+                e.key() as *const T
+            }
+        };
+        unsafe { &*p }
+    }
+
+    /// Whether the sets have no value in common.
+    pub fn is_disjoint(&self, other: &HashSet<T, S>) -> bool {
+        if self.len() <= other.len() {
+            self.iter().all(|v: &T| !other.contains(v))
+        } else {
+            other.iter().all(|v: &T| !self.contains(v))
+        }
+    }
+
+    /// Whether every value of self is in other.
+    pub fn is_subset(&self, other: &HashSet<T, S>) -> bool {
+        self.len() <= other.len() && self.iter().all(|v: &T| other.contains(v))
+    }
+
+    /// Whether every value of other is in self.
+    pub fn is_superset(&self, other: &HashSet<T, S>) -> bool {
         other.is_subset(self)
     }
-}
 
-/// An iterator over the items of a `HashSet`, in arbitrary order.
-///
-/// This struct is created by [`HashSet::iter`]. Its items are `&T`.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashSet;
-///
-/// let a: HashSet<i32> = [1].into_iter().collect();
-/// let mut iter = a.iter();
-/// assert_eq(iter.next(), Some(&1));
-/// assert_eq(iter.next(), None);
-/// ```
-pub struct Iter<T> {
-    keys: hash_map::Keys<T, ()>,
-}
-
-impl<T> Iterator for Iter<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
-        self.keys.next()
-    }
-}
-
-impl<T> Clone for HashSet<T>
-where
-    T: Hash + Eq + Clone,
-{
-    /// Returns an independent copy of the set, cloning every element.
-    fn clone(&self) -> HashSet<T> {
-        HashSet { m: self.m.clone() }
-    }
-}
-
-impl<T> Default for HashSet<T>
-where
-    T: Hash + Eq,
-{
-    fn default() -> HashSet<T> {
-        HashSet::new()
-    }
-}
-
-impl<T> Debug for HashSet<T>
-where
-    T: Hash + Eq + Debug,
-{
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let mut s = f.debug_set();
-        for v in self.iter() {
-            s.entry(v);
-        }
-        s.finish()
-    }
-}
-
-impl<T> PartialEq for HashSet<T>
-where
-    T: Hash + Eq,
-{
-    /// Two sets are equal if they have the same elements (whatever their
-    /// iteration orders).
-    fn eq(&self, other: &HashSet<T>) -> bool {
-        if self.len() != other.len() {
-            return false;
-        }
-        for v in self.iter() {
-            if !other.contains(v) {
-                return false;
+    /// Adds value: whether it was not there (the one there is kept).
+    pub fn insert(&mut self, value: T) -> bool {
+        match self.map.entry(value) {
+            hash_map::Entry::Occupied(_) => false,
+            hash_map::Entry::Vacant(v) => {
+                v.insert(());
+                true
             }
         }
-        true
+    }
+
+    /// Adds value, replacing an equal one: that one.
+    pub fn replace(&mut self, value: T) -> Option<T> {
+        let old = self.take(&value);
+        self.insert(value);
+        old
+    }
+
+    /// Removes value: whether it was there.
+    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.map.remove(value).is_some()
+    }
+
+    /// Removes the value equal to value: it.
+    pub fn take<Q: Hash + Eq + ?Sized>(&mut self, value: &Q) -> Option<T>
+    where
+        T: Borrow<Q>,
+    {
+        match self.map.remove_entry(value) {
+            Some((k, _)) => Some(k),
+            None => None,
+        }
     }
 }
 
-impl<T> FromIterator<T> for HashSet<T>
-where
-    T: Hash + Eq,
-{
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> HashSet<T> {
-        let mut s = HashSet::new();
-        for v in iter {
-            s.insert(v);
+impl<T: Clone, S: Clone> Clone for HashSet<T, S> {
+    fn clone(&self) -> HashSet<T, S> {
+        HashSet {
+            map: self.map.clone(),
         }
+    }
+}
+
+impl<T: Eq + Hash, S: BuildHasher> PartialEq for HashSet<T, S> {
+    fn eq(&self, other: &HashSet<T, S>) -> bool {
+        self.len() == other.len() && self.is_subset(other)
+    }
+}
+
+impl<T: Eq + Hash, S: BuildHasher> Eq for HashSet<T, S> {}
+
+impl<T: fmt::Debug, S> fmt::Debug for HashSet<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl<T, S: Default> Default for HashSet<T, S> {
+    fn default() -> HashSet<T, S> {
+        HashSet {
+            map: HashMap::default(),
+        }
+    }
+}
+
+impl<T: Eq + Hash, S: BuildHasher + Default> FromIterator<T> for HashSet<T, S> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> HashSet<T, S> {
+        let mut s = HashSet::with_hasher(S::default());
+        s.extend(iter);
         s
     }
 }
 
-impl<T> Extend<T> for HashSet<T>
-where
-    T: Hash + Eq,
-{
+impl<T: Eq + Hash, S: BuildHasher> Extend<T> for HashSet<T, S> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         for v in iter {
             self.insert(v);
@@ -557,168 +291,202 @@ where
     }
 }
 
-/// An iterator over the elements in the difference of `HashSet`s.
-///
-/// This struct is created by [`HashSet::difference`]. Its items are `&T`.
-pub struct Difference<T> {
-    it: Iter<T>,
-    other: HashSet<T>,
-}
-
-impl<T: Eq + Hash> Iterator for Difference<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
-        loop {
-            let x = self.it.next()?;
-            if !self.other.contains(x) {
-                return Some(x);
-            }
+impl<'a, T: Eq + Hash + Clone, S: BuildHasher> Extend<&'a T> for HashSet<T, S> {
+    fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
+        for v in iter {
+            self.insert(v.clone());
         }
     }
 }
 
-/// An iterator over the elements in the symmetric difference of `HashSet`s.
-///
-/// This struct is created by [`HashSet::symmetric_difference`]. Its items are
-/// `&T`.
-pub struct SymmetricDifference<T> {
-    a: Difference<T>,
-    b: Difference<T>,
-}
-
-impl<T: Eq + Hash> Iterator for SymmetricDifference<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
-        match self.a.next() {
-            Some(x) => Some(x),
-            None => self.b.next(),
-        }
-    }
-}
-
-/// An iterator over the elements in the intersection of `HashSet`s.
-///
-/// This struct is created by [`HashSet::intersection`]. Its items are `&T`.
-pub struct Intersection<T> {
-    it: Iter<T>,
-    other: HashSet<T>,
-}
-
-impl<T: Eq + Hash> Iterator for Intersection<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
-        loop {
-            let x = self.it.next()?;
-            if self.other.contains(x) {
-                return Some(x);
-            }
-        }
-    }
-}
-
-/// An iterator over the elements in the union of `HashSet`s.
-///
-/// This struct is created by [`HashSet::union`]. Its items are `&T`.
-pub struct Union<T> {
-    a: Iter<T>,
-    b: Difference<T>,
-}
-
-impl<T: Eq + Hash> Iterator for Union<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
-        match self.a.next() {
-            Some(x) => Some(x),
-            None => self.b.next(),
-        }
-    }
-}
-
-impl<T, const N: usize> From<[T; N]> for HashSet<T>
-where
-    T: Hash + Eq,
-{
-    /// Converts a `[T; N]` into a `HashSet<T>`.
-    ///
-    /// If the array contains any equal values, all but one will be dropped.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let set1 = HashSet::from([1, 2, 3, 4]);
-    /// let set2: HashSet<i32> = [1, 2, 3, 4].into();
-    /// assert_eq(set1, set2);
-    /// ```
-    fn from(a: [T; N]) -> HashSet<T> {
+impl<T: Eq + Hash, const N: usize> crate::convert::From<[T; N]> for HashSet<T, RandomState> {
+    fn from(arr: [T; N]) -> HashSet<T, RandomState> {
         let mut s = HashSet::with_capacity(N);
-        for x in a.iter() {
-            s.insert(*x);
-        }
+        s.extend(arr);
         s
     }
 }
 
-impl<T> IntoIterator for HashSet<T> {
+impl<'a, 'b, T: Eq + Hash + Clone, S: BuildHasher + Default> BitOr<&'b HashSet<T, S>>
+    for &'a HashSet<T, S>
+{
+    type Output = HashSet<T, S>;
+
+    fn bitor(self, rhs: &'b HashSet<T, S>) -> HashSet<T, S> {
+        self.union(rhs).cloned().collect()
+    }
+}
+
+impl<'a, 'b, T: Eq + Hash + Clone, S: BuildHasher + Default> BitAnd<&'b HashSet<T, S>>
+    for &'a HashSet<T, S>
+{
+    type Output = HashSet<T, S>;
+
+    fn bitand(self, rhs: &'b HashSet<T, S>) -> HashSet<T, S> {
+        self.intersection(rhs).cloned().collect()
+    }
+}
+
+impl<'a, 'b, T: Eq + Hash + Clone, S: BuildHasher + Default> BitXor<&'b HashSet<T, S>>
+    for &'a HashSet<T, S>
+{
+    type Output = HashSet<T, S>;
+
+    fn bitxor(self, rhs: &'b HashSet<T, S>) -> HashSet<T, S> {
+        self.symmetric_difference(rhs).cloned().collect()
+    }
+}
+
+impl<'a, 'b, T: Eq + Hash + Clone, S: BuildHasher + Default> Sub<&'b HashSet<T, S>>
+    for &'a HashSet<T, S>
+{
+    type Output = HashSet<T, S>;
+
+    fn sub(self, rhs: &'b HashSet<T, S>) -> HashSet<T, S> {
+        self.difference(rhs).cloned().collect()
+    }
+}
+
+impl<T, S> IntoIterator for HashSet<T, S> {
     type Item = T;
     type IntoIter = IntoIter<T>;
-    /// Creates a consuming iterator, that is, one that moves each value out of
-    /// the set in arbitrary order (a snapshot: the set, shared by its copies,
-    /// is left as it is).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::HashSet;
-    ///
-    /// let set = HashSet::from(["a", "b"]);
-    /// let mut v: Vec<&str> = set.into_iter().collect();
-    /// v.sort();
-    /// assert_eq(v, ["a", "b"]);
-    /// ```
+
     fn into_iter(self) -> IntoIter<T> {
         IntoIter {
-            it: self.m.into_iter(),
+            inner: self.map.into_keys(),
         }
     }
 }
 
-impl<T> IntoIterator for &HashSet<T> {
-    type Item = &T;
-    type IntoIter = Iter<T>;
-    fn into_iter(self) -> Iter<T> {
-        Iter {
-            keys: self.m.keys_unbounded(),
-        }
+impl<'a, T, S> IntoIterator for &'a HashSet<T, S> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
     }
 }
 
-/// An owning iterator over the items of a `HashSet`.
-///
-/// This struct is created by the [`into_iter`](IntoIterator::into_iter)
-/// method on [`HashSet`].
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::HashSet;
-///
-/// let set = HashSet::from([7]);
-/// let mut iter = set.into_iter();
-/// assert_eq(iter.next(), Some(7));
-/// assert_eq(iter.next(), None);
-/// ```
+/// HashSet::iter's.
+pub struct Iter<'a, T> {
+    inner: hash_map::Keys<'a, T, ()>,
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, T> crate::iter::ExactSizeIterator for Iter<'a, T> {}
+
+/// HashSet's into_iter.
 pub struct IntoIter<T> {
-    it: hash_map::IntoIter<T, ()>,
+    inner: hash_map::IntoKeys<T, ()>,
 }
 
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
+
     fn next(&mut self) -> Option<T> {
-        match self.it.next() {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+/// HashSet::drain's.
+pub struct Drain<'a, T> {
+    inner: hash_map::Drain<'a, T, ()>,
+}
+
+impl<'a, T> Iterator for Drain<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match self.inner.next() {
             Some((k, _)) => Some(k),
             None => None,
+        }
+    }
+}
+
+/// HashSet::difference's.
+pub struct Difference<'a, T, S> {
+    iter: Iter<'a, T>,
+    other: &'a HashSet<T, S>,
+}
+
+impl<'a, T: Eq + Hash, S: BuildHasher> Iterator for Difference<'a, T, S> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        loop {
+            let v = self.iter.next()?;
+            if !self.other.contains(v) {
+                return Some(v);
+            }
+        }
+    }
+}
+
+/// HashSet::intersection's.
+pub struct Intersection<'a, T, S> {
+    iter: Iter<'a, T>,
+    other: &'a HashSet<T, S>,
+}
+
+impl<'a, T: Eq + Hash, S: BuildHasher> Iterator for Intersection<'a, T, S> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        loop {
+            let v = self.iter.next()?;
+            if self.other.contains(v) {
+                return Some(v);
+            }
+        }
+    }
+}
+
+/// HashSet::symmetric_difference's.
+pub struct SymmetricDifference<'a, T, S> {
+    a: Difference<'a, T, S>,
+    b: Difference<'a, T, S>,
+}
+
+impl<'a, T: Eq + Hash, S: BuildHasher> Iterator for SymmetricDifference<'a, T, S> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        match self.a.next() {
+            Some(v) => Some(v),
+            None => self.b.next(),
+        }
+    }
+}
+
+/// HashSet::union's.
+pub struct Union<'a, T, S> {
+    a: Iter<'a, T>,
+    b: Difference<'a, T, S>,
+}
+
+impl<'a, T: Eq + Hash, S: BuildHasher> Iterator for Union<'a, T, S> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        match self.a.next() {
+            Some(v) => Some(v),
+            None => self.b.next(),
         }
     }
 }

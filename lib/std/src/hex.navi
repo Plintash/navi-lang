@@ -21,8 +21,13 @@
 //! ```
 
 use crate::{
-    fmt::{self, Debug, Display, Formatter},
+    convert::AsRef,
+    error::Error,
+    fmt::{self, Display, Formatter},
+    marker::Sized,
+    result::Result::{self, Err, Ok},
     string::String,
+    vec::Vec,
 };
 
 /// The error returned when a string is not valid hex.
@@ -42,7 +47,7 @@ use crate::{
 ///     "Invalid character 'x' at position 1",
 /// );
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FromHexError {
     /// A character that is not a hex digit, at a byte offset.
     InvalidHexCharacter { c: char, index: usize },
@@ -64,6 +69,8 @@ impl Display for FromHexError {
     }
 }
 
+impl Error for FromHexError {}
+
 static LOWER: [u8; 16] = [
     b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
 ];
@@ -75,13 +82,15 @@ fn encode_with(data: &[u8], digits: &[u8; 16]) -> String {
     let n = data.len();
     let mut v = Vec::with_capacity(2 * n);
     v.resize(2 * n, 0u8);
-    let out = v.as_mut_slice();
-    let mut i = 0;
-    while i < n {
-        let b = data[i];
-        out[2 * i] = digits[(b >> 4) as usize];
-        out[2 * i + 1] = digits[(b & 15) as usize];
-        i += 1;
+    {
+        let out = v.as_mut_slice();
+        let mut i = 0;
+        while i < n {
+            let b = data[i];
+            out[2 * i] = digits[(b >> 4) as usize];
+            out[2 * i + 1] = digits[(b & 15) as usize];
+            i += 1;
+        }
     }
     unsafe { String::from_utf8_unchecked(v) }
 }
@@ -270,7 +279,7 @@ pub trait ToHex {
     fn encode_hex_upper(&self) -> String;
 }
 
-impl<T: AsRef<[u8]>> ToHex for T {
+impl<T: AsRef<[u8]> + ?Sized> ToHex for T {
     fn encode_hex(&self) -> String {
         encode_with(self.as_ref(), &LOWER)
     }
@@ -300,7 +309,7 @@ impl<T: AsRef<[u8]>> ToHex for T {
 ///     Err(FromHexError::InvalidStringLength),
 /// );
 /// ```
-pub trait FromHex {
+pub trait FromHex: Sized {
     /// The error returned when decoding fails.
     type Error;
     /// Decodes `hex` into a value of this type.
@@ -326,5 +335,3 @@ impl<const N: usize> FromHex for [u8; N] {
         Ok(out)
     }
 }
-
-impl crate::error::Error for FromHexError {}

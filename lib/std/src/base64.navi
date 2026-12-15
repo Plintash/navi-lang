@@ -46,8 +46,10 @@
 
 pub use self::engine::Engine;
 use crate::{
-    fmt::{self, Debug, Display, Formatter},
-    string::String,
+    convert::From,
+    error::Error,
+    fmt::{self, Display, Formatter},
+    option::Option::{self, None, Some},
 };
 
 /// The error returned when base64 input cannot be decoded.
@@ -80,7 +82,7 @@ use crate::{
 ///     "Invalid symbol 42, offset 7.",
 /// );
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     /// A byte that is not a symbol of the alphabet, at an offset (padding
     /// in the wrong place is reported this way too).
@@ -111,7 +113,7 @@ impl Display for DecodeError {
 
 /// The error returned by
 /// [`Engine::decode_slice`](engine::Engine::decode_slice).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeSliceError {
     /// The input is not valid base64.
     DecodeError(DecodeError),
@@ -136,7 +138,7 @@ impl From<DecodeError> for DecodeSliceError {
 
 /// The error returned by
 /// [`Engine::encode_slice`](engine::Engine::encode_slice).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeSliceError {
     /// The encoding does not fit in the output slice.
     OutputSliceTooSmall,
@@ -191,7 +193,11 @@ pub fn decoded_len_estimate(encoded_len: usize) -> usize {
 
 /// Alphabets: the 64 symbols an engine encodes with.
 pub mod alphabet {
-    use crate::fmt::{self, Display, Formatter};
+    use crate::{
+        error::Error,
+        fmt::{self, Display, Formatter},
+        result::Result::{self, Err, Ok},
+    };
 
     /// An alphabet: 64 distinct printable ASCII bytes other than `=`, the
     /// symbols for the values 0 to 63.
@@ -205,7 +211,7 @@ pub mod alphabet {
 
     /// The error returned by [`Alphabet::new`] when a string is not an
     /// alphabet.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ParseAlphabetError {
         /// The string is not 64 bytes long.
         InvalidLength,
@@ -229,6 +235,8 @@ pub mod alphabet {
             }
         }
     }
+
+    impl Error for ParseAlphabetError {}
 
     const fn from_bytes(s: &[u8]) -> Alphabet {
         let mut symbols = [0u8; 64];
@@ -323,10 +331,18 @@ pub mod alphabet {
 /// Engines: the [`Engine`] trait and the [`GeneralPurpose`] engine.
 pub mod engine {
     use super::{DecodeError, DecodeSliceError, EncodeSliceError, alphabet::Alphabet};
-    use crate::string::String;
+    use crate::{
+        convert::AsRef,
+        default::Default,
+        option::Option::{self, None, Some},
+        panic::panic,
+        result::Result::{self, Err, Ok},
+        string::String,
+        vec::Vec,
+    };
 
     /// How decoding treats `=` padding.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum DecodePaddingMode {
         /// Padded and unpadded input are both accepted (padding, if
         /// present, must be complete).
@@ -357,7 +373,7 @@ pub mod engine {
     /// assert_eq(e.decode("aGVsbG8=").unwrap(), b"hello");
     /// assert_eq(e.decode("aGVsbG8").unwrap(), b"hello");
     /// ```
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct GeneralPurposeConfig {
         encode_padding: bool,
         decode_allow_trailing_bits: bool,
@@ -500,11 +516,7 @@ pub mod engine {
             if v.len() > output_buf.len() {
                 return Err(EncodeSliceError::OutputSliceTooSmall);
             }
-            crate::rt::copy(
-                v.as_ptr(),
-                crate::rt::slice_ptr(output_buf) as *mut u8,
-                v.len(),
-            );
+            output_buf[..v.len()].copy_from_slice(v.as_slice());
             Ok(v.len())
         }
 
@@ -588,7 +600,7 @@ pub mod engine {
             if v.len() > output.len() {
                 return Err(DecodeSliceError::OutputSliceTooSmall);
             }
-            crate::rt::copy(v.as_ptr(), crate::rt::slice_ptr(output) as *mut u8, v.len());
+            output[..v.len()].copy_from_slice(v.as_slice());
             Ok(v.len())
         }
     }
@@ -693,28 +705,35 @@ pub mod engine {
             let start = (n - 1) / 4 * 4;
             let base = output.len();
             output.resize(base + start / 4 * 3 + 3, 0u8);
-            let out = &mut output.as_mut_slice()[base..];
             let mut i = 0;
             let mut o = 0;
-            while i < start {
-                let a = t[input[i] as usize] as u32;
-                let b = t[input[i + 1] as usize] as u32;
-                let c = t[input[i + 2] as usize] as u32;
-                let d = t[input[i + 3] as usize] as u32;
-                if (a | b | c | d) & 0x80 != 0 {
-                    let mut j = i;
-                    while t[input[j] as usize] != INVALID {
-                        j += 1;
+            let mut bad: Option<usize> = None;
+            {
+                let out = &mut output.as_mut_slice()[base..];
+                while i < start {
+                    let a = t[input[i] as usize] as u32;
+                    let b = t[input[i + 1] as usize] as u32;
+                    let c = t[input[i + 2] as usize] as u32;
+                    let d = t[input[i + 3] as usize] as u32;
+                    if (a | b | c | d) & 0x80 != 0 {
+                        let mut j = i;
+                        while t[input[j] as usize] != INVALID {
+                            j += 1;
+                        }
+                        bad = Some(j);
+                        break;
                     }
-                    output.truncate(base);
-                    return Err(DecodeError::InvalidByte(j, input[j]));
+                    let w = a << 18 | b << 12 | c << 6 | d;
+                    out[o] = (w >> 16) as u8;
+                    out[o + 1] = (w >> 8) as u8;
+                    out[o + 2] = w as u8;
+                    i += 4;
+                    o += 3;
                 }
-                let w = a << 18 | b << 12 | c << 6 | d;
-                out[o] = (w >> 16) as u8;
-                out[o + 1] = (w >> 8) as u8;
-                out[o + 2] = w as u8;
-                i += 4;
-                o += 3;
+            }
+            if let Some(j) = bad {
+                output.truncate(base);
+                return Err(DecodeError::InvalidByte(j, input[j]));
             }
             // The last quad.
             let mut acc = 0u32;
@@ -777,7 +796,7 @@ pub mod engine {
             let w = acc >> spare as u32;
             let mut k = 0;
             while k < nbytes {
-                out[o + k] = (w >> (8 * (nbytes - 1 - k) as u32)) as u8;
+                output[base + o + k] = (w >> (8 * (nbytes - 1 - k) as u32)) as u8;
                 k += 1;
             }
             output.truncate(base + o + nbytes);
@@ -832,10 +851,15 @@ pub mod prelude {
     };
 }
 
-impl crate::error::Error for DecodeError {}
+impl Error for DecodeError {}
 
-impl crate::error::Error for DecodeSliceError {}
+impl Error for DecodeSliceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            DecodeSliceError::DecodeError(e) => Some(e),
+            DecodeSliceError::OutputSliceTooSmall => None,
+        }
+    }
+}
 
-impl crate::error::Error for EncodeSliceError {}
-
-impl crate::error::Error for alphabet::ParseAlphabetError {}
+impl Error for EncodeSliceError {}

@@ -63,7 +63,6 @@ struct Ra {
     touched: Vec<u32>,
     // Outputs by value id (grown as values are made).
     reg: Vec<i32>,
-    call_mask: Vec<u32>,
     // By block: the registers at its start and at its end, the moves on the
     // edge out of it.
     start: Vec<Vec<Held>>,
@@ -391,7 +390,6 @@ fn new_ra(f: Mut<Func>, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> R
         udist: Vec::new(),
         touched: Vec::new(),
         reg: Vec::new(),
-        call_mask: Vec::new(),
         start: Vec::new(),
         end: Vec::new(),
         moves: Vec::new(),
@@ -405,7 +403,6 @@ fn new_ra(f: Mut<Func>, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> R
     s.spill.resize(n0, -1);
     s.head.resize(n0, -1);
     s.reg.resize(n0, -1);
-    s.call_mask.resize(n0, 0);
     let mut i = 0;
     while i < nb {
         s.start.push(Vec::new());
@@ -647,7 +644,7 @@ fn alloc_values(
         args_into_regs(f, s, b, v, new_vals);
         let call = is_call(v);
         if call {
-            at_call(f, s, v);
+            at_call(s);
         }
         alloc_result(f, cfg, s, b, v, vi, args_prefix, call);
         free_dead(f, s, v, args_prefix);
@@ -716,20 +713,9 @@ fn args_into_regs(
     }
 }
 
-// At call v: its mask, then the registers calls clobber are free.
-fn at_call(f: Mut<Func>, s: &mut Ra, v: Mut<Value>) {
+// At call: the registers calls clobber are free.
+fn at_call(s: &mut Ra) {
     let nreg = s.abs.len();
-    // The mask: pointers in callee-saved registers needed after.
-    let mut mask = 0u32;
-    let mut rr = s.ncaller;
-    while rr < s.nint {
-        let id = s.holds[rr];
-        if id >= 0 && f.values[id as usize].ty == T_PTR && s.next_use(id as u32) < INF {
-            mask = mask | 1u32 << (rr - s.ncaller) as u32;
-        }
-        rr += 1;
-    }
-    s.call_mask[v.id as usize] = mask;
     for rr in 0..nreg {
         if !s.is_callee(rr) {
             s.free(rr);
@@ -1158,9 +1144,6 @@ fn slots(f: Mut<Func>, s: &mut Ra) -> (Vec<i32>, Vec<bool>) {
     while s.reg.len() < n {
         s.reg.push(-1);
     }
-    while s.call_mask.len() < n {
-        s.call_mask.push(0);
-    }
     let mut slot: Vec<i32> = Vec::new();
     slot.resize(n, -1);
     let mut slot_ptr: Vec<bool> = Vec::new();
@@ -1205,32 +1188,6 @@ fn write_outputs(f: Mut<Func>, s: &Ra, slot: &Vec<i32>, slot_ptr: &Vec<bool>, mu
             a.used_callee.push(s.abs[rr]);
         }
         rr += 1;
-    }
-    a.call_mask.clear();
-    for x in s.call_mask.iter() {
-        a.call_mask.push(*x);
-    }
-    // The pointers in registers at each block's start (a loop's poll).
-    a.start_ptrs.clear();
-    a.start_callee.clear();
-    let mut bi = 0;
-    while bi < nb {
-        let mut m = 0u64;
-        let mut c = 0u32;
-        if bi < s.start.len() {
-            for h in s.start[bi].iter() {
-                if h.r < s.nint && f.values[h.id as usize].ty == T_PTR {
-                    if h.r < s.ncaller {
-                        m = m | 1u64 << s.abs[h.r] as u32;
-                    } else {
-                        c = c | 1u32 << (h.r - s.ncaller) as u32;
-                    }
-                }
-            }
-        }
-        a.start_ptrs.push(m);
-        a.start_callee.push(c);
-        bi += 1;
     }
     a.ord.clear();
     a.ord.resize(n, -1);
@@ -1488,26 +1445,6 @@ pub fn check(f: Mut<Func>, cfg: &Config, a: Mut<Alloc>) -> Vec<String> {
                     }
                 }
                 if is_call(*v) {
-                    // The stack map's slots live across the call
-                    // (crate::ssa::stacklive) hold what was written there
-                    // on every path: no slot an earlier frame left is
-                    // taken as a pointer.
-                    if last && (v.id as usize) < a.call_live.len() {
-                        let live = &a.call_live[v.id as usize];
-                        let mut sl = 0;
-                        while sl < nslot {
-                            if sl / 64 < live.len()
-                                && (live[sl / 64] >> (sl % 64) as u32) & 1 != 0
-                                && st[64 + sl] == UNKNOWN
-                            {
-                                errs.push(
-                                    `${f.name}: b${b.id} v${v.id}: slot s${sl} live at the call is not written on every path`
-                                        .to_string(),
-                                );
-                            }
-                            sl += 1;
-                        }
-                    }
                     let mut r = 0;
                     while r < 64 {
                         if caller[r] {

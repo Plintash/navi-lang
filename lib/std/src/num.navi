@@ -5,7 +5,6 @@
 //! writes these with macros; here tools/gennum.py writes them for each type
 //! from templates).
 
-pub use crate::str::{ParseFloatError, ParseIntError};
 use crate::{
     option::Option::{self, None, Some},
     result::Result::{self, Err, Ok},
@@ -13,7 +12,14 @@ use crate::{
 
 pub(crate) mod bits;
 mod ext;
-pub use self::ext::{FpCategory, TryFromIntError};
+mod nonzero;
+pub use self::{
+    ext::{FpCategory, IntErrorKind, ParseFloatError, ParseIntError, TryFromIntError},
+    nonzero::{
+        NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
+        NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
+    },
+};
 
 impl i8 {
     /// The smallest value that can be represented by this integer type (−2⁷).
@@ -532,22 +538,18 @@ impl i8 {
     /// assert(i8::from_str_radix("128", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<i8, ParseIntError> {
-        match crate::str::parse_radix(src, radix, true) {
-            Some((neg, mag)) => {
-                let max = i8::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as i8)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as i8)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, true)?;
+        let max = i8::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as i8)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as i8)
         }
     }
 
@@ -1213,22 +1215,18 @@ impl i16 {
     /// assert(i16::from_str_radix("32768", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<i16, ParseIntError> {
-        match crate::str::parse_radix(src, radix, true) {
-            Some((neg, mag)) => {
-                let max = i16::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as i16)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as i16)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, true)?;
+        let max = i16::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as i16)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as i16)
         }
     }
 
@@ -1894,22 +1892,18 @@ impl i32 {
     /// assert(i32::from_str_radix("2147483648", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<i32, ParseIntError> {
-        match crate::str::parse_radix(src, radix, true) {
-            Some((neg, mag)) => {
-                let max = i32::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as i32)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as i32)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, true)?;
+        let max = i32::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as i32)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as i32)
         }
     }
 
@@ -2575,22 +2569,18 @@ impl i64 {
     /// assert(i64::from_str_radix("9223372036854775808", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<i64, ParseIntError> {
-        match crate::str::parse_radix(src, radix, true) {
-            Some((neg, mag)) => {
-                let max = i64::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as i64)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as i64)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, true)?;
+        let max = i64::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as i64)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as i64)
         }
     }
 
@@ -3256,22 +3246,18 @@ impl isize {
     /// assert(isize::from_str_radix("9223372036854775808", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<isize, ParseIntError> {
-        match crate::str::parse_radix(src, radix, true) {
-            Some((neg, mag)) => {
-                let max = isize::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as isize)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as isize)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, true)?;
+        let max = isize::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as isize)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as isize)
         }
     }
 
@@ -3927,22 +3913,18 @@ impl u8 {
     /// assert(u8::from_str_radix("256", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<u8, ParseIntError> {
-        match crate::str::parse_radix(src, radix, false) {
-            Some((neg, mag)) => {
-                let max = u8::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as u8)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as u8)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, false)?;
+        let max = u8::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as u8)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as u8)
         }
     }
 
@@ -4526,22 +4508,18 @@ impl u16 {
     /// assert(u16::from_str_radix("65536", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<u16, ParseIntError> {
-        match crate::str::parse_radix(src, radix, false) {
-            Some((neg, mag)) => {
-                let max = u16::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as u16)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as u16)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, false)?;
+        let max = u16::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as u16)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as u16)
         }
     }
 
@@ -5125,22 +5103,18 @@ impl u32 {
     /// assert(u32::from_str_radix("4294967296", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<u32, ParseIntError> {
-        match crate::str::parse_radix(src, radix, false) {
-            Some((neg, mag)) => {
-                let max = u32::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as u32)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as u32)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, false)?;
+        let max = u32::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as u32)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as u32)
         }
     }
 
@@ -5787,22 +5761,18 @@ impl u64 {
     /// assert(u64::from_str_radix("18446744073709551616", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<u64, ParseIntError> {
-        match crate::str::parse_radix(src, radix, false) {
-            Some((neg, mag)) => {
-                let max = u64::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as u64)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as u64)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, false)?;
+        let max = u64::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as u64)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as u64)
         }
     }
 
@@ -6386,22 +6356,18 @@ impl usize {
     /// assert(usize::from_str_radix("18446744073709551616", 10).is_err());
     /// ```
     pub fn from_str_radix(src: &str, radix: u32) -> Result<usize, ParseIntError> {
-        match crate::str::parse_radix(src, radix, false) {
-            Some((neg, mag)) => {
-                let max = usize::MAX as u64;
-                if neg {
-                    if mag > max + 1 {
-                        return Err(ParseIntError);
-                    }
-                    Ok((0u64.wrapping_sub(mag)) as usize)
-                } else {
-                    if mag > max {
-                        return Err(ParseIntError);
-                    }
-                    Ok(mag as usize)
-                }
+        let (neg, mag) = ext::parse_radix(src, radix, false)?;
+        let max = usize::MAX as u64;
+        if neg {
+            if mag > max + 1 {
+                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
             }
-            None => Err(ParseIntError),
+            Ok((0u64.wrapping_sub(mag)) as usize)
+        } else {
+            if mag > max {
+                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+            }
+            Ok(mag as usize)
         }
     }
 

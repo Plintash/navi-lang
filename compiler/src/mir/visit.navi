@@ -36,9 +36,6 @@ pub trait Visitor {
         }
     }
 
-    /// A local moved to a heap cell (Stmt::Box).
-    fn boxed(&mut self, l: usize) {}
-
     /// A local declared (Stmt::StorageLive).
     fn storage_live(&mut self, l: usize) {}
 
@@ -77,16 +74,8 @@ pub fn walk_stmt<V: Visitor>(v: &mut V, s: &Stmt) {
             v.place(place, WRITE);
         }
         Stmt::SetDiscr { place, .. } => v.place(place, WRITE),
-        Stmt::Box { local, .. } => v.boxed(*local),
         Stmt::StorageLive(l) => v.storage_live(*l),
         Stmt::StorageDead(l) => v.storage_dead(*l),
-        Stmt::PushDefer { fn_op, args } => {
-            v.operand(fn_op);
-            for a in args.iter() {
-                v.operand(a);
-            }
-        }
-        Stmt::PopDefer => {}
     }
 }
 
@@ -261,17 +250,8 @@ pub fn rewrite_stmt<R: Rewriter>(r: &mut R, s: &Stmt) -> Stmt {
             place: r.dest(place),
             variant: *variant,
         },
-        Stmt::Box { local, ty } => Stmt::Box {
-            local: r.local(*local),
-            ty: r.ty(*ty),
-        },
-        Stmt::PushDefer { fn_op, args } => Stmt::PushDefer {
-            fn_op: r.operand(fn_op),
-            args: rewrite_operands(r, args),
-        },
         Stmt::StorageLive(l) => Stmt::StorageLive(r.local(*l)),
         Stmt::StorageDead(l) => Stmt::StorageDead(r.local(*l)),
-        Stmt::PopDefer => Stmt::PopDefer,
     }
 }
 

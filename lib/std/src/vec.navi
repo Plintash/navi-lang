@@ -1,1137 +1,580 @@
-//! A contiguous growable array type, [`Vec<T>`](Vec).
-//!
-//! Vectors have O(1) indexing, amortized O(1) push (to the end) and O(1) pop
-//! (from the end).
-//!
-//! A `Vec` is a handle to a shared buffer: copying a vector (assigning it,
-//! passing it to a function) shares its elements and its length, so changes
-//! through one copy are seen through the others. Use `.clone()` for an
-//! independent copy.
-//!
-//! # Views and changes
-//!
-//! A slice taken from a vector (`&v[..]`, [`Vec::as_slice`], a slice method
-//! called on it) and a reference to an element (`&mut v[i]`,
-//! [`Vec::last_mut`], an iterator's items) point into its buffer. Changes
-//! made to the vector in place are seen through them, but once it grows (a
-//! [`push`](Vec::push) past its capacity) its elements move to a new buffer
-//! and they still point to the old one: a write through `&mut v[i]` made
-//! then is lost (as with a pointer into a Go slice after `append`). After an
-//! [`insert`](Vec::insert) or [`remove`](Vec::remove), `&mut v[i]` taken
-//! before refers to the element now at `i`. Take the reference again after
-//! changing the vector's length.
-//!
-//! Iterating over a vector visits the elements it had when the iteration
-//! began (as Go's `range` does): elements pushed meanwhile are not visited.
-//!
-//! ```
-//! let mut v = Vec::from([1, 2, 3]);
-//! for x in v.iter() {
-//!     if *x == 1 {
-//!         v.push(4);
-//!     }
-//! }
-//! assert_eq(v, [1, 2, 3, 4]);
-//! ```
-//!
-//! # Examples
-//!
-//! Vectors are made with [`Vec::new`], from an array with `Vec::from` (there
-//! is no `vec!` macro), or by collecting an iterator:
-//!
-//! ```
-//! let v: Vec<i32> = Vec::new();
-//! assert(v.is_empty());
-//!
-//! let v = Vec::from([1, 2, 3, 4, 5]);
-//! assert_eq(v.len(), 5);
-//!
-//! let v: Vec<i32> = (0..5).collect();
-//! assert_eq(v, [0, 1, 2, 3, 4]);
-//! ```
-//!
-//! [`push`](Vec::push) adds an element to the end, [`pop`](Vec::pop) removes
-//! the last one:
-//!
-//! ```
-//! let mut v = Vec::from([1, 2]);
-//! v.push(3);
-//! assert_eq(v.pop(), Some(3));
-//! assert_eq(v, [1, 2]);
-//! ```
-//!
-//! Indexing reads and writes elements (out-of-bounds indexes panic):
-//!
-//! ```
-//! let mut v = Vec::from([1, 2, 3]);
-//! let three = v[2];
-//! v[1] = v[1] + 5;
-//! assert_eq(three, 3);
-//! assert_eq(v, [1, 7, 3]);
-//! ```
-//!
-//! A copy shares the vector, a clone does not:
-//!
-//! ```
-//! let mut a = Vec::from([1, 2, 3]);
-//! let b = a;
-//! a.push(4);
-//! assert_eq(b, [1, 2, 3, 4]);
-//!
-//! let mut c = a.clone();
-//! c.push(5);
-//! assert_eq(a.len(), 4);
-//! assert_eq(c.len(), 5);
-//! ```
+//! A growable array on the heap, as Rust's std::vec: Vec<T> owns its
+//! elements (dropped with it) and its buffer.
 
 use crate::{
+    alloc::{self, Layout},
+    clone::Clone,
+    cmp::{Ordering, PartialEq, PartialOrd},
+    fmt, intrinsics,
+    iter::{
+        DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, FusedIterator, IntoIterator,
+        Iterator,
+    },
+    marker::PhantomData,
     ops::{Deref, DerefMut, Index, IndexMut},
-    slice,
+    option::Option::{self, None, Some},
+    ptr,
+    slice::SliceIndex,
 };
 
-/// A contiguous growable array type, written `Vec<T>`.
-///
-/// A vector is a handle to a buffer (a pointer, a capacity and a length)
-/// shared by all its copies: assigning a vector or passing it to a function
-/// does not copy the elements, and a `push` through one copy is seen through
-/// the others. [`Clone::clone`](crate::clone::Clone::clone) makes an
-/// independent vector with clones of the elements.
-///
-/// A `Vec<T>` dereferences to a slice `[T]`, so all the slice methods
-/// (`sort`, `binary_search`, `iter`, `contains`, `windows`...) are available
-/// on it, as is indexing with an index or a range.
-///
-/// # Capacity and reallocation
-///
-/// The capacity of a vector is the number of elements it can hold without
-/// allocating a new buffer; its length is the number it does hold. When the
-/// length would exceed the capacity, the vector moves to a new buffer about
-/// twice as large (the old buffer is left to the garbage collector). A slice
-/// taken before then (by [`as_slice`](Vec::as_slice), or `&v[..]`) keeps
-/// viewing the old buffer.
-///
-/// [`Vec::with_capacity`] and [`Vec::reserve`] allocate room in advance,
-/// when the final size is known.
-///
-/// # Examples
-///
-/// ```
-/// let mut vec = Vec::new();
-/// vec.push(1);
-/// vec.push(2);
-///
-/// assert_eq(vec.len(), 2);
-/// assert_eq(vec[0], 1);
-///
-/// assert_eq(vec.pop(), Some(2));
-/// assert_eq(vec.len(), 1);
-///
-/// vec[0] = 7;
-/// assert_eq(vec[0], 7);
-///
-/// vec.extend_from_slice(&[1, 2, 3]);
-///
-/// let mut sum = 0;
-/// for x in vec.iter() {
-///     sum += *x;
-/// }
-/// assert_eq(sum, 13);
-/// assert_eq(vec, [7, 1, 2, 3]);
-/// ```
-///
-/// Using a vector as a stack:
-///
-/// ```
-/// let mut stack = Vec::new();
-///
-/// stack.push(1);
-/// stack.push(2);
-/// stack.push(3);
-///
-/// let mut popped = Vec::new();
-/// while let Some(top) = stack.pop() {
-///     popped.push(top);
-/// }
-/// assert_eq(popped, [3, 2, 1]);
-/// ```
+/// A contiguous growable array.
 pub struct Vec<T> {
-    buf: &mut RawVec<T>,
-}
-
-struct RawVec<T> {
     ptr: *mut T,
-    len: usize,
     cap: usize,
+    len: usize,
 }
 
-/// Clears n slots from p that no longer hold elements: the collector scans
-/// a whole buffer, so what they held would stay alive (nothing to do for a
-/// type without pointers).
-pub(crate) fn vacate<T>(p: *mut T, n: usize) {
-    if n > 0 && crate::rt::has_pointers::<T>() {
-        crate::rt::gc::clear_removed(p as *mut u8, n * crate::intrinsics::size_of::<T>());
-    }
-}
+unsafe impl<T: crate::marker::Send> crate::marker::Send for Vec<T> {}
+
+unsafe impl<T: crate::marker::Sync> crate::marker::Sync for Vec<T> {}
 
 impl<T> Vec<T> {
-    /// Constructs a new, empty `Vec<T>`.
-    ///
-    /// The vector does not allocate until elements are pushed onto it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec: Vec<i32> = Vec::new();
-    /// assert_eq(vec.len(), 0);
-    /// assert_eq(vec.capacity(), 0);
-    /// ```
+    /// An empty vector (no allocation).
     pub fn new() -> Vec<T> {
         Vec {
-            buf: &mut RawVec {
-                ptr: crate::ptr::null_mut(),
-                len: 0,
-                cap: 0,
+            ptr: dangling::<T>(),
+            cap: if intrinsics::size_of::<T>() == 0 {
+                !0usize
+            } else {
+                0
             },
+            len: 0,
         }
     }
 
-    /// Constructs a new, empty `Vec<T>` with room for at least `capacity`
-    /// elements.
-    ///
-    /// The vector can then hold `capacity` elements without a new allocation
-    /// (the capacity may be larger than asked). With a capacity of 0, it does
-    /// not allocate.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the size of the buffer overflows.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::with_capacity(10);
-    ///
-    /// // The vector contains no items, even though it has room for more.
-    /// assert_eq(vec.len(), 0);
-    /// assert(vec.capacity() >= 10);
-    ///
-    /// // These are all done without reallocating...
-    /// let cap = vec.capacity();
-    /// for i in 0..10 {
-    ///     vec.push(i);
-    /// }
-    /// assert_eq(vec.len(), 10);
-    /// assert_eq(vec.capacity(), cap);
-    ///
-    /// // ...but this may make the vector reallocate.
-    /// vec.push(11);
-    /// assert_eq(vec.len(), 11);
-    /// assert(vec.capacity() >= 11);
-    /// ```
-    pub fn with_capacity(capacity: usize) -> Vec<T> {
+    /// An empty vector with room for cap elements.
+    pub fn with_capacity(cap: usize) -> Vec<T> {
         let mut v = Vec::new();
-        if capacity > 0 {
-            v.grow_to(capacity);
-        }
+        v.reserve(cap);
         v
     }
 
-    /// Forces the length of the vector to `new_len`.
-    ///
-    /// This does not change the buffer; it is used after writing elements
-    /// through [`as_mut_ptr`](Vec::as_mut_ptr), for example.
-    ///
-    /// # Safety
-    ///
-    /// `new_len` must be less than or equal to [`capacity`](Vec::capacity), and
-    /// the elements up to `new_len` must be initialized. (GC memory is zeroed:
-    /// an all-zero value counts as initialized, as do elements left past the
-    /// length by `truncate`, `pop` or `clear`.)
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v: Vec<u8> = Vec::with_capacity(4);
-    /// let p = v.as_mut_ptr();
-    /// unsafe {
-    ///     p.write(1);
-    ///     p.add(1).write(2);
-    ///     v.set_len(2);
-    /// }
-    /// assert_eq(v, [1, 2]);
-    /// ```
-    pub unsafe fn set_len(&mut self, new_len: usize) {
-        self.buf.len = new_len;
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.len
     }
 
-    // Shortens the vector to n elements, clearing the slots after them.
-    fn cut(&mut self, n: usize) {
-        let old = self.buf.len;
-        self.buf.len = n;
-        if n < old {
-            vacate(unsafe { self.buf.ptr.add(n) }, old - n);
-        }
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
-    /// Reserves capacity for at least `additional` more elements.
-    ///
-    /// If the capacity is too small, the vector moves to a new buffer: at least
-    /// twice the old capacity (4 for the first), doubled until the elements
-    /// fit, so that a series of pushes takes amortized constant time. Does
-    /// nothing if the capacity is already sufficient. Use
-    /// [`reserve_exact`](Vec::reserve_exact) to allocate no more than needed.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the new capacity overflows.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1]);
-    /// vec.reserve(10);
-    /// assert(vec.capacity() >= 11);
-    /// ```
+    /// How many elements fit without growing.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Room for additional more elements.
     pub fn reserve(&mut self, additional: usize) {
-        let need = self.buf.len + additional;
-        if need <= self.buf.cap {
+        let need = self.len + additional;
+        if need <= self.cap {
             return;
         }
-        // (As Rust's: twice the capacity, or what is needed if more; at
-        // least 4.)
-        let mut cap = self.buf.cap * 2;
+        let mut cap = if self.cap == 0 { 4 } else { self.cap * 2 };
         if cap < need {
             cap = need;
-        }
-        if cap < 4 {
-            cap = 4;
         }
         self.grow_to(cap);
     }
 
-    // Moves the elements to a buffer of cap elements.
-    fn grow_to(&mut self, cap: usize) {
-        let ptr = crate::rt::alloc_array::<T>(cap);
-        if self.buf.len > 0 {
-            crate::rt::copy(self.buf.ptr as *const T, ptr, self.buf.len);
+    /// Room for exactly additional more elements.
+    pub fn reserve_exact(&mut self, additional: usize) {
+        let need = self.len + additional;
+        if need > self.cap {
+            self.grow_to(need);
         }
-        self.buf.ptr = ptr;
-        self.buf.cap = cap;
     }
 
-    /// Appends an element to the back of the vector.
-    ///
-    /// Takes amortized O(1) time: when the capacity is reached, the vector
-    /// moves to a buffer twice as large.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the new capacity overflows.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2]);
-    /// vec.push(3);
-    /// assert_eq(vec, [1, 2, 3]);
-    /// ```
-    #[inline]
+    fn grow_to(&mut self, cap: usize) {
+        let es = intrinsics::size_of::<T>();
+        let align = intrinsics::align_of::<T>();
+        let new_size = cap * es;
+        let p = unsafe {
+            if self.cap == 0 {
+                alloc::alloc(Layout::from_size_align_unchecked(new_size, align))
+            } else {
+                alloc::realloc(
+                    self.ptr as *mut u8,
+                    Layout::from_size_align_unchecked(self.cap * es, align),
+                    new_size,
+                )
+            }
+        };
+        if p.is_null() {
+            alloc::handle_alloc_error(unsafe {
+                Layout::from_size_align_unchecked(new_size, align)
+            });
+        }
+        self.ptr = p as *mut T;
+        self.cap = cap;
+    }
+
+    /// Gives back the room not used.
+    pub fn shrink_to_fit(&mut self) {
+        let n = self.len;
+        self.shrink_to_cap(n);
+    }
+
+    // Shrinks the buffer to cap elements (len <= cap <= self.cap).
+    fn shrink_to_cap(&mut self, cap: usize) {
+        let es = intrinsics::size_of::<T>();
+        if es == 0 || self.cap == cap {
+            return;
+        }
+        let align = intrinsics::align_of::<T>();
+        unsafe {
+            if cap == 0 {
+                alloc::dealloc(
+                    self.ptr as *mut u8,
+                    Layout::from_size_align_unchecked(self.cap * es, align),
+                );
+                self.ptr = dangling::<T>();
+            } else {
+                let p = alloc::realloc(
+                    self.ptr as *mut u8,
+                    Layout::from_size_align_unchecked(self.cap * es, align),
+                    cap * es,
+                );
+                self.ptr = p as *mut T;
+            }
+        }
+        self.cap = cap;
+    }
+
+    /// Adds value at the end.
     pub fn push(&mut self, value: T) {
-        if self.buf.len == self.buf.cap {
+        if self.len == self.cap {
+            self.reserve(1);
+        }
+        unsafe { ptr::write(self.ptr.add(self.len), value) };
+        self.len += 1;
+    }
+
+    /// The last element, removed.
+    pub fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(unsafe { ptr::read(self.ptr.add(self.len)) })
+    }
+
+    /// Puts element at index, those after it moved on.
+    #[track_caller]
+    pub fn insert(&mut self, index: usize, element: T) {
+        if index > self.len {
+            crate::panicking::panic_at(
+                &`insertion index (is ${index}) should be <= len (is ${self.len})`,
+                crate::panic::Location::caller(),
+            );
+        }
+        if self.len == self.cap {
             self.reserve(1);
         }
         unsafe {
-            self.buf.ptr.add(self.buf.len).write(value);
+            let p = self.ptr.add(index);
+            ptr::copy(p, p.add(1), self.len - index);
+            ptr::write(p, element);
         }
-        self.buf.len += 1;
+        self.len += 1;
     }
 
-    /// Removes the last element from the vector and returns it, or `None` if it
-    /// is empty.
-    ///
-    /// Takes O(1) time.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 3]);
-    /// assert_eq(vec.pop(), Some(3));
-    /// assert_eq(vec, [1, 2]);
-    ///
-    /// let mut empty: Vec<i32> = Vec::new();
-    /// assert_eq(empty.pop(), None);
-    /// ```
-    #[inline]
-    pub fn pop(&mut self) -> Option<T> {
-        if self.buf.len == 0 {
+    /// The element at index, removed (those after it moved back).
+    #[track_caller]
+    pub fn remove(&mut self, index: usize) -> T {
+        if index >= self.len {
+            crate::panicking::panic_at(
+                &`removal index (is ${index}) should be < len (is ${self.len})`,
+                crate::panic::Location::caller(),
+            );
+        }
+        unsafe {
+            let p = self.ptr.add(index);
+            let v = ptr::read(p);
+            ptr::copy(p.add(1), p, self.len - index - 1);
+            self.len -= 1;
+            v
+        }
+    }
+
+    /// The element at index, removed, the last put in its place.
+    #[track_caller]
+    pub fn swap_remove(&mut self, index: usize) -> T {
+        if index >= self.len {
+            crate::panicking::panic_at(
+                &`swap_remove index (is ${index}) should be < len (is ${self.len})`,
+                crate::panic::Location::caller(),
+            );
+        }
+        unsafe {
+            let v = ptr::read(self.ptr.add(index));
+            self.len -= 1;
+            if index != self.len {
+                ptr::copy(self.ptr.add(self.len), self.ptr.add(index), 1);
+            }
+            v
+        }
+    }
+
+    /// Keeps the first len elements (dropping the rest, in order).
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        let n = self.len;
+        self.len = len;
+        let mut i = len;
+        while i < n {
+            unsafe { ptr::drop_in_place(self.ptr.add(i)) };
+            i += 1;
+        }
+    }
+
+    /// Drops every element.
+    pub fn clear(&mut self) {
+        self.truncate(0)
+    }
+
+    /// Keeps the elements f holds for, in order.
+    pub fn retain<F: crate::ops::FnMut(&T) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        self.retain_mut(|x: &mut T| f(x))
+    }
+
+    /// Keeps the elements f holds for (given each mutably), in order.
+    pub fn retain_mut<F: crate::ops::FnMut(&mut T) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        let n = self.len;
+        let mut kept = 0;
+        let mut i = 0;
+        // (On a panic in f the elements not yet looked at are leaked, not
+        // dropped twice.)
+        self.len = 0;
+        while i < n {
+            unsafe {
+                let p = self.ptr.add(i);
+                if f(&mut *p) {
+                    if kept != i {
+                        ptr::copy(p, self.ptr.add(kept), 1);
+                    }
+                    kept += 1;
+                } else {
+                    ptr::drop_in_place(p);
+                }
+            }
+            i += 1;
+        }
+        self.len = kept;
+    }
+
+    /// Removes consecutive equal elements.
+    pub fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
+        self.dedup_by(|a: &mut T, b: &mut T| *a == *b)
+    }
+
+    /// Removes consecutive elements with equal keys.
+    pub fn dedup_by_key<K: PartialEq, F: crate::ops::FnMut(&mut T) -> K>(&mut self, key: F) {
+        let mut key = key;
+        self.dedup_by(|a: &mut T, b: &mut T| key(a) == key(b))
+    }
+
+    /// Removes the elements same_bucket(element, the one kept before it)
+    /// holds for.
+    pub fn dedup_by<F: crate::ops::FnMut(&mut T, &mut T) -> bool>(&mut self, same_bucket: F) {
+        let mut same = same_bucket;
+        let n = self.len;
+        if n < 2 {
+            return;
+        }
+        // (On a panic in same_bucket the elements not yet looked at are
+        // leaked, not dropped twice.)
+        self.len = 1;
+        let mut w = 1;
+        let mut r = 1;
+        while r < n {
+            unsafe {
+                let p = self.ptr.add(r);
+                if same(&mut *p, &mut *self.ptr.add(w - 1)) {
+                    ptr::drop_in_place(p);
+                } else {
+                    if r != w {
+                        ptr::copy(p, self.ptr.add(w), 1);
+                    }
+                    w += 1;
+                    self.len = w;
+                }
+            }
+            r += 1;
+        }
+    }
+
+    /// The last element, removed, if predicate holds for it.
+    pub fn pop_if(&mut self, predicate: impl crate::ops::FnOnce(&mut T) -> bool) -> Option<T> {
+        if self.len == 0 {
             return None;
         }
-        self.buf.len -= 1;
-        let p = unsafe { self.buf.ptr.add(self.buf.len) };
-        let v = unsafe { p.read() };
-        vacate(p, 1);
-        Some(v)
-    }
-
-    /// Returns the number of elements in the vector, also called its length.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let a = Vec::from([1, 2, 3]);
-    /// assert_eq(a.len(), 3);
-    /// ```
-    pub fn len(&self) -> usize {
-        self.buf.len
-    }
-
-    /// Returns `true` if the vector contains no elements.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::new();
-    /// assert(v.is_empty());
-    ///
-    /// v.push(1);
-    /// assert(!v.is_empty());
-    /// ```
-    pub fn is_empty(&self) -> bool {
-        self.buf.len == 0
-    }
-
-    /// Returns the total number of elements the vector can hold without
-    /// reallocating.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec: Vec<i32> = Vec::with_capacity(10);
-    /// vec.push(42);
-    /// assert(vec.capacity() >= 10);
-    /// ```
-    pub fn capacity(&self) -> usize {
-        self.buf.cap
-    }
-
-    /// Shrinks the capacity of the vector to its length.
-    ///
-    /// If the capacity is larger than the length, the elements move to a new
-    /// buffer of exactly the length; an empty vector gives its buffer up.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::with_capacity(10);
-    /// vec.extend_from_slice(&[1, 2, 3]);
-    /// assert(vec.capacity() >= 10);
-    /// vec.shrink_to_fit();
-    /// assert_eq(vec.capacity(), 3);
-    /// ```
-    pub fn shrink_to_fit(&mut self) {
-        let n = self.buf.len;
-        if n == self.buf.cap {
-            return;
-        }
-        if n == 0 {
-            self.buf.ptr = crate::ptr::null_mut();
-            self.buf.cap = 0;
-            return;
-        }
-        let ptr = crate::rt::alloc_array::<T>(n);
-        crate::rt::copy(self.buf.ptr as *const T, ptr, n);
-        self.buf.ptr = ptr;
-        self.buf.cap = n;
-    }
-
-    /// Clears the vector, removing all values.
-    ///
-    /// The capacity is unchanged.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from([1, 2, 3]);
-    /// v.clear();
-    /// assert(v.is_empty());
-    /// assert(v.capacity() >= 3);
-    /// ```
-    pub fn clear(&mut self) {
-        self.cut(0);
-    }
-
-    /// Inserts an element at position `index`, shifting all the elements after
-    /// it to the right.
-    ///
-    /// Takes O(*n*) time (the elements after `index` move).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index > len`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from(['a', 'b', 'c']);
-    /// vec.insert(1, 'd');
-    /// assert_eq(vec, ['a', 'd', 'b', 'c']);
-    /// vec.insert(4, 'e');
-    /// assert_eq(vec, ['a', 'd', 'b', 'c', 'e']);
-    /// ```
-    pub fn insert(&mut self, index: usize, value: T) {
-        let len = self.buf.len;
-        if index > len {
-            panic(`insertion index (is ${index}) should be <= len (is ${len})`);
-        }
-        self.reserve(1);
-        let p = unsafe { self.buf.ptr.add(index) };
-        crate::rt::copy(p as *const T, unsafe { p.add(1) }, len - index);
-        unsafe {
-            p.write(value);
-        }
-        self.buf.len += 1;
-    }
-
-    /// Removes and returns the element at position `index`, shifting all the
-    /// elements after it to the left.
-    ///
-    /// Takes O(*n*) time (the elements after `index` move). If the order does
-    /// not matter, [`swap_remove`](Vec::swap_remove) is O(1).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is out of bounds.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from(['a', 'b', 'c']);
-    /// assert_eq(v.remove(1), 'b');
-    /// assert_eq(v, ['a', 'c']);
-    /// ```
-    pub fn remove(&mut self, index: usize) -> T {
-        let len = self.buf.len;
-        if index >= len {
-            panic(`removal index (is ${index}) should be < len (is ${len})`);
-        }
-        let p = unsafe { self.buf.ptr.add(index) };
-        let v = unsafe { p.read() };
-        crate::rt::copy(unsafe { p.add(1) } as *const T, p, len - index - 1);
-        self.cut(len - 1);
-        v
-    }
-
-    /// Shortens the vector, keeping the first `len` elements.
-    ///
-    /// If `len` is greater than or equal to the vector's current length, this
-    /// does nothing. The capacity is unchanged.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 3, 4, 5]);
-    /// vec.truncate(2);
-    /// assert_eq(vec, [1, 2]);
-    ///
-    /// // No truncation when len is greater than the vector's length.
-    /// vec.truncate(8);
-    /// assert_eq(vec, [1, 2]);
-    /// ```
-    pub fn truncate(&mut self, len: usize) {
-        if len < self.buf.len {
-            self.cut(len);
-        }
-    }
-
-    /// Returns a slice of the whole vector.
-    ///
-    /// The slice views the current buffer: after a push that reallocates, it no
-    /// longer sees the vector's changes.
-    ///
-    /// The slice views the vector's buffer: changes made to the vector in place
-    /// are seen through it, changes after it grows (and moves to a new buffer)
-    /// are not. Use `to_vec()` for elements that must not change.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v = Vec::from([1, 2, 3]);
-    /// let s: &[i32] = v.as_slice();
-    /// assert_eq(s.len(), 3);
-    /// assert_eq(s[1], 2);
-    /// ```
-    pub fn as_slice(&self) -> &[T] {
-        crate::rt::slice_from_raw(self.as_ptr(), self.buf.len)
-    }
-
-    /// Returns a mutable slice of the whole vector.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from([3, 1, 2]);
-    /// let s = v.as_mut_slice();
-    /// s[0] = 0;
-    /// assert_eq(v, [0, 1, 2]);
-    /// ```
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        crate::rt::slice_from_raw_mut(self.as_mut_ptr(), self.buf.len)
-    }
-
-    /// Returns a raw pointer to the vector's buffer.
-    ///
-    /// While no buffer is allocated it is, as Rust's, a dangling non-null
-    /// pointer: `Option<&[T]>` and `Option<&str>` keep `None` as a null
-    /// pointer, so an empty slice's must not be one (`Some("")` would read as
-    /// `None`). The pointer must not be read past the length, and becomes stale
-    /// when the vector reallocates.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let x = Vec::from([1, 2, 4]);
-    /// let p = x.as_ptr();
-    /// unsafe {
-    ///     assert_eq(p.add(2).read(), 4);
-    /// }
-    /// ```
-    pub fn as_ptr(&self) -> *const T {
-        if self.buf.ptr.is_null() {
-            DANGLING as *const T
+        if predicate(unsafe { &mut *self.ptr.add(self.len - 1) }) {
+            self.pop()
         } else {
-            self.buf.ptr as *const T
+            None
         }
     }
 
-    /// Returns the first element of the vector, or `None` if it is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v = Vec::from([10, 40, 30]);
-    /// assert_eq(v.first(), Some(&10));
-    ///
-    /// let w: Vec<i32> = Vec::new();
-    /// assert_eq(w.first(), None);
-    /// ```
-    pub fn first(&self) -> Option<&T> {
-        self.as_slice().first()
-    }
-
-    /// Returns the last element of the vector, or `None` if it is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v = Vec::from([10, 40, 30]);
-    /// assert_eq(v.last(), Some(&30));
-    /// ```
-    pub fn last(&self) -> Option<&T> {
-        self.as_slice().last()
-    }
-
-    /// Returns a reference to the element at `index`, or `None` if it is out of
-    /// bounds.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v = Vec::from([10, 40, 30]);
-    /// assert_eq(v.get(1), Some(&40));
-    /// assert_eq(v.get(3), None);
-    /// ```
-    #[inline]
-    pub fn get(&self, index: usize) -> Option<&T> {
-        self.as_slice().get(index)
-    }
-
-    /// Returns an iterator over the elements of the vector, yielding `&T`.
-    ///
-    /// The iteration visits the elements the vector had when it began (as Go's
-    /// `range` does): elements pushed meanwhile are not visited.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v = Vec::from([1, 2, 4]);
-    /// let mut it = v.iter();
-    /// assert_eq(it.next(), Some(&1));
-    /// assert_eq(it.next(), Some(&2));
-    /// assert_eq(it.next(), Some(&4));
-    /// assert_eq(it.next(), None);
-    /// ```
-    pub fn iter(&self) -> slice::Iter<T> {
-        self.as_slice().iter()
-    }
-
-    /// Returns an iterator over the elements of the vector, yielding `&mut T`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from([1, 2, 4]);
-    /// for x in v.iter_mut() {
-    ///     *x *= 10;
-    /// }
-    /// assert_eq(v, [10, 20, 40]);
-    /// ```
-    pub fn iter_mut(&mut self) -> slice::IterMut<T> {
-        self.as_mut_slice().iter_mut()
-    }
-
-    /// Returns a mutable reference to the first element, or `None` if the
-    /// vector is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from([0, 1, 2]);
-    /// if let Some(first) = v.first_mut() {
-    ///     *first = 5;
-    /// }
-    /// assert_eq(v, [5, 1, 2]);
-    /// ```
-    pub fn first_mut(&mut self) -> Option<&mut T> {
-        self.as_mut_slice().first_mut()
-    }
-
-    /// Returns a mutable reference to the last element, or `None` if the vector
-    /// is empty.
-    ///
-    /// The reference points into the vector's buffer: once the vector grows (a
-    /// `push` past its capacity) its elements move, and a write through the
-    /// reference then is lost. Take it again after the vector may have grown.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from([0, 1, 2]);
-    /// if let Some(last) = v.last_mut() {
-    ///     *last = 10;
-    /// }
-    /// assert_eq(v, [0, 1, 10]);
-    /// ```
-    pub fn last_mut(&mut self) -> Option<&mut T> {
-        self.as_mut_slice().last_mut()
-    }
-
-    /// Returns a mutable reference to the element at `index`, or `None` if it
-    /// is out of bounds.
-    ///
-    /// The reference points into the vector's buffer: once the vector grows (a
-    /// `push` past its capacity) its elements move, and a write through the
-    /// reference then is lost. Take it again after the vector may have grown.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from([0, 1, 2]);
-    /// if let Some(x) = v.get_mut(1) {
-    ///     *x = 42;
-    /// }
-    /// assert_eq(v, [0, 42, 2]);
-    /// ```
-    #[inline]
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.as_mut_slice().get_mut(index)
-    }
-
-    /// Removes an element from the vector and returns it, replacing it with the
-    /// last element.
-    ///
-    /// This does not preserve the order of the remaining elements, but is O(1).
-    /// If the order matters, use [`remove`](Vec::remove).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is out of bounds.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from(["foo", "bar", "baz", "qux"]);
-    ///
-    /// assert_eq(v.swap_remove(1), "bar");
-    /// assert_eq(v, ["foo", "qux", "baz"]);
-    ///
-    /// assert_eq(v.swap_remove(0), "foo");
-    /// assert_eq(v, ["baz", "qux"]);
-    /// ```
-    pub fn swap_remove(&mut self, index: usize) -> T {
-        let n = self.buf.len;
-        if index >= n {
-            panic(`swap_remove index (is ${index}) should be < len (is ${n})`);
-        }
-        let v = unsafe { self.buf.ptr.add(index).read() };
-        unsafe {
-            self.buf
-                .ptr
-                .add(index)
-                .write(self.buf.ptr.add(n - 1).read());
-        }
-        self.cut(n - 1);
-        v
-    }
-
-    /// Retains only the elements for which `f` returns `true`.
-    ///
-    /// The other elements are removed. `f` is called once for each element, in
-    /// order, and the kept elements keep their order.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 3, 4]);
-    /// vec.retain(|x| *x % 2 == 0);
-    /// assert_eq(vec, [2, 4]);
-    /// ```
-    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
-        let n = self.buf.len;
-        let mut w = 0;
-        let mut r = 0;
-        while r < n {
-            let v = unsafe { self.buf.ptr.add(r).read() };
-            if f(&v) {
-                unsafe {
-                    self.buf.ptr.add(w).write(v);
-                }
-                w += 1;
-            }
-            r += 1;
-        }
-        self.cut(w);
-    }
-
-    /// Removes consecutive elements that map to the same key, keeping the first
-    /// of each run.
-    ///
-    /// If the vector is sorted by the key, this removes all duplicates.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([10, 20, 21, 30, 20]);
-    /// vec.dedup_by_key(|i| *i / 10);
-    /// assert_eq(vec, [10, 20, 30, 20]);
-    /// ```
-    pub fn dedup_by_key<K: PartialEq, F: FnMut(&T) -> K>(&mut self, mut key: F) {
-        let n = self.buf.len;
-        if n < 2 {
-            return;
-        }
-        let mut w = 1;
-        let mut r = 1;
-        while r < n {
-            let v = unsafe { self.buf.ptr.add(r).read() };
-            let prev = unsafe { self.buf.ptr.add(w - 1).read() };
-            if key(&v) != key(&prev) {
-                unsafe {
-                    self.buf.ptr.add(w).write(v);
-                }
-                w += 1;
-            }
-            r += 1;
-        }
-        self.cut(w);
-    }
-
-    /// Splits the vector into two at the given index.
-    ///
-    /// Returns a new vector holding the elements from `at` on; the vector keeps
-    /// the elements before `at`. Its capacity is unchanged.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `at > len`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from(['a', 'b', 'c']);
-    /// let vec2 = vec.split_off(1);
-    /// assert_eq(vec, ['a']);
-    /// assert_eq(vec2, ['b', 'c']);
-    /// ```
-    pub fn split_off(&mut self, at: usize) -> Vec<T> {
-        let n = self.buf.len;
-        if at > n {
-            crate::panic::panic(`\`at\` split index (is ${at}) should be <= len (is ${n})`);
-        }
-        let mut out = Vec::with_capacity(n - at);
-        crate::rt::copy(
-            unsafe { self.buf.ptr.add(at) } as *const T,
-            out.buf.ptr,
-            n - at,
-        );
-        out.buf.len = n - at;
-        self.truncate(at);
-        out
-    }
-
-    /// Moves all the elements of `other` to the end of the vector, leaving
-    /// `other` empty.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `other` is this vector (a copy of it shares its elements; Rust
-    /// does not let one borrow a vector twice).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 3]);
-    /// let mut vec2 = Vec::from([4, 5, 6]);
-    /// vec.append(&mut vec2);
-    /// assert_eq(vec, [1, 2, 3, 4, 5, 6]);
-    /// assert(vec2.is_empty());
-    /// ```
+    /// The elements of other added at the end, other left empty.
     pub fn append(&mut self, other: &mut Vec<T>) {
-        if crate::ptr::eq(self.buf, other.buf) {
-            crate::panic::panic("append: `other` is the vector itself");
-        }
-        let n = other.len();
-        self.reserve(n);
-        crate::rt::copy(
-            other.buf.ptr as *const T,
-            unsafe { self.buf.ptr.add(self.buf.len) },
-            n,
-        );
-        self.buf.len += n;
-        other.clear();
+        self.reserve(other.len);
+        unsafe { ptr::copy(other.ptr, self.ptr.add(self.len), other.len) };
+        self.len += other.len;
+        other.len = 0;
     }
 
-    /// Removes the elements in `range` from the vector and returns them, as an
-    /// iterator.
-    ///
-    /// Unlike Rust's, which returns a lazy draining iterator, the elements are
-    /// removed at once: the vector is already shortened when `drain` returns,
-    /// whether or not the iterator is used. The result is an iterator over a
-    /// new vector holding them.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the start of the range is greater than its end, or if its end
-    /// is greater than the length of the vector.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut v = Vec::from([1, 2, 3]);
-    /// let u: Vec<i32> = v.drain(1..).collect();
-    /// assert_eq(v, [1]);
-    /// assert_eq(u, [2, 3]);
-    ///
-    /// // A full range clears the vector, as `clear` does.
-    /// v.drain(..);
-    /// assert(v.is_empty());
-    /// ```
-    pub fn drain<R: crate::ops::RangeBounds<usize>>(&mut self, range: R) -> IntoIter<T> {
-        let n = self.buf.len;
-        let start = match range.start_bound() {
-            crate::ops::Bound::Included(s) => *s,
-            crate::ops::Bound::Excluded(s) => *s + 1,
-            crate::ops::Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            crate::ops::Bound::Included(e) => *e + 1,
-            crate::ops::Bound::Excluded(e) => *e,
-            crate::ops::Bound::Unbounded => n,
-        };
-        if start > end || end > n {
-            panic("drain range out of bounds");
+    /// The elements from at on, split off into a new vector.
+    #[track_caller]
+    pub fn split_off(&mut self, at: usize) -> Vec<T> {
+        if at > self.len {
+            panic(`\`at\` split index (is ${at}) should be <= len (is ${self.len})`);
         }
-        let mut out = Vec::with_capacity(end - start);
-        let p = unsafe { self.buf.ptr.add(start) };
-        crate::rt::copy(p as *const T, out.buf.ptr, end - start);
-        out.buf.len = end - start;
-        crate::rt::copy(unsafe { self.buf.ptr.add(end) } as *const T, p, n - end);
-        self.cut(start + n - end);
-        out.into_iter()
+        let mut other = Vec::with_capacity(self.len - at);
+        unsafe { ptr::copy(self.ptr.add(at), other.ptr, self.len - at) };
+        other.len = self.len - at;
+        self.len = at;
+        other
+    }
+
+    /// The elements in range (start..end) removed, as an iterator.
+    #[track_caller]
+    pub fn drain<'a, R: crate::ops::RangeBounds<usize>>(&'a mut self, range: R) -> Drain<'a, T> {
+        let (start, end) = bounds(&range, self.len);
+        let len = self.len;
+        self.len = start;
+        Drain {
+            vec: self as *mut Vec<T>,
+            cur: start,
+            end,
+            tail: end,
+            old_len: len,
+            _a: PhantomData,
+        }
+    }
+
+    /// The elements as a slice.
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { intrinsics::slice_from_raw(self.ptr as *const T, self.len) }
+    }
+
+    /// The elements as a mutable slice.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { intrinsics::slice_from_raw_mut(self.ptr, self.len) }
+    }
+
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr as *const T
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr
+    }
+
+    /// Sets the length.
+    ///
+    /// # Safety
+    ///
+    /// The first len elements must be initialized, len <= capacity.
+    pub unsafe fn set_len(&mut self, len: usize) {
+        self.len = len;
+    }
+
+    /// The Vec of a pointer, length and capacity (as into_raw_parts or a
+    /// Box<[T]> gave: memory of the global allocator for cap Ts).
+    pub unsafe fn from_raw_parts(ptr: *mut T, length: usize, capacity: usize) -> Vec<T> {
+        Vec {
+            ptr,
+            cap: capacity,
+            len: length,
+        }
+    }
+
+    /// The vector as a boxed slice (its room given back first).
+    pub fn into_boxed_slice(self) -> crate::boxed::Box<[T]> {
+        let mut v = self;
+        v.shrink_to_fit();
+        let s = unsafe { intrinsics::slice_from_raw_mut(v.ptr, v.len) } as *mut [T];
+        crate::mem::forget(v);
+        unsafe { crate::boxed::Box::from_raw(s) }
+    }
+
+    /// Resizes to new_len, new elements value's clones.
+    pub fn resize(&mut self, new_len: usize, value: T)
+    where
+        T: Clone,
+    {
+        if new_len < self.len {
+            self.truncate(new_len);
+            return;
+        }
+        self.reserve(new_len - self.len);
+        while self.len + 1 < new_len {
+            self.push(value.clone());
+        }
+        if self.len < new_len {
+            self.push(value);
+        }
+    }
+
+    /// Resizes to new_len, new elements what f returns.
+    pub fn resize_with<F: crate::ops::FnMut() -> T>(&mut self, new_len: usize, f: F) {
+        let mut f = f;
+        if new_len < self.len {
+            self.truncate(new_len);
+            return;
+        }
+        self.reserve(new_len - self.len);
+        while self.len < new_len {
+            self.push(f());
+        }
+    }
+
+    /// Clones of the elements in src (a range) added at the end.
+    #[track_caller]
+    pub fn extend_from_within<R: crate::ops::RangeBounds<usize>>(&mut self, src: R)
+    where
+        T: Clone,
+    {
+        let (start, end) = bounds(&src, self.len);
+        self.reserve(end - start);
+        let mut i = start;
+        while i < end {
+            let x = unsafe { (*self.ptr.add(i)).clone() };
+            self.push(x);
+            i += 1;
+        }
+    }
+
+    /// The elements in range replaced by replace_with's; the iterator gives
+    /// the ones removed (the replacing is done when it is dropped).
+    #[track_caller]
+    pub fn splice<'a, R: crate::ops::RangeBounds<usize>, I: IntoIterator<Item = T>>(
+        &'a mut self,
+        range: R,
+        replace_with: I,
+    ) -> Splice<'a, I::IntoIter> {
+        Splice {
+            drain: self.drain(range),
+            replace_with: replace_with.into_iter(),
+        }
+    }
+
+    /// The elements, the vector given up: they live for ever ('a).
+    pub fn leak<'a>(self) -> &'a mut [T] {
+        let v = crate::mem::ManuallyDrop::new(self);
+        unsafe { intrinsics::slice_from_raw_mut(v.ptr, v.len) }
+    }
+
+    /// Gives back the room above max(len, min_capacity).
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        if self.cap > min_capacity {
+            let keep = if self.len > min_capacity {
+                self.len
+            } else {
+                min_capacity
+            };
+            self.shrink_to_cap(keep);
+        }
+    }
+
+    /// The room after the elements, as uninitialized values.
+    pub fn spare_capacity_mut(&mut self) -> &mut [crate::mem::MaybeUninit<T>] {
+        unsafe {
+            intrinsics::slice_from_raw_mut(
+                self.ptr.add(self.len) as *mut crate::mem::MaybeUninit<T>,
+                self.cap - self.len,
+            )
+        }
+    }
+
+    /// Clones of other's elements added at the end.
+    pub fn extend_from_slice(&mut self, other: &[T])
+    where
+        T: Clone,
+    {
+        self.reserve(other.len());
+        let mut i = 0;
+        while i < other.len() {
+            self.push(other[i].clone());
+            i += 1;
+        }
     }
 }
 
-impl<T: PartialEq> Vec<T> {
-    /// Removes consecutive repeated elements, keeping the first of each run.
-    ///
-    /// If the vector is sorted, this removes all duplicates.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 2, 3, 2]);
-    /// vec.dedup();
-    /// assert_eq(vec, [1, 2, 3, 2]);
-    /// ```
-    pub fn dedup(&mut self) {
-        let n = self.buf.len;
-        if n < 2 {
-            return;
-        }
-        let mut w = 1;
-        let mut r = 1;
-        while r < n {
-            let v = unsafe { self.buf.ptr.add(r).read() };
-            let prev = unsafe { self.buf.ptr.add(w - 1).read() };
-            if v != prev {
-                unsafe {
-                    self.buf.ptr.add(w).write(v);
-                }
-                w += 1;
+// The start and end of range in 0..len (Rust's slice::range: its panics).
+#[track_caller]
+pub(crate) fn bounds<R: crate::ops::RangeBounds<usize>>(range: &R, len: usize) -> (usize, usize) {
+    let loc = crate::panic::Location::caller();
+    let start = match range.start_bound() {
+        crate::ops::Bound::Included(s) => *s,
+        crate::ops::Bound::Excluded(s) => match s.checked_add(1) {
+            Some(x) => x,
+            None => crate::panicking::panic_str(
+                "attempted to index slice from after maximum usize",
+                loc,
+            ),
+        },
+        crate::ops::Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        crate::ops::Bound::Included(e) => match e.checked_add(1) {
+            Some(x) => x,
+            None => {
+                crate::panicking::panic_str("attempted to index slice up to maximum usize", loc)
             }
-            r += 1;
-        }
-        self.cut(w);
+        },
+        crate::ops::Bound::Excluded(e) => *e,
+        crate::ops::Bound::Unbounded => len,
+    };
+    if start > end {
+        crate::panicking::panic_at(&`slice index starts at ${start} but ends at ${end}`, loc);
     }
+    if end > len {
+        crate::panicking::panic_at(
+            &`range end index ${end} out of range for slice of length ${len}`,
+            loc,
+        );
+    }
+    (start, end)
 }
 
-impl<T: Clone> Vec<T> {
-    /// Resizes the vector in place so that its length is `n`.
-    ///
-    /// If `n` is greater than the length, the vector is extended with copies of
-    /// `v` (each a clone, or a plain copy for types whose clone is one);
-    /// otherwise it is truncated.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the new capacity overflows.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from(["hello"]);
-    /// vec.resize(3, "world");
-    /// assert_eq(vec, ["hello", "world", "world"]);
-    ///
-    /// let mut vec = Vec::from([1, 2, 3, 4]);
-    /// vec.resize(2, 0);
-    /// assert_eq(vec, [1, 2]);
-    /// ```
-    pub fn resize(&mut self, n: usize, v: T) {
-        if n < self.len() {
-            self.truncate(n);
-            return;
-        }
-        self.reserve(n - self.len());
-        if crate::rt::is_copy_clone::<T>() {
-            // Copies of v without calling clone (the pointer and index in
-            // registers, the length stored once).
-            let p = self.buf.ptr;
-            let mut i = self.buf.len;
-            while i < n {
-                unsafe {
-                    p.add(i).write(v);
-                }
+// A non-null pointer aligned for T (no allocation).
+fn dangling<T>() -> *mut T {
+    intrinsics::align_of::<T>() as *mut T
+}
+
+// (Its drop only drops the T it holds: Rust's #[may_dangle].)
+#[may_dangle(T)]
+impl<T> crate::ops::Drop for Vec<T> {
+    fn drop(&mut self) {
+        unsafe {
+            let mut i = 0;
+            while i < self.len {
+                ptr::drop_in_place(self.ptr.add(i));
                 i += 1;
             }
-            self.buf.len = n;
-            return;
+            let es = intrinsics::size_of::<T>();
+            if self.cap != 0 && es != 0 {
+                alloc::dealloc(
+                    self.ptr as *mut u8,
+                    Layout::from_size_align_unchecked(self.cap * es, intrinsics::align_of::<T>()),
+                );
+            }
         }
-        while self.len() < n {
-            self.push(v.clone());
-        }
-    }
-}
-
-/// An iterator yielding the elements of a vector by value.
-///
-/// Made by the `into_iter` method of [`Vec`] (from the
-/// [`IntoIterator`](crate::iter::IntoIterator) trait), as in a `for` loop
-/// over a vector, and returned by [`Vec::drain`]. navi has no move: the
-/// iterator shares the vector's buffer, and the vector stays usable.
-///
-/// # Examples
-///
-/// ```
-/// let v = Vec::from([1, 2, 3]);
-/// let mut it = v.into_iter();
-/// assert_eq(it.next(), Some(1));
-/// assert_eq(it.as_slice(), &[2, 3][..]);
-/// assert_eq(it.next_back(), Some(3));
-/// assert_eq(it.len(), 1);
-/// ```
-pub struct IntoIter<T> {
-    v: Vec<T>,
-    i: usize,
-    end: usize,
-}
-
-impl<T> Iterator for IntoIter<T> {
-    type Item = T;
-    fn next(&mut self) -> Option<T> {
-        if self.i < self.end {
-            let x = self.v[self.i];
-            self.i += 1;
-            Some(x)
-        } else {
-            None
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.end - self.i, Some(self.end - self.i))
-    }
-}
-
-impl<T> DoubleEndedIterator for IntoIter<T> {
-    fn next_back(&mut self) -> Option<T> {
-        if self.i < self.end {
-            self.end -= 1;
-            Some(self.v[self.end])
-        } else {
-            None
-        }
-    }
-}
-
-impl<T> IntoIterator for Vec<T> {
-    type Item = T;
-    type IntoIter = IntoIter<T>;
-    fn into_iter(self) -> IntoIter<T> {
-        let n = self.len();
-        IntoIter {
-            v: self,
-            i: 0,
-            end: n,
-        }
-    }
-}
-
-impl<T: Clone> Vec<T> {
-    /// Clones and appends all the elements of a slice to the vector.
-    ///
-    /// The elements are cloned in order (for types whose clone is a plain copy,
-    /// copied all at once).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1]);
-    /// vec.extend_from_slice(&[2, 3, 4]);
-    /// assert_eq(vec, [1, 2, 3, 4]);
-    /// ```
-    pub fn extend_from_slice(&mut self, other: &[T]) {
-        if crate::rt::is_copy_clone::<T>() {
-            self.extend_from_raw(crate::rt::slice_ptr(other), other.len());
-            return;
-        }
-        for x in other {
-            self.push(x.clone());
-        }
-    }
-
-    /// Appends n values copied bitwise from p.
-    pub(crate) fn extend_from_raw(&mut self, p: *const T, n: usize) {
-        if n == 0 {
-            return;
-        }
-        self.reserve(n);
-        crate::rt::copy(p, unsafe { self.buf.ptr.add(self.buf.len) }, n);
-        self.buf.len += n;
     }
 }
 
 impl<T> Deref for Vec<T> {
     type Target = [T];
+
     fn deref(&self) -> &[T] {
         self.as_slice()
     }
@@ -1143,130 +586,113 @@ impl<T> DerefMut for Vec<T> {
     }
 }
 
-impl<T> Index<usize> for Vec<T> {
-    type Output = T;
+impl<T, I: SliceIndex<[T]>> Index<I> for Vec<T> {
+    type Output = I::Output;
+
     #[track_caller]
-    #[inline]
-    fn index(&self, index: usize) -> &T {
-        // (Within the length the buffer is allocated: no dangling pointer
-        // for an empty vector needed, as as_slice's.)
-        &crate::rt::slice_from_raw(self.buf.ptr as *const T, self.buf.len)[index]
+    fn index(&self, i: I) -> &I::Output {
+        i.index(self.as_slice())
     }
 }
 
-impl<T> IndexMut<usize> for Vec<T> {
+impl<T, I: SliceIndex<[T]>> IndexMut<I> for Vec<T> {
     #[track_caller]
-    #[inline]
-    fn index_mut(&mut self, index: usize) -> &mut T {
-        &mut crate::rt::slice_from_raw_mut(self.buf.ptr, self.buf.len)[index]
+    fn index_mut(&mut self, i: I) -> &mut I::Output {
+        i.index_mut(self.as_mut_slice())
     }
 }
 
 impl<T: Clone> Clone for Vec<T> {
     fn clone(&self) -> Vec<T> {
-        let mut v = Vec::with_capacity(self.len());
+        let mut v = Vec::with_capacity(self.len);
         v.extend_from_slice(self.as_slice());
         v
     }
 }
 
-// Comparisons with vectors, slices and arrays of other element types (as
-// Rust's alloc::vec::partial_eq: Vec<String> == ["a", "b"]).
-impl<T, U> PartialEq<Vec<U>> for Vec<T>
-where
-    T: PartialEq<U>,
-{
-    fn eq(&self, other: &Vec<U>) -> bool {
-        crate::slice::eq_slices(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T, U> PartialEq<[U]> for Vec<T>
-where
-    T: PartialEq<U>,
-{
-    fn eq(&self, other: &[U]) -> bool {
-        crate::slice::eq_slices(self.as_slice(), other)
-    }
-}
-
-impl<T, U> PartialEq<&mut [U]> for Vec<T>
-where
-    T: PartialEq<U>,
-{
-    fn eq(&self, other: &&mut [U]) -> bool {
-        crate::slice::eq_slices(self.as_slice(), &**other)
-    }
-}
-
-impl<T, U> PartialEq<Vec<U>> for [T]
-where
-    T: PartialEq<U>,
-{
-    fn eq(&self, other: &Vec<U>) -> bool {
-        crate::slice::eq_slices(self, other.as_slice())
-    }
-}
-
-impl<T, U> PartialEq<Vec<U>> for &[T]
-where
-    T: PartialEq<U>,
-{
-    fn eq(&self, other: &Vec<U>) -> bool {
-        crate::slice::eq_slices(*self, other.as_slice())
-    }
-}
-
-impl<T, U> PartialEq<Vec<U>> for &mut [T]
-where
-    T: PartialEq<U>,
-{
-    fn eq(&self, other: &Vec<U>) -> bool {
-        crate::slice::eq_slices(&**self, other.as_slice())
-    }
-}
-
-impl<T: crate::cmp::Eq> crate::cmp::Eq for Vec<T> {}
-
-impl<T: crate::hash::Hash> crate::hash::Hash for Vec<T> {
-    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
-        crate::slice::hash_slice(self.as_slice(), state)
-    }
-}
-
-impl<T> Default for Vec<T> {
+impl<T> crate::default::Default for Vec<T> {
     fn default() -> Vec<T> {
         Vec::new()
     }
 }
 
-impl<T: Clone> From<&[T]> for Vec<T> {
-    fn from(s: &[T]) -> Vec<T> {
-        let mut v = Vec::new();
-        v.extend_from_slice(s);
-        v
+impl<T: fmt::Debug> fmt::Debug for Vec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::rt::debug_slice(self.as_slice(), f)
     }
 }
 
-impl<T: crate::fmt::Debug> crate::fmt::Debug for Vec<T> {
-    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-        crate::fmt::Debug::fmt(self.as_slice(), f)
+impl<T: PartialEq<U>, U> PartialEq<Vec<U>> for Vec<T> {
+    fn eq(&self, other: &Vec<U>) -> bool {
+        self.as_slice() == other.as_slice()
     }
 }
 
-impl<T> IntoIterator for &Vec<T> {
-    type Item = &T;
-    type IntoIter = slice::Iter<T>;
-    fn into_iter(self) -> slice::Iter<T> {
-        self.iter()
+impl<T: PartialEq<U>, U, const N: usize> PartialEq<[U; N]> for Vec<T> {
+    fn eq(&self, other: &[U; N]) -> bool {
+        self.as_slice() == other.as_slice()
     }
 }
 
-impl<T> IntoIterator for &mut Vec<T> {
-    type Item = &mut T;
-    type IntoIter = slice::IterMut<T>;
-    fn into_iter(self) -> slice::IterMut<T> {
-        self.iter_mut()
+impl<'b, T: PartialEq<U>, U, const N: usize> PartialEq<&'b [U; N]> for Vec<T> {
+    fn eq(&self, other: &&'b [U; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: PartialEq<U>, U> PartialEq<[U]> for Vec<T> {
+    fn eq(&self, other: &[U]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<'b, T: PartialEq<U>, U> PartialEq<&'b [U]> for Vec<T> {
+    fn eq(&self, other: &&'b [U]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<'b, T: PartialEq<U>, U> PartialEq<&'b mut [U]> for Vec<T> {
+    fn eq(&self, other: &&'b mut [U]) -> bool {
+        self.as_slice() == &**other
+    }
+}
+
+impl<T: PartialEq<U>, U> PartialEq<Vec<U>> for [T] {
+    fn eq(&self, other: &Vec<U>) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl<'a, T: PartialEq<U>, U> PartialEq<Vec<U>> for &'a [T] {
+    fn eq(&self, other: &Vec<U>) -> bool {
+        *self == other.as_slice()
+    }
+}
+
+impl<'a, T: PartialEq<U>, U> PartialEq<Vec<U>> for &'a mut [T] {
+    fn eq(&self, other: &Vec<U>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl<T: crate::cmp::Eq> crate::cmp::Eq for Vec<T> {}
+
+impl<T: PartialOrd> PartialOrd for Vec<T> {
+    fn partial_cmp(&self, other: &Vec<T>) -> Option<Ordering> {
+        crate::rt::lang::partial_cmp_slices(self.as_slice(), other.as_slice())
+    }
+}
+
+impl<T: crate::cmp::Ord> crate::cmp::Ord for Vec<T> {
+    fn cmp(&self, other: &Vec<T>) -> Ordering {
+        crate::rt::lang::cmp_slices(self.as_slice(), other.as_slice())
+    }
+}
+
+impl<T: crate::hash::Hash> crate::hash::Hash for Vec<T> {
+    fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+        crate::rt::lang::hash_slice(self.as_slice(), state)
     }
 }
 
@@ -1279,385 +705,368 @@ impl<T> FromIterator<T> for Vec<T> {
 }
 
 impl<T> Extend<T> for Vec<T> {
-    /// Appends the iterator's elements, reserving room for the lower bound
-    /// of its size hint first.
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         let mut it = iter.into_iter();
-        let (lower, _) = it.size_hint();
-        self.reserve(lower);
+        let (lo, _) = it.size_hint();
+        self.reserve(lo);
         while let Some(x) = it.next() {
             self.push(x);
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-
-/// The (start, end) of range within 0..len; panics if out of bounds.
-#[track_caller]
-pub(crate) fn range_of<R: crate::ops::RangeBounds<usize>>(range: &R, len: usize) -> (usize, usize) {
-    let start = match range.start_bound() {
-        crate::ops::Bound::Included(s) => *s,
-        crate::ops::Bound::Excluded(s) => *s + 1,
-        crate::ops::Bound::Unbounded => 0,
-    };
-    let end = match range.end_bound() {
-        crate::ops::Bound::Included(e) => *e + 1,
-        crate::ops::Bound::Excluded(e) => *e,
-        crate::ops::Bound::Unbounded => len,
-    };
-    if start > end {
-        panic(`slice index starts at ${start} but ends at ${end}`);
-    }
-    if end > len {
-        panic(`range end index ${end} out of range for slice of length ${len}`);
-    }
-    (start, end)
-}
-
-impl<T> Vec<T> {
-    /// Returns a raw mutable pointer to the vector's buffer.
-    ///
-    /// While no buffer is allocated it is a dangling non-null pointer (see
-    /// [`as_ptr`](Vec::as_ptr)). Writes past the length are not part of the
-    /// vector until [`set_len`](Vec::set_len) includes them; the pointer
-    /// becomes stale when the vector reallocates.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let size = 4;
-    /// let mut x: Vec<i32> = Vec::with_capacity(size);
-    /// let p = x.as_mut_ptr();
-    /// unsafe {
-    ///     let mut i = 0;
-    ///     while i < size {
-    ///         p.add(i).write(i as i32);
-    ///         i += 1;
-    ///     }
-    ///     x.set_len(size);
-    /// }
-    /// assert_eq(x, [0, 1, 2, 3]);
-    /// ```
-    pub fn as_mut_ptr(&mut self) -> *mut T {
-        if self.buf.ptr.is_null() {
-            DANGLING as *mut T
-        } else {
-            self.buf.ptr
-        }
-    }
-
-    /// Reserves capacity for exactly `additional` more elements.
-    ///
-    /// Unlike [`reserve`](Vec::reserve), the new buffer is no larger than
-    /// needed; prefer `reserve` when more pushes may follow. Does nothing if
-    /// the capacity is already sufficient.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the new capacity overflows.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1]);
-    /// vec.reserve_exact(10);
-    /// assert_eq(vec.capacity(), 11);
-    /// ```
-    pub fn reserve_exact(&mut self, additional: usize) {
-        let need = self.buf.len + additional;
-        if need <= self.buf.cap {
-            return;
-        }
-        let ptr = crate::rt::alloc_array::<T>(need);
-        if self.buf.len > 0 {
-            crate::rt::copy(self.buf.ptr as *const T, ptr, self.buf.len);
-        }
-        self.buf.ptr = ptr;
-        self.buf.cap = need;
-    }
-
-    /// Shrinks the capacity of the vector to the larger of its length and
-    /// `min_capacity`.
-    ///
-    /// If the capacity is already at most that, this does nothing.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::with_capacity(10);
-    /// vec.extend_from_slice(&[1, 2, 3]);
-    /// assert(vec.capacity() >= 10);
-    /// vec.shrink_to(4);
-    /// assert_eq(vec.capacity(), 4);
-    /// vec.shrink_to(0);
-    /// assert_eq(vec.capacity(), 3);
-    /// ```
-    pub fn shrink_to(&mut self, min_capacity: usize) {
-        let n = if self.buf.len > min_capacity {
-            self.buf.len
-        } else {
-            min_capacity
-        };
-        if n >= self.buf.cap {
-            return;
-        }
-        if n == 0 {
-            self.buf.ptr = crate::ptr::null_mut();
-            self.buf.cap = 0;
-            return;
-        }
-        let ptr = crate::rt::alloc_array::<T>(n);
-        if self.buf.len > 0 {
-            crate::rt::copy(self.buf.ptr as *const T, ptr, self.buf.len);
-        }
-        self.buf.ptr = ptr;
-        self.buf.cap = n;
-    }
-
-    /// Retains only the elements for which `f` returns `true`, passing it a
-    /// mutable reference to each.
-    ///
-    /// `f` is called once for each element, in order, and may change it; the
-    /// kept elements keep their order.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 3, 4]);
-    /// vec.retain_mut(|x| {
-    ///     if *x <= 3 {
-    ///         *x += 1;
-    ///         true
-    ///     } else {
-    ///         false
-    ///     }
-    /// });
-    /// assert_eq(vec, [2, 3, 4]);
-    /// ```
-    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
-        let n = self.buf.len;
-        let mut w = 0;
-        let mut r = 0;
-        while r < n {
-            let keep = f(&mut self.as_mut_slice()[r]);
-            if keep {
-                if w != r {
-                    unsafe {
-                        self.buf.ptr.add(w).write(self.buf.ptr.add(r).read());
-                    }
-                }
-                w += 1;
-            }
-            r += 1;
-        }
-        self.cut(w);
-    }
-
-    /// Removes consecutive elements for which `same_bucket` returns `true`,
-    /// keeping the first of each run.
-    ///
-    /// `same_bucket(a, b)` is passed an element `a` and the last kept element
-    /// `b` before it; if it returns `true`, `a` is removed. If the vector is
-    /// sorted, this removes all duplicates.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from(["foo", "bar", "Bar", "baz", "bar"]);
-    /// vec.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    /// assert_eq(vec, ["foo", "bar", "baz", "bar"]);
-    /// ```
-    pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, mut same_bucket: F) {
-        let n = self.buf.len;
-        if n < 2 {
-            return;
-        }
-        let mut w = 1;
-        let mut r = 1;
-        while r < n {
-            let s = self.as_mut_slice();
-            if !same_bucket(&mut s[r], &mut s[w - 1]) {
-                if w != r {
-                    unsafe {
-                        self.buf.ptr.add(w).write(self.buf.ptr.add(r).read());
-                    }
-                }
-                w += 1;
-            }
-            r += 1;
-        }
-        self.cut(w);
-    }
-
-    /// Resizes the vector in place so that its length is `new_len`, calling `f`
-    /// for each new element.
-    ///
-    /// If `new_len` is greater than the length, the vector is extended with the
-    /// values `f` returns, one call per element; otherwise it is truncated. To
-    /// fill with copies of one value, use [`resize`](Vec::resize).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 3]);
-    /// vec.resize_with(5, Default::default);
-    /// assert_eq(vec, [1, 2, 3, 0, 0]);
-    ///
-    /// let mut rows: Vec<Vec<i32>> = Vec::new();
-    /// rows.resize_with(2, || Vec::new());
-    /// rows[0].push(1);
-    /// assert_eq(rows[1].len(), 0);
-    /// ```
-    pub fn resize_with<F: FnMut() -> T>(&mut self, new_len: usize, mut f: F) {
-        if new_len <= self.len() {
-            self.truncate(new_len);
-            return;
-        }
-        self.reserve(new_len - self.len());
-        while self.len() < new_len {
-            self.push(f());
-        }
-    }
-
-    /// Removes and returns the last element if `predicate` returns `true` for
-    /// it; returns `None` otherwise or if the vector is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([1, 2, 3, 4]);
-    /// let pred = |x: &mut i32| -> bool { *x % 2 == 0 };
-    ///
-    /// assert_eq(vec.pop_if(pred), Some(4));
-    /// assert_eq(vec, [1, 2, 3]);
-    /// assert_eq(vec.pop_if(pred), None);
-    /// ```
-    pub fn pop_if<F: FnMut(&mut T) -> bool>(&mut self, mut predicate: F) -> Option<T> {
-        let n = self.buf.len;
-        if n == 0 {
-            return None;
-        }
-        if predicate(&mut self.as_mut_slice()[n - 1]) {
-            self.pop()
-        } else {
-            None
+impl<'a, T: crate::marker::Copy> Extend<&'a T> for Vec<T> {
+    fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
+        while let Some(x) = it.next() {
+            self.push(*x);
         }
     }
 }
 
-impl<T: Clone> Vec<T> {
-    /// Appends clones of the elements in the range `src` of the vector to its
-    /// end.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the start of the range is greater than its end, or if its end
-    /// is greater than the length of the vector.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut vec = Vec::from([0, 1, 2, 3, 4]);
-    ///
-    /// vec.extend_from_within(2..);
-    /// assert_eq(vec, [0, 1, 2, 3, 4, 2, 3, 4]);
-    ///
-    /// vec.extend_from_within(..2);
-    /// assert_eq(vec, [0, 1, 2, 3, 4, 2, 3, 4, 0, 1]);
-    ///
-    /// vec.extend_from_within(4..8);
-    /// assert_eq(vec, [0, 1, 2, 3, 4, 2, 3, 4, 0, 1, 4, 2, 3, 4]);
-    /// ```
-    pub fn extend_from_within<R: crate::ops::RangeBounds<usize>>(&mut self, src: R) {
-        let (start, end) = range_of(&src, self.len());
-        self.reserve(end - start);
-        let mut i = start;
-        while i < end {
-            let x = self.as_slice()[i].clone();
-            self.push(x);
-            i += 1;
-        }
-    }
-}
-
-impl<T: PartialOrd> PartialOrd for Vec<T> {
-    fn partial_cmp(&self, other: &Vec<T>) -> Option<crate::cmp::Ordering> {
-        crate::slice::partial_cmp_slices(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T: Ord> Ord for Vec<T> {
-    fn cmp(&self, other: &Vec<T>) -> crate::cmp::Ordering {
-        crate::slice::cmp_slices(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T, U> PartialEq<&[U]> for Vec<T>
-where
-    T: PartialEq<U>,
-{
-    fn eq(&self, other: &&[U]) -> bool {
-        crate::slice::eq_slices(self.as_slice(), *other)
-    }
-}
-
-impl<T: Clone> Extend<&T> for Vec<T> {
-    fn extend<I: IntoIterator<Item = &T>>(&mut self, iter: I) {
-        for x in iter {
-            self.push(x.clone());
-        }
-    }
-}
-
-impl From<crate::string::String> for Vec<u8> {
-    fn from(s: crate::string::String) -> Vec<u8> {
-        s.into_bytes()
-    }
-}
-
-impl From<&str> for Vec<u8> {
-    fn from(s: &str) -> Vec<u8> {
-        let mut v = Vec::new();
-        v.extend_from_slice(s.as_bytes());
+impl<T: Clone> crate::convert::From<&[T]> for Vec<T> {
+    fn from(s: &[T]) -> Vec<T> {
+        let mut v = Vec::with_capacity(s.len());
+        v.extend_from_slice(s);
         v
     }
 }
 
-impl<T> AsMut<[T]> for Vec<T> {
+impl<T: Clone> crate::convert::From<&mut [T]> for Vec<T> {
+    fn from(s: &mut [T]) -> Vec<T> {
+        let mut v = Vec::with_capacity(s.len());
+        v.extend_from_slice(s);
+        v
+    }
+}
+
+impl<T> crate::convert::AsRef<[T]> for Vec<T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> crate::convert::AsMut<[T]> for Vec<T> {
     fn as_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T> IntoIter<T> {
-    /// Returns the elements not yet yielded, as a slice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v = Vec::from(['a', 'b', 'c']);
-    /// let mut it = v.into_iter();
-    /// assert_eq(it.as_slice(), &['a', 'b', 'c'][..]);
-    /// let _ = it.next().unwrap();
-    /// assert_eq(it.as_slice(), &['b', 'c'][..]);
-    /// ```
-    pub fn as_slice(&self) -> &[T] {
-        &self.v.as_slice()[self.i..self.end]
+impl<T> crate::borrow::Borrow<[T]> for Vec<T> {
+    fn borrow(&self) -> &[T] {
+        self.as_slice()
     }
 }
 
-impl<T> ExactSizeIterator for IntoIter<T> {}
-impl<T> Clone for IntoIter<T> {
-    fn clone(&self) -> IntoIter<T> {
+impl<T> crate::borrow::BorrowMut<[T]> for Vec<T> {
+    fn borrow_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> crate::convert::AsRef<Vec<T>> for Vec<T> {
+    fn as_ref(&self) -> &Vec<T> {
+        self
+    }
+}
+
+impl<T> crate::convert::AsMut<Vec<T>> for Vec<T> {
+    fn as_mut(&mut self) -> &mut Vec<T> {
+        self
+    }
+}
+
+impl<T: Clone, const N: usize> crate::convert::From<&[T; N]> for Vec<T> {
+    fn from(s: &[T; N]) -> Vec<T> {
+        s.to_vec()
+    }
+}
+
+impl<T: Clone, const N: usize> crate::convert::From<&mut [T; N]> for Vec<T> {
+    fn from(s: &mut [T; N]) -> Vec<T> {
+        s.to_vec()
+    }
+}
+
+impl<T> crate::convert::From<crate::boxed::Box<[T]>> for Vec<T> {
+    fn from(b: crate::boxed::Box<[T]>) -> Vec<T> {
+        b.into_vec()
+    }
+}
+
+impl<'a, T: Clone> crate::convert::From<crate::borrow::Cow<'a, [T]>> for Vec<T> {
+    fn from(c: crate::borrow::Cow<'a, [T]>) -> Vec<T> {
+        c.into_owned()
+    }
+}
+
+impl<T, const N: usize> Vec<[T; N]> {
+    /// The arrays' elements, one after another, in a Vec.
+    pub fn into_flattened(self) -> Vec<T> {
+        let v = crate::mem::ManuallyDrop::new(self);
+        let es = intrinsics::size_of::<T>();
+        let cap = if es == 0 { !0usize } else { v.cap * N };
+        unsafe { Vec::from_raw_parts(v.ptr as *mut T, v.len * N, cap) }
+    }
+}
+
+impl<T> IntoIterator for Vec<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        let v = crate::mem::ManuallyDrop::new(self);
         IntoIter {
-            v: self.v,
-            i: self.i,
-            end: self.end,
+            buf: v.ptr,
+            cap: v.cap,
+            cur: 0,
+            end: v.len,
         }
     }
 }
 
-// The address of an empty buffer (never read: its length is 0; below the
-// heap, so the collector takes it for no pointer).
-const DANGLING: usize = 8;
+impl<'a, T> IntoIterator for &'a Vec<T> {
+    type Item = &'a T;
+    type IntoIter = crate::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> crate::slice::Iter<'a, T> {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut Vec<T> {
+    type Item = &'a mut T;
+    type IntoIter = crate::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> crate::slice::IterMut<'a, T> {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+/// Vec's owning iterator (what is left is dropped with it).
+pub struct IntoIter<T> {
+    buf: *mut T,
+    cap: usize,
+    cur: usize,
+    end: usize,
+}
+
+unsafe impl<T: crate::marker::Send> crate::marker::Send for IntoIter<T> {}
+
+unsafe impl<T: crate::marker::Sync> crate::marker::Sync for IntoIter<T> {}
+
+impl<T> IntoIter<T> {
+    /// The elements not taken yet.
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { crate::slice::from_raw_parts(self.buf.add(self.cur), self.end - self.cur) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { crate::slice::from_raw_parts_mut(self.buf.add(self.cur), self.end - self.cur) }
+    }
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if self.cur == self.end {
+            return None;
+        }
+        let v = unsafe { ptr::read(self.buf.add(self.cur)) };
+        self.cur += 1;
+        Some(v)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.end - self.cur, Some(self.end - self.cur))
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.cur == self.end {
+            return None;
+        }
+        self.end -= 1;
+        Some(unsafe { ptr::read(self.buf.add(self.end)) })
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<T> {}
+
+impl<T> FusedIterator for IntoIter<T> {}
+
+impl<T: Clone> Clone for IntoIter<T> {
+    fn clone(&self) -> IntoIter<T> {
+        let mut v = Vec::with_capacity(self.end - self.cur);
+        v.extend_from_slice(self.as_slice());
+        v.into_iter()
+    }
+}
+
+impl<T> crate::default::Default for IntoIter<T> {
+    fn default() -> IntoIter<T> {
+        Vec::new().into_iter()
+    }
+}
+
+// (Its drop only drops the T it holds: Rust's #[may_dangle].)
+#[may_dangle(T)]
+impl<T> crate::ops::Drop for IntoIter<T> {
+    fn drop(&mut self) {
+        unsafe {
+            while self.cur < self.end {
+                ptr::drop_in_place(self.buf.add(self.cur));
+                self.cur += 1;
+            }
+            let es = intrinsics::size_of::<T>();
+            if self.cap != 0 && es != 0 {
+                alloc::dealloc(
+                    self.buf as *mut u8,
+                    Layout::from_size_align_unchecked(self.cap * es, intrinsics::align_of::<T>()),
+                );
+            }
+        }
+    }
+}
+
+/// Vec::drain's: the elements removed; the rest closes up when it is
+/// dropped.
+pub struct Drain<'a, T> {
+    vec: *mut Vec<T>,
+    cur: usize,
+    end: usize,
+    tail: usize,
+    old_len: usize,
+    _a: PhantomData<&'a mut Vec<T>>,
+}
+
+unsafe impl<'a, T: crate::marker::Send> crate::marker::Send for Drain<'a, T> {}
+
+unsafe impl<'a, T: crate::marker::Sync> crate::marker::Sync for Drain<'a, T> {}
+
+impl<'a, T> Drain<'a, T> {
+    /// The elements not taken yet.
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { crate::slice::from_raw_parts((*self.vec).ptr.add(self.cur), self.end - self.cur) }
+    }
+}
+
+impl<'a, T> Iterator for Drain<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if self.cur == self.end {
+            return None;
+        }
+        let v = unsafe { ptr::read((*self.vec).ptr.add(self.cur)) };
+        self.cur += 1;
+        Some(v)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.end - self.cur, Some(self.end - self.cur))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Drain<'a, T> {
+    fn next_back(&mut self) -> Option<T> {
+        if self.cur == self.end {
+            return None;
+        }
+        self.end -= 1;
+        Some(unsafe { ptr::read((*self.vec).ptr.add(self.end)) })
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Drain<'a, T> {}
+
+impl<'a, T> FusedIterator for Drain<'a, T> {}
+
+impl<'a, T> crate::ops::Drop for Drain<'a, T> {
+    fn drop(&mut self) {
+        unsafe {
+            let v = &mut *self.vec;
+            while self.cur < self.end {
+                ptr::drop_in_place(v.ptr.add(self.cur));
+                self.cur += 1;
+            }
+            let start = v.len;
+            let n = self.old_len - self.tail;
+            ptr::copy(v.ptr.add(self.tail), v.ptr.add(start), n);
+            v.len = start + n;
+        }
+    }
+}
+
+/// Vec::splice's: the elements removed; the replacing ones go in when it
+/// is dropped.
+pub struct Splice<'a, I: Iterator> {
+    drain: Drain<'a, I::Item>,
+    replace_with: I,
+}
+
+impl<'a, I: Iterator> Iterator for Splice<'a, I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.drain.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.drain.size_hint()
+    }
+}
+
+impl<'a, I: Iterator> DoubleEndedIterator for Splice<'a, I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        self.drain.next_back()
+    }
+}
+
+impl<'a, I: Iterator> ExactSizeIterator for Splice<'a, I> {}
+
+impl<'a, I: Iterator> crate::ops::Drop for Splice<'a, I> {
+    fn drop(&mut self) {
+        // The removed elements not taken are dropped, the new ones put
+        // where they were, and the tail moved after them (the drain's drop
+        // then only sets the length).
+        while let Some(x) = self.drain.next() {
+            crate::mem::drop(x);
+        }
+        let mut add: Vec<I::Item> = Vec::new();
+        add.extend(self.replace_with.by_ref());
+        unsafe {
+            let v = &mut *self.drain.vec;
+            let start = v.len;
+            let n = self.drain.old_len - self.drain.tail;
+            let k = add.len;
+            v.reserve(k + n);
+            ptr::copy(v.ptr.add(self.drain.tail), v.ptr.add(start + k), n);
+            ptr::copy_nonoverlapping(add.ptr, v.ptr.add(start), k);
+            add.len = 0;
+            v.len = start + k;
+            self.drain.tail = start + k;
+            self.drain.old_len = start + k + n;
+        }
+    }
+}
+
+/// n clones of elem (Rust's vec![elem; n]).
+pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
+    let mut v = Vec::with_capacity(n);
+    v.resize(n, elem);
+    v
+}
+
+/// A vector of the elements (Rust's vec! macro: `vec([1, 2, 3])`).
+pub fn from_array<T, const N: usize>(a: [T; N]) -> Vec<T> {
+    let mut v = Vec::with_capacity(N);
+    let a = crate::mem::ManuallyDrop::new(a);
+    unsafe {
+        ptr::copy(&*a as *const [T; N] as *const T, v.ptr, N);
+        v.set_len(N);
+    }
+    v
+}

@@ -1,22 +1,30 @@
 //! Windows (Win32, kernel32): handles, file information, directories, the
 //! environment, CreateProcess and pipes. OS errors are GetLastError codes.
-//! Strings go to and come from the W (UTF-16) functions, as Rust's std:
-//! paths, variables and arguments may be any Unicode (unpaired surrogates
-//! read back as U+FFFD).
-//!
-//! GetLastError is per OS thread: the error of a failed call is the one the
-//! C call saved for the G on its thread (std::rt::sched::last_error), as
-//! Go's asmstdcall does (the G may be on another thread when it asks).
+//! Strings go to and come from the W (UTF-16) functions as Rust's std's
+//! do: an OsStr holds WTF-8 (UTF-8 that may encode unpaired surrogates),
+//! which converts to and from any UTF-16.
 
 use crate::{
+    ffi::{OsStr, OsString},
     io::{self, Error, ErrorKind},
     string::String,
     sys::{DirEnt, FileAttr, rd_u16, rd_u32, rd_u64, split_env, wr_u32, wr_u64, zeroed},
+    vec::Vec,
 };
 
-#[nonblocking]
 extern "C" {
+    fn GetLastError() -> u32;
     fn SetLastError(code: u32);
+    fn DuplicateHandle(
+        src_process: usize,
+        src: usize,
+        dst_process: usize,
+        dst: *mut usize,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn GetCurrentProcess() -> usize;
     fn FormatMessageW(
         flags: u32,
         src: *const u8,
@@ -82,7 +90,6 @@ extern "C" {
     fn GetExitCodeProcess(h: usize, code: *mut u8) -> i32;
     fn TerminateProcess(h: usize, code: u32) -> i32;
 }
-// May block: calls count the G as blocked (see sched::enter_blocked).
 extern "C" {
     fn CreateFileW(
         name: *const u16,
@@ -99,51 +106,115 @@ extern "C" {
     fn WaitForSingleObject(h: usize, ms: u32) -> u32;
 }
 
-/// s as a NUL-terminated UTF-16 string (what the W functions take).
-pub fn wide(s: &str) -> io::Result<Vec<u16>> {
-    let mut v: Vec<u16> = Vec::with_capacity(s.len() + 1);
-    for u in s.encode_utf16() {
-        if u == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "file name contained an unexpected NUL byte",
-            ));
-        }
-        v.push(u);
+/// s (WTF-8) as a nul-terminated UTF-16 string (what the W functions
+/// take): InvalidInput if it has a nul.
+pub fn wide(s: &OsStr) -> io::Result<Vec<u16>> {
+    let mut v = to_wide(s);
+    if v.contains(&0) {
+        return Err(Error::from_static(
+            ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        ));
     }
     v.push(0);
     Ok(v)
 }
 
-/// UTF-16 units as a string (unpaired surrogates as U+FFFD).
-pub fn from_wide(units: &[u16]) -> String {
-    String::from_utf16_lossy(units)
-}
-
-// A zeroed buffer of n UTF-16 units.
-fn wzeroed(n: usize) -> Vec<u16> {
-    let mut v: Vec<u16> = Vec::with_capacity(n);
-    unsafe {
-        v.set_len(n);
+/// s (WTF-8) as UTF-16 units.
+pub fn to_wide(s: &OsStr) -> Vec<u16> {
+    let b = s.as_encoded_bytes();
+    let mut v: Vec<u16> = Vec::with_capacity(b.len() + 1);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as u32;
+        let (cp, n) = if c < 0x80 {
+            (c, 1)
+        } else if c < 0xE0 {
+            ((c & 0x1F) << 6 | (b[i + 1] as u32 & 0x3F), 2)
+        } else if c < 0xF0 {
+            (
+                (c & 0x0F) << 12 | (b[i + 1] as u32 & 0x3F) << 6 | (b[i + 2] as u32 & 0x3F),
+                3,
+            )
+        } else {
+            (
+                (c & 0x07) << 18
+                    | (b[i + 1] as u32 & 0x3F) << 12
+                    | (b[i + 2] as u32 & 0x3F) << 6
+                    | (b[i + 3] as u32 & 0x3F),
+                4,
+            )
+        };
+        if cp >= 0x10000 {
+            let x = cp - 0x10000;
+            v.push((0xD800 + (x >> 10)) as u16);
+            v.push((0xDC00 + (x & 0x3FF)) as u16);
+        } else {
+            v.push(cp as u16);
+        }
+        i += n;
     }
     v
 }
 
-// The NUL-terminated UTF-16 string at p.
-fn from_wide_ptr(p: *const u16) -> String {
+/// UTF-16 units as an OsString (WTF-8: an unpaired surrogate is kept).
+pub fn from_wide(units: &[u16]) -> OsString {
+    let mut out: Vec<u8> = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i] as u32;
+        let mut cp = u;
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < units.len() {
+            let l = units[i + 1] as u32;
+            if l >= 0xDC00 && l < 0xE000 {
+                cp = 0x10000 + ((u - 0xD800) << 10) + (l - 0xDC00);
+                i += 1;
+            }
+        }
+        if cp < 0x80 {
+            out.push(cp as u8);
+        } else if cp < 0x800 {
+            out.push((0xC0 | cp >> 6) as u8);
+            out.push((0x80 | cp & 0x3F) as u8);
+        } else if cp < 0x10000 {
+            out.push((0xE0 | cp >> 12) as u8);
+            out.push((0x80 | cp >> 6 & 0x3F) as u8);
+            out.push((0x80 | cp & 0x3F) as u8);
+        } else {
+            out.push((0xF0 | cp >> 18) as u8);
+            out.push((0x80 | cp >> 12 & 0x3F) as u8);
+            out.push((0x80 | cp >> 6 & 0x3F) as u8);
+            out.push((0x80 | cp & 0x3F) as u8);
+        }
+        i += 1;
+    }
+    OsString::from_vec(out)
+}
+
+fn last_error() -> u32 {
+    unsafe { GetLastError() }
+}
+
+// A zeroed buffer of n UTF-16 units.
+fn wzeroed(n: usize) -> Vec<u16> {
+    crate::vec::from_elem(0u16, n)
+}
+
+// The nul-terminated UTF-16 string at p.
+fn from_wide_ptr(p: *const u16) -> OsString {
     let mut n = 0;
     unsafe {
-        while *crate::rt::ptr_offset(p, n) != 0 {
+        while *p.add(n) != 0 {
             n += 1;
         }
+        from_wide(crate::slice::from_raw_parts(p, n))
     }
-    from_wide(crate::rt::slice_from_raw(p, n))
 }
 
 // A string a W function writes into a buffer: f(buf, size) returns the
 // length written (less than size), the size needed (not less), or 0 on
 // failure.
-fn fill_wide<F: FnMut(*mut u16, u32) -> u32>(f: F) -> io::Result<String> {
+fn fill_wide<F: FnMut(*mut u16, u32) -> u32>(f: F) -> io::Result<OsString> {
     let mut f = f;
     let mut size = 512u32;
     loop {
@@ -153,11 +224,11 @@ fn fill_wide<F: FnMut(*mut u16, u32) -> u32>(f: F) -> io::Result<String> {
         }
         let n = f(buf.as_ptr() as *mut u16, size);
         if n == 0 {
-            let e = crate::rt::sched::last_error();
+            let e = last_error();
             if e != 0 {
                 return Err(os_err(e));
             }
-            return Ok(String::new());
+            return Ok(OsString::new());
         }
         if n < size {
             return Ok(from_wide(&buf[0..n as usize]));
@@ -186,68 +257,8 @@ pub const EINVAL_CODE: i32 = 87; // ERROR_INVALID_PARAMETER
 
 // --- Errors ------------------------------------------------------------------
 
-pub fn errno() -> i32 {
-    crate::rt::sched::last_error() as i32
-}
-
-pub fn error_string(code: i32) -> String {
-    let buf = wzeroed(512);
-    let n = unsafe {
-        FormatMessageW(
-            0x1200,
-            0 as *const u8,
-            code as u32,
-            0,
-            buf.as_ptr() as *mut u16,
-            512,
-            0 as *const u8,
-        )
-    };
-    if n == 0 {
-        return `OS Error ${code}`.to_string();
-    }
-    from_wide(&buf[0..n as usize]).trim_end().to_string()
-}
-
-pub fn decode_error_kind(code: i32) -> ErrorKind {
-    match code {
-        2 | 3 => ErrorKind::NotFound,
-        5 => ErrorKind::PermissionDenied,
-        8 | 14 => ErrorKind::OutOfMemory,
-        17 => ErrorKind::CrossesDevices,
-        19 => ErrorKind::ReadOnlyFilesystem,
-        32 | 33 => ErrorKind::ResourceBusy,
-        39 | 112 => ErrorKind::StorageFull,
-        50 | 120 => ErrorKind::Unsupported,
-        80 | 183 => ErrorKind::AlreadyExists,
-        87 | 131 => ErrorKind::InvalidInput,
-        109 | 232 => ErrorKind::BrokenPipe,
-        121 | 258 => ErrorKind::TimedOut,
-        123 | 206 => ErrorKind::InvalidFilename,
-        145 => ErrorKind::DirectoryNotEmpty,
-        267 => ErrorKind::NotADirectory,
-        1921 => ErrorKind::FilesystemLoop,
-        // Winsock (WSAGetLastError).
-        10004 => ErrorKind::Interrupted,
-        10013 => ErrorKind::PermissionDenied,
-        10022 => ErrorKind::InvalidInput,
-        10035 => ErrorKind::WouldBlock,
-        10048 => ErrorKind::AddrInUse,
-        10049 => ErrorKind::AddrNotAvailable,
-        10050 => ErrorKind::NetworkDown,
-        10051 => ErrorKind::NetworkUnreachable,
-        10053 => ErrorKind::ConnectionAborted,
-        10054 => ErrorKind::ConnectionReset,
-        10057 => ErrorKind::NotConnected,
-        10060 => ErrorKind::TimedOut,
-        10061 => ErrorKind::ConnectionRefused,
-        10065 => ErrorKind::HostUnreachable,
-        _ => ErrorKind::Uncategorized,
-    }
-}
-
 fn last() -> Error {
-    Error::from_raw_os_error(crate::rt::sched::last_error() as i32)
+    Error::from_raw_os_error(last_error() as i32)
 }
 
 fn os_err(code: u32) -> Error {
@@ -256,7 +267,7 @@ fn os_err(code: u32) -> Error {
 
 // --- Files -------------------------------------------------------------------
 
-pub fn open(path: &str, access: u8, append: bool, creation: u8, mode: u32) -> io::Result<i64> {
+pub fn open(path: &OsStr, access: u8, append: bool, creation: u8, mode: u32) -> io::Result<i64> {
     open_ext(
         path, access, append, creation, mode, None, SHARE_ALL, 0, 0, 0,
     )
@@ -266,7 +277,7 @@ pub fn open(path: &str, access: u8, append: bool, creation: u8, mode: u32) -> io
 /// (instead of access's), the share mode, flags and attributes ORed in, and
 /// the security QoS flags (with SECURITY_SQOS_PRESENT).
 pub fn open_ext(
-    path: &str,
+    path: &OsStr,
     access: u8,
     append: bool,
     creation: u8,
@@ -323,7 +334,7 @@ pub fn open_ext(
             0,
         )
     };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     if h == INVALID {
         return Err(os_err(e));
     }
@@ -341,7 +352,7 @@ fn overlapped(off: u64) -> Vec<u8> {
 
 /// Reads at offset off (os::windows::fs::FileExt::seek_read).
 pub fn pread(fd: i64, buf: &mut [u8], off: u64) -> io::Result<usize> {
-    let p = crate::rt::slice_ptr(buf) as *mut u8;
+    let p = buf.as_mut_ptr();
     let n = if buf.len() > 0x7fffffff {
         0x7fffffff
     } else {
@@ -358,7 +369,7 @@ pub fn pread(fd: i64, buf: &mut [u8], off: u64) -> io::Result<usize> {
             ov.as_ptr() as *mut u8,
         )
     };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     if ok == 0 {
         // (ERROR_HANDLE_EOF: at or past the end.)
         if e == ERROR_BROKEN_PIPE || e == 38 {
@@ -387,7 +398,7 @@ pub fn pwrite(fd: i64, buf: &[u8], off: u64) -> io::Result<usize> {
             ov.as_ptr() as *mut u8,
         )
     };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     if ok == 0 {
         return Err(os_err(e));
     }
@@ -395,7 +406,7 @@ pub fn pwrite(fd: i64, buf: &[u8], off: u64) -> io::Result<usize> {
 }
 
 pub fn read(fd: i64, buf: &mut [u8]) -> io::Result<usize> {
-    let p = crate::rt::slice_ptr(buf) as *mut u8;
+    let p = buf.as_mut_ptr();
     let n = if buf.len() > 0x7fffffff {
         0x7fffffff
     } else {
@@ -411,7 +422,7 @@ pub fn read(fd: i64, buf: &mut [u8]) -> io::Result<usize> {
             0 as *mut u8,
         )
     };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     if ok == 0 {
         if e == ERROR_BROKEN_PIPE {
             return Ok(0);
@@ -431,13 +442,13 @@ pub fn write(fd: i64, buf: &[u8]) -> io::Result<usize> {
     let ok = unsafe {
         WriteFile(
             fd as usize,
-            crate::rt::slice_ptr(buf),
+            buf.as_ptr(),
             n as u32,
             done.as_ptr() as *mut u8,
             0 as *mut u8,
         )
     };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     if ok == 0 {
         return Err(os_err(e));
     }
@@ -460,9 +471,23 @@ pub fn close(fd: i64) -> io::Result<()> {
     Ok(())
 }
 
+/// A second handle for fd's file (not inheritable).
+pub fn dup(fd: i64) -> io::Result<i64> {
+    let mut h: usize = 0;
+    let me = unsafe { GetCurrentProcess() };
+    // DUPLICATE_SAME_ACCESS
+    if unsafe { DuplicateHandle(me, fd as usize, me, &mut h as *mut usize, 0, 0, 2) } == 0 {
+        return Err(last());
+    }
+    Ok(h as i64)
+}
+
+/// (Nothing to set up: no SIGPIPE.)
+pub fn init() {}
+
 pub fn sync(fd: i64) -> io::Result<()> {
     let ok = unsafe { FlushFileBuffers(fd as usize) };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     if ok == 0 { Err(os_err(e)) } else { Ok(()) }
 }
 
@@ -585,11 +610,11 @@ pub fn fstat(fd: i64) -> io::Result<FileAttr> {
     Ok(a)
 }
 
-fn open_any(path: &str) -> io::Result<usize> {
+fn open_any(path: &OsStr) -> io::Result<usize> {
     open_flags(path, FLAG_BACKUP_SEMANTICS)
 }
 
-fn open_flags(path: &str, flags: u32) -> io::Result<usize> {
+fn open_flags(path: &OsStr, flags: u32) -> io::Result<usize> {
     let c = wide(path)?;
     let h = unsafe { CreateFileW(c.as_ptr(), 0, SHARE_ALL, 0 as *const u8, 3, flags, 0) };
     if h == INVALID {
@@ -598,7 +623,7 @@ fn open_flags(path: &str, flags: u32) -> io::Result<usize> {
     Ok(h)
 }
 
-pub fn stat(path: &str, follow: bool) -> io::Result<FileAttr> {
+pub fn stat(path: &OsStr, follow: bool) -> io::Result<FileAttr> {
     if follow {
         let h = open_any(path)?;
         let r = fstat(h as i64);
@@ -624,7 +649,7 @@ pub fn stat(path: &str, follow: bool) -> io::Result<FileAttr> {
 
 // --- Paths and directories ---------------------------------------------------
 
-fn path_call(path: &str, f: fn(*const u16) -> i32) -> io::Result<()> {
+fn path_call(path: &OsStr, f: fn(*const u16) -> i32) -> io::Result<()> {
     let c = wide(path)?;
     if f(c.as_ptr()) == 0 {
         return Err(last());
@@ -632,12 +657,12 @@ fn path_call(path: &str, f: fn(*const u16) -> i32) -> io::Result<()> {
     Ok(())
 }
 
-pub fn unlink(path: &str) -> io::Result<()> {
+pub fn unlink(path: &OsStr) -> io::Result<()> {
     path_call(path, |p| unsafe { DeleteFileW(p) })
 }
 
 /// Removes a symbolic link: a directory link is removed as a directory.
-pub fn unlink_link(path: &str, attr: &FileAttr) -> io::Result<()> {
+pub fn unlink_link(path: &OsStr, attr: &FileAttr) -> io::Result<()> {
     if attr.attrib & ATTR_DIRECTORY != 0 {
         rmdir(path)
     } else {
@@ -645,15 +670,15 @@ pub fn unlink_link(path: &str, attr: &FileAttr) -> io::Result<()> {
     }
 }
 
-pub fn rmdir(path: &str) -> io::Result<()> {
+pub fn rmdir(path: &OsStr) -> io::Result<()> {
     path_call(path, |p| unsafe { RemoveDirectoryW(p) })
 }
 
-pub fn mkdir(path: &str, mode: u32) -> io::Result<()> {
+pub fn mkdir(path: &OsStr, mode: u32) -> io::Result<()> {
     path_call(path, |p| unsafe { CreateDirectoryW(p, 0 as *const u8) })
 }
 
-pub fn rename(from: &str, to: &str) -> io::Result<()> {
+pub fn rename(from: &OsStr, to: &OsStr) -> io::Result<()> {
     let a = wide(from)?;
     let b = wide(to)?;
     if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 1) } == 0 {
@@ -662,7 +687,7 @@ pub fn rename(from: &str, to: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn link(from: &str, to: &str) -> io::Result<()> {
+pub fn link(from: &OsStr, to: &OsStr) -> io::Result<()> {
     let a = wide(from)?;
     let b = wide(to)?;
     if unsafe { CreateHardLinkW(b.as_ptr(), a.as_ptr(), 0 as *const u8) } == 0 {
@@ -671,10 +696,23 @@ pub fn link(from: &str, to: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn symlink(target: &str, link: &str, dir: bool) -> io::Result<()> {
+pub fn symlink(target: &OsStr, link: &OsStr, dir: bool) -> io::Result<()> {
     // Windows takes \ in link targets (a relative target with / does not
     // resolve).
-    let a = wide(target.replace("/", "\\").as_str())?;
+    let mut t = to_wide(target);
+    for u in t.iter_mut() {
+        if *u == b'/' as u16 {
+            *u = b'\\' as u16;
+        }
+    }
+    if t.contains(&0) {
+        return Err(Error::from_static(
+            ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        ));
+    }
+    t.push(0);
+    let a = t;
     let b = wide(link)?;
     // SYMBOLIC_LINK_FLAG_DIRECTORY, ALLOW_UNPRIVILEGED_CREATE
     let flags = if dir { 3 } else { 2 };
@@ -686,14 +724,14 @@ pub fn symlink(target: &str, link: &str, dir: bool) -> io::Result<()> {
 
 // The final path of an open handle (with the \\?\ prefix, as Rust's
 // canonicalize returns it).
-fn final_path(h: usize) -> io::Result<String> {
+fn final_path(h: usize) -> io::Result<OsString> {
     fill_wide(|buf, size| unsafe { GetFinalPathNameByHandleW(h, buf, size, 0) })
 }
 
 /// What a symbolic link (or a junction) contains: its reparse point's
 /// print name (what it was made with), else its substitute name without
 /// the \??\ prefix.
-pub fn readlink(path: &str) -> io::Result<String> {
+pub fn readlink(path: &OsStr) -> io::Result<OsString> {
     // FILE_FLAG_OPEN_REPARSE_POINT: the link, not its target.
     let h = open_flags(path, FLAG_BACKUP_SEMANTICS | 0x00200000)?;
     let buf = zeroed(16384);
@@ -711,7 +749,7 @@ pub fn readlink(path: &str) -> io::Result<String> {
             0,
         )
     };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     unsafe {
         CloseHandle(h);
     }
@@ -725,7 +763,10 @@ pub fn readlink(path: &str) -> io::Result<String> {
     } else if tag == 0xA0000003 {
         16
     } else {
-        return Err(Error::new(ErrorKind::InvalidInput, "not a symbolic link"));
+        return Err(Error::from_static(
+            ErrorKind::InvalidInput,
+            "not a symbolic link",
+        ));
     };
     let print = utf16_at(
         &buf,
@@ -740,14 +781,15 @@ pub fn readlink(path: &str) -> io::Result<String> {
         names + rd_u16(&buf, 8) as usize,
         rd_u16(&buf, 10) as usize,
     );
-    match sub.strip_prefix("\\??\\") {
-        Some(r) => Ok(r.to_string()),
-        None => Ok(sub),
+    let b = sub.as_encoded_bytes();
+    if b.starts_with(b"\\??\\") {
+        return Ok(OsString::from_vec(b[4..].to_vec()));
     }
+    Ok(sub)
 }
 
 // The UTF-16 string of len bytes at at in b.
-fn utf16_at(b: &[u8], at: usize, len: usize) -> String {
+fn utf16_at(b: &[u8], at: usize, len: usize) -> OsString {
     let mut units: Vec<u16> = Vec::new();
     let mut i = 0;
     while i < len / 2 {
@@ -757,7 +799,7 @@ fn utf16_at(b: &[u8], at: usize, len: usize) -> String {
     from_wide(units.as_slice())
 }
 
-pub fn realpath(path: &str) -> io::Result<String> {
+pub fn realpath(path: &OsStr) -> io::Result<OsString> {
     let h = open_any(path)?;
     let r = final_path(h);
     unsafe {
@@ -767,7 +809,7 @@ pub fn realpath(path: &str) -> io::Result<String> {
 }
 
 /// Sets or clears the read-only attribute (the rest of mode is ignored).
-pub fn chmod(path: &str, mode: u32, readonly: bool) -> io::Result<()> {
+pub fn chmod(path: &OsStr, mode: u32, readonly: bool) -> io::Result<()> {
     let c = wide(path)?;
     let a = unsafe { GetFileAttributesW(c.as_ptr()) };
     if a == 4294967295 {
@@ -787,25 +829,67 @@ pub fn chmod(path: &str, mode: u32, readonly: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn read_dir(path: &str) -> io::Result<Vec<DirEnt>> {
-    let mut pat = path.to_string();
-    if !pat.ends_with("\\") && !pat.ends_with("/") {
-        pat.push('\\');
+/// An open directory search, read an entry at a time (closed when
+/// dropped).
+pub struct Dir {
+    h: usize,
+    // WIN32_FIND_DATAW of the next entry (first: FindFirstFileW's).
+    data: Vec<u8>,
+    first: bool,
+    done: bool,
+}
+
+impl Dir {
+    pub fn open(path: &OsStr) -> io::Result<Dir> {
+        let mut pat = to_wide(path);
+        let sep = |u: u16| u == b'\\' as u16 || u == b'/' as u16;
+        if pat.len() == 0 || !sep(pat[pat.len() - 1]) {
+            pat.push(b'\\' as u16);
+        }
+        pat.push(b'*' as u16);
+        if pat.contains(&0) {
+            return Err(Error::from_static(
+                ErrorKind::InvalidInput,
+                "file name contained an unexpected NUL byte",
+            ));
+        }
+        pat.push(0);
+        let data = zeroed(600); // WIN32_FIND_DATAW
+        let h = unsafe { FindFirstFileW(pat.as_ptr(), data.as_ptr() as *mut u8) };
+        if h == INVALID {
+            return Err(last());
+        }
+        Ok(Dir {
+            h,
+            data,
+            first: true,
+            done: false,
+        })
     }
-    pat.push('*');
-    let c = wide(pat.as_str())?;
-    let data = zeroed(600); // WIN32_FIND_DATAW
-    let dp = data.as_ptr() as *mut u8;
-    let h = unsafe { FindFirstFileW(c.as_ptr(), dp) };
-    if h == INVALID {
-        return Err(last());
-    }
-    let mut out: Vec<DirEnt> = Vec::new();
-    loop {
-        // cFileName: 260 UTF-16 units at 44.
-        let name = from_wide_ptr(crate::rt::ptr_offset(data.as_ptr(), 44) as *const u16);
-        if name != "." && name != ".." {
-            let attrs = rd_u32(&data, 0) as u32;
+
+    /// The next entry (without . and ..), None at the end.
+    pub fn next(&mut self) -> Option<io::Result<DirEnt>> {
+        loop {
+            if self.done {
+                return None;
+            }
+            if !self.first {
+                if unsafe { FindNextFileW(self.h, self.data.as_ptr() as *mut u8) } == 0 {
+                    self.done = true;
+                    let e = last_error();
+                    if e == ERROR_NO_MORE_FILES {
+                        return None;
+                    }
+                    return Some(Err(os_err(e)));
+                }
+            }
+            self.first = false;
+            // cFileName: 260 UTF-16 units at 44.
+            let name = from_wide_ptr(unsafe { self.data.as_ptr().add(44) } as *const u16);
+            if name == "." || name == ".." {
+                continue;
+            }
+            let attrs = rd_u32(&self.data, 0) as u32;
             let typ = if attrs & ATTR_REPARSE_POINT != 0 {
                 crate::sys::S_IFLNK
             } else if attrs & ATTR_DIRECTORY != 0 {
@@ -813,32 +897,30 @@ pub fn read_dir(path: &str) -> io::Result<Vec<DirEnt>> {
             } else {
                 crate::sys::S_IFREG
             };
-            out.push(DirEnt { name, typ });
-        }
-        if unsafe { FindNextFileW(h, dp) } == 0 {
-            let e = crate::rt::sched::last_error();
-            unsafe {
-                FindClose(h);
-            }
-            if e == ERROR_NO_MORE_FILES {
-                return Ok(out);
-            }
-            return Err(os_err(e));
+            return Some(Ok(DirEnt { name, typ }));
         }
     }
 }
 
-pub fn getcwd() -> io::Result<String> {
+impl crate::ops::Drop for Dir {
+    fn drop(&mut self) {
+        unsafe {
+            FindClose(self.h);
+        }
+    }
+}
+
+pub fn getcwd() -> io::Result<OsString> {
     fill_wide(|buf, size| unsafe { GetCurrentDirectoryW(size, buf) })
 }
 
-pub fn chdir(path: &str) -> io::Result<()> {
+pub fn chdir(path: &OsStr) -> io::Result<()> {
     path_call(path, |p| unsafe { SetCurrentDirectoryW(p) })
 }
 
 // --- Environment -------------------------------------------------------------
 
-pub fn getenv(name: &str) -> Option<String> {
+pub fn getenv(name: &OsStr) -> Option<OsString> {
     let c = match wide(name) {
         Ok(c) => c,
         Err(_) => return None,
@@ -849,14 +931,15 @@ pub fn getenv(name: &str) -> Option<String> {
             if e.raw_os_error() == Some(ERROR_ENVVAR_NOT_FOUND as i32) {
                 None
             } else {
-                Some(String::new())
+                Some(OsString::new())
             }
         }
     }
 }
 
-fn check_env_name(name: &str) -> io::Result<()> {
-    if name.len() == 0 || name[1..].contains('=') {
+fn check_env_name(name: &OsStr) -> io::Result<()> {
+    let b = name.as_encoded_bytes();
+    if b.len() == 0 || b[1..].contains(&b'=') {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             `invalid environment variable name: ${name:?}`.to_string(),
@@ -865,7 +948,7 @@ fn check_env_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn setenv(name: &str, value: &str) -> io::Result<()> {
+pub fn setenv(name: &OsStr, value: &OsStr) -> io::Result<()> {
     check_env_name(name)?;
     let n = wide(name)?;
     let v = wide(value)?;
@@ -875,11 +958,11 @@ pub fn setenv(name: &str, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn unsetenv(name: &str) -> io::Result<()> {
+pub fn unsetenv(name: &OsStr) -> io::Result<()> {
     check_env_name(name)?;
     let n = wide(name)?;
     if unsafe { SetEnvironmentVariableW(n.as_ptr(), 0 as *const u16) } == 0 {
-        let e = crate::rt::sched::last_error();
+        let e = last_error();
         if e != ERROR_ENVVAR_NOT_FOUND {
             return Err(os_err(e));
         }
@@ -887,8 +970,8 @@ pub fn unsetenv(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn environ() -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
+pub fn environ() -> Vec<(OsString, OsString)> {
+    let mut out: Vec<(OsString, OsString)> = Vec::new();
     let block = unsafe { GetEnvironmentStringsW() };
     if block.is_null() {
         return out;
@@ -897,16 +980,16 @@ pub fn environ() -> Vec<(String, String)> {
     loop {
         let mut n = 0;
         unsafe {
-            while *crate::rt::ptr_offset(p, n) != 0 {
+            while *p.add(n) != 0 {
                 n += 1;
             }
         }
         if n == 0 {
             break;
         }
-        let s = from_wide(crate::rt::slice_from_raw(p, n));
-        p = crate::rt::ptr_offset(p, n + 1);
-        if let Some(kv) = split_env(s.as_str()) {
+        let s = from_wide(unsafe { crate::slice::from_raw_parts(p, n) });
+        p = unsafe { p.add(n + 1) };
+        if let Some(kv) = split_env(&s) {
             out.push(kv);
         }
     }
@@ -917,12 +1000,12 @@ pub fn environ() -> Vec<(String, String)> {
 }
 
 /// Whether two variable names are the same (case does not matter).
-pub fn env_name_eq(a: &str, b: &str) -> bool {
+pub fn env_name_eq(a: &OsStr, b: &OsStr) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-pub fn home_dir() -> Option<String> {
-    match getenv("USERPROFILE") {
+pub fn home_dir() -> Option<OsString> {
+    match getenv(OsStr::new("USERPROFILE")) {
         Some(h) => {
             if h.len() > 0 {
                 Some(h)
@@ -934,50 +1017,54 @@ pub fn home_dir() -> Option<String> {
     }
 }
 
-pub fn current_exe() -> io::Result<String> {
+pub fn current_exe() -> io::Result<OsString> {
     fill_wide(|buf, size| unsafe { GetModuleFileNameW(0, buf, size) })
 }
 
 /// GetTempPathW's directory (TMP, TEMP, USERPROFILE or the Windows
 /// directory), without its trailing \.
-pub fn temp_dir() -> String {
+pub fn temp_dir() -> OsString {
     match fill_wide(|buf, size| unsafe { GetTempPathW(size, buf) }) {
         Ok(t) => {
-            if t.len() > 3 && t.ends_with("\\") {
-                t[0..t.len() - 1].to_string()
+            let b = t.as_encoded_bytes();
+            if b.len() > 3 && b[b.len() - 1] == b'\\' {
+                OsString::from_vec(b[0..b.len() - 1].to_vec())
             } else {
                 t
             }
         }
-        Err(_) => "C:\\Windows\\Temp".to_string(),
+        Err(_) => OsString::from("C:\\Windows\\Temp"),
     }
 }
 
-static mut ARGS: Option<Vec<String>> = None;
-
 /// The command line's arguments (from GetCommandLineW, split as the C
 /// runtime splits them, as Rust's std).
-pub fn args() -> Vec<String> {
-    if let Some(a) = ARGS {
-        return a;
+pub fn args() -> Vec<OsString> {
+    let p = unsafe { GetCommandLineW() };
+    let mut n = 0;
+    unsafe {
+        while *p.add(n) != 0 {
+            n += 1;
+        }
     }
-    let a = split_command_line(from_wide_ptr(unsafe { GetCommandLineW() }).as_str());
-    ARGS = Some(a);
-    a
+    let mut out: Vec<OsString> = Vec::new();
+    for a in split_command_line(unsafe { crate::slice::from_raw_parts(p, n) }).iter() {
+        out.push(from_wide(a));
+    }
+    out
 }
 
 // The C runtime's rules: the program name ends at the next space (or at
 // its closing quote); then arguments are separated by spaces and tabs,
 // quotes group, and backslashes escape a quote (2n backslashes and a quote
 // are n backslashes and a group's edge, 2n+1 are n and a literal quote).
-fn split_command_line(line: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let cs: Vec<char> = line.chars().collect();
+fn split_command_line(cs: &[u16]) -> Vec<Vec<u16>> {
+    let mut out: Vec<Vec<u16>> = Vec::new();
     let mut i = 0;
-    let mut prog = String::new();
-    if i < cs.len() && cs[i] == '"' {
+    let mut prog = Vec::new();
+    if i < cs.len() && cs[i] == b'"' as u16 {
         i += 1;
-        while i < cs.len() && cs[i] != '"' {
+        while i < cs.len() && cs[i] != b'"' as u16 {
             prog.push(cs[i]);
             i += 1;
         }
@@ -985,55 +1072,55 @@ fn split_command_line(line: &str) -> Vec<String> {
             i += 1;
         }
     } else {
-        while i < cs.len() && cs[i] != ' ' && cs[i] != '\t' {
+        while i < cs.len() && cs[i] != b' ' as u16 && cs[i] != b'\t' as u16 {
             prog.push(cs[i]);
             i += 1;
         }
     }
     out.push(prog);
     loop {
-        while i < cs.len() && (cs[i] == ' ' || cs[i] == '\t') {
+        while i < cs.len() && (cs[i] == b' ' as u16 || cs[i] == b'\t' as u16) {
             i += 1;
         }
         if i >= cs.len() {
             break;
         }
-        let mut arg = String::new();
+        let mut arg = Vec::new();
         let mut quoted = false;
         while i < cs.len() {
             let c = cs[i];
-            if !quoted && (c == ' ' || c == '\t') {
+            if !quoted && (c == b' ' as u16 || c == b'\t' as u16) {
                 break;
             }
-            if c == '\\' {
+            if c == b'\\' as u16 {
                 let mut n = 0;
-                while i < cs.len() && cs[i] == '\\' {
+                while i < cs.len() && cs[i] == b'\\' as u16 {
                     n += 1;
                     i += 1;
                 }
-                if i < cs.len() && cs[i] == '"' {
+                if i < cs.len() && cs[i] == b'"' as u16 {
                     let mut k = 0;
                     while k < n / 2 {
-                        arg.push('\\');
+                        arg.push(b'\\' as u16);
                         k += 1;
                     }
                     if n % 2 == 1 {
-                        arg.push('"');
+                        arg.push(b'"' as u16);
                         i += 1;
                     }
                 } else {
                     let mut k = 0;
                     while k < n {
-                        arg.push('\\');
+                        arg.push(b'\\' as u16);
                         k += 1;
                     }
                 }
                 continue;
             }
-            if c == '"' {
+            if c == b'"' as u16 {
                 // "" inside a group is a literal quote.
-                if quoted && i + 1 < cs.len() && cs[i + 1] == '"' {
-                    arg.push('"');
+                if quoted && i + 1 < cs.len() && cs[i + 1] == b'"' as u16 {
+                    arg.push(b'"' as u16);
                     i += 2;
                     continue;
                 }
@@ -1069,45 +1156,50 @@ pub fn pipe_pair() -> io::Result<(i64, i64)> {
 }
 
 // Appends an argument quoted as the C runtime parses command lines.
-fn append_arg(cmd: &mut String, arg: &str, force: bool) {
-    let quote = force || arg.len() == 0 || arg.contains(' ') || arg.contains('\t');
+fn append_arg(cmd: &mut Vec<u8>, arg: &OsStr, force: bool) {
+    let a = arg.as_encoded_bytes();
+    let quote = force || a.len() == 0 || a.contains(&b' ') || a.contains(&b'\t');
     if quote {
-        cmd.push('"');
+        cmd.push(b'"');
     }
     let mut backslashes = 0;
-    for c in arg.chars() {
-        if c == '\\' {
+    for c in a.iter() {
+        if *c == b'\\' {
             backslashes += 1;
         } else {
-            if c == '"' {
+            if *c == b'"' {
                 let mut k = 0;
                 while k < backslashes + 1 {
-                    cmd.push('\\');
+                    cmd.push(b'\\');
                     k += 1;
                 }
             }
             backslashes = 0;
         }
-        cmd.push(c);
+        cmd.push(*c);
     }
     if quote {
         let mut k = 0;
         while k < backslashes {
-            cmd.push('\\');
+            cmd.push(b'\\');
             k += 1;
         }
-        cmd.push('"');
+        cmd.push(b'"');
     }
 }
+
+// Rust's CREATE_PROCESS_LOCK: handles are made inheritable for one
+// CreateProcessW at a time (another child would inherit them too).
+static CREATE_PROCESS_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 /// Starts program with argv, env (NAME=value) and cwd; the standard
 /// streams inherited, NUL or the given handles. Returns (pid, process
 /// handle).
 pub fn spawn(
-    program: &str,
-    argv: &[String],
-    env: &[String],
-    cwd: Option<&str>,
+    program: &OsStr,
+    argv: &[OsString],
+    env: &[OsString],
+    cwd: Option<&OsStr>,
     kinds: &[u8],
     fds: &[i64],
 ) -> io::Result<(i64, i64)> {
@@ -1118,42 +1210,39 @@ pub fn spawn(
 /// go into the command line as they are (raw), and creation flags ORed
 /// into CreateProcessW's.
 pub fn spawn_ext(
-    program: &str,
-    argv: &[String],
+    program: &OsStr,
+    argv: &[OsString],
     raw: &[bool],
     flags: u32,
-    env: &[String],
-    cwd: Option<&str>,
+    env: &[OsString],
+    cwd: Option<&OsStr>,
     kinds: &[u8],
     fds: &[i64],
 ) -> io::Result<(i64, i64)> {
     let _ = program;
-    let mut cmd = String::new();
+    let mut cmd: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < argv.len() {
         if i > 0 {
-            cmd.push(' ');
+            cmd.push(b' ');
         }
         if i < raw.len() && raw[i] {
-            cmd.push_str(argv[i].as_str());
+            cmd.extend_from_slice(argv[i].as_encoded_bytes());
         } else {
-            append_arg(&mut cmd, argv[i].as_str(), i == 0);
+            append_arg(&mut cmd, &argv[i], i == 0);
         }
         i += 1;
     }
-    let cmdline = wide(cmd.as_str())?;
-    // The environment block: sorted NAME=value strings, then an empty one
-    // (UTF-16: CREATE_UNICODE_ENVIRONMENT).
-    let mut sorted = env.to_vec();
-    sorted.sort_by(|a: &String, b: &String| a.to_uppercase().cmp(&b.to_uppercase()));
+    let cmdline = wide(OsStr::from_bytes(&cmd))?;
+    // The environment block: NAME=value strings (sorted by name, as
+    // Command keeps them), then an empty one (UTF-16:
+    // CREATE_UNICODE_ENVIRONMENT).
     let mut block: Vec<u16> = Vec::new();
-    for s in sorted.iter() {
-        for u in s.encode_utf16() {
-            block.push(u);
-        }
-        block.push(0);
+    for s in env.iter() {
+        let w = wide(s)?;
+        block.extend_from_slice(&w);
     }
-    if sorted.len() == 0 {
+    if env.len() == 0 {
         block.push(0);
     }
     block.push(0);
@@ -1168,7 +1257,8 @@ pub fn spawn_ext(
     wr_u32(&mut si, 0, 104);
     wr_u32(&mut si, 60, 0x100); // STARTF_USESTDHANDLES
     let mut opened: Vec<usize> = Vec::new();
-    let nul = wide("NUL")?;
+    let nul = wide(OsStr::new("NUL"))?;
+    let _lock = CREATE_PROCESS_LOCK.lock();
     let mut k = 0;
     while k < 3 {
         let h = if kinds[k] == crate::sys::STDIO_NULL {
@@ -1211,7 +1301,7 @@ pub fn spawn_ext(
             pi.as_ptr() as *mut u8,
         )
     };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     // The handles given to the child are not inherited by later children.
     k = 0;
     while k < 3 {
@@ -1239,7 +1329,7 @@ pub fn spawn_ext(
 /// Waits for a child (block: until it ends); the status is its exit code.
 pub fn wait(pid: i64, handle: i64, block: bool) -> io::Result<Option<i32>> {
     let r = unsafe { WaitForSingleObject(handle as usize, if block { 0xffffffff } else { 0 }) };
-    let e = crate::rt::sched::last_error();
+    let e = last_error();
     if r == 258 {
         return Ok(None);
     } // WAIT_TIMEOUT
@@ -1264,30 +1354,4 @@ pub fn close_process(handle: i64) {
     unsafe {
         CloseHandle(handle as usize);
     }
-}
-
-/// (Descriptors are not polled here: reads and writes block.)
-pub(crate) struct Polled {}
-
-pub(crate) fn poll_open(fd: i64) -> Option<&mut Polled> {
-    let _ = fd;
-    None
-}
-
-pub(crate) fn poll_close(p: &Polled) {
-    let _ = p;
-}
-
-pub(crate) fn poll_release(p: &Polled, fd: i64) {
-    let _ = (p, fd);
-}
-
-pub(crate) fn poll_read(p: &Polled, fd: i64, buf: &mut [u8]) -> io::Result<usize> {
-    let _ = p;
-    read(fd, buf)
-}
-
-pub(crate) fn poll_write(p: &Polled, fd: i64, buf: &[u8]) -> io::Result<usize> {
-    let _ = p;
-    write(fd, buf)
 }

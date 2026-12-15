@@ -102,7 +102,7 @@ use crate::{
 // --- Errors ------------------------------------------------------------------
 
 /// What went wrong parsing, as [`ParseError::kind`] tells.
-#[derive(Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ParseErrorKind {
     /// A field is out of its range (month 13).
     OutOfRange,
@@ -133,7 +133,7 @@ pub enum ParseErrorKind {
 /// let e = NaiveDate::parse_from_str("2024-01-01 x", "%Y-%m-%d").unwrap_err();
 /// assert_eq(e.kind(), ParseErrorKind::TooLong);
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ParseError(ParseErrorKind);
 
 /// The result of parsing: a value or a [`ParseError`].
@@ -267,7 +267,7 @@ fn pad_num(v: i64, width: usize, pad: char) -> String {
 }
 
 // The expansions of the composite specifiers.
-fn composite(c: char) -> Option<&str> {
+fn composite(c: char) -> Option<&'static str> {
     match c {
         'D' | 'x' => Some("%m/%d/%y"),
         'F' => Some("%Y-%m-%d"),
@@ -286,8 +286,8 @@ fn composite(c: char) -> Option<&str> {
 ///
 /// Returned by the `format` methods. Displaying fails with `fmt::Error`
 /// for an invalid specifier or one it lacks the fields of (an offset for a
-/// [`NaiveDateTime`], an hour for a [`NaiveDate`]); chrono's `to_string`
-/// panics then, navi's gives an empty string.
+/// [`NaiveDateTime`], an hour for a [`NaiveDate`]); so `to_string` panics
+/// then.
 ///
 /// # Examples
 ///
@@ -300,22 +300,22 @@ fn composite(c: char) -> Option<&str> {
 /// assert_eq(`date: ${f}`.to_string(), "date: 06.05.2024");
 /// ```
 #[derive(Clone)]
-pub struct DelayedFormat {
+pub struct DelayedFormat<'a> {
     date: Option<NaiveDate>,
     time: Option<NaiveTime>,
     off: Option<i32>,
     off_name: String,
     ts: Option<i64>,
-    fmt: String,
+    fmt: &'a str,
 }
 
-impl DelayedFormat {
+impl<'a> DelayedFormat<'a> {
     pub(crate) fn new(
         date: Option<NaiveDate>,
         time: Option<NaiveTime>,
         off: Option<i32>,
-        fmt: &str,
-    ) -> DelayedFormat {
+        fmt: &'a str,
+    ) -> DelayedFormat<'a> {
         let ts = match (date, time) {
             (Some(d), Some(t)) => Some(d.days() * 86400 + t.secs() as i64),
             _ => None,
@@ -326,7 +326,7 @@ impl DelayedFormat {
             off,
             off_name: String::new(),
             ts,
-            fmt: fmt.to_string(),
+            fmt,
         }
     }
 
@@ -335,15 +335,15 @@ impl DelayedFormat {
         off: i32,
         name: String,
         ts: i64,
-        fmt: &str,
-    ) -> DelayedFormat {
+        fmt: &'a str,
+    ) -> DelayedFormat<'a> {
         DelayedFormat {
             date: Some(local.date()),
             time: Some(local.time()),
             off: Some(off),
             off_name: name,
             ts: Some(ts),
-            fmt: fmt.to_string(),
+            fmt,
         }
     }
 
@@ -445,12 +445,12 @@ impl DelayedFormat {
                     'C' => num(pad0, y.div_euclid(100), 2, '0'),
                     'y' => num(pad0, y.rem_euclid(100), 2, '0'),
                     'm' => num(pad0, d.month() as i64, 2, '0'),
-                    'b' | 'h' => MONTH_NAMES[d.month() as usize - 1][0..3].to_string(),
-                    'B' => MONTH_NAMES[d.month() as usize - 1].to_string(),
+                    'b' | 'h' => String::from(&MONTH_NAMES[d.month() as usize - 1][0..3]),
+                    'B' => String::from(MONTH_NAMES[d.month() as usize - 1]),
                     'd' => num(pad0, d.day() as i64, 2, '0'),
                     'e' => num(pad0, d.day() as i64, 2, ' '),
-                    'a' => d.weekday().name()[0..3].to_string(),
-                    'A' => d.weekday().name().to_string(),
+                    'a' => String::from(&d.weekday().name()[0..3]),
+                    'A' => String::from(d.weekday().name()),
                     'w' => num(pad0, d.weekday().num_days_from_sunday() as i64, 1, '0'),
                     'u' => num(pad0, d.weekday().number_from_monday() as i64, 1, '0'),
                     'U' => num(
@@ -491,16 +491,16 @@ impl DelayedFormat {
                     'l' => num(pad0, t.hour12().1 as i64, 2, ' '),
                     'P' => {
                         if t.hour() >= 12 {
-                            "pm".to_string()
+                            String::from("pm")
                         } else {
-                            "am".to_string()
+                            String::from("am")
                         }
                     }
                     'p' => {
                         if t.hour() >= 12 {
-                            "PM".to_string()
+                            String::from("PM")
                         } else {
-                            "AM".to_string()
+                            String::from("AM")
                         }
                     }
                     'M' => num(pad0, t.minute() as i64, 2, '0'),
@@ -594,17 +594,17 @@ impl DelayedFormat {
     }
 }
 
-impl Display for DelayedFormat {
+impl<'a> Display for DelayedFormat<'a> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let mut s = String::new();
-        if !self.write(&mut s, self.fmt.as_str()) {
+        if !self.write(&mut s, self.fmt) {
             return Err(fmt::Error);
         }
         f.pad(s.as_str())
     }
 }
 
-impl Debug for DelayedFormat {
+impl<'a> Debug for DelayedFormat<'a> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         Display::fmt(self, f)
     }
@@ -631,7 +631,7 @@ impl Debug for DelayedFormat {
 ///     "2024-05-06T07:08:00+02:00",
 /// );
 /// ```
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Parsed {
     year: Option<i64>,
     year_div_100: Option<i64>,
@@ -892,7 +892,7 @@ impl Parsed {
                 Some(dt) => dt,
                 None => return err(ParseErrorKind::OutOfRange),
             };
-            let mut p = self.clone();
+            let mut p = *self;
             p.timestamp = None;
             p.verify_date(dt.date())?;
             if p.hour_div_12.is_some() || p.minute.is_some() {
@@ -1057,7 +1057,8 @@ impl Scan {
         }
         k = 0;
         while k < names.len() {
-            let short = &names[k].to_ascii_lowercase()[0..3];
+            let lower = names[k].to_ascii_lowercase();
+            let short = &lower.as_str()[0..3];
             if low.starts_with(short) {
                 self.i += 3;
                 return Ok(k);
@@ -1130,7 +1131,7 @@ impl Scan {
     }
 }
 
-const WEEKDAY_ORDER: [&str; 7] = [
+const WEEKDAY_ORDER: [&'static str; 7] = [
     "Monday",
     "Tuesday",
     "Wednesday",
@@ -1177,7 +1178,7 @@ pub fn parse(s: &str, fmt: &str) -> ParseResult<Parsed> {
 /// # Errors
 ///
 /// A [`ParseError`] if the start of `s` does not match `fmt`.
-pub fn parse_and_remainder(s: &str, fmt: &str) -> ParseResult<(Parsed, &str)> {
+pub fn parse_and_remainder<'a>(s: &'a str, fmt: &str) -> ParseResult<(Parsed, &'a str)> {
     let mut p = Parsed::new();
     let mut sc = Scan {
         s: s.chars().collect(),
@@ -1586,13 +1587,7 @@ pub(crate) fn parse_rfc2822(s: &str) -> ParseResult<DateTime<FixedOffset>> {
             let h: i64 = match name.as_str() {
                 "GMT" | "UT" | "UTC" | "Z" => 0,
                 "EDT" => -4,
-                "EST" | "CDT" => {
-                    if name == "EST" {
-                        -5
-                    } else {
-                        -5
-                    }
-                }
+                "EST" | "CDT" => -5,
                 "CST" | "MDT" => -6,
                 "MST" | "PDT" => -7,
                 "PST" => -8,

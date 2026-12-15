@@ -43,20 +43,7 @@ impl Builder {
         self.cur = saved;
     }
 
-    // Binds pattern p, which matched place sp: its tests again for the old
-    // semantics (guards), its bindings only for ownership semantics (a
-    // test that cannot fail would make a way where a binding moved out
-    // before the rest matched).
-    fn bind_matched(&mut self, p: Ref<Pat>, sp: Place, next: usize) {
-        if self.own {
-            self.bind_pattern(p, sp);
-        } else {
-            self.test_pat(p, sp, next);
-        }
-    }
-
     pub fn let_stmt(&mut self, st: Ref<LetStmt>) {
-        let t = self.body.pats[&st.pat.id];
         let init = match st.init {
             None => {
                 let mut binds: Vec<Mut<resolve::Local>> = Vec::new();
@@ -109,17 +96,11 @@ impl Builder {
                 }
             }
         }
-        // (Ownership semantics: a place is matched where it is, as Rust's:
-        // what the pattern does not bind stays in it.)
-        if self.own {
-            let mv = self.pat_moves(st.pat);
-            let sp = self.scrutinee_place(init, mv);
-            self.bind_pattern(st.pat, sp);
-            return;
-        }
-        let tmp = self.temp(t);
-        self.expr_into(init, tmp.clone());
-        self.bind_pattern(st.pat, tmp);
+        // A place is matched where it is, as Rust's: what the pattern does
+        // not bind stays in it.
+        let mv = self.pat_moves(st.pat);
+        let sp = self.scrutinee_place(init, mv);
+        self.bind_pattern(st.pat, sp);
     }
 
     pub fn match_expr(&mut self, scrut: Ref<Expr>, arms: &Vec<Ref<MatchArm>>, dest: Place) {
@@ -139,11 +120,11 @@ impl Builder {
             // (An arm's scope: its bindings, its guard's and body's
             // temporaries.)
             self.push_scope(true);
-            // (Ownership semantics: the pattern is tested whole, its
-            // bindings aliases of the place, then bound for real, as Rust's:
-            // a binding moved out before a later part fails to match would
-            // leave the value partly moved for the next arm.)
-            let guarded = self.own && (arm.guard.is_some() || binds(arm.pat));
+            // The pattern is tested whole, its bindings aliases of the place,
+            // then bound for real, as Rust's: a binding moved out before a
+            // later part fails to match would leave the value partly moved
+            // for the next arm.
+            let guarded = arm.guard.is_some() || binds(arm.pat);
             if guarded {
                 self.guard_alias = Some(HashMap::new());
             }
@@ -156,11 +137,11 @@ impl Builder {
                 self.cur = body as i64;
                 if guarded {
                     // The guard held: bind for real (it matched: no tests).
-                    self.bind_matched(arm.pat, sp.clone(), next);
+                    self.bind_pattern(arm.pat, sp.clone());
                 }
             } else if guarded {
                 self.guard_alias = None;
-                self.bind_matched(arm.pat, sp.clone(), next);
+                self.bind_pattern(arm.pat, sp.clone());
             }
             self.expr_into(arm.body, dest.clone());
             let ls = self.pop_scope_keep();

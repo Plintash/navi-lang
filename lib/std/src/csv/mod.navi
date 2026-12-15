@@ -12,19 +12,18 @@
 //! A record is read as a [`StringRecord`] (fields that must be UTF-8) or a
 //! [`ByteRecord`] (fields of any bytes), or deserialized into a type that
 //! implements [`Deserialize`](crate::serde::Deserialize) with
-//! [`Reader::deserialize`]: a struct's fields are matched with the header
+//! [`Reader::deserialize`], [`StringRecord::deserialize`] or
+//! [`ByteRecord::deserialize`]: a struct's fields are matched with the header
 //! row by name (by position without headers), and tuples, arrays and `Vec`s
-//! take the fields in order. [`Writer::serialize`] does the reverse for types
-//! that implement [`Serialize`](crate::serde::Serialize), writing a header row
-//! of a struct's field names first. The results and error messages are those
-//! of the csv crate 1.4.
+//! take the fields in order. [`StringRecord::deserialize`] and
+//! [`ByteRecord::deserialize`] support zero-copy borrowing (`&'de str` and
+//! `&'de [u8]`) directly from the record. [`Writer::serialize`] does the
+//! reverse for types that implement [`Serialize`](crate::serde::Serialize),
+//! writing a header row of a struct's field names first. The results and error
+//! messages are those of the csv crate 1.4.
 //!
 //! Where navi differs from the crate:
 //!
-//! - [`Reader::headers`] returns a copy of the header row, not a reference.
-//! - A [`Writer`] has no `Drop`: call [`Writer::flush`] or
-//!   [`Writer::into_inner`] at the end, or the buffered records are lost.
-//! - [`StringRecord`] cannot be indexed (`&rec[0]`): use [`StringRecord::get`].
 //! - A record's [`Position`] is the byte offset and the line of its first byte.
 //!
 //! # Examples
@@ -92,18 +91,28 @@
 //! ```
 
 use crate::{
+    clone::Clone,
+    cmp::{Eq, PartialEq},
+    convert::{AsRef, From},
+    default::Default,
     fmt::{self, Debug, Display, Formatter},
     io::{self, Read, Write},
+    iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator},
+    marker::{Copy, PhantomData, Sized},
+    ops::{Drop, Index},
+    option::Option::{self, None, Some},
     serde::{
         de::{
-            self, Deserialize, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess,
-            Visitor,
+            self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess,
+            MapAccess, SeqAccess, VariantAccess, Visitor,
         },
         ser::{
             self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
             SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
         },
     },
+    string::{String, ToString},
+    vec::Vec,
 };
 
 // --- Records and positions ---------------------------------------------------
@@ -134,7 +143,7 @@ use crate::{
 /// }
 /// assert_eq(lines, Vec::from([(4, 2, 1), (8, 3, 2)]));
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Position {
     byte: u64,
     line: u64,
@@ -354,7 +363,8 @@ impl ByteRecord {
     /// ```
     pub fn truncate(&mut self, n: usize) {
         if n < self.ends.len() {
-            self.buf.truncate(self.start(n));
+            let new_len = self.start(n);
+            self.buf.truncate(new_len);
             self.ends.truncate(n);
         }
     }
@@ -402,7 +412,8 @@ impl ByteRecord {
             if w != from {
                 let mut k = 0;
                 while k < n {
-                    self.buf[w + k] = self.buf[from + k];
+                    let b = self.buf[from + k];
+                    self.buf[w + k] = b;
                     k += 1;
                 }
             }
@@ -417,10 +428,7 @@ impl ByteRecord {
     /// Returns the record's position in the data it was read from, if it has
     /// one.
     pub fn position(&self) -> Option<&Position> {
-        match &self.pos {
-            Some(p) => Some(p),
-            None => None,
-        }
+        self.pos.as_ref()
     }
 
     /// Sets the record's position, or removes it with `None`.
@@ -442,7 +450,7 @@ impl ByteRecord {
     /// assert_eq(lens, Vec::from([1, 2]));
     /// assert_eq(record.iter().next_back(), Some(&b"bc"[..]));
     /// ```
-    pub fn iter(&self) -> ByteRecordIter {
+    pub fn iter(&self) -> ByteRecordIter<'_> {
         ByteRecordIter {
             rec: self,
             front: 0,
@@ -465,31 +473,92 @@ impl ByteRecord {
     pub fn as_slice(&self) -> &[u8] {
         self.buf.as_slice()
     }
+
+    /// Deserializes this record into a value of type `T`.
+    ///
+    /// When `headers` is `Some`, a struct's or map's fields are matched by
+    /// header name; otherwise fields are matched by position. Types containing
+    /// `&'de str` or `&'de [u8]` borrow directly from `self` (and `headers`,
+    /// for map keys) without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Deserialize`] if the record does not fit `T`.
+    pub fn deserialize<'de, T: Deserialize<'de>>(
+        &'de self,
+        headers: Option<&'de ByteRecord>,
+    ) -> Result<T> {
+        match T::deserialize(RecordReader { rec: self, headers }) {
+            Ok(v) => Ok(v),
+            Err(err) => Err(Error {
+                kind: ErrorKind::Deserialize { pos: self.pos, err },
+            }),
+        }
+    }
+}
+
+impl Index<usize> for ByteRecord {
+    type Output = [u8];
+
+    fn index(&self, i: usize) -> &[u8] {
+        let end = self.ends[i];
+        let start = self.start(i);
+        &self.buf[start..end]
+    }
 }
 
 impl Debug for ByteRecord {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let mut v: Vec<String> = Vec::new();
         for x in self.iter() {
-            v.push(String::from_utf8_lossy(x));
+            v.push(String::from_utf8_lossy(x).into_owned());
         }
         f.write_fmt(`ByteRecord(${v:?})`)
+    }
+}
+
+impl<'a> From<Vec<&'a [u8]>> for ByteRecord {
+    fn from(v: Vec<&'a [u8]>) -> ByteRecord {
+        let mut r = ByteRecord::new();
+        for s in v.iter() {
+            r.push_field(*s);
+        }
+        r
+    }
+}
+
+impl From<Vec<Vec<u8>>> for ByteRecord {
+    fn from(v: Vec<Vec<u8>>) -> ByteRecord {
+        let mut r = ByteRecord::new();
+        for s in v.iter() {
+            r.push_field(s.as_slice());
+        }
+        r
+    }
+}
+
+impl<'a> IntoIterator for &'a ByteRecord {
+    type Item = &'a [u8];
+    type IntoIter = ByteRecordIter<'a>;
+
+    fn into_iter(self) -> ByteRecordIter<'a> {
+        self.iter()
     }
 }
 
 /// An iterator over the fields of a [`ByteRecord`].
 ///
 /// It is returned by [`ByteRecord::iter`].
-pub struct ByteRecordIter {
-    rec: &ByteRecord,
+pub struct ByteRecordIter<'a> {
+    rec: &'a ByteRecord,
     // The fields not yet returned: front..back.
     front: usize,
     back: usize,
 }
 
-impl Iterator for ByteRecordIter {
-    type Item = &[u8];
-    fn next(&mut self) -> Option<&[u8]> {
+impl<'a> Iterator for ByteRecordIter<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
         if self.front < self.back {
             let i = self.front;
             self.front += 1;
@@ -504,8 +573,8 @@ impl Iterator for ByteRecordIter {
     }
 }
 
-impl DoubleEndedIterator for ByteRecordIter {
-    fn next_back(&mut self) -> Option<&[u8]> {
+impl<'a> DoubleEndedIterator for ByteRecordIter<'a> {
+    fn next_back(&mut self) -> Option<&'a [u8]> {
         if self.front < self.back {
             self.back -= 1;
             let i = self.back;
@@ -516,17 +585,16 @@ impl DoubleEndedIterator for ByteRecordIter {
     }
 }
 
-impl ExactSizeIterator for ByteRecordIter {}
+impl<'a> ExactSizeIterator for ByteRecordIter<'a> {}
 
 /// A single CSV record of UTF-8 fields.
 ///
 /// This is what [`Reader::records`] and [`Reader::read_record`] give; a
 /// [`ByteRecord`] is the same with fields of any bytes (and is what a
-/// `StringRecord` holds). Fields are read with [`get`](StringRecord::get)
-/// (the crate's `&record[i]` is not available) or
-/// [`iter`](StringRecord::iter). A record can be built from a `Vec<&str>` or
-/// `Vec<String>` with `From`. A record read from a [`Reader`] also carries
-/// its [`Position`].
+/// `StringRecord` holds). Fields are read with [`get`](StringRecord::get),
+/// indexing (`&record[i]`), or [`iter`](StringRecord::iter). A record can be
+/// built from a `Vec<&str>` or `Vec<String>` with `From`. A record read from a
+/// [`Reader`] also carries its [`Position`].
 ///
 /// # Examples
 ///
@@ -536,6 +604,7 @@ impl ExactSizeIterator for ByteRecordIter {}
 /// let record = StringRecord::from(Vec::from(["a", "b", "c"]));
 /// assert_eq(record.len(), 3);
 /// assert_eq(record.get(0), Some("a"));
+/// assert_eq(&record[1], "b");
 /// assert_eq(record.get(3), None);
 ///
 /// let fields: Vec<&str> = record.iter().collect();
@@ -674,7 +743,7 @@ impl StringRecord {
     /// assert_eq(sum, 6);
     /// assert_eq(record.iter().rev().next(), Some("3"));
     /// ```
-    pub fn iter(&self) -> StringRecordIter {
+    pub fn iter(&self) -> StringRecordIter<'_> {
         StringRecordIter {
             it: self.rec.iter(),
         }
@@ -770,6 +839,27 @@ impl StringRecord {
             None => Ok(StringRecord { rec: b }),
         }
     }
+
+    /// Deserializes this record into a value of type `T`.
+    ///
+    /// When `headers` is `Some`, a struct's or map's fields are matched by
+    /// header name; otherwise fields are matched by position. Types containing
+    /// `&'de str` or `&'de [u8]` borrow directly from `self` (and `headers`,
+    /// for map keys) without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Deserialize`] if the record does not fit `T`.
+    pub fn deserialize<'de, T: Deserialize<'de>>(
+        &'de self,
+        headers: Option<&'de StringRecord>,
+    ) -> Result<T> {
+        let hdrs = match headers {
+            Some(h) => Some(&h.rec),
+            None => None,
+        };
+        self.rec.deserialize(hdrs)
+    }
 }
 
 // The first field of b that is not valid UTF-8.
@@ -798,6 +888,14 @@ fn utf8_field_error(b: &ByteRecord) -> Option<usize> {
     None
 }
 
+impl Index<usize> for StringRecord {
+    type Output = str;
+
+    fn index(&self, i: usize) -> &str {
+        unsafe { crate::str::from_utf8_unchecked(&self.rec[i]) }
+    }
+}
+
 impl Debug for StringRecord {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let v: Vec<&str> = self.iter().collect();
@@ -805,11 +903,11 @@ impl Debug for StringRecord {
     }
 }
 
-impl From<Vec<&str>> for StringRecord {
-    fn from(v: Vec<&str>) -> StringRecord {
+impl<'a> From<Vec<&'a str>> for StringRecord {
+    fn from(v: Vec<&'a str>) -> StringRecord {
         let mut r = StringRecord::new();
         for s in v.iter() {
-            r.push_field(s);
+            r.push_field(*s);
         }
         r
     }
@@ -825,16 +923,25 @@ impl From<Vec<String>> for StringRecord {
     }
 }
 
+impl<'a> IntoIterator for &'a StringRecord {
+    type Item = &'a str;
+    type IntoIter = StringRecordIter<'a>;
+
+    fn into_iter(self) -> StringRecordIter<'a> {
+        self.iter()
+    }
+}
+
 /// An iterator over the fields of a [`StringRecord`].
 ///
 /// It is returned by [`StringRecord::iter`].
-pub struct StringRecordIter {
-    it: ByteRecordIter,
+pub struct StringRecordIter<'a> {
+    it: ByteRecordIter<'a>,
 }
 
-impl Iterator for StringRecordIter {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
+impl<'a> Iterator for StringRecordIter<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
         match self.it.next() {
             Some(b) => Some(unsafe { crate::str::from_utf8_unchecked(b) }),
             None => None,
@@ -846,8 +953,8 @@ impl Iterator for StringRecordIter {
     }
 }
 
-impl DoubleEndedIterator for StringRecordIter {
-    fn next_back(&mut self) -> Option<&str> {
+impl<'a> DoubleEndedIterator for StringRecordIter<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
         match self.it.next_back() {
             Some(b) => Some(unsafe { crate::str::from_utf8_unchecked(b) }),
             None => None,
@@ -855,13 +962,13 @@ impl DoubleEndedIterator for StringRecordIter {
     }
 }
 
-impl ExactSizeIterator for StringRecordIter {}
+impl<'a> ExactSizeIterator for StringRecordIter<'a> {}
 
 /// The error of [`StringRecord::from_byte_record`]: a field is not valid
 /// UTF-8.
 ///
 /// It displays as `invalid utf-8 in field N`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FromUtf8Error {
     field: usize,
 }
@@ -882,7 +989,7 @@ impl Display for FromUtf8Error {
 // --- Errors ------------------------------------------------------------------
 
 /// The kind of a CSV [`Error`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum ErrorKind {
     /// An I/O error of the underlying reader or writer.
     Io(io::Error),
@@ -935,7 +1042,7 @@ pub enum ErrorKind {
 /// }
 /// assert_eq(err.position().unwrap().line(), 3);
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Error {
     kind: ErrorKind,
 }
@@ -956,7 +1063,7 @@ impl Error {
 
     /// Returns `true` if this is an I/O error ([`ErrorKind::Io`]).
     pub fn is_io_error(&self) -> bool {
-        if let ErrorKind::Io(_) = self.kind {
+        if let ErrorKind::Io(_) = &self.kind {
             true
         } else {
             false
@@ -989,10 +1096,7 @@ impl Error {
         match &self.kind {
             ErrorKind::Utf8 { pos, .. }
             | ErrorKind::UnequalLengths { pos, .. }
-            | ErrorKind::Deserialize { pos, .. } => match pos {
-                Some(p) => Some(p),
-                None => None,
-            },
+            | ErrorKind::Deserialize { pos, .. } => pos.as_ref(),
             _ => None,
         }
     }
@@ -1018,12 +1122,35 @@ impl Display for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match &self.kind {
             ErrorKind::Io(e) => Display::fmt(e, f),
-            ErrorKind::Utf8 { pos: None, field } => f.write_fmt(`CSV parse error: field ${field}: invalid utf-8 sequence`),
-            ErrorKind::Utf8 { pos: Some(p), field } => f.write_fmt(`CSV parse error: record ${p.record} (line ${p.line}, field: ${field}, byte: ${p.byte}): invalid utf-8 sequence`),
-            ErrorKind::UnequalLengths { pos: None, expected_len, len } => f.write_fmt(`CSV error: found record with ${len} fields, but the previous record has ${expected_len} fields`),
-            ErrorKind::UnequalLengths { pos: Some(p), expected_len, len } => f.write_fmt(`CSV error: record ${p.record} (line: ${p.line}, byte: ${p.byte}): found record with ${len} fields, but the previous record has ${expected_len} fields`),
-            ErrorKind::Deserialize { pos: None, err } => f.write_fmt(`CSV deserialize error: ${err}`),
-            ErrorKind::Deserialize { pos: Some(p), err } => f.write_fmt(`CSV deserialize error: record ${p.record} (line: ${p.line}, byte: ${p.byte}): ${err}`),
+            ErrorKind::Utf8 { pos: None, field } => {
+                f.write_fmt(`CSV parse error: field ${*field}: invalid utf-8 sequence`)
+            }
+            ErrorKind::Utf8 {
+                pos: Some(p),
+                field,
+            } => f.write_fmt(
+                `CSV parse error: record ${p.record} (line ${p.line}, field: ${*field}, byte: ${p.byte}): invalid utf-8 sequence`,
+            ),
+            ErrorKind::UnequalLengths {
+                pos: None,
+                expected_len,
+                len,
+            } => f.write_fmt(
+                `CSV error: found record with ${*len} fields, but the previous record has ${*expected_len} fields`,
+            ),
+            ErrorKind::UnequalLengths {
+                pos: Some(p),
+                expected_len,
+                len,
+            } => f.write_fmt(
+                `CSV error: record ${p.record} (line: ${p.line}, byte: ${p.byte}): found record with ${*len} fields, but the previous record has ${*expected_len} fields`,
+            ),
+            ErrorKind::Deserialize { pos: None, err } => {
+                f.write_fmt(`CSV deserialize error: ${err}`)
+            }
+            ErrorKind::Deserialize { pos: Some(p), err } => f.write_fmt(
+                `CSV deserialize error: record ${p.record} (line: ${p.line}, byte: ${p.byte}): ${err}`,
+            ),
             ErrorKind::Serialize(m) => f.write_fmt(`CSV serialize error: ${m}`),
         }
     }
@@ -1053,7 +1180,7 @@ impl Display for Error {
 ///     _ => panic("unexpected error"),
 /// }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DeserializeError {
     field: Option<u64>,
     msg: String,
@@ -1079,7 +1206,7 @@ impl Display for DeserializeError {
 
 /// Which fields a [`Reader`] removes leading and trailing whitespace from
 /// (see [`ReaderBuilder::trim`]).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trim {
     /// Nothing is trimmed (the default).
     None,
@@ -1093,13 +1220,20 @@ pub enum Trim {
 
 /// What ends a record (see [`ReaderBuilder::terminator`] and
 /// [`WriterBuilder::terminator`]).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Terminator {
     /// `\r`, `\n` or `\r\n` when reading (the reader's default); `\r\n` when
     /// writing.
     CRLF,
     /// The given byte (a writer's default is `Any(b'\n')`).
     Any(u8),
+}
+
+fn is_term(t: Terminator, b: u8) -> bool {
+    match t {
+        Terminator::CRLF => b == b'\r' || b == b'\n',
+        Terminator::Any(x) => b == x,
+    }
 }
 
 /// Builds a [`Reader`] with a configuration.
@@ -1123,7 +1257,7 @@ pub enum Terminator {
 /// let record = rdr.records().next().unwrap().unwrap();
 /// assert_eq(record.get(0), Some("1"));
 /// ```
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ReaderBuilder {
     delimiter: u8,
     has_headers: bool,
@@ -1383,6 +1517,7 @@ impl ReaderBuilder {
             line: 1,
             record: 0,
             headers: None,
+            empty_headers: StringRecord::new(),
             headers_read: false,
             first_len: None,
             done: false,
@@ -1423,7 +1558,7 @@ impl ReaderBuilder {
 /// It reads records from a [`Read`](crate::io::Read) as [`StringRecord`]s
 /// ([`records`](Reader::records), [`read_record`](Reader::read_record)),
 /// [`ByteRecord`]s ([`byte_records`](Reader::byte_records)) or values of a
-/// type that implements [`Deserialize`](crate::serde::Deserialize)
+/// type that implements [`DeserializeOwned`](crate::serde::DeserializeOwned)
 /// ([`deserialize`](Reader::deserialize)). By default the first record is
 /// the header row; [`ReaderBuilder`] configures this and the format. Blank
 /// lines are skipped.
@@ -1454,6 +1589,7 @@ pub struct Reader<R: Read> {
     line: u64,
     record: u64,
     headers: Option<StringRecord>,
+    empty_headers: StringRecord,
     headers_read: bool,
     first_len: Option<u64>,
     done: bool,
@@ -1546,31 +1682,31 @@ impl<R: Read> Reader<R> {
         Ok(Some(self.buf[self.bpos]))
     }
 
-    fn is_term(&self, b: u8) -> bool {
-        match self.cfg.terminator {
-            Terminator::CRLF => b == b'\r' || b == b'\n',
-            Terminator::Any(t) => b == t,
-        }
-    }
-
     // The next record's raw fields (false at the end).
     fn raw_record(&mut self, rec: &mut ByteRecord) -> Result<bool> {
         rec.clear();
+        let term = self.cfg.terminator;
+        let comment = self.cfg.comment;
+        let quoting = self.cfg.quoting;
+        let quote = self.cfg.quote;
+        let delimiter = self.cfg.delimiter;
+        let escape = self.cfg.escape;
+        let double_quote = self.cfg.double_quote;
         // Blank lines and comment lines.
         loop {
             match self.peek_byte()? {
                 None => return Ok(false),
                 Some(b) => {
-                    if self.is_term(b) {
+                    if is_term(term, b) {
                         self.next_byte()?;
                         continue;
                     }
-                    if Some(b) == self.cfg.comment {
+                    if Some(b) == comment {
                         loop {
                             match self.next_byte()? {
                                 None => return Ok(false),
                                 Some(c) => {
-                                    if c == b'\n' || self.is_term(c) {
+                                    if c == b'\n' || is_term(term, c) {
                                         break;
                                     }
                                 }
@@ -1596,15 +1732,14 @@ impl<R: Read> Reader<R> {
                     break;
                 }
             };
-            let c = &self.cfg;
             match state {
                 S_START | S_FIELD => {
-                    if state == S_START && c.quoting && b == c.quote {
+                    if state == S_START && quoting && b == quote {
                         state = S_QUOTED;
-                    } else if b == c.delimiter {
+                    } else if b == delimiter {
                         rec.ends.push(rec.buf.len());
                         state = S_START;
-                    } else if self.is_term(b) {
+                    } else if is_term(term, b) {
                         rec.ends.push(rec.buf.len());
                         break;
                     } else {
@@ -1613,9 +1748,9 @@ impl<R: Read> Reader<R> {
                     }
                 }
                 S_QUOTED => {
-                    if b == c.quote {
+                    if b == quote {
                         state = S_QUOTE_IN_QUOTED;
-                    } else if c.escape == Some(b) {
+                    } else if escape == Some(b) {
                         state = S_ESCAPE;
                     } else {
                         rec.buf.push(b);
@@ -1627,13 +1762,13 @@ impl<R: Read> Reader<R> {
                 }
                 _ => {
                     // After a quote in a quoted field.
-                    if c.double_quote && b == c.quote {
+                    if double_quote && b == quote {
                         rec.buf.push(b);
                         state = S_QUOTED;
-                    } else if b == c.delimiter {
+                    } else if b == delimiter {
                         rec.ends.push(rec.buf.len());
                         state = S_START;
-                    } else if self.is_term(b) {
+                    } else if is_term(term, b) {
                         rec.ends.push(rec.buf.len());
                         break;
                     } else {
@@ -1647,7 +1782,7 @@ impl<R: Read> Reader<R> {
         Ok(true)
     }
 
-    // A record checked for its length (and trimmed as configured).
+    // A record checked for its length.
     fn read_checked(&mut self, rec: &mut ByteRecord) -> Result<bool> {
         if self.done {
             return Ok(false);
@@ -1663,7 +1798,7 @@ impl<R: Read> Reader<R> {
                 if e != n && !self.cfg.flexible {
                     return Err(Error {
                         kind: ErrorKind::UnequalLengths {
-                            pos: rec.pos.clone(),
+                            pos: rec.pos,
                             expected_len: e,
                             len: n,
                         },
@@ -1690,16 +1825,16 @@ impl<R: Read> Reader<R> {
                 rec.rec.clear();
                 Err(Error {
                     kind: ErrorKind::Utf8 {
-                        pos: rec.rec.pos.clone(),
+                        pos: rec.rec.pos,
                         field,
                     },
                 })
             }
             None => {
-                let t = &self.cfg.trim;
-                if *t == Trim::All
-                    || (header && *t == Trim::Headers)
-                    || (!header && *t == Trim::Fields)
+                let t = self.cfg.trim;
+                if t == Trim::All
+                    || (header && t == Trim::Headers)
+                    || (!header && t == Trim::Fields)
                 {
                     rec.trim();
                 }
@@ -1723,12 +1858,12 @@ impl<R: Read> Reader<R> {
         Ok(())
     }
 
-    /// Returns the header row, reading it if no record has been read yet.
+    /// Returns a reference to the header row, reading it if no record has been
+    /// read yet.
     ///
-    /// It is a copy (the crate returns a reference). It is empty if the input
-    /// is empty or, unless [`set_headers`](Reader::set_headers) was called, if
-    /// the reader has no header row ([`ReaderBuilder::has_headers`] off; the
-    /// crate returns the first record then).
+    /// It is empty if the input is empty or, unless
+    /// [`set_headers`](Reader::set_headers) was called, if the reader has no
+    /// header row ([`ReaderBuilder::has_headers`] off).
     ///
     /// # Errors
     ///
@@ -1747,27 +1882,25 @@ impl<R: Read> Reader<R> {
     /// // Reading the headers does not take a record away.
     /// assert_eq(rdr.records().count(), 1);
     /// ```
-    pub fn headers(&mut self) -> Result<StringRecord> {
+    pub fn headers(&mut self) -> Result<&StringRecord> {
         if !self.headers_read && !self.cfg.has_headers {
-            // Without headers the first record stands for them, as the
-            // crate does, but it is still read as a record.
-            return Ok(StringRecord::new());
+            return Ok(&self.empty_headers);
         }
         self.ensure_headers()?;
         match &self.headers {
-            Some(h) => Ok(h.clone()),
-            None => Ok(StringRecord::new()),
+            Some(h) => Ok(h),
+            None => Ok(&self.empty_headers),
         }
     }
 
-    /// Returns the header row as a [`ByteRecord`] (see
+    /// Returns a reference to the header row as a [`ByteRecord`] (see
     /// [`headers`](Reader::headers)).
     ///
     /// # Errors
     ///
     /// As [`headers`](Reader::headers).
-    pub fn byte_headers(&mut self) -> Result<ByteRecord> {
-        Ok(self.headers()?.into_byte_record())
+    pub fn byte_headers(&mut self) -> Result<&ByteRecord> {
+        Ok(self.headers()?.as_byte_record())
     }
 
     /// Sets the header row used by [`deserialize`](Reader::deserialize) and
@@ -1861,7 +1994,14 @@ impl<R: Read> Reader<R> {
     /// ```
     pub fn read_byte_record(&mut self, rec: &mut ByteRecord) -> Result<bool> {
         self.ensure_headers()?;
-        self.read_checked(rec)
+        if !self.read_checked(rec)? {
+            return Ok(false);
+        }
+        let t = self.cfg.trim;
+        if t == Trim::All || t == Trim::Fields {
+            rec.trim();
+        }
+        Ok(true)
     }
 
     /// Returns an iterator over the records after the header row, as
@@ -1882,7 +2022,7 @@ impl<R: Read> Reader<R> {
     ///     .collect();
     /// assert_eq(firsts, Vec::from([String::from("1"), String::from("3")]));
     /// ```
-    pub fn records(&mut self) -> StringRecordsIter<R> {
+    pub fn records(&mut self) -> StringRecordsIter<'_, R> {
         StringRecordsIter { r: self }
     }
 
@@ -1897,9 +2037,8 @@ impl<R: Read> Reader<R> {
     /// let records = Reader::from_reader("a\n1\n2\n".as_bytes()).into_records();
     /// assert_eq(records.count(), 2);
     /// ```
-    pub fn into_records(self) -> StringRecordsIter<R> {
-        let mut me = self;
-        StringRecordsIter { r: &mut me }
+    pub fn into_records(self) -> StringRecordsIntoIter<R> {
+        StringRecordsIntoIter { r: self }
     }
 
     /// Returns an iterator over the records after the header row, as
@@ -1914,8 +2053,14 @@ impl<R: Read> Reader<R> {
     /// let record = rdr.byte_records().next().unwrap().unwrap();
     /// assert_eq(record.get(0), Some(&b"x"[..]));
     /// ```
-    pub fn byte_records(&mut self) -> ByteRecordsIter<R> {
+    pub fn byte_records(&mut self) -> ByteRecordsIter<'_, R> {
         ByteRecordsIter { r: self }
+    }
+
+    /// Returns an iterator over the records after the header row as
+    /// [`ByteRecord`]s, consuming the reader.
+    pub fn into_byte_records(self) -> ByteRecordsIntoIter<R> {
+        ByteRecordsIntoIter { r: self }
     }
 
     /// Returns an iterator over the records after the header row, each
@@ -1926,6 +2071,11 @@ impl<R: Read> Reader<R> {
     /// order; a type that is not a sequence takes the first field. An empty
     /// field is `None` for an `Option`. Numbers and booleans are parsed from
     /// the field's text.
+    ///
+    /// For zero-copy deserialization into types borrowing `&'de str` or
+    /// `&'de [u8]`, read records with [`read_record`](Reader::read_record) or
+    /// [`read_byte_record`](Reader::read_byte_record) and call
+    /// [`StringRecord::deserialize`] or [`ByteRecord::deserialize`].
     ///
     /// # Errors
     ///
@@ -1961,11 +2111,21 @@ impl<R: Read> Reader<R> {
     /// let t = rdr.deserialize::<(u64, String)>().next().unwrap().unwrap();
     /// assert_eq(t, (700000, "Oslo".to_string()));
     /// ```
-    pub fn deserialize<D: Deserialize>(&mut self) -> DeserializeRecordsIter<R, D> {
+    pub fn deserialize<D: DeserializeOwned>(&mut self) -> DeserializeRecordsIter<'_, R, D> {
         DeserializeRecordsIter {
             r: self,
             rec: StringRecord::new(),
-            t: crate::marker::PhantomData,
+            t: PhantomData,
+        }
+    }
+
+    /// Returns an iterator over the records after the header row deserialized
+    /// into values of type `D`, consuming the reader.
+    pub fn into_deserialize<D: DeserializeOwned>(self) -> DeserializeRecordsIntoIter<R, D> {
+        DeserializeRecordsIntoIter {
+            r: self,
+            rec: StringRecord::new(),
+            t: PhantomData,
         }
     }
 
@@ -2029,14 +2189,26 @@ impl<R: Read> Reader<R> {
     }
 }
 
-/// An iterator over the [`StringRecord`]s of a [`Reader`].
+/// An iterator over the [`StringRecord`]s of a borrowed [`Reader`].
 ///
-/// It is returned by [`Reader::records`] and [`Reader::into_records`].
-pub struct StringRecordsIter<R: Read> {
-    r: &mut Reader<R>,
+/// It is returned by [`Reader::records`].
+pub struct StringRecordsIter<'r, R: Read> {
+    r: &'r mut Reader<R>,
 }
 
-impl<R: Read> Iterator for StringRecordsIter<R> {
+impl<'r, R: Read> StringRecordsIter<'r, R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        self.r
+    }
+}
+
+impl<'r, R: Read> Iterator for StringRecordsIter<'r, R> {
     type Item = Result<StringRecord>;
     fn next(&mut self) -> Option<Result<StringRecord>> {
         let mut rec = StringRecord::new();
@@ -2048,14 +2220,62 @@ impl<R: Read> Iterator for StringRecordsIter<R> {
     }
 }
 
-/// An iterator over the [`ByteRecord`]s of a [`Reader`].
+/// An iterator over the [`StringRecord`]s of an owned [`Reader`].
 ///
-/// It is returned by [`Reader::byte_records`].
-pub struct ByteRecordsIter<R: Read> {
-    r: &mut Reader<R>,
+/// It is returned by [`Reader::into_records`].
+pub struct StringRecordsIntoIter<R: Read> {
+    r: Reader<R>,
 }
 
-impl<R: Read> Iterator for ByteRecordsIter<R> {
+impl<R: Read> StringRecordsIntoIter<R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        &self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        &mut self.r
+    }
+
+    /// Drops the iterator and returns the underlying CSV reader.
+    pub fn into_reader(self) -> Reader<R> {
+        self.r
+    }
+}
+
+impl<R: Read> Iterator for StringRecordsIntoIter<R> {
+    type Item = Result<StringRecord>;
+    fn next(&mut self) -> Option<Result<StringRecord>> {
+        let mut rec = StringRecord::new();
+        match self.r.read_record(&mut rec) {
+            Ok(true) => Some(Ok(rec)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// An iterator over the [`ByteRecord`]s of a borrowed [`Reader`].
+///
+/// It is returned by [`Reader::byte_records`].
+pub struct ByteRecordsIter<'r, R: Read> {
+    r: &'r mut Reader<R>,
+}
+
+impl<'r, R: Read> ByteRecordsIter<'r, R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        self.r
+    }
+}
+
+impl<'r, R: Read> Iterator for ByteRecordsIter<'r, R> {
     type Item = Result<ByteRecord>;
     fn next(&mut self) -> Option<Result<ByteRecord>> {
         let mut rec = ByteRecord::new();
@@ -2067,18 +2287,66 @@ impl<R: Read> Iterator for ByteRecordsIter<R> {
     }
 }
 
-/// An iterator over a [`Reader`]'s records deserialized into values of
-/// type `D`.
+/// An iterator over the [`ByteRecord`]s of an owned [`Reader`].
 ///
-/// It is returned by [`Reader::deserialize`].
-pub struct DeserializeRecordsIter<R: Read, D> {
-    r: &mut Reader<R>,
-    // Every record is read into this one.
-    rec: StringRecord,
-    t: crate::marker::PhantomData<D>,
+/// It is returned by [`Reader::into_byte_records`].
+pub struct ByteRecordsIntoIter<R: Read> {
+    r: Reader<R>,
 }
 
-impl<R: Read, D: Deserialize> Iterator for DeserializeRecordsIter<R, D> {
+impl<R: Read> ByteRecordsIntoIter<R> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        &self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        &mut self.r
+    }
+
+    /// Drops the iterator and returns the underlying CSV reader.
+    pub fn into_reader(self) -> Reader<R> {
+        self.r
+    }
+}
+
+impl<R: Read> Iterator for ByteRecordsIntoIter<R> {
+    type Item = Result<ByteRecord>;
+    fn next(&mut self) -> Option<Result<ByteRecord>> {
+        let mut rec = ByteRecord::new();
+        match self.r.read_byte_record(&mut rec) {
+            Ok(true) => Some(Ok(rec)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// An iterator over a borrowed [`Reader`]'s records deserialized into values
+/// of type `D`.
+///
+/// It is returned by [`Reader::deserialize`].
+pub struct DeserializeRecordsIter<'r, R: Read, D> {
+    r: &'r mut Reader<R>,
+    // Every record is read into this one.
+    rec: StringRecord,
+    t: PhantomData<D>,
+}
+
+impl<'r, R: Read, D> DeserializeRecordsIter<'r, R, D> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        self.r
+    }
+}
+
+impl<'r, R: Read, D: DeserializeOwned> Iterator for DeserializeRecordsIter<'r, R, D> {
     type Item = Result<D>;
     fn next(&mut self) -> Option<Result<D>> {
         match self.r.read_record(&mut self.rec) {
@@ -2086,18 +2354,49 @@ impl<R: Read, D: Deserialize> Iterator for DeserializeRecordsIter<R, D> {
             Ok(false) => return None,
             Err(e) => return Some(Err(e)),
         }
-        match D::deserialize(RecordReader {
-            rec: &self.rec,
-            headers: &self.r.headers,
-        }) {
-            Ok(v) => Some(Ok(v)),
-            Err(err) => Some(Err(Error {
-                kind: ErrorKind::Deserialize {
-                    pos: self.rec.rec.pos.clone(),
-                    err,
-                },
-            })),
+        let headers = self.r.headers.as_ref();
+        Some(self.rec.deserialize(headers))
+    }
+}
+
+/// An iterator over an owned [`Reader`]'s records deserialized into values of
+/// type `D`.
+///
+/// It is returned by [`Reader::into_deserialize`].
+pub struct DeserializeRecordsIntoIter<R: Read, D> {
+    r: Reader<R>,
+    // Every record is read into this one.
+    rec: StringRecord,
+    t: PhantomData<D>,
+}
+
+impl<R: Read, D> DeserializeRecordsIntoIter<R, D> {
+    /// Returns a reference to the underlying CSV reader.
+    pub fn reader(&self) -> &Reader<R> {
+        &self.r
+    }
+
+    /// Returns a mutable reference to the underlying CSV reader.
+    pub fn reader_mut(&mut self) -> &mut Reader<R> {
+        &mut self.r
+    }
+
+    /// Drops the iterator and returns the underlying CSV reader.
+    pub fn into_reader(self) -> Reader<R> {
+        self.r
+    }
+}
+
+impl<R: Read, D: DeserializeOwned> Iterator for DeserializeRecordsIntoIter<R, D> {
+    type Item = Result<D>;
+    fn next(&mut self) -> Option<Result<D>> {
+        match self.r.read_record(&mut self.rec) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => return Some(Err(e)),
         }
+        let headers = self.r.headers.as_ref();
+        Some(self.rec.deserialize(headers))
     }
 }
 
@@ -2117,6 +2416,17 @@ impl de::Error for DeserializeError {
     }
 }
 
+impl de::Error for Error {
+    fn custom<T: Display>(msg: T) -> Error {
+        Error {
+            kind: ErrorKind::Deserialize {
+                pos: None,
+                err: derr(None, msg.to_string()),
+            },
+        }
+    }
+}
+
 // An error of field i (unless it says its field already).
 fn at_field(e: DeserializeError, i: usize) -> DeserializeError {
     if e.field.is_some() {
@@ -2126,33 +2436,187 @@ fn at_field(e: DeserializeError, i: usize) -> DeserializeError {
     }
 }
 
-// A record as a value: a struct or map by header names (by position
-// without headers), a tuple or sequence by position, else its first field.
-struct RecordReader {
-    rec: &StringRecord,
-    headers: &Option<StringRecord>,
+fn map_field0<T>(
+    r: crate::result::Result<T, DeserializeError>,
+) -> crate::result::Result<T, DeserializeError> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(at_field(e, 0)),
+    }
 }
 
-impl Deserializer for RecordReader {
+// A record as a value: a struct or map by header names (by position
+// without headers), a tuple or sequence by position, else its first field.
+struct RecordReader<'de> {
+    rec: &'de ByteRecord,
+    headers: Option<&'de ByteRecord>,
+}
+
+impl<'de> RecordReader<'de> {
+    fn first_field(&self) -> crate::result::Result<FieldReader<'de>, DeserializeError> {
+        match self.rec.get(0) {
+            Some(b) => Ok(FieldReader { b, i: 0 }),
+            None => Err(derr(None, "no fields".to_string())),
+        }
+    }
+}
+
+impl<'de> Deserializer<'de> for RecordReader<'de> {
     type Error = DeserializeError;
-    fn deserialize_any<V: Visitor>(
+
+    fn deserialize_any<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        if self.rec.len() == 0 {
-            return Err(derr(None, "no fields".to_string()));
-        }
-        let f = FieldReader {
-            s: self.rec.get(0).unwrap(),
-            i: 0,
-        };
-        match f.deserialize_any(v) {
-            Ok(x) => Ok(x),
-            Err(e) => Err(at_field(e, 0)),
-        }
+        let f = self.first_field()?;
+        map_field0(f.deserialize_any(v))
     }
 
-    fn deserialize_option<V: Visitor>(
+    fn deserialize_bool<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_bool(v))
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i8(v))
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i16(v))
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i32(v))
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i64(v))
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_i128(v))
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u8(v))
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u16(v))
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u32(v))
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u64(v))
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_u128(v))
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_f32(v))
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_f64(v))
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_char(v))
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_str(v))
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_string(v))
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_bytes(v))
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_byte_buf(v))
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
@@ -2162,31 +2626,33 @@ impl Deserializer for RecordReader {
         v.visit_some(self)
     }
 
-    fn deserialize_seq<V: Visitor>(
+    fn deserialize_unit<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        v.visit_seq(Fields {
-            rec: self.rec,
-            i: 0,
-        })
+        let f = self.first_field()?;
+        map_field0(f.deserialize_unit(v))
     }
 
-    fn deserialize_tuple<V: Visitor>(
-        self,
-        len: usize,
-        v: V,
-    ) -> crate::result::Result<V::Value, DeserializeError> {
-        v.visit_seq(Fields {
-            rec: self.rec,
-            i: 0,
-        })
-    }
-
-    fn deserialize_tuple_struct<V: Visitor>(
+    fn deserialize_unit_struct<V: Visitor<'de>>(
         self,
         name: &str,
-        len: usize,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_unit_struct(name, v))
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        v.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(
+        self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         v.visit_seq(Fields {
@@ -2195,7 +2661,30 @@ impl Deserializer for RecordReader {
         })
     }
 
-    fn deserialize_map<V: Visitor>(
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        v.visit_seq(Fields {
+            rec: self.rec,
+            i: 0,
+        })
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _len: usize,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        v.visit_seq(Fields {
+            rec: self.rec,
+            i: 0,
+        })
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
@@ -2209,10 +2698,10 @@ impl Deserializer for RecordReader {
         }
     }
 
-    fn deserialize_struct<V: Visitor>(
+    fn deserialize_struct<V: Visitor<'de>>(
         self,
-        name: &str,
-        fields: &[&str],
+        _name: &str,
+        _fields: &[&str],
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         match self.headers {
@@ -2227,26 +2716,54 @@ impl Deserializer for RecordReader {
             }),
         }
     }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &str,
+        variants: &[&str],
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_enum(name, variants, v))
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_identifier(v))
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        let f = self.first_field()?;
+        map_field0(f.deserialize_ignored_any(v))
+    }
 }
 
 // A record's fields in order.
-struct Fields {
-    rec: &StringRecord,
+struct Fields<'de> {
+    rec: &'de ByteRecord,
     i: usize,
 }
 
-impl SeqAccess for Fields {
+impl<'de> SeqAccess<'de> for Fields<'de> {
     type Error = DeserializeError;
-    fn next_element<T: Deserialize>(
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
-    ) -> crate::result::Result<Option<T>, DeserializeError> {
+        seed: T,
+    ) -> crate::result::Result<Option<T::Value>, DeserializeError> {
         if self.i >= self.rec.len() {
             return Ok(None);
         }
         let i = self.i;
         self.i += 1;
-        match T::deserialize(FieldReader {
-            s: self.rec.get(i).unwrap(),
+        match seed.deserialize(FieldReader {
+            b: self.rec.get(i).unwrap(),
             i,
         }) {
             Ok(x) => Ok(Some(x)),
@@ -2260,206 +2777,303 @@ impl SeqAccess for Fields {
 }
 
 // A record's fields by header name.
-struct Named {
-    rec: &StringRecord,
-    headers: &StringRecord,
+struct Named<'de> {
+    rec: &'de ByteRecord,
+    headers: &'de ByteRecord,
     i: usize,
 }
 
-impl MapAccess for Named {
+impl<'de> MapAccess<'de> for Named<'de> {
     type Error = DeserializeError;
-    fn next_key<K: Deserialize>(&mut self) -> crate::result::Result<Option<K>, DeserializeError> {
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> crate::result::Result<Option<K::Value>, DeserializeError> {
         if self.i >= self.headers.len() || self.i >= self.rec.len() {
             return Ok(None);
         }
-        Ok(Some(K::deserialize(FieldReader {
-            s: self.headers.get(self.i).unwrap(),
+        Ok(Some(seed.deserialize(FieldReader {
+            b: self.headers.get(self.i).unwrap(),
             i: self.i,
         })?))
     }
 
-    fn next_value<T: Deserialize>(&mut self) -> crate::result::Result<T, DeserializeError> {
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
         let i = self.i;
         self.i += 1;
-        match T::deserialize(FieldReader {
-            s: self.rec.get(i).unwrap(),
+        match seed.deserialize(FieldReader {
+            b: self.rec.get(i).unwrap(),
             i,
         }) {
             Ok(x) => Ok(x),
             Err(e) => Err(at_field(e, i)),
         }
     }
+
+    fn size_hint(&self) -> Option<usize> {
+        let n = if self.headers.len() < self.rec.len() {
+            self.headers.len()
+        } else {
+            self.rec.len()
+        };
+        Some(n - self.i)
+    }
 }
 
-// A field's text as the value its type asks for.
-struct FieldReader {
-    s: &str,
+// A field's bytes as the value its type asks for.
+struct FieldReader<'de> {
+    b: &'de [u8],
     i: usize,
 }
 
-impl FieldReader {
+impl<'de> FieldReader<'de> {
     fn fail<T>(&self, msg: String) -> crate::result::Result<T, DeserializeError> {
         Err(derr(Some(self.i), msg))
     }
+
+    fn as_str(&self) -> crate::result::Result<&'de str, DeserializeError> {
+        match crate::str::from_utf8(self.b) {
+            Ok(s) => Ok(s),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
 }
 
-impl Deserializer for FieldReader {
+impl<'de> Deserializer<'de> for FieldReader<'de> {
     type Error = DeserializeError;
-    fn deserialize_any<V: Visitor>(
+
+    fn deserialize_any<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        v.visit_str(self.s)
+        match crate::str::from_utf8(self.b) {
+            Ok(s) => v.visit_borrowed_str(s),
+            Err(_) => v.visit_borrowed_bytes(self.b),
+        }
     }
 
-    fn deserialize_bool<V: Visitor>(
+    fn deserialize_bool<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        match self.s {
+        match self.as_str()? {
             "true" => v.visit_bool(true),
             "false" => v.visit_bool(false),
             _ => self.fail("provided string was not `true` or `false`".to_string()),
         }
     }
 
-    fn deserialize_i8<V: Visitor>(self, v: V) -> crate::result::Result<V::Value, DeserializeError> {
-        self.deserialize_i64(v)
-    }
-
-    fn deserialize_i16<V: Visitor>(
+    fn deserialize_i8<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         self.deserialize_i64(v)
     }
 
-    fn deserialize_i32<V: Visitor>(
+    fn deserialize_i16<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         self.deserialize_i64(v)
     }
 
-    fn deserialize_i64<V: Visitor>(
+    fn deserialize_i32<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        match self.s.parse::<i64>() {
+        self.deserialize_i64(v)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<i64>() {
             Ok(x) => v.visit_i64(x),
             Err(e) => self.fail(e.to_string()),
         }
     }
 
-    fn deserialize_u8<V: Visitor>(self, v: V) -> crate::result::Result<V::Value, DeserializeError> {
-        self.deserialize_u64(v)
+    fn deserialize_i128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<i128>() {
+            Ok(x) => v.visit_i128(x),
+            Err(e) => self.fail(e.to_string()),
+        }
     }
 
-    fn deserialize_u16<V: Visitor>(
+    fn deserialize_u8<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         self.deserialize_u64(v)
     }
 
-    fn deserialize_u32<V: Visitor>(
+    fn deserialize_u16<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         self.deserialize_u64(v)
     }
 
-    fn deserialize_u64<V: Visitor>(
+    fn deserialize_u32<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        match self.s.parse::<u64>() {
+        self.deserialize_u64(v)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<u64>() {
             Ok(x) => v.visit_u64(x),
             Err(e) => self.fail(e.to_string()),
         }
     }
 
-    fn deserialize_f32<V: Visitor>(
+    fn deserialize_u128<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        match self.as_str()?.parse::<u128>() {
+            Ok(x) => v.visit_u128(x),
+            Err(e) => self.fail(e.to_string()),
+        }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         self.deserialize_f64(v)
     }
 
-    fn deserialize_f64<V: Visitor>(
+    fn deserialize_f64<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        match self.s.parse::<f64>() {
+        match self.as_str()?.parse::<f64>() {
             Ok(x) => v.visit_f64(x),
             Err(e) => self.fail(e.to_string()),
         }
     }
 
-    fn deserialize_char<V: Visitor>(
+    fn deserialize_char<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        let mut cs = self.s.chars();
+        let s = self.as_str()?;
+        let mut cs = s.chars();
         match (cs.next(), cs.next()) {
             (Some(c), None) => v.visit_char(c),
-            _ => self.fail(`expected single character but got ${self.s.chars().count()} characters in '${self.s}'`.to_string()),
+            _ => self.fail(
+                `expected single character but got ${s.chars().count()} characters in '${s}'`
+                    .to_string(),
+            ),
         }
     }
 
-    fn deserialize_option<V: Visitor>(
+    fn deserialize_str<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        if self.s.len() == 0 {
+        v.visit_borrowed_str(self.as_str()?)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_str(self.as_str()?)
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_bytes(self.b)
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_bytes(self.b)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        if self.b.len() == 0 {
             return v.visit_none();
         }
         v.visit_some(self)
     }
 
-    fn deserialize_unit<V: Visitor>(
+    fn deserialize_unit<V: Visitor<'de>>(
         self,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
-        if self.s.len() == 0 {
+        if self.b.len() == 0 {
             return v.visit_unit();
         }
-        self.fail(`expected an empty field but got '${self.s}'`.to_string())
+        let s = String::from_utf8_lossy(self.b);
+        self.fail(`expected an empty field but got '${s}'`.to_string())
     }
 
-    fn deserialize_newtype_struct<V: Visitor>(
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        name: &str,
+        _name: &str,
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         v.visit_newtype_struct(self)
     }
 
-    fn deserialize_enum<V: Visitor>(
+    fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &str,
-        variants: &[&str],
+        _name: &str,
+        _variants: &[&str],
         v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         v.visit_enum(UnitVariant {
-            s: self.s,
+            b: self.b,
             i: self.i,
         })
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(
+        self,
+        v: V,
+    ) -> crate::result::Result<V::Value, DeserializeError> {
+        v.visit_borrowed_str(self.as_str()?)
     }
 }
 
 // A unit variant named by a field.
-struct UnitVariant {
-    s: &str,
+struct UnitVariant<'de> {
+    b: &'de [u8],
     i: usize,
 }
 
-impl EnumAccess for UnitVariant {
+impl<'de> EnumAccess<'de> for UnitVariant<'de> {
     type Error = DeserializeError;
     type Variant = UnitOnly;
-    fn variant<V: Deserialize>(self) -> crate::result::Result<(V, UnitOnly), DeserializeError> {
-        let v = V::deserialize(FieldReader {
-            s: self.s,
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> crate::result::Result<(V::Value, UnitOnly), DeserializeError> {
+        let v = seed.deserialize(FieldReader {
+            b: self.b,
             i: self.i,
         })?;
         Ok((v, UnitOnly { i: self.i }))
@@ -2470,23 +3084,27 @@ struct UnitOnly {
     i: usize,
 }
 
-impl VariantAccess for UnitOnly {
+impl<'de> VariantAccess<'de> for UnitOnly {
     type Error = DeserializeError;
+
     fn unit_variant(self) -> crate::result::Result<(), DeserializeError> {
         Ok(())
     }
 
-    fn newtype_variant<T: Deserialize>(self) -> crate::result::Result<T, DeserializeError> {
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        _seed: T,
+    ) -> crate::result::Result<T::Value, DeserializeError> {
         Err(derr(
             Some(self.i),
             "a field holds a unit variant only".to_string(),
         ))
     }
 
-    fn tuple_variant<V: Visitor>(
+    fn tuple_variant<V: Visitor<'de>>(
         self,
-        len: usize,
-        v: V,
+        _len: usize,
+        _v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         Err(derr(
             Some(self.i),
@@ -2494,10 +3112,10 @@ impl VariantAccess for UnitOnly {
         ))
     }
 
-    fn struct_variant<V: Visitor>(
+    fn struct_variant<V: Visitor<'de>>(
         self,
-        fields: &[&str],
-        v: V,
+        _fields: &[&str],
+        _v: V,
     ) -> crate::result::Result<V::Value, DeserializeError> {
         Err(derr(
             Some(self.i),
@@ -2522,7 +3140,7 @@ impl VariantAccess for UnitOnly {
 /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
 /// assert_eq(out, "\"a\",1.5,\"b c\"\n");
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuoteStyle {
     /// Only fields that need it (the default): those that contain the
     /// delimiter, the quote character, `\r` or `\n`, and an empty field that is
@@ -2558,7 +3176,7 @@ pub enum QuoteStyle {
 /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
 /// assert_eq(out, "a\tb\r\n1\t2\r\n");
 /// ```
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct WriterBuilder {
     delimiter: u8,
     has_headers: bool,
@@ -2734,8 +3352,9 @@ impl WriterBuilder {
     /// Builds a [`Writer`] with this configuration that writes to `w`.
     ///
     /// The writer is buffered: there is no need to wrap `w` in a
-    /// [`BufWriter`](crate::io::BufWriter). Call [`Writer::flush`] or
-    /// [`Writer::into_inner`] at the end.
+    /// [`BufWriter`](crate::io::BufWriter). Buffered data is flushed when the
+    /// writer is dropped, though calling [`Writer::flush`] or
+    /// [`Writer::into_inner`] lets you handle I/O errors.
     ///
     /// # Examples
     ///
@@ -2749,7 +3368,7 @@ impl WriterBuilder {
     pub fn from_writer<W: Write>(&self, w: W) -> Writer<W> {
         Writer {
             cfg: self.clone(),
-            wtr: w,
+            wtr: Some(w),
             buf: Vec::new(),
             fields_in_record: 0,
             first_len: None,
@@ -2794,9 +3413,9 @@ impl WriterBuilder {
 /// [`serialize`](Writer::serialize). Fields are quoted when needed.
 /// [`WriterBuilder`] configures the format.
 ///
-/// The output is buffered and, as navi has no `Drop`, nothing flushes it
-/// for you: call [`flush`](Writer::flush) or
-/// [`into_inner`](Writer::into_inner) when done.
+/// The output is buffered and flushed on drop (ignoring errors); call
+/// [`flush`](Writer::flush) or [`into_inner`](Writer::into_inner) when done to
+/// observe any I/O errors.
 ///
 /// # Examples
 ///
@@ -2814,11 +3433,19 @@ impl WriterBuilder {
 /// ```
 pub struct Writer<W: Write> {
     cfg: WriterBuilder,
-    wtr: W,
+    wtr: Option<W>,
     buf: Vec<u8>,
     fields_in_record: u64,
     first_len: Option<u64>,
     header_done: bool,
+}
+
+impl<W: Write> Drop for Writer<W> {
+    fn drop(&mut self) {
+        if self.wtr.is_some() {
+            let _ = self.flush();
+        }
+    }
 }
 
 impl Writer<crate::fs::File> {
@@ -2903,37 +3530,41 @@ impl<W: Write> Writer<W> {
     }
 
     fn field(&mut self, f: &[u8], only: bool) {
+        let delimiter = self.cfg.delimiter;
+        let quote_style = self.cfg.quote_style;
+        let quote = self.cfg.quote;
+        let escape = self.cfg.escape;
+        let double_quote = self.cfg.double_quote;
         if self.fields_in_record > 0 {
-            self.buf.push(self.cfg.delimiter);
+            self.buf.push(delimiter);
         }
         self.fields_in_record += 1;
-        let c = &self.cfg;
-        let needs = match c.quote_style {
+        let needs = match quote_style {
             QuoteStyle::Always => true,
             QuoteStyle::Never => false,
             QuoteStyle::NonNumeric => !numeric(f),
             QuoteStyle::Necessary => {
                 (only && f.len() == 0)
                     || f.iter()
-                        .any(|b| *b == c.delimiter || *b == c.quote || *b == b'\r' || *b == b'\n')
+                        .any(|b| *b == delimiter || *b == quote || *b == b'\r' || *b == b'\n')
             }
         };
         if !needs {
             self.buf.extend_from_slice(f);
             return;
         }
-        self.buf.push(c.quote);
+        self.buf.push(quote);
         for b in f.iter() {
-            if *b == c.quote {
-                if c.double_quote {
-                    self.buf.push(c.quote);
+            if *b == quote {
+                if double_quote {
+                    self.buf.push(quote);
                 } else {
-                    self.buf.push(c.escape);
+                    self.buf.push(escape);
                 }
             }
             self.buf.push(*b);
         }
-        self.buf.push(c.quote);
+        self.buf.push(quote);
     }
 
     // Ends the current record.
@@ -3076,13 +3707,13 @@ impl<W: Write> Writer<W> {
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
     /// assert_eq(out, "a,1,true\n");
     /// ```
-    pub fn serialize<T: Serialize>(&mut self, x: &T) -> Result<()> {
-        let rec = &mut RecordWriter {
+    pub fn serialize<T: Serialize + ?Sized>(&mut self, x: &T) -> Result<()> {
+        let mut rec = RecordWriter {
             names: Vec::new(),
             fields: Vec::new(),
             is_struct: false,
         };
-        x.serialize(&mut *rec)?;
+        x.serialize(&mut rec)?;
         if rec.is_struct && self.cfg.has_headers && !self.header_done {
             self.header_done = true;
             self.write_record(rec.names.iter())?;
@@ -3093,7 +3724,7 @@ impl<W: Write> Writer<W> {
 
     fn flush_buf(&mut self) -> Result<()> {
         if self.buf.len() > 0 {
-            self.wtr.write_all(self.buf.as_slice())?;
+            self.wtr.as_mut().unwrap().write_all(self.buf.as_slice())?;
             self.buf.clear();
         }
         Ok(())
@@ -3101,8 +3732,8 @@ impl<W: Write> Writer<W> {
 
     /// Writes the buffered records to the underlying writer and flushes it.
     ///
-    /// navi has no `Drop`, so this (or [`into_inner`](Writer::into_inner)) must
-    /// be called when done writing, or the buffered records are lost.
+    /// Dropping the writer also flushes, but ignores any error; call this (or
+    /// [`into_inner`](Writer::into_inner)) when done to check for errors.
     ///
     /// # Errors
     ///
@@ -3121,7 +3752,7 @@ impl<W: Write> Writer<W> {
     /// ```
     pub fn flush(&mut self) -> Result<()> {
         self.flush_buf()?;
-        self.wtr.flush()?;
+        self.wtr.as_mut().unwrap().flush()?;
         Ok(())
     }
 
@@ -3143,13 +3774,19 @@ impl<W: Write> Writer<W> {
     /// ```
     pub fn into_inner(mut self) -> Result<W> {
         self.flush()?;
-        Ok(self.wtr)
+        Ok(self.wtr.take().unwrap())
     }
 
     /// Returns a reference to the underlying writer (records still buffered are
     /// not in it yet).
     pub fn get_ref(&self) -> &W {
-        &self.wtr
+        self.wtr.as_ref().unwrap()
+    }
+
+    /// Returns a mutable reference to the underlying writer (records still
+    /// buffered are not in it yet).
+    pub fn get_mut(&mut self) -> &mut W {
+        self.wtr.as_mut().unwrap()
     }
 }
 
@@ -3174,16 +3811,16 @@ struct RecordWriter {
     is_struct: bool,
 }
 
-impl Serializer for &mut RecordWriter {
+impl<'a> Serializer for &'a mut RecordWriter {
     type Ok = ();
     type Error = Error;
-    type SerializeSeq = RecordFields;
-    type SerializeTuple = RecordFields;
-    type SerializeTupleStruct = RecordFields;
-    type SerializeTupleVariant = RecordFields;
-    type SerializeMap = RecordFields;
-    type SerializeStruct = RecordFields;
-    type SerializeStructVariant = RecordFields;
+    type SerializeSeq = RecordFields<'a>;
+    type SerializeTuple = RecordFields<'a>;
+    type SerializeTupleStruct = RecordFields<'a>;
+    type SerializeTupleVariant = RecordFields<'a>;
+    type SerializeMap = RecordFields<'a>;
+    type SerializeStruct = RecordFields<'a>;
+    type SerializeStructVariant = RecordFields<'a>;
 
     fn serialize_bool(self, v: bool) -> Result<()> {
         self.one(FieldWriter.serialize_bool(v)?)
@@ -3193,8 +3830,16 @@ impl Serializer for &mut RecordWriter {
         self.one(FieldWriter.serialize_i64(v)?)
     }
 
+    fn serialize_i128(self, v: i128) -> Result<()> {
+        self.one(FieldWriter.serialize_i128(v)?)
+    }
+
     fn serialize_u64(self, v: u64) -> Result<()> {
         self.one(FieldWriter.serialize_u64(v)?)
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<()> {
+        self.one(FieldWriter.serialize_u128(v)?)
     }
 
     fn serialize_f32(self, v: f32) -> Result<()> {
@@ -3209,7 +3854,7 @@ impl Serializer for &mut RecordWriter {
         self.one(v.to_string())
     }
 
-    fn serialize_bytes(self, v: &[u8]) -> Result<()> {
+    fn serialize_bytes(self, _v: &[u8]) -> Result<()> {
         Err(not_field("bytes"))
     }
 
@@ -3217,7 +3862,7 @@ impl Serializer for &mut RecordWriter {
         self.one(String::new())
     }
 
-    fn serialize_some<T: Serialize>(self, value: &T) -> Result<()> {
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
         value.serialize(self)
     }
 
@@ -3225,66 +3870,66 @@ impl Serializer for &mut RecordWriter {
         self.one(String::new())
     }
 
-    fn serialize_unit_struct(self, name: &str) -> Result<()> {
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
         self.one(String::new())
     }
 
-    fn serialize_unit_variant(self, name: &str, variant_index: u32, variant: &str) -> Result<()> {
+    fn serialize_unit_variant(self, _name: &str, _variant_index: u32, variant: &str) -> Result<()> {
         self.one(variant.to_string())
     }
 
-    fn serialize_newtype_struct<T: Serialize>(self, name: &str, value: &T) -> Result<()> {
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &str, value: &T) -> Result<()> {
         value.serialize(self)
     }
 
-    fn serialize_newtype_variant<T: Serialize>(
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-        value: &T,
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _value: &T,
     ) -> Result<()> {
         Err(not_field("a newtype variant"))
     }
 
-    fn serialize_seq(self, len: Option<usize>) -> Result<RecordFields> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<RecordFields<'a>> {
         Ok(RecordFields { rec: self })
     }
 
-    fn serialize_tuple(self, len: usize) -> Result<RecordFields> {
+    fn serialize_tuple(self, _len: usize) -> Result<RecordFields<'a>> {
         Ok(RecordFields { rec: self })
     }
 
-    fn serialize_tuple_struct(self, name: &str, len: usize) -> Result<RecordFields> {
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<RecordFields<'a>> {
         Ok(RecordFields { rec: self })
     }
 
     fn serialize_tuple_variant(
         self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-        len: usize,
-    ) -> Result<RecordFields> {
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<RecordFields<'a>> {
         Err(not_field("a tuple variant"))
     }
 
-    fn serialize_map(self, len: Option<usize>) -> Result<RecordFields> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<RecordFields<'a>> {
         Err(not_field("a map"))
     }
 
-    fn serialize_struct(self, name: &str, len: usize) -> Result<RecordFields> {
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<RecordFields<'a>> {
         self.is_struct = true;
         Ok(RecordFields { rec: self })
     }
 
     fn serialize_struct_variant(
         self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-        len: usize,
-    ) -> Result<RecordFields> {
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<RecordFields<'a>> {
         Err(not_field("a struct variant"))
     }
 }
@@ -3297,22 +3942,23 @@ impl RecordWriter {
 }
 
 // The fields of a record (a struct's, tuple's or sequence's).
-struct RecordFields {
-    rec: &mut RecordWriter,
+struct RecordFields<'a> {
+    rec: &'a mut RecordWriter,
 }
 
-impl RecordFields {
-    fn add<T: Serialize>(&mut self, value: &T) -> Result<()> {
+impl<'a> RecordFields<'a> {
+    fn add<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         let s = value.serialize(FieldWriter)?;
         self.rec.fields.push(s);
         Ok(())
     }
 }
 
-impl SerializeSeq for RecordFields {
+impl<'a> SerializeSeq for RecordFields<'a> {
     type Ok = ();
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.add(value)
     }
 
@@ -3321,10 +3967,11 @@ impl SerializeSeq for RecordFields {
     }
 }
 
-impl SerializeTuple for RecordFields {
+impl<'a> SerializeTuple for RecordFields<'a> {
     type Ok = ();
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.add(value)
     }
 
@@ -3333,10 +3980,11 @@ impl SerializeTuple for RecordFields {
     }
 }
 
-impl SerializeTupleStruct for RecordFields {
+impl<'a> SerializeTupleStruct for RecordFields<'a> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.add(value)
     }
 
@@ -3345,10 +3993,11 @@ impl SerializeTupleStruct for RecordFields {
     }
 }
 
-impl SerializeTupleVariant for RecordFields {
+impl<'a> SerializeTupleVariant for RecordFields<'a> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.add(value)
     }
 
@@ -3357,14 +4006,15 @@ impl SerializeTupleVariant for RecordFields {
     }
 }
 
-impl SerializeMap for RecordFields {
+impl<'a> SerializeMap for RecordFields<'a> {
     type Ok = ();
     type Error = Error;
-    fn serialize_key<T: Serialize>(&mut self, key: &T) -> Result<()> {
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, _key: &T) -> Result<()> {
         Err(not_field("a map"))
     }
 
-    fn serialize_value<T: Serialize>(&mut self, value: &T) -> Result<()> {
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
         Err(not_field("a map"))
     }
 
@@ -3373,10 +4023,11 @@ impl SerializeMap for RecordFields {
     }
 }
 
-impl SerializeStruct for RecordFields {
+impl<'a> SerializeStruct for RecordFields<'a> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
         self.rec.names.push(key.to_string());
         self.add(value)
     }
@@ -3386,10 +4037,11 @@ impl SerializeStruct for RecordFields {
     }
 }
 
-impl SerializeStructVariant for RecordFields {
+impl<'a> SerializeStructVariant for RecordFields<'a> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
         Err(not_field("a struct variant"))
     }
 
@@ -3424,7 +4076,15 @@ impl Serializer for FieldWriter {
         Ok(v.to_string())
     }
 
+    fn serialize_i128(self, v: i128) -> Result<String> {
+        Ok(v.to_string())
+    }
+
     fn serialize_u64(self, v: u64) -> Result<String> {
+        Ok(v.to_string())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<String> {
         Ok(v.to_string())
     }
 
@@ -3444,7 +4104,7 @@ impl Serializer for FieldWriter {
         Ok(v.to_string())
     }
 
-    fn serialize_bytes(self, v: &[u8]) -> Result<String> {
+    fn serialize_bytes(self, _v: &[u8]) -> Result<String> {
         Err(not_field("bytes"))
     }
 
@@ -3452,7 +4112,7 @@ impl Serializer for FieldWriter {
         Ok(String::new())
     }
 
-    fn serialize_some<T: Serialize>(self, value: &T) -> Result<String> {
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<String> {
         value.serialize(self)
     }
 
@@ -3460,73 +4120,77 @@ impl Serializer for FieldWriter {
         Ok(String::new())
     }
 
-    fn serialize_unit_struct(self, name: &str) -> Result<String> {
+    fn serialize_unit_struct(self, _name: &str) -> Result<String> {
         Ok(String::new())
     }
 
     fn serialize_unit_variant(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
     ) -> Result<String> {
         Ok(variant.to_string())
     }
 
-    fn serialize_newtype_struct<T: Serialize>(self, name: &str, value: &T) -> Result<String> {
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        value: &T,
+    ) -> Result<String> {
         value.serialize(self)
     }
 
-    fn serialize_newtype_variant<T: Serialize>(
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
         name: &str,
-        variant_index: u32,
+        _variant_index: u32,
         variant: &str,
-        value: &T,
+        _value: &T,
     ) -> Result<String> {
         Err(not_field(
             `variant ${name}::${variant}`.to_string().as_str(),
         ))
     }
 
-    fn serialize_seq(self, len: Option<usize>) -> Result<NoCompound> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<NoCompound> {
         Err(not_field("a sequence"))
     }
 
-    fn serialize_tuple(self, len: usize) -> Result<NoCompound> {
+    fn serialize_tuple(self, _len: usize) -> Result<NoCompound> {
         Err(not_field("a tuple"))
     }
 
-    fn serialize_tuple_struct(self, name: &str, len: usize) -> Result<NoCompound> {
+    fn serialize_tuple_struct(self, name: &str, _len: usize) -> Result<NoCompound> {
         Err(not_field(name))
     }
 
     fn serialize_tuple_variant(
         self,
         name: &str,
-        variant_index: u32,
+        _variant_index: u32,
         variant: &str,
-        len: usize,
+        _len: usize,
     ) -> Result<NoCompound> {
         Err(not_field(
             `variant ${name}::${variant}`.to_string().as_str(),
         ))
     }
 
-    fn serialize_map(self, len: Option<usize>) -> Result<NoCompound> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<NoCompound> {
         Err(not_field("a map"))
     }
 
-    fn serialize_struct(self, name: &str, len: usize) -> Result<NoCompound> {
+    fn serialize_struct(self, name: &str, _len: usize) -> Result<NoCompound> {
         Err(not_field(name))
     }
 
     fn serialize_struct_variant(
         self,
         name: &str,
-        variant_index: u32,
+        _variant_index: u32,
         variant: &str,
-        len: usize,
+        _len: usize,
     ) -> Result<NoCompound> {
         Err(not_field(
             `variant ${name}::${variant}`.to_string().as_str(),
@@ -3540,7 +4204,8 @@ struct NoCompound;
 impl SerializeSeq for NoCompound {
     type Ok = String;
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
         Ok(())
     }
 
@@ -3552,7 +4217,8 @@ impl SerializeSeq for NoCompound {
 impl SerializeTuple for NoCompound {
     type Ok = String;
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
         Ok(())
     }
 
@@ -3564,7 +4230,8 @@ impl SerializeTuple for NoCompound {
 impl SerializeTupleStruct for NoCompound {
     type Ok = String;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
         Ok(())
     }
 
@@ -3576,7 +4243,8 @@ impl SerializeTupleStruct for NoCompound {
 impl SerializeTupleVariant for NoCompound {
     type Ok = String;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
         Ok(())
     }
 
@@ -3588,11 +4256,12 @@ impl SerializeTupleVariant for NoCompound {
 impl SerializeMap for NoCompound {
     type Ok = String;
     type Error = Error;
-    fn serialize_key<T: Serialize>(&mut self, key: &T) -> Result<()> {
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, _key: &T) -> Result<()> {
         Ok(())
     }
 
-    fn serialize_value<T: Serialize>(&mut self, value: &T) -> Result<()> {
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
         Ok(())
     }
 
@@ -3604,7 +4273,8 @@ impl SerializeMap for NoCompound {
 impl SerializeStruct for NoCompound {
     type Ok = String;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
         Ok(())
     }
 
@@ -3616,7 +4286,8 @@ impl SerializeStruct for NoCompound {
 impl SerializeStructVariant for NoCompound {
     type Ok = String;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<()> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
         Ok(())
     }
 
@@ -3629,7 +4300,7 @@ impl crate::error::Error for DeserializeError {}
 
 impl crate::error::Error for Error {
     /// The I/O error, or why a record does not fit its type.
-    fn source(&self) -> Option<&dyn crate::error::Error> {
+    fn source(&self) -> Option<&(dyn crate::error::Error + 'static)> {
         match &self.kind {
             ErrorKind::Io(e) => Some(e),
             ErrorKind::Deserialize { err, .. } => Some(err),

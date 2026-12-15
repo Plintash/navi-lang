@@ -472,9 +472,6 @@ pub struct Crate {
     pub sources: HashMap<String, Ref<SourceFile>>,
     /// Its files came from its export data (crate::navih).
     pub preloaded: bool,
-    /// It is checked and compiled with ownership semantics: its program's
-    /// std says #![ownership] (docs/ownership.md, section 7).
-    pub ownership: bool,
 }
 
 impl Crate {
@@ -545,52 +542,6 @@ pub struct Resolver {
 impl Resolver {
     pub fn errorf(&mut self, f: Option<Ref<File>>, pos: Pos, msg: String) {
         self.errs.errorf(f, pos, msg);
-    }
-
-    // The program's semantics: ownership when its std says #![ownership]
-    // (only std may), and then every crate has it; syntax only ownership
-    // semantics has is an error in a program of the old one
-    // (SourceFile::own_syntax).
-    fn semantics(&mut self) {
-        let mut own = false;
-        let mut crates = self.info.crates.clone();
-        for c in crates.iter() {
-            if c.files.len() == 0 {
-                continue;
-            }
-            let root = c.files[0];
-            for a in root.attrs.iter() {
-                if a.inner
-                    && a.path.segments.len() == 1
-                    && a.path.segments[0].name.value == "ownership"
-                {
-                    if c.is_std {
-                        own = true;
-                    } else {
-                        self.errorf(
-                            Some(root.file),
-                            a.hash,
-                            "only std may say #![ownership]".to_string(),
-                        );
-                    }
-                }
-            }
-        }
-        for c in crates.iter_mut() {
-            c.ownership = own;
-            if own {
-                continue;
-            }
-            for (_, f) in c.sources.iter() {
-                for (pos, what) in f.own_syntax.iter() {
-                    self.errorf(
-                        Some(f.file),
-                        *pos,
-                        `${what} needs ownership semantics (a std with #![ownership], docs/ownership.md)`.to_string(),
-                    );
-                }
-            }
-        }
     }
 
     pub fn new_def(
@@ -709,7 +660,6 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
             prelude: None,
             sources: HashMap::new(),
             preloaded: false,
-            ownership: false,
         });
         r.crates.insert(spec.name.clone(), c);
         r.info.crates.push(c);
@@ -718,7 +668,6 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
     }
     crate::driver::phase("resolve: load");
     let std = r.crates.get(&"std".to_string()).map(|c| *c);
-    r.semantics();
     for spec in specs.iter() {
         let mut c = r.crates[&spec.name];
         // A dependency is "alias=crate" (the name the crate uses for it), or

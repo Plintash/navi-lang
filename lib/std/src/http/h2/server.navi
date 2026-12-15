@@ -1,23 +1,34 @@
-// An HTTP/2 connection served (as Go's http2 serverConn): requests come as
-// streams, each answered by the handler on a thread of its own.
+// Async HTTP/2 server connection: requests arrive as streams, each answered
+// by the async handler on its own spawned task with panic recovery.
 
 use crate::{
+    any::Any,
+    boxed::Box,
+    future::Future,
     http::{
         Body, HeaderMap, Method, Request, Response, StatusCode, Version,
-        h2::{self, BodyReader, Core, H2Error, Settings, Stream},
+        h2::{self, BodyReader, Core, H2Error, PrefixReader, Settings, Stream},
         hpack::HeaderField,
         wire::{self, NetStream},
     },
-    io::{self, BufReader, Read},
-    net::{Conn, SocketAddr},
-    time::Duration,
+    io::{self, AsyncReadExt},
+    net::SocketAddr,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
     url::Url,
 };
 
+pub(crate) type BoxHandler =
+    Arc<Box<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>>;
+
+#[derive(Clone)]
 pub(crate) struct Config {
     pub max_header_bytes: usize,
     pub idle_timeout: Option<Duration>,
-    pub scheme: &str,
+    pub scheme: &'static str,
     // (Requests without :authority or Host.)
     pub addr: String,
 }
@@ -27,107 +38,158 @@ const MAX_STREAMS: u32 = 250;
 // The receive windows: a stream's and the connection's (Go's 1 MiB).
 const WINDOW: u32 = 1048576;
 
-/// Serves HTTP/2 on a connection whose reader r is past the client's
-/// preface if preface_read; returns when the connection ends.
-pub(crate) fn serve(
-    net: NetStream,
-    r: &mut BufReader<NetStream>,
+// Wraps a future so panics during poll are caught instead of aborting the task.
+struct CatchUnwindFut<F> {
+    fut: F,
+}
+
+impl<F: Future> Future for CatchUnwindFut<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        let this = unsafe { self.get_unchecked_mut() };
+        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+        match catch_unwind(AssertUnwindSafe(|| fut.poll(cx))) {
+            Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(p) => Poll::Ready(Err(p)),
+        }
+    }
+}
+
+// RAII guard ensuring `ConnState::handlers` is always decremented when a
+// spawned stream task exits (normal completion, panic, or cancellation).
+struct HandlerGuard {
+    c: Arc<Core>,
+}
+
+impl crate::ops::Drop for HandlerGuard {
+    fn drop(&mut self) {
+        let mut state = self.c.mu.lock().unwrap();
+        state.handlers -= 1;
+        if state.handlers == 0 && state.streams.len() == 0 {
+            state.idle_since = Instant::now();
+        }
+    }
+}
+
+/// Serves HTTP/2 on a connection whose buffered reader `r` is past the client's
+/// preface if `preface_read`; returns when the connection ends.
+pub(crate) async fn serve(
+    mut r: crate::io::aio::BufReader<NetStream>,
     preface_read: bool,
-    cfg: &Config,
+    cfg: Config,
     remote: SocketAddr,
-    handler: &dyn Fn(&mut Request) -> Response,
+    handler: BoxHandler,
 ) {
     if !preface_read {
         let mut p = [0u8; 24];
-        if r.read_exact(&mut p).is_err() || &p[..] != h2::PREFACE.as_bytes() {
-            net.close();
+        if r.read_exact(&mut p).await.is_err() || &p[..] != h2::PREFACE.as_bytes() {
+            let mut net = r.into_inner();
+            let _ = net.shutdown().await;
             return;
         }
     }
-    let c = Core::new(
-        net.clone(),
-        true,
-        &Settings {
-            stream_window: WINDOW,
-            conn_window: WINDOW,
-            max_streams: MAX_STREAMS,
-            max_header_bytes: cfg.max_header_bytes,
-        },
-    );
+    let leftover = r.buffer().to_vec();
+    let net = r.into_inner();
+    let (rh, wh) = io::aio::split(net);
+    let settings = Settings {
+        stream_window: WINDOW,
+        conn_window: WINDOW,
+        max_streams: MAX_STREAMS,
+        max_header_bytes: cfg.max_header_bytes,
+    };
+    let (c, writer_handle) = Core::new(wh, true, &settings, true);
     if let Some(d) = cfg.idle_timeout {
-        c.idle_timeout(d);
+        Core::start_idle_timeout(&c, d);
     }
-    // (The TLS handshake's deadlines.)
-    let _ = net.set_deadline(None);
-    c.read_loop(
-        r,
+    let mut fr = io::aio::BufReader::with_capacity(65536, PrefixReader::new(leftover, rh));
+    let cfg = Arc::new(cfg);
+    let rc = c.clone();
+    rc.read_loop(
+        &mut fr,
+        writer_handle,
         |id: u32, fields: Vec<HeaderField>, end: bool| -> Result<(), H2Error> {
-            on_headers(c, cfg, remote.clone(), handler, id, fields, end)
+            on_headers(&rc, &cfg, remote, &handler, id, fields, end)
         },
-    );
+    )
+    .await;
 }
 
 fn on_headers(
-    c: &mut Core,
-    cfg: &Config,
+    c: &Arc<Core>,
+    cfg: &Arc<Config>,
     remote: SocketAddr,
-    handler: &dyn Fn(&mut Request) -> Response,
+    handler: &BoxHandler,
     id: u32,
     fields: Vec<HeaderField>,
     end: bool,
 ) -> Result<(), H2Error> {
-    c.mu.lock();
-    if let Some(s) = c.streams.get(&id) {
-        // Trailers: they end the stream (and are dropped).
-        let st = *s;
-        if !end || st.recv_end {
-            c.mu.unlock();
-            return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+    let mut wakers: Vec<Waker> = Vec::new();
+    let st_opt: Option<Arc<Stream>> = {
+        let mut state = c.mu.lock().unwrap();
+        if let Some(st) = state.streams.get(&id).cloned() {
+            // Trailers: they end the stream (and are dropped).
+            let mut sg = st.mu.lock().unwrap();
+            if !end || sg.recv_end {
+                return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+            }
+            let ok = c.recv_end_locked(&mut state, &st, &mut sg, &mut wakers);
+            drop(sg);
+            drop(state);
+            h2::wake_all(wakers);
+            if !ok {
+                return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+            }
+            return Ok(());
         }
-        let ok = c.recv_end_locked(st);
-        c.mu.unlock();
-        if !ok {
-            return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+        if id % 2 == 0 || id <= state.last_id {
+            return Err(H2Error::Conn(
+                h2::PROTOCOL_ERROR,
+                "HEADERS on a closed or server stream".to_string(),
+            ));
         }
-        return Ok(());
-    }
-    if id % 2 == 0 || id <= c.last_id {
-        c.mu.unlock();
-        return Err(H2Error::Conn(
-            h2::PROTOCOL_ERROR,
-            "HEADERS on a closed or server stream".to_string(),
-        ));
-    }
-    c.last_id = id;
-    if c.goaway_sent {
-        c.mu.unlock();
-        return Ok(());
-    }
-    // (Handlers too: a stream reset by the peer leaves the table while its
-    // handler runs on, and a peer opening and resetting streams would
-    // start any number of them: CVE-2023-44487, "Rapid Reset".)
-    if c.streams.len() as u32 >= MAX_STREAMS || c.handlers >= MAX_STREAMS {
-        c.mu.unlock();
-        return Err(H2Error::Stream(id, h2::REFUSED_STREAM));
-    }
-    let st = c.new_stream(id);
-    st.recv_end = end;
-    c.handlers += 1;
-    c.mu.unlock();
-    let mut req = match request(c, st, cfg, fields, end) {
+        state.last_id = id;
+        if state.goaway_sent {
+            None
+        } else if state.streams.len() as u32 >= MAX_STREAMS || state.handlers >= MAX_STREAMS {
+            // (Handlers too: a stream reset by the peer leaves the table while
+            // its handler runs on, so a peer opening and resetting streams
+            // cannot pile up unbounded handlers: CVE-2023-44487, "Rapid
+            // Reset".)
+            return Err(H2Error::Stream(id, h2::REFUSED_STREAM));
+        } else {
+            let st = c.new_stream_locked(&mut state, id, false, end);
+            state.handlers += 1;
+            Some(st)
+        }
+    };
+    let st = match st_opt {
+        Some(s) => s,
+        None => return Ok(()),
+    };
+    let guard = HandlerGuard { c: c.clone() };
+    let mut req = match request(c, &st, cfg, fields, end) {
         Ok(r) => r,
         Err(Some(code)) => {
-            // (Too large: answered.)
-            let resp = Response::error(code, "request header fields too large");
-            let me = c;
-            crate::thread::spawn(|| {
-                answer(me, st, &mut resp.clone(), false);
-                handler_done(me);
+            let msg = if code == StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE {
+                "request header fields too large"
+            } else if code == StatusCode::NOT_IMPLEMENTED {
+                "not implemented"
+            } else {
+                code.canonical_reason().unwrap_or("error")
+            };
+            let mut resp = Response::error(code, msg);
+            let me = c.clone();
+            crate::task::spawn(async move {
+                let _guard = guard;
+                answer(&me, &st, &mut resp, false).await;
+                finish_request_stream(&me, &st);
             });
             return Ok(());
         }
         Err(None) => {
-            handler_done(c);
+            drop(guard);
             return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
         }
     };
@@ -135,44 +197,58 @@ fn on_headers(
     if !end && req.headers.has_token("expect", "100-continue") {
         c.write_headers(id, &[HeaderField::new(":status", "100")], false);
     }
-    let me = c;
-    crate::thread::spawn(|| {
+    let is_head = req.method == Method::HEAD;
+    let me = c.clone();
+    let h = handler.clone();
+    crate::task::spawn(async move {
+        let _guard = guard;
         // A handler that panics resets its stream, not the connection or
-        // the program (as Go's: INTERNAL_ERROR); its message is printed.
-        let mut resp = match crate::panic::catch_unwind(|| handler(&mut req)) {
-            Ok(r) => r,
+        // the program (as Go's: INTERNAL_ERROR).
+        let fut_res = catch_unwind(AssertUnwindSafe(|| (**h)(req)));
+        let mut resp = match fut_res {
+            Ok(fut) => match (CatchUnwindFut { fut }).await {
+                Ok(r) => r,
+                Err(_) => {
+                    me.reset(&st, h2::INTERNAL_ERROR);
+                    return;
+                }
+            },
             Err(_) => {
-                me.reset(st, h2::INTERNAL_ERROR);
-                handler_done(me);
+                me.reset(&st, h2::INTERNAL_ERROR);
                 return;
             }
         };
-        let is_head = req.method == Method::HEAD;
-        answer(me, st, &mut resp, is_head);
-        // (A request body not read to its end: the client may stop.)
-        me.mu.lock();
-        let open = !st.recv_end && st.reset.is_none();
-        me.mu.unlock();
-        if open {
-            me.reset(st, h2::NO_ERROR);
-        }
-        handler_done(me);
+        answer(&me, &st, &mut resp, is_head).await;
+        finish_request_stream(&me, &st);
     });
     Ok(())
 }
 
-// A stream's handler (or its error answer) finished.
-fn handler_done(c: &mut Core) {
-    c.mu.lock();
-    c.handlers -= 1;
-    c.mu.unlock();
+// After sending a response, if the client is still sending a request body that
+// the handler did not read, reset with NO_ERROR (RFC 9113 8.1); also return
+// any unread buffered bytes to the connection flow-control window.
+fn finish_request_stream(c: &Arc<Core>, st: &Arc<Stream>) {
+    let mut wakers: Vec<Waker> = Vec::new();
+    {
+        let mut state = c.mu.lock().unwrap();
+        let mut sg = st.mu.lock().unwrap();
+        if !sg.recv_end && sg.reset.is_none() {
+            c.reset_locked(&mut state, st, &mut sg, h2::NO_ERROR, true, &mut wakers);
+        } else if sg.buf.len() > sg.pos {
+            let unread = (sg.buf.len() - sg.pos) as i64;
+            sg.buf.clear();
+            sg.pos = 0;
+            c.give_back_conn_locked(&mut state, unread);
+        }
+    }
+    h2::wake_all(wakers);
 }
 
 // The request of a header block: Err(None) if it is malformed (RFC 9113
 // 8.1.1, 8.3), Err(Some(status)) to answer with that.
 fn request(
-    c: &mut Core,
-    st: &mut Stream,
+    c: &Arc<Core>,
+    st: &Arc<Stream>,
     cfg: &Config,
     fields: Vec<HeaderField>,
     end: bool,
@@ -184,7 +260,7 @@ fn request(
     let mut headers = HeaderMap::new();
     let mut cookies: Vec<String> = Vec::new();
     let mut regular = false;
-    let mut size = 0;
+    let mut size = 0usize;
     for f in fields.iter() {
         size += f.size();
         if !h2::valid_field(f) {
@@ -267,7 +343,7 @@ fn request(
     if end && want.is_some_and(|n| n != 0) {
         return Err(None);
     }
-    let path = if target.starts_with("/") {
+    let path_str = if target.starts_with("/") {
         target.as_str()
     } else if target == "*" {
         "/"
@@ -275,7 +351,7 @@ fn request(
         return Err(None);
     };
     let _ = scheme;
-    let url = match Url::for_request(cfg.scheme, host.as_str(), path) {
+    let url = match Url::for_request(cfg.scheme, host.as_str(), path_str) {
         Ok(u) => u,
         Err(_) => return Err(None),
     };
@@ -283,20 +359,22 @@ fn request(
     req.target = target;
     req.version = Version::HTTP_2;
     req.headers = headers;
-    c.mu.lock();
-    st.want_len = want;
-    c.mu.unlock();
+    {
+        let _cg = c.mu.lock().unwrap();
+        let mut sg = st.mu.lock().unwrap();
+        sg.want_len = want;
+    }
     req.body = if end {
         Body::empty()
     } else {
-        Body::from_reader(BodyReader::new(c, st), want)
+        Body::from_reader_with_len(BodyReader::new(c.clone(), st.clone(), None, false), want)
     };
     Ok(req)
 }
 
-// Writes resp on st: HEADERS (the head as on HTTP/1.1, without the
-// connection's fields), then the body as DATA.
-fn answer(c: &mut Core, st: &mut Stream, resp: &mut Response, is_head: bool) {
+// Writes resp on st: HEADERS (the head as on HTTP/1.1, without connection-
+// specific fields), then the body as DATA.
+async fn answer(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: bool) {
     let code = resp.status.as_u16();
     let mut fields: Vec<HeaderField> = Vec::new();
     fields.push(HeaderField::new(":status", code.to_string().as_str()));
@@ -327,28 +405,30 @@ fn answer(c: &mut Core, st: &mut Stream, resp: &mut Response, is_head: bool) {
     let empty = is_head || no_body || resp.body.len().is_some_and(|n| n == 0);
     c.write_headers(st.id, fields.as_slice(), empty);
     if empty {
-        c.mu.lock();
-        c.sent_end_locked(st);
-        c.mu.unlock();
+        let mut state = c.mu.lock().unwrap();
+        let mut sg = st.mu.lock().unwrap();
+        c.sent_end_locked(&mut state, st, &mut sg);
         return;
     }
-    let r = match resp.body.as_bytes() {
-        Some(b) => c.write_data(st, b, true),
-        None => send_body(c, st, &mut resp.body),
+    let has_bytes = resp.body.as_bytes().is_some();
+    let r = if has_bytes {
+        let b = resp.body.as_bytes().unwrap();
+        c.write_data(st, b, true, None).await
+    } else {
+        send_body(c, st, &mut resp.body).await
     };
     if r.is_err() {
         c.reset(st, h2::INTERNAL_ERROR);
     }
 }
 
-fn send_body(c: &mut Core, st: &mut Stream, body: &mut Body) -> io::Result<()> {
-    let mut buf: Vec<u8> = Vec::new();
-    buf.resize(16384, 0);
+async fn send_body(c: &Arc<Core>, st: &Arc<Stream>, body: &mut Body) -> io::Result<()> {
+    let mut buf = crate::vec::from_elem(0u8, 16384);
     loop {
-        let n = body.read(buf.as_mut_slice())?;
+        let n = body.read(buf.as_mut_slice()).await?;
         if n == 0 {
-            return c.end_stream(st);
+            return c.end_stream(st, None).await;
         }
-        c.write_data(st, &buf[..n], false)?;
+        c.write_data(st, &buf[..n], false, None).await?;
     }
 }

@@ -14,9 +14,9 @@
 //! # Builder API
 //!
 //! A [`Command`] lists its [`Arg`]s; parsing returns the [`ArgMatches`],
-//! which are asked for each argument's value by its id. The builder methods
-//! take `&mut self` and return it, so they chain (from a temporary, too, as
-//! here), or are called one at a time on a `let mut` variable:
+//! which are asked for each argument's value by its id. As in clap 4, the
+//! builder methods consume `self` and return `Self`, so they chain directly
+//! without extra clones:
 //!
 //! ```
 //! use std::cli::{Arg, ArgAction, Command, ValueParser};
@@ -110,11 +110,6 @@
 //!
 //! # Differences from clap
 //!
-//! - Builder methods take `&mut self` and return `&mut Self` (as
-//!   [`std::process::Command`]'s; clap's consume `self`): navi has no moves,
-//!   and a method taking `self` would copy the whole command each time.
-//!   [`Command::arg`] and [`Command::subcommand`] take what such a chain
-//!   returns.
 //! - [`ArgMatches::get_one`] returns `Option<T>` (not `Option<&T>`): the
 //!   argument's [`ValueParser`] checks the values as the command line is read,
 //!   and `get_one` converts the value with `T`'s [`FromStr`] (it panics if the
@@ -129,6 +124,7 @@
 //!   and shell completions are not provided.
 
 use crate::{
+    boxed::Box,
     fmt::{self, Debug, Display, Formatter},
     str::FromStr,
 };
@@ -151,7 +147,7 @@ use crate::{
 /// assert_eq(m.get_count("verbose"), 3);
 /// assert(m.get_flag("quiet"));
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArgAction {
     /// Takes a value; giving the argument twice is an error (clap's
     /// default for options).
@@ -240,7 +236,7 @@ pub enum ArgAction {
 /// assert_eq(ValueRange::from(2), ValueRange::from(2..=2));
 /// assert_eq(ValueRange::from(0..4), ValueRange::from(0..=3));
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ValueRange {
     min: usize,
     max: usize,
@@ -264,8 +260,8 @@ impl From<crate::ops::RangeFrom<usize>> for ValueRange {
 impl From<crate::ops::RangeInclusive<usize>> for ValueRange {
     fn from(r: crate::ops::RangeInclusive<usize>) -> ValueRange {
         ValueRange {
-            min: r.start,
-            max: r.end,
+            min: *r.start(),
+            max: *r.end(),
         }
     }
 }
@@ -274,7 +270,33 @@ impl From<crate::ops::Range<usize>> for ValueRange {
     fn from(r: crate::ops::Range<usize>) -> ValueRange {
         ValueRange {
             min: r.start,
-            max: r.end - 1,
+            max: if r.end > 0 { r.end - 1 } else { 0 },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Check {
+    Any,
+    FromStr(fn(&str) -> Result<(), String>),
+    I64Range(i64, i64),
+    U64Range(u64, u64),
+}
+
+fn check_from_str<T: FromStr>(v: &str) -> Result<(), String>
+where
+    T::Err: Display,
+{
+    match v.parse::<T>() {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // (clap parses these as i64, then checks the range.)
+            if let Some((lo, hi)) = small_int_bounds(crate::any::type_name::<T>()) {
+                if let Ok(x) = v.parse::<i64>() {
+                    return Err(`${x} is not in ${lo}..=${hi}`.to_string());
+                }
+            }
+            Err(e.to_string())
         }
     }
 }
@@ -315,12 +337,12 @@ impl From<crate::ops::Range<usize>> for ValueRange {
 /// ```
 #[derive(Clone)]
 pub struct ValueParser {
-    // Err(the reason) for a value it rejects; None: any string.
-    check: Option<&dyn Fn(&str) -> Result<(), String>>,
+    // How values are checked; Check::Any accepts any string.
+    check: Check,
     // When not empty, the only values taken (listed in the help).
     possible: Vec<String>,
     // The type the values convert to (Debug shows it).
-    ty: &str,
+    ty: &'static str,
 }
 
 impl ValueParser {
@@ -337,7 +359,7 @@ impl ValueParser {
     /// ```
     pub fn string() -> ValueParser {
         ValueParser {
-            check: None,
+            check: Check::Any,
             possible: Vec::new(),
             ty: "String",
         }
@@ -381,26 +403,10 @@ impl ValueParser {
     where
         T::Err: Display,
     {
-        let ty = crate::any::type_name::<T>();
-        let bounds = small_int_bounds(ty);
-        let check = |v: &str| -> Result<(), String> {
-            match v.parse::<T>() {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    // (clap parses these as i64, then checks the range.)
-                    if let Some((lo, hi)) = bounds {
-                        if let Ok(x) = v.parse::<i64>() {
-                            return Err(`${x} is not in ${lo}..=${hi}`.to_string());
-                        }
-                    }
-                    Err(e.to_string())
-                }
-            }
-        };
         ValueParser {
-            check: Some(&check),
+            check: Check::FromStr(check_from_str::<T>),
             possible: Vec::new(),
-            ty,
+            ty: crate::any::type_name::<T>(),
         }
     }
 
@@ -508,26 +514,8 @@ impl ValueParser {
     /// assert(err.render().contains("10 is not in -1..=9"));
     /// ```
     pub fn i64_range(lo: i64, hi: i64) -> ValueParser {
-        let check = |v: &str| -> Result<(), String> {
-            match v.parse::<i64>() {
-                Ok(x) => {
-                    if x < lo || x > hi {
-                        Err(range_msg(
-                            x as i128,
-                            lo as i128,
-                            hi as i128,
-                            i64::MIN as i128,
-                            i64::MAX as i128,
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        };
         ValueParser {
-            check: Some(&check),
+            check: Check::I64Range(lo, hi),
             possible: Vec::new(),
             ty: "i64",
         }
@@ -554,26 +542,8 @@ impl ValueParser {
     /// assert(cmd.try_get_matches_from(["prog", "-j", "0"]).is_err());
     /// ```
     pub fn u64_range(lo: u64, hi: u64) -> ValueParser {
-        let check = |v: &str| -> Result<(), String> {
-            match v.parse::<u64>() {
-                Ok(x) => {
-                    if x < lo || x > hi {
-                        Err(range_msg(
-                            x as i128,
-                            lo as i128,
-                            hi as i128,
-                            0,
-                            u64::MAX as i128,
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        };
         ValueParser {
-            check: Some(&check),
+            check: Check::U64Range(lo, hi),
             possible: Vec::new(),
             ty: "u64",
         }
@@ -612,12 +582,12 @@ impl ValueParser {
     /// );
     /// ```
     pub fn possible(values: &[&str]) -> ValueParser {
-        let mut v = Vec::new();
+        let mut v = Vec::with_capacity(values.len());
         for s in values.iter() {
             v.push(s.to_string());
         }
         ValueParser {
-            check: None,
+            check: Check::Any,
             possible: v,
             ty: "String",
         }
@@ -625,12 +595,44 @@ impl ValueParser {
 
     // Err(the reason) for a value it rejects (empty: not a possible value).
     fn check(&self, v: &str) -> Result<(), String> {
-        if self.possible.len() > 0 && !self.possible.iter().any(|p| p == v) {
+        if !self.possible.is_empty() && !self.possible.iter().any(|p| p.as_str() == v) {
             return Err(String::new());
         }
         match self.check {
-            Some(f) => f(v),
-            None => Ok(()),
+            Check::Any => Ok(()),
+            Check::FromStr(f) => f(v),
+            Check::I64Range(lo, hi) => match v.parse::<i64>() {
+                Ok(x) => {
+                    if x < lo || x > hi {
+                        Err(range_msg(
+                            x as i128,
+                            lo as i128,
+                            hi as i128,
+                            i64::MIN as i128,
+                            i64::MAX as i128,
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            Check::U64Range(lo, hi) => match v.parse::<u64>() {
+                Ok(x) => {
+                    if x < lo || x > hi {
+                        Err(range_msg(
+                            x as i128,
+                            lo as i128,
+                            hi as i128,
+                            0,
+                            u64::MAX as i128,
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            },
         }
     }
 }
@@ -700,16 +702,16 @@ fn range_msg(x: i128, lo: i128, hi: i128, min: i128, max: i128) -> String {
 /// [`long`](Arg::long) names. It is identified by its id, which
 /// [`ArgMatches`] are asked for.
 ///
-/// The settings are builder methods; each takes `&mut self` and returns
-/// it (clap's consume `self`).
+/// As in clap 4, the settings are consuming builder methods: each takes
+/// `self` and returns `Self`.
 ///
 /// # Examples
 ///
 /// ```
 /// use std::cli::{Arg, Command};
 ///
-/// let mut cfg = Arg::new("config");
-/// cfg.short('c')
+/// let cfg = Arg::new("config")
+///     .short('c')
 ///     .long("config")
 ///     .value_name("FILE")
 ///     .help("Provides a config file to myprog");
@@ -813,7 +815,7 @@ impl Arg {
     ///     Some(80),
     /// );
     /// ```
-    pub fn short(&mut self, c: char) -> &mut Arg {
+    pub fn short(mut self, c: char) -> Self {
         self.short = Some(c);
         self
     }
@@ -832,7 +834,7 @@ impl Arg {
     /// let m = cmd.get_matches_from(["prog", "--config=app.toml"]);
     /// assert_eq(m.get_one::<String>("cfg"), Some("app.toml".to_string()));
     /// ```
-    pub fn long(&mut self, s: &str) -> &mut Arg {
+    pub fn long(mut self, s: &str) -> Self {
         self.long = Some(s.to_string());
         self
     }
@@ -850,7 +852,7 @@ impl Arg {
     ///         .contains("      --config <cfg>  Some help text\n"),
     /// );
     /// ```
-    pub fn help(&mut self, s: &str) -> &mut Arg {
+    pub fn help(mut self, s: &str) -> Self {
         self.help = s.to_string();
         self
     }
@@ -870,7 +872,7 @@ impl Arg {
     ///     .long_help("The config file, in TOML.");
     /// assert_eq(a.get_help(), "The config");
     /// ```
-    pub fn long_help(&mut self, s: &str) -> &mut Arg {
+    pub fn long_help(mut self, s: &str) -> Self {
         self.long_help = Some(s.to_string());
         self
     }
@@ -891,7 +893,7 @@ impl Arg {
     /// assert_eq(err.kind(), ErrorKind::MissingRequiredArgument);
     /// assert_eq(err.to_string(), "error: the following required arguments were not provided:\n  --config <cfg>\n\nUsage: prog --config <cfg>\n\nFor more information, try '--help'.");
     /// ```
-    pub fn required(&mut self, yes: bool) -> &mut Arg {
+    pub fn required(mut self, yes: bool) -> Self {
         self.required = yes;
         self
     }
@@ -916,7 +918,7 @@ impl Arg {
     /// assert_eq(m.get_one::<u16>("port"), Some(8080));
     /// assert_eq(m.value_source("port"), Some(ValueSource::CommandLine));
     /// ```
-    pub fn default_value(&mut self, v: &str) -> &mut Arg {
+    pub fn default_value(mut self, v: &str) -> Self {
         self.default = Vec::from([v.to_string()]);
         self
     }
@@ -931,7 +933,7 @@ impl Arg {
     /// let cmd = Command::new("prog").arg(Arg::new("flag").long("flag").action(ArgAction::SetTrue));
     /// assert(cmd.get_matches_from(["prog", "--flag"]).get_flag("flag"));
     /// ```
-    pub fn action(&mut self, act: ArgAction) -> &mut Arg {
+    pub fn action(mut self, act: ArgAction) -> Self {
         self.action = Some(act);
         self
     }
@@ -956,7 +958,7 @@ impl Arg {
     /// assert_eq(p, Vec::from([3, 4]));
     /// assert_eq(m.get_many::<String>("files").unwrap().count(), 3);
     /// ```
-    pub fn num_args<R: Into<ValueRange>>(&mut self, n: R) -> &mut Arg {
+    pub fn num_args<R: Into<ValueRange>>(mut self, n: R) -> Self {
         self.num_args = Some(n.into());
         self
     }
@@ -972,7 +974,7 @@ impl Arg {
     /// let cmd = Command::new("prog").arg(Arg::new("cfg").long("config").value_name("FILE"));
     /// assert(cmd.render_help().contains("--config <FILE>"));
     /// ```
-    pub fn value_name(&mut self, s: &str) -> &mut Arg {
+    pub fn value_name(mut self, s: &str) -> Self {
         self.value_name = Some(s.to_string());
         self
     }
@@ -993,8 +995,8 @@ impl Arg {
     /// let kv: Vec<String> = m.get_many("pair").unwrap().collect();
     /// assert_eq(kv, Vec::from(["name".to_string(), "ann".to_string()]));
     /// ```
-    pub fn value_names(&mut self, names: &[&str]) -> &mut Arg {
-        self.value_names = Vec::new();
+    pub fn value_names(mut self, names: &[&str]) -> Self {
+        self.value_names = Vec::with_capacity(names.len());
         for n in names.iter() {
             self.value_names.push(n.to_string());
         }
@@ -1024,7 +1026,7 @@ impl Arg {
     /// assert_eq(m.get_one::<String>("src"), Some("a".to_string()));
     /// assert_eq(m.get_one::<String>("dst"), Some("b".to_string()));
     /// ```
-    pub fn index(&mut self, i: usize) -> &mut Arg {
+    pub fn index(mut self, i: usize) -> Self {
         self.index = Some(i);
         self
     }
@@ -1057,7 +1059,7 @@ impl Arg {
     /// let m = cmd.get_matches_from(["prog", "--port", "9000"]);
     /// assert_eq(m.get_one::<u16>("port"), Some(9000));
     /// ```
-    pub fn env(&mut self, var: &str) -> &mut Arg {
+    pub fn env(mut self, var: &str) -> Self {
         self.env = Some(var.to_string());
         self
     }
@@ -1078,7 +1080,7 @@ impl Arg {
     /// assert(!cmd.render_help().contains("--debug"));
     /// assert(cmd.get_matches_from(["prog", "--debug"]).get_flag("debug"));
     /// ```
-    pub fn hide(&mut self, yes: bool) -> &mut Arg {
+    pub fn hide(mut self, yes: bool) -> Self {
         self.hide = yes;
         self
     }
@@ -1095,7 +1097,7 @@ impl Arg {
     /// let m = cmd.get_matches_from(["prog", "--alias", "cool"]);
     /// assert_eq(m.get_one::<String>("test"), Some("cool".to_string()));
     /// ```
-    pub fn alias(&mut self, s: &str) -> &mut Arg {
+    pub fn alias(mut self, s: &str) -> Self {
         self.aliases.push(s.to_string());
         self
     }
@@ -1112,7 +1114,7 @@ impl Arg {
     /// let m = cmd.get_matches_from(["prog", "-e", "cool"]);
     /// assert_eq(m.get_one::<String>("test"), Some("cool".to_string()));
     /// ```
-    pub fn short_alias(&mut self, c: char) -> &mut Arg {
+    pub fn short_alias(mut self, c: char) -> Self {
         self.short_aliases.push(c);
         self
     }
@@ -1137,7 +1139,7 @@ impl Arg {
     ///         .starts_with("error: the argument '--config <cfg>' cannot be used with '--debug'\n"),
     /// );
     /// ```
-    pub fn conflicts_with(&mut self, id: &str) -> &mut Arg {
+    pub fn conflicts_with(mut self, id: &str) -> Self {
         self.conflicts.push(id.to_string());
         self
     }
@@ -1163,7 +1165,7 @@ impl Arg {
     ///     .unwrap_err();
     /// assert_eq(err.kind(), ErrorKind::MissingRequiredArgument);
     /// ```
-    pub fn requires(&mut self, id: &str) -> &mut Arg {
+    pub fn requires(mut self, id: &str) -> Self {
         self.requires.push(id.to_string());
         self
     }
@@ -1186,7 +1188,7 @@ impl Arg {
     ///         .is_err(),
     /// );
     /// ```
-    pub fn value_parser(&mut self, p: ValueParser) -> &mut Arg {
+    pub fn value_parser(mut self, p: ValueParser) -> Self {
         self.parser = p;
         self
     }
@@ -1211,7 +1213,7 @@ impl Arg {
     ///     Vec::from(["a".to_string(), "b".to_string(), "c".to_string()]),
     /// );
     /// ```
-    pub fn value_delimiter(&mut self, c: char) -> &mut Arg {
+    pub fn value_delimiter(mut self, c: char) -> Self {
         self.delimiter = Some(c);
         self
     }
@@ -1230,7 +1232,7 @@ impl Arg {
     /// let m = cmd.get_matches_from(["prog", "--pattern", "-foo"]);
     /// assert_eq(m.get_one::<String>("pat"), Some("-foo".to_string()));
     /// ```
-    pub fn allow_hyphen_values(&mut self, yes: bool) -> &mut Arg {
+    pub fn allow_hyphen_values(mut self, yes: bool) -> Self {
         self.hyphen_values = yes;
         self
     }
@@ -1252,7 +1254,7 @@ impl Arg {
     /// assert_eq(rest, Vec::from(["-v".to_string(), "x".to_string()]));
     /// assert(cmd.render_usage().ends_with("[prog] [-- <args>...]"));
     /// ```
-    pub fn last(&mut self, yes: bool) -> &mut Arg {
+    pub fn last(mut self, yes: bool) -> Self {
         self.last = yes;
         self
     }
@@ -1280,7 +1282,7 @@ impl Arg {
     /// let m = cmd.get_matches_from(["prog", "-v", "run"]);
     /// assert(m.get_flag("verbose"));
     /// ```
-    pub fn global(&mut self, yes: bool) -> &mut Arg {
+    pub fn global(mut self, yes: bool) -> Self {
         self.global = yes;
         self
     }
@@ -1320,10 +1322,10 @@ impl Arg {
     }
 
     fn act(&self) -> ArgAction {
-        match &self.action {
-            Some(a) => a.clone(),
+        match self.action {
+            Some(a) => a,
             None => {
-                let multi = match &self.num_args {
+                let multi = match self.num_args {
                     Some(r) => r.max > 1,
                     None => false,
                 };
@@ -1342,8 +1344,8 @@ impl Arg {
     }
 
     fn range(&self) -> ValueRange {
-        match &self.num_args {
-            Some(r) => r.clone(),
+        match self.num_args {
+            Some(r) => r,
             None => {
                 if self.takes_value() {
                     ValueRange { min: 1, max: 1 }
@@ -1356,7 +1358,7 @@ impl Arg {
 
     // " <K> <V>", " <name>", " <x> <x>".
     fn value_part(&self) -> String {
-        if self.value_names.len() > 0 {
+        if !self.value_names.is_empty() {
             let mut s = String::new();
             for n in self.value_names.iter() {
                 s.push_str(` <${n}>`.to_string().as_str());
@@ -1464,26 +1466,6 @@ impl Arg {
     }
 }
 
-/// An argument made by a chain of builder methods, which return
-/// `&mut Arg`, is added to a command as it is: a copy of the argument
-/// pointed to, which shares its lists with it as any copy in navi does
-/// (pass `&arg` to add a clone of an argument that will change later).
-///
-/// # Examples
-///
-/// ```
-/// use std::cli::{Arg, Command};
-///
-/// let cmd = Command::new("prog").arg(Arg::new("name").long("name"));
-/// let m = cmd.get_matches_from(["prog", "--name", "x"]);
-/// assert_eq(m.get_one::<String>("name"), Some("x".to_string()));
-/// ```
-impl From<&mut Arg> for Arg {
-    fn from(a: &mut Arg) -> Arg {
-        *a
-    }
-}
-
 /// Adds a clone of an argument (as clap's `From<&Arg>`).
 ///
 /// # Examples
@@ -1491,8 +1473,7 @@ impl From<&mut Arg> for Arg {
 /// ```
 /// use std::cli::{Arg, Command};
 ///
-/// let mut verbose = Arg::new("verbose");
-/// verbose.short('v');
+/// let verbose = Arg::new("verbose").short('v');
 /// let cmd = Command::new("prog").arg(&verbose);
 /// assert(cmd.render_help().contains("-v <verbose>"));
 /// ```
@@ -1516,7 +1497,7 @@ impl From<&Arg> for Arg {
 /// let m = cmd.get_matches_from(["prog", "--mode", "slow"]);
 /// assert_eq(m.value_source("mode"), Some(ValueSource::CommandLine));
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ValueSource {
     /// The argument's [default value](Arg::default_value), or the
     /// implicit value of a flag or counter that was not given.
@@ -1564,13 +1545,13 @@ struct Matched {
 #[derive(Clone, Debug, Default)]
 pub struct ArgMatches {
     args: Vec<Matched>,
-    sub: Option<(String, &ArgMatches)>,
+    sub: Option<(String, Box<ArgMatches>)>,
 }
 
 impl ArgMatches {
     fn find(&self, id: &str) -> Option<&Matched> {
         for m in self.args.iter() {
-            if m.id == id {
+            if m.id.as_str() == id {
                 return Some(m);
             }
         }
@@ -1651,16 +1632,21 @@ impl ArgMatches {
             Some(m) => m,
             None => return Ok(None),
         };
-        let v = match m.flag {
-            Some(f) => f.to_string(),
+        match m.flag {
+            Some(f) => {
+                let v = if f { "true" } else { "false" };
+                match v.parse::<T>() {
+                    Ok(t) => Ok(Some(t)),
+                    Err(_) => Err(mismatch::<T>(id, v)),
+                }
+            }
             None => match m.values.last() {
-                Some(v) => v.clone(),
-                None => return Ok(None),
+                Some(v) => match v.as_str().parse::<T>() {
+                    Ok(t) => Ok(Some(t)),
+                    Err(_) => Err(mismatch::<T>(id, v.as_str())),
+                },
+                None => Ok(None),
             },
-        };
-        match v.parse::<T>() {
-            Ok(t) => Ok(Some(t)),
-            Err(_) => Err(mismatch::<T>(id, v.as_str())),
         }
     }
 
@@ -1697,12 +1683,12 @@ impl ArgMatches {
     /// ```
     pub fn get_many<T: FromStr>(&self, id: &str) -> Option<crate::vec::IntoIter<T>> {
         let m = self.find(id)?;
-        if m.values.len() == 0 {
+        if m.values.is_empty() {
             return None;
         }
         let mut out = Vec::with_capacity(m.values.len());
         for v in m.values.iter() {
-            match v.parse::<T>() {
+            match v.as_str().parse::<T>() {
                 Ok(t) => out.push(t),
                 Err(_) => panic(mismatch::<T>(id, v.as_str()).msg),
             }
@@ -1723,9 +1709,9 @@ impl ArgMatches {
     /// let raw: Vec<&str> = m.get_raw("files").unwrap().collect();
     /// assert_eq(raw, Vec::from(["a.txt", "b.txt"]));
     /// ```
-    pub fn get_raw(&self, id: &str) -> Option<crate::vec::IntoIter<&str>> {
+    pub fn get_raw<'a>(&'a self, id: &str) -> Option<crate::vec::IntoIter<&'a str>> {
         let m = self.find(id)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(m.values.len());
         for v in m.values.iter() {
             out.push(v.as_str());
         }
@@ -1832,7 +1818,7 @@ impl ArgMatches {
     /// ```
     pub fn value_source(&self, id: &str) -> Option<ValueSource> {
         match self.find(id) {
-            Some(m) => Some(m.source.clone()),
+            Some(m) => Some(m.source),
             None => None,
         }
     }
@@ -1859,7 +1845,7 @@ impl ArgMatches {
     /// ```
     pub fn subcommand(&self) -> Option<(&str, &ArgMatches)> {
         match &self.sub {
-            Some((n, m)) => Some((n.as_str(), *m)),
+            Some((n, m)) => Some((n.as_str(), &**m)),
             None => None,
         }
     }
@@ -1902,8 +1888,8 @@ impl ArgMatches {
     pub fn subcommand_matches(&self, name: &str) -> Option<&ArgMatches> {
         match &self.sub {
             Some((n, m)) => {
-                if n == name {
-                    Some(*m)
+                if n.as_str() == name {
+                    Some(&**m)
                 } else {
                     None
                 }
@@ -1926,8 +1912,8 @@ impl ArgMatches {
     /// let ids: Vec<&str> = m.ids().collect();
     /// assert_eq(ids, Vec::from(["b"]));
     /// ```
-    pub fn ids(&self) -> crate::vec::IntoIter<&str> {
-        let mut v = Vec::new();
+    pub fn ids<'a>(&'a self) -> crate::vec::IntoIter<&'a str> {
+        let mut v = Vec::with_capacity(self.args.len());
         for m in self.args.iter() {
             v.push(m.id.as_str());
         }
@@ -1991,7 +1977,7 @@ impl Display for MatchesError {
 /// assert_eq(kind(&["--help"]), ErrorKind::DisplayHelp);
 /// assert_eq(kind(&["--version"]), ErrorKind::DisplayVersion);
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ErrorKind {
     /// A value was rejected by the argument's [`ValueParser`], or an
     /// option was given without its value.
@@ -2097,7 +2083,7 @@ impl Error {
     /// assert_eq(err.kind(), ErrorKind::UnknownArgument);
     /// ```
     pub fn kind(&self) -> ErrorKind {
-        self.kind.clone()
+        self.kind
     }
 
     /// Returns the code the program exits with for this error: 0 for the
@@ -2229,8 +2215,8 @@ impl Debug for Error {
 ///
 /// A command gets a `-h`, `--help` flag, a `-V`, `--version` flag when it
 /// has a [version](Command::version), and a `help` subcommand when it has
-/// subcommands, as in clap. The settings are builder methods; each takes
-/// `&mut self` and returns it (clap's consume `self`).
+/// subcommands, as in clap. As in clap 4, the settings are consuming
+/// builder methods: each takes `self` and returns `Self`.
 ///
 /// # Examples
 ///
@@ -2343,7 +2329,7 @@ impl Command {
     ///     .unwrap_err();
     /// assert_eq(err.render(), "myprog 1.2.3\n");
     /// ```
-    pub fn version(&mut self, v: &str) -> &mut Command {
+    pub fn version(mut self, v: &str) -> Self {
         self.version = Some(v.to_string());
         self
     }
@@ -2362,7 +2348,7 @@ impl Command {
     ///         .starts_with("Does really amazing things\n\nUsage: myprog"),
     /// );
     /// ```
-    pub fn about(&mut self, s: &str) -> &mut Command {
+    pub fn about(mut self, s: &str) -> Self {
         self.about = Some(s.to_string());
         self
     }
@@ -2384,7 +2370,7 @@ impl Command {
     ///         .starts_with("Does things.\n\nAll of them, in order.\n\nUsage:"),
     /// );
     /// ```
-    pub fn long_about(&mut self, s: &str) -> &mut Command {
+    pub fn long_about(mut self, s: &str) -> Self {
         self.long_about = Some(s.to_string());
         self
     }
@@ -2400,7 +2386,7 @@ impl Command {
     /// let cmd = Command::new("myprog").author("Ann <ann@example.com>");
     /// assert(!cmd.render_help().contains("Ann"));
     /// ```
-    pub fn author(&mut self, s: &str) -> &mut Command {
+    pub fn author(mut self, s: &str) -> Self {
         self.author = Some(s.to_string());
         self
     }
@@ -2418,7 +2404,7 @@ impl Command {
     ///         .ends_with("\nSee https://example.com for more.\n"),
     /// );
     /// ```
-    pub fn after_help(&mut self, s: &str) -> &mut Command {
+    pub fn after_help(mut self, s: &str) -> Self {
         self.after_help = Some(s.to_string());
         self
     }
@@ -2437,7 +2423,7 @@ impl Command {
     /// let err = cmd.try_get_matches_from(["cargo-tool"]).unwrap_err();
     /// assert(err.render().contains("Usage: cargo-tool <x>"));
     /// ```
-    pub fn bin_name(&mut self, s: &str) -> &mut Command {
+    pub fn bin_name(mut self, s: &str) -> Self {
         self.bin_name = Some(s.to_string());
         self
     }
@@ -2453,7 +2439,7 @@ impl Command {
     /// let m = cmd.get_matches_from(["myprog", "-c", "a.toml"]);
     /// assert_eq(m.get_one::<String>("config"), Some("a.toml".to_string()));
     /// ```
-    pub fn arg<A: Into<Arg>>(&mut self, a: A) -> &mut Command {
+    pub fn arg<A: Into<Arg>>(mut self, a: A) -> Self {
         self.args.push(a.into());
         self
     }
@@ -2469,7 +2455,7 @@ impl Command {
     /// let m = cmd.get_matches_from(["myprog", "in.txt", "out.txt"]);
     /// assert_eq(m.get_one::<String>("output"), Some("out.txt".to_string()));
     /// ```
-    pub fn args<I>(&mut self, xs: I) -> &mut Command
+    pub fn args<I>(mut self, xs: I) -> Self
     where
         I: IntoIterator,
         I::Item: Into<Arg>,
@@ -2500,7 +2486,7 @@ impl Command {
     /// let sub = m.subcommand_matches("config").unwrap();
     /// assert_eq(sub.get_one::<String>("key"), Some("user.name".to_string()));
     /// ```
-    pub fn subcommand<S: Into<Command>>(&mut self, s: S) -> &mut Command {
+    pub fn subcommand<S: Into<Command>>(mut self, s: S) -> Self {
         self.subs.push(s.into());
         self
     }
@@ -2518,7 +2504,7 @@ impl Command {
     ///     Some("push"),
     /// );
     /// ```
-    pub fn subcommands<I>(&mut self, xs: I) -> &mut Command
+    pub fn subcommands<I>(mut self, xs: I) -> Self
     where
         I: IntoIterator,
         I::Item: Into<Command>,
@@ -2552,7 +2538,7 @@ impl Command {
     /// assert(err.render().starts_with("Usage: myprog [OPTIONS] <file>"));
     /// assert_eq(err.exit_code(), 2);
     /// ```
-    pub fn arg_required_else_help(&mut self, yes: bool) -> &mut Command {
+    pub fn arg_required_else_help(mut self, yes: bool) -> Self {
         self.required_else_help = yes;
         self
     }
@@ -2575,7 +2561,7 @@ impl Command {
     ///         .starts_with("error: 'myprog' requires a subcommand but one was not provided\n"),
     /// );
     /// ```
-    pub fn subcommand_required(&mut self, yes: bool) -> &mut Command {
+    pub fn subcommand_required(mut self, yes: bool) -> Self {
         self.subcommand_required = yes;
         self
     }
@@ -2591,7 +2577,7 @@ impl Command {
     /// let err = cmd.try_get_matches_from(["myprog", "--help"]).unwrap_err();
     /// assert_eq(err.kind(), ErrorKind::UnknownArgument);
     /// ```
-    pub fn disable_help_flag(&mut self, yes: bool) -> &mut Command {
+    pub fn disable_help_flag(mut self, yes: bool) -> Self {
         self.no_help_flag = yes;
         self
     }
@@ -2609,7 +2595,7 @@ impl Command {
     /// let err = cmd.try_get_matches_from(["myprog", "-V"]).unwrap_err();
     /// assert_eq(err.kind(), ErrorKind::UnknownArgument);
     /// ```
-    pub fn disable_version_flag(&mut self, yes: bool) -> &mut Command {
+    pub fn disable_version_flag(mut self, yes: bool) -> Self {
         self.no_version_flag = yes;
         self
     }
@@ -2630,7 +2616,7 @@ impl Command {
     ///     Some("debug"),
     /// );
     /// ```
-    pub fn hide(&mut self, yes: bool) -> &mut Command {
+    pub fn hide(mut self, yes: bool) -> Self {
         self.hide = yes;
         self
     }
@@ -2656,7 +2642,7 @@ impl Command {
     ///     Vec::from(["ls".to_string(), "-l".to_string(), "-a".to_string()]),
     /// );
     /// ```
-    pub fn trailing_var_arg(&mut self, yes: bool) -> &mut Command {
+    pub fn trailing_var_arg(mut self, yes: bool) -> Self {
         self.trailing = yes;
         self
     }
@@ -2780,13 +2766,13 @@ impl Command {
             Some(b) => b.clone(),
             None => c.name.clone(),
         };
-        let rest = if v.len() > 0 {
+        let rest = if !v.is_empty() {
             v[1..].to_vec()
         } else {
             Vec::new()
         };
         let mut p = Scan { toks: rest, i: 0 };
-        p.parse(&c, prog.as_str(), &Vec::new())
+        p.parse(&c, prog.as_str(), &[])
     }
 
     /// Returns the help text, as `--help` prints it.
@@ -2825,7 +2811,7 @@ impl Command {
     /// );
     /// ```
     pub fn render_help(&self) -> String {
-        self.built(true).help_text(self.name.as_str(), &Vec::new())
+        self.built(true).help_text(self.name.as_str(), &[])
     }
 
     /// Returns the long help text; the same as [`Command::render_help`]
@@ -2876,7 +2862,7 @@ impl Command {
     /// assert_eq(cmd.render_usage(), "Usage: cp [OPTIONS] <src> <dst>");
     /// ```
     pub fn render_usage(&self) -> String {
-        `Usage: ${self.built(true).full_usage(self.name.as_str(), &Vec::new())}`.to_string()
+        `Usage: ${self.built(true).full_usage(self.name.as_str(), &[])}`.to_string()
     }
 
     /// Prints the help text to the standard output.
@@ -2903,20 +2889,10 @@ impl Command {
     // The command with its help and version arguments and help
     // subcommand added.
     fn built(&self, top: bool) -> Command {
-        // (A copy with lists of its own, whose elements are copies sharing
-        // their contents: only the positionals' indexes change.)
-        let mut c = *self;
-        c.args = Vec::with_capacity(self.args.len() + 2);
-        for a in self.args.iter() {
-            c.args.push(*a);
-        }
-        c.subs = Vec::with_capacity(self.subs.len() + 1);
-        for s in self.subs.iter() {
-            c.subs.push(*s);
-        }
-        if !c.no_help_flag && !c.args.iter().any(|a| a.id == "help") {
-            let mut h = Arg::new("help");
-            h.short('h')
+        let mut c = self.clone();
+        if !c.no_help_flag && !c.args.iter().any(|a| a.id.as_str() == "help") {
+            let h = Arg::new("help")
+                .short('h')
                 .long("help")
                 .action(ArgAction::Help)
                 .help("Print help");
@@ -2925,18 +2901,18 @@ impl Command {
         if top
             && c.version.is_some()
             && !c.no_version_flag
-            && !c.args.iter().any(|a| a.id == "version")
+            && !c.args.iter().any(|a| a.id.as_str() == "version")
         {
-            let mut v = Arg::new("version");
-            v.short('V')
+            let v = Arg::new("version")
+                .short('V')
                 .long("version")
                 .action(ArgAction::Version)
                 .help("Print version");
             c.args.push(v);
         }
-        if c.subs.len() > 0 && !c.subs.iter().any(|s| s.name == "help") {
-            let mut h = Command::new("help");
-            h.about("Print this message or the help of the given subcommand(s)");
+        if !c.subs.is_empty() && !c.subs.iter().any(|s| s.name.as_str() == "help") {
+            let h = Command::new("help")
+                .about("Print this message or the help of the given subcommand(s)");
             c.subs.push(h);
         }
         // Positionals numbered in order.
@@ -2960,7 +2936,10 @@ impl Command {
                 v.push(a);
             }
         }
-        v.sort_by(|a, b| (a.last, a.index.unwrap_or(0)).cmp(&(b.last, b.index.unwrap_or(0))));
+        v.sort_by(|a, b| match a.last.cmp(&b.last) {
+            crate::cmp::Ordering::Equal => a.index.unwrap_or(0).cmp(&b.index.unwrap_or(0)),
+            ord => ord,
+        });
         v
     }
 
@@ -2982,7 +2961,7 @@ impl Command {
             s.push(' ');
             s.push_str(p.as_str());
         }
-        if self.options().len() > 0 {
+        if !self.options().is_empty() {
             s.push_str(" [OPTIONS]");
         }
         for a in self.positionals().iter() {
@@ -2991,7 +2970,7 @@ impl Command {
                 s.push_str(a.usage().as_str());
             }
         }
-        if self.subs.len() > 0 {
+        if !self.subs.is_empty() {
             s.push_str(if self.subcommand_required {
                 " <COMMAND>"
             } else {
@@ -3003,7 +2982,7 @@ impl Command {
 
     // clap's usage for errors: the arguments used, then the positionals.
     fn smart_usage(&self, prog: &str, path: &[String], used: &[String]) -> String {
-        self.smart_usage_req(prog, path, used, &Vec::new())
+        self.smart_usage_req(prog, path, used, &[])
     }
 
     // req: arguments now required (by another one), listed first.
@@ -3037,7 +3016,7 @@ impl Command {
                 s.push_str(a.usage().as_str());
             }
         }
-        if self.subcommand_required && self.subs.len() > 0 {
+        if self.subcommand_required && !self.subs.is_empty() {
             s.push_str(" <COMMAND>");
         }
         s
@@ -3058,7 +3037,7 @@ impl Command {
                 .to_string()
                 .as_str(),
         );
-        if self.subs.len() > 0 {
+        if !self.subs.is_empty() {
             out.push_str("\nCommands:\n");
             let mut rows: Vec<(String, String)> = Vec::new();
             for s in self.subs.iter() {
@@ -3066,7 +3045,7 @@ impl Command {
                     rows.push((s.name.clone(), s.about.clone().unwrap_or(String::new())));
                 }
             }
-            table(&mut out, &rows);
+            table(&mut out, rows.as_slice());
         }
         let pos = self.positionals();
         let mut rows: Vec<(String, String)> = Vec::new();
@@ -3075,17 +3054,17 @@ impl Command {
                 rows.push((a.help_name(), help_of(a)));
             }
         }
-        if rows.len() > 0 {
+        if !rows.is_empty() {
             out.push_str("\nArguments:\n");
-            table(&mut out, &rows);
+            table(&mut out, rows.as_slice());
         }
         rows = Vec::new();
         for a in self.options().iter() {
             rows.push((a.help_name(), help_of(a)));
         }
-        if rows.len() > 0 {
+        if !rows.is_empty() {
             out.push_str("\nOptions:\n");
-            table(&mut out, &rows);
+            table(&mut out, rows.as_slice());
         }
         if let Some(a) = &self.after_help {
             out.push('\n');
@@ -3098,11 +3077,11 @@ impl Command {
     fn find_long(&self, l: &str) -> Option<&Arg> {
         for a in self.args.iter() {
             if let Some(x) = &a.long {
-                if x == l {
+                if x.as_str() == l {
                     return Some(a);
                 }
             }
-            if a.aliases.iter().any(|x| x == l) {
+            if a.aliases.iter().any(|x| x.as_str() == l) {
                 return Some(a);
             }
         }
@@ -3120,32 +3099,11 @@ impl Command {
 
     fn find_sub(&self, name: &str) -> Option<&Command> {
         for s in self.subs.iter() {
-            if s.name == name {
+            if s.name.as_str() == name {
                 return Some(s);
             }
         }
         None
-    }
-}
-
-/// A command made by a chain of builder methods, which return
-/// `&mut Command`, is added as a subcommand as it is: a copy of the command
-/// pointed to, which shares its lists with it (pass `&cmd` to add a
-/// clone).
-///
-/// # Examples
-///
-/// ```
-/// use std::cli::{Arg, Command};
-///
-/// let mut cmd = Command::new("git");
-/// cmd.subcommand(Command::new("push").arg(Arg::new("remote")));
-/// let m = cmd.get_matches_from(["git", "push", "origin"]);
-/// assert_eq(m.subcommand_name(), Some("push"));
-/// ```
-impl From<&mut Command> for Command {
-    fn from(c: &mut Command) -> Command {
-        *c
     }
 }
 
@@ -3157,8 +3115,7 @@ impl From<&mut Command> for Command {
 /// use std::cli::Command;
 ///
 /// let push = Command::new("push");
-/// let mut cmd = Command::new("git");
-/// cmd.subcommand(&push);
+/// let cmd = Command::new("git").subcommand(&push);
 /// assert_eq(
 ///     cmd.get_matches_from(["git", "push"]).subcommand_name(),
 ///     Some("push"),
@@ -3173,24 +3130,24 @@ impl From<&Command> for Command {
 fn help_of(a: &Arg) -> String {
     let mut h = a.help.clone();
     let ps = &a.parser.possible;
-    if ps.len() > 0 {
+    if !ps.is_empty() {
         let list = ps.join(", ");
-        h = if h.len() > 0 {
+        h = if !h.is_empty() {
             `${h} [possible values: ${list}]`.to_string()
         } else {
             `[possible values: ${list}]`.to_string()
         };
     }
-    if a.default.len() > 0 && a.takes_value() {
+    if !a.default.is_empty() && a.takes_value() {
         let d = a.default.join(" ");
-        h = if h.len() > 0 {
+        h = if !h.is_empty() {
             `${h} [default: ${d}]`.to_string()
         } else {
             `[default: ${d}]`.to_string()
         };
     }
     if let Some(e) = &a.env {
-        h = if h.len() > 0 {
+        h = if !h.is_empty() {
             `${h} [env: ${e}=]`.to_string()
         } else {
             `[env: ${e}=]`.to_string()
@@ -3203,8 +3160,9 @@ fn help_of(a: &Arg) -> String {
 fn table(out: &mut String, rows: &[(String, String)]) {
     let mut w = 0;
     for (n, _) in rows.iter() {
-        if n.chars().count() > w {
-            w = n.chars().count();
+        let c = n.chars().count();
+        if c > w {
+            w = c;
         }
     }
     for (n, h) in rows.iter() {
@@ -3224,10 +3182,10 @@ fn table(out: &mut String, rows: &[(String, String)]) {
 fn jaro(a: &str, b: &str) -> f64 {
     let x: Vec<char> = a.chars().collect();
     let y: Vec<char> = b.chars().collect();
-    if x.len() == 0 && y.len() == 0 {
+    if x.is_empty() && y.is_empty() {
         return 1.0;
     }
-    if x.len() == 0 || y.len() == 0 {
+    if x.is_empty() || y.is_empty() {
         return 0.0;
     }
     let range = if crate::cmp::max(x.len(), y.len()) / 2 > 0 {
@@ -3349,7 +3307,7 @@ pub trait CommandFactory {
 /// let cli = Cli::from_arg_matches(&m).unwrap();
 /// assert_eq(cli.level, 3);
 /// ```
-pub trait FromArgMatches {
+pub trait FromArgMatches: Sized {
     /// Makes the value from parsed matches.
     ///
     /// # Errors
@@ -3680,7 +3638,7 @@ pub trait ValueEnum {
     ///
     /// assert_eq(Color::value_names(), Vec::from(["auto", "always", "never"]));
     /// ```
-    fn value_names() -> Vec<&str>;
+    fn value_names() -> Vec<&'static str>;
 }
 
 /// Returns the program's name: the file name of the program's path (the
@@ -3742,7 +3700,7 @@ impl Scan {
         let pos: Vec<&Arg> = all_pos.iter().filter(|a| !a.last).map(|a| *a).collect();
         let mut pi = 0;
         let mut only_pos = false;
-        let mut sub: Option<(String, &ArgMatches)> = None;
+        let mut sub: Option<(String, Box<ArgMatches>)> = None;
         if c.required_else_help && self.i >= self.toks.len() {
             return Err(Error {
                 kind: ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
@@ -3752,13 +3710,13 @@ impl Scan {
         while self.i < self.toks.len() {
             let t = self.toks[self.i].clone();
             self.i += 1;
-            if !only_pos && t == "--" {
+            if !only_pos && t.as_str() == "--" {
                 only_pos = true;
                 continue;
             }
             if only_pos {
                 if let Some(a) = last_arg {
-                    add_value(&mut found, a, t.clone());
+                    add_value(&mut found, a, t);
                     if !used.contains(&a.id) {
                         used.push(a.id.clone());
                     }
@@ -3772,7 +3730,7 @@ impl Scan {
                 && pi + 1 == pos.len()
                 && found.iter().any(|m| m.id == pos[pi].id)
             {
-                add_value(&mut found, pos[pi], t.clone());
+                add_value(&mut found, pos[pi], t);
                 continue;
             }
             if !only_pos && t.starts_with("--") {
@@ -3792,7 +3750,7 @@ impl Scan {
                         }
                         let mut msg = `unexpected argument '${t}' found\n`.to_string();
                         let mut u = used.clone();
-                        match suggest(name, &longs) {
+                        match suggest(name, longs.as_slice()) {
                             Some(s) => {
                                 msg.push_str(
                                     `\n  tip: a similar argument exists: '--${s}'\n`
@@ -3804,7 +3762,7 @@ impl Scan {
                                 }
                             }
                             None => {
-                                if pos.len() > 0 {
+                                if !pos.is_empty() {
                                     msg.push_str(
                                         `\n  tip: to pass '${t}' as a value, use '-- ${t}'\n`
                                             .to_string()
@@ -3816,11 +3774,11 @@ impl Scan {
                         return Err(self.err(
                             ErrorKind::UnknownArgument,
                             msg,
-                            Some(c.smart_usage(prog, path, &u)),
+                            Some(c.smart_usage(prog, path, u.as_slice())),
                         ));
                     }
                 };
-                self.take(c, a, inline, &mut found, &mut used, prog, path, &t)?;
+                self.take(c, a, inline, &mut found, &mut used, prog, path, t.as_str())?;
                 continue;
             }
             if !only_pos
@@ -3836,7 +3794,7 @@ impl Scan {
                         Some(a) => a,
                         None => {
                             let mut msg = `unexpected argument '-${ch}' found\n`.to_string();
-                            if pos.len() > 0 {
+                            if !pos.is_empty() {
                                 msg.push_str(
                                     `\n  tip: to pass '-${ch}' as a value, use '-- -${ch}'\n`
                                         .to_string()
@@ -3850,6 +3808,7 @@ impl Scan {
                             ));
                         }
                     };
+                    let flag_str = `-${ch}`.to_string();
                     if a.takes_value() {
                         let rest: String = cs[k + 1..].iter().collect();
                         let rest = if rest.starts_with("=") {
@@ -3857,7 +3816,7 @@ impl Scan {
                         } else {
                             rest
                         };
-                        let inline = if rest.len() > 0 { Some(rest) } else { None };
+                        let inline = if !rest.is_empty() { Some(rest) } else { None };
                         self.take(
                             c,
                             a,
@@ -3866,7 +3825,7 @@ impl Scan {
                             &mut used,
                             prog,
                             path,
-                            `-${ch}`.to_string().as_str(),
+                            flag_str.as_str(),
                         )?;
                         break;
                     }
@@ -3878,7 +3837,7 @@ impl Scan {
                         &mut used,
                         prog,
                         path,
-                        `-${ch}`.to_string().as_str(),
+                        flag_str.as_str(),
                     )?;
                     k += 1;
                 }
@@ -3892,7 +3851,7 @@ impl Scan {
                     || !pos[pi].required)
             {
                 if let Some(s) = c.find_sub(t.as_str()) {
-                    if s.name == "help" && c.find_sub("help").is_some() {
+                    if s.name.as_str() == "help" && c.find_sub("help").is_some() {
                         // help [subcommand]
                         if self.i < self.toks.len() {
                             if let Some(target) = c.find_sub(self.toks[self.i].as_str()) {
@@ -3901,7 +3860,7 @@ impl Scan {
                                 let tb = target.built(false);
                                 return Err(Error {
                                     kind: ErrorKind::DisplayHelp,
-                                    text: tb.help_text(prog, &np),
+                                    text: tb.help_text(prog, np.as_slice()),
                                 });
                             }
                         }
@@ -3918,8 +3877,8 @@ impl Scan {
                     }
                     np.push(s.name.clone());
                     let sb = s.built(false);
-                    let m = self.parse(&sb, prog, &np)?;
-                    sub = Some((s.name.clone(), &m));
+                    let m = self.parse(&sb, prog, np.as_slice())?;
+                    sub = Some((s.name.clone(), Box::new(m)));
                     break;
                 }
             }
@@ -3929,9 +3888,9 @@ impl Scan {
                 for s in c.subs.iter() {
                     names.push(s.name.clone());
                 }
-                if c.subs.len() > 0 {
+                if !c.subs.is_empty() {
                     let mut msg = `unrecognized subcommand '${t}'\n`.to_string();
-                    if let Some(s) = suggest(t.as_str(), &names) {
+                    if let Some(s) = suggest(t.as_str(), names.as_slice()) {
                         msg.push_str(
                             `\n  tip: a similar subcommand exists: '${s}'\n`
                                 .to_string()
@@ -3952,9 +3911,9 @@ impl Scan {
             }
             let a = pos[pi];
             if let Err(why) = a.parser.check(t.as_str()) {
-                return Err(self.bad_value(a, t.as_str(), why, prog, path, &used, c));
+                return Err(self.bad_value(a, t.as_str(), why, prog, path, used.as_slice(), c));
             }
-            add_value(&mut found, a, t.clone());
+            add_value(&mut found, a, t);
             if !used.contains(&a.id) {
                 used.push(a.id.clone());
             }
@@ -3970,7 +3929,15 @@ impl Scan {
             if let Some(e) = &a.env {
                 if let Ok(v) = crate::env::var(e.as_str()) {
                     if let Err(why) = a.parser.check(v.as_str()) {
-                        return Err(self.bad_value(a, v.as_str(), why, prog, path, &used, c));
+                        return Err(self.bad_value(
+                            a,
+                            v.as_str(),
+                            why,
+                            prog,
+                            path,
+                            used.as_slice(),
+                            c,
+                        ));
                     }
                     found.push(Matched {
                         id: a.id.clone(),
@@ -3982,10 +3949,18 @@ impl Scan {
                     continue;
                 }
             }
-            if a.default.len() > 0 {
+            if !a.default.is_empty() {
                 for v in a.default.iter() {
                     if let Err(why) = a.parser.check(v.as_str()) {
-                        return Err(self.bad_value(a, v.as_str(), why, prog, path, &used, c));
+                        return Err(self.bad_value(
+                            a,
+                            v.as_str(),
+                            why,
+                            prog,
+                            path,
+                            used.as_slice(),
+                            c,
+                        ));
                     }
                 }
                 found.push(Matched {
@@ -4028,13 +4003,13 @@ impl Scan {
             if a.required
                 && !found.iter().any(|m| {
                     m.id == a.id && m.source != ValueSource::DefaultValue
-                        || m.id == a.id && a.default.len() > 0
+                        || m.id == a.id && !a.default.is_empty()
                 })
             {
                 missing.push(a.usage());
             }
         }
-        if missing.len() > 0 {
+        if !missing.is_empty() {
             let mut msg = "the following required arguments were not provided:\n".to_string();
             for m in missing.iter() {
                 msg.push_str(`  ${m}\n`.to_string().as_str());
@@ -4042,7 +4017,7 @@ impl Scan {
             return Err(self.err(
                 ErrorKind::MissingRequiredArgument,
                 msg,
-                Some(c.smart_usage(prog, path, &used)),
+                Some(c.smart_usage(prog, path, used.as_slice())),
             ));
         }
         for a in c.args.iter() {
@@ -4051,19 +4026,19 @@ impl Scan {
             }
             for x in a.conflicts.iter() {
                 if used.contains(x) {
-                    let other = c.args.iter().find(|y| y.id == *x).unwrap();
+                    let other = c.args.iter().find(|y| y.id.as_str() == x.as_str()).unwrap();
                     let msg = `the argument '${a.err_name()}' cannot be used with '${other.err_name()}'\n`.to_string();
                     let only = Vec::from([a.id.clone()]);
                     return Err(self.err(
                         ErrorKind::ArgumentConflict,
                         msg,
-                        Some(c.smart_usage(prog, path, &only)),
+                        Some(c.smart_usage(prog, path, only.as_slice())),
                     ));
                 }
             }
             for x in a.requires.iter() {
                 if !used.contains(x) {
-                    let other = c.args.iter().find(|y| y.id == *x).unwrap();
+                    let other = c.args.iter().find(|y| y.id.as_str() == x.as_str()).unwrap();
                     let msg =
                         `the following required arguments were not provided:\n  ${other.usage()}\n`
                             .to_string();
@@ -4071,12 +4046,12 @@ impl Scan {
                     return Err(self.err(
                         ErrorKind::MissingRequiredArgument,
                         msg,
-                        Some(c.smart_usage_req(prog, path, &used, &req)),
+                        Some(c.smart_usage_req(prog, path, used.as_slice(), req.as_slice())),
                     ));
                 }
             }
         }
-        if sub.is_none() && c.subcommand_required && c.subs.len() > 0 {
+        if sub.is_none() && c.subcommand_required && !c.subs.is_empty() {
             let mut names: Vec<String> = Vec::new();
             for s in c.subs.iter() {
                 names.push(s.name.clone());
@@ -4101,19 +4076,19 @@ impl Scan {
         used: &[String],
         c: &Command,
     ) -> Error {
-        let mut msg = if why.len() > 0 {
+        let mut msg = if !why.is_empty() {
             `invalid value '${v}' for '${a.err_name()}': ${why}\n`.to_string()
         } else {
             `invalid value '${v}' for '${a.err_name()}'\n`.to_string()
         };
         let ps = &a.parser.possible;
-        if ps.len() > 0 {
+        if !ps.is_empty() {
             msg.push_str(
                 `  [possible values: ${ps.join(", ")}]\n`
                     .to_string()
                     .as_str(),
             );
-            if let Some(s) = suggest(v, ps) {
+            if let Some(s) = suggest(v, ps.as_slice()) {
                 msg.push_str(
                     `\n  tip: a similar value exists: '${s}'\n`
                         .to_string()
@@ -4121,8 +4096,7 @@ impl Scan {
                 );
             }
         }
-        let _ = used;
-        let _ = c;
+        let _ = (prog, path, used, c);
         self.err(ErrorKind::InvalidValue, msg, None)
     }
 
@@ -4139,7 +4113,7 @@ impl Scan {
         name: &str,
     ) -> Result<(), Error> {
         let act = a.act();
-        let mut u: Vec<String> = (*used).clone();
+        let mut u: Vec<String> = used.to_vec();
         if !u.contains(&a.id) {
             u.push(a.id.clone());
         }
@@ -4163,7 +4137,7 @@ impl Scan {
                     return Err(self.err(
                         ErrorKind::TooManyValues,
                         msg,
-                        Some(c.smart_usage(prog, path, &u)),
+                        Some(c.smart_usage(prog, path, u.as_slice())),
                     ));
                 }
                 if act != ArgAction::Count && used.contains(&a.id) {
@@ -4227,7 +4201,7 @@ impl Scan {
                         }
                     }
                 }
-                if vals.len() == 0 && r.min > 0 && self.i < self.toks.len() {
+                if vals.is_empty() && r.min > 0 && self.i < self.toks.len() {
                     // What stopped the values is looked at first: an
                     // unknown argument is that error.
                     let n = self.toks[self.i].clone();
@@ -4251,7 +4225,7 @@ impl Scan {
                             n[0..1 + n[1..].chars().next().unwrap().len_utf8()].to_string()
                         };
                         let mut msg = `unexpected argument '${shown}' found\n`.to_string();
-                        if c.positionals().len() > 0 {
+                        if !c.positionals().is_empty() {
                             msg.push_str(
                                 `\n  tip: to pass '${shown}' as a value, use '-- ${shown}'\n`
                                     .to_string()
@@ -4265,7 +4239,7 @@ impl Scan {
                         ));
                     }
                 }
-                if vals.len() == 0 && r.min > 0 {
+                if vals.is_empty() && r.min > 0 {
                     let msg = `a value is required for '${a.err_name()}' but none was supplied\n`
                         .to_string();
                     return Err(Error {
@@ -4294,12 +4268,20 @@ impl Scan {
                 }
                 for v in split.iter() {
                     if let Err(why) = a.parser.check(v.as_str()) {
-                        return Err(self.bad_value(a, v.as_str(), why, prog, path, used, c));
+                        return Err(self.bad_value(
+                            a,
+                            v.as_str(),
+                            why,
+                            prog,
+                            path,
+                            used.as_slice(),
+                            c,
+                        ));
                     }
                 }
                 let _ = name;
-                for v in split.iter() {
-                    add_value(found, a, v.clone());
+                for v in split {
+                    add_value(found, a, v);
                 }
             }
         }

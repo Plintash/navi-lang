@@ -101,11 +101,10 @@ pub fn new_env(file: Option<Ref<File>>, krate: Mut<Crate>, gen: Mut<Generics>) -
 }
 
 impl Env {
-    /// A copy making regions as mode says (with ownership semantics; none
-    /// otherwise).
+    /// A copy making regions as mode says.
     pub fn with_regions(self, mode: u8) -> Env {
         let mut n = self;
-        n.regions = if n.krate.ownership { mode } else { RM_NONE };
+        n.regions = mode;
         n.seen = None;
         n.elided = None;
         n
@@ -145,12 +144,11 @@ impl Env {
     }
 }
 
-/// A predicate of trait reference tr (lowered in e: with regions, kept as
-/// rtrait_ref with ownership semantics).
-pub fn new_pred(e: Env, tr: Ref<TraitRef>) -> Ref<Pred> {
+/// A predicate of trait reference tr (with regions, kept as rtrait_ref).
+pub fn new_pred(tr: Ref<TraitRef>) -> Ref<Pred> {
     alloc(Pred {
         trait_ref: erase_trait_ref(tr),
-        rtrait_ref: if e.krate.ownership { Some(tr) } else { None },
+        rtrait_ref: Some(tr),
     })
 }
 
@@ -997,19 +995,19 @@ impl Collector {
                 };
                 let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
                 if let Some(tr) = self.lower_trait_ref(e.bind(names), *path, Some(p.ty)) {
-                    let pred = new_pred(e, tr);
+                    let pred = new_pred(tr);
                     e.gen.preds.push(pred);
                 }
             }
-            // (Ownership semantics: Sized unless ?Sized, as a named one.)
+            // Sized unless ?Sized, as a named one.
             let relaxed = bounds.iter().any(|b| match b.r() {
                 ast::Bound::Trait { maybe: true, .. } => true,
                 _ => false,
             });
-            if e.krate.ownership && !relaxed {
+            if !relaxed {
                 if let Some(sized) = self.info.lang_def("Sized") {
                     let tr = trait_ref(sized, Some(p.ty), Vec::new());
-                    let pred = new_pred(e, tr);
+                    let pred = new_pred(tr);
                     e.gen.preds.push(pred);
                 }
             }
@@ -1512,8 +1510,8 @@ impl Collector {
     }
 
     // The region arguments for an item with nl lifetime parameters: those
-    // written, else nl left out (with ownership semantics; with no regions
-    // none, the count checked still).
+    // written, else nl left out (with no regions none, the count checked
+    // still).
     fn region_args(
         &mut self,
         e: Env,
@@ -1523,9 +1521,6 @@ impl Collector {
         pos: Pos,
     ) -> Vec<Ref<Type>> {
         let mut out: Vec<Ref<Type>> = Vec::new();
-        if !e.krate.ownership {
-            return out;
-        }
         let written: Vec<Ref<ast::Name>> = match args {
             Some(ga) => ga.lifetimes.clone(),
             None => Vec::new(),

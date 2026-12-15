@@ -487,12 +487,8 @@ impl Resolver {
     }
 
     // Lifetimes a list of generic parameters or for<...> declares, in the
-    // scope's innermost rib (docs/ownership.md, B2: only with ownership
-    // semantics, the old reports them as syntax it lacks).
+    // scope's innermost rib.
     fn declare_lifetimes(&mut self, s: &mut Scope, names: &Vec<Ref<Name>>) {
-        if !s.module.krate.ownership {
-            return;
-        }
         for n in names.iter() {
             let v = n.value.as_str();
             if v == "static" || v == "_" {
@@ -537,9 +533,6 @@ impl Resolver {
 
     // A lifetime used: 'static, '_ or one in scope.
     fn use_lifetime(&mut self, s: &mut Scope, n: Ref<Name>) {
-        if !s.module.krate.ownership {
-            return;
-        }
         let v = n.value.as_str();
         if v == "static" || v == "_" || self.lifetime_in_scope(s, v) {
             return;
@@ -1102,7 +1095,6 @@ impl Resolver {
                     self.bind_pattern(s, l.pat);
                 }
                 Stmt::Expr { x, .. } => self.expr(s, *x),
-                Stmt::Defer { x, .. } => self.expr(s, *x),
                 _ => {}
             }
         }
@@ -1363,19 +1355,6 @@ impl Resolver {
                 s.fn_node = old_fn;
                 s.labels = old_labels;
                 s.loops = old_loops;
-            }
-            ExprKind::Select { arms, .. } => {
-                for a in arms.iter() {
-                    self.opt_expr(s, a.op);
-                    // (Before the case's binding: evaluated before select.)
-                    self.opt_expr(s, a.guard);
-                    s.push();
-                    if let Some(p) = a.pat {
-                        self.bind_pattern(s, p);
-                    }
-                    self.expr(s, a.body);
-                    s.pop();
-                }
             }
         }
     }

@@ -4,7 +4,11 @@
 //! sets `CreateProcessW`'s creation flags and passes arguments into the command
 //! line as they are.
 
-use crate::process::{Command, ExitStatus};
+use crate::{
+    convert::AsRef,
+    ffi::OsStr,
+    process::{Command, ExitStatus},
+};
 
 /// Windows-specific extensions to [`ExitStatus`].
 ///
@@ -50,7 +54,13 @@ impl ExitStatusExt for ExitStatus {
 /// use std::process::Command;
 ///
 /// // CREATE_NO_WINDOW: a console program without a console window.
-/// let status = Command::new("cmd").creation_flags(0x08000000).raw_arg("/C exit 0").status();
+/// let status = std::task::block_on(async {
+///     Command::new("cmd")
+///         .creation_flags(0x08000000)
+///         .raw_arg("/C exit 0")
+///         .status()
+///         .await
+/// });
 /// ```
 pub trait CommandExt {
     /// Sets the [process creation flags][1] to be passed to `CreateProcessW`
@@ -62,7 +72,7 @@ pub trait CommandExt {
     /// escaping (what [`Command::arg`] does, as the C runtime parses command
     /// lines), for programs that parse their command line otherwise, such as
     /// `cmd.exe /C`.
-    fn raw_arg<S: AsRef<str>>(&mut self, text: S) -> &mut Command;
+    fn raw_arg<S: AsRef<OsStr>>(&mut self, text: S) -> &mut Command;
 }
 
 impl CommandExt for Command {
@@ -71,11 +81,11 @@ impl CommandExt for Command {
         self
     }
 
-    fn raw_arg<S: AsRef<str>>(&mut self, text: S) -> &mut Command {
+    fn raw_arg<S: AsRef<OsStr>>(&mut self, text: S) -> &mut Command {
         while self.raw.len() < self.args.len() {
             self.raw.push(false);
         }
-        self.args.push(text.as_ref().to_string());
+        self.args.push(text.as_ref().to_os_string());
         self.raw.push(true);
         self
     }

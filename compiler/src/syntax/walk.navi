@@ -321,16 +321,6 @@ fn inspect_expr_dyn(x: Ref<Expr>, f: &mut dyn FnMut(Visit) -> bool) {
             }
             inspect_expr_dyn(*body, f);
         }
-        ExprKind::Select { arms, .. } => {
-            for a in arms.iter() {
-                if let Some(p) = a.pat {
-                    inspect_pat_dyn(p, f);
-                }
-                opt(a.op, f);
-                opt(a.guard, f);
-                inspect_expr_dyn(a.body, f);
-            }
-        }
         _ => {}
     }
 }
@@ -350,7 +340,6 @@ fn inspect_stmt_dyn(s: Ref<Stmt>, f: &mut dyn FnMut(Visit) -> bool) {
         }
         Stmt::Expr { x, .. } => inspect_expr_dyn(*x, f),
         Stmt::Item(it) => inspect_item_dyn(it, f),
-        Stmt::Defer { x, .. } => inspect_expr_dyn(*x, f),
         _ => {}
     }
 }

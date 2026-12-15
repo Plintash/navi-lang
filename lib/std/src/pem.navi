@@ -26,7 +26,14 @@
 
 use crate::{
     base64::prelude::*,
+    convert::AsRef,
+    error::Error,
     fmt::{self, Display, Formatter},
+    iter::Iterator,
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    string::{String, ToString},
+    vec::Vec,
 };
 
 /// The error returned when PEM input cannot be read.
@@ -39,8 +46,8 @@ use crate::{
 /// assert_eq(pem::parse("no PEM here"), Err(PemError::MissingBeginTag));
 /// let e = pem::parse("-----BEGIN A-----\nAQID\n-----END B-----\n").unwrap_err();
 /// assert_eq(
-///     e,
-///     PemError::MismatchedTags("A".to_string(), "B".to_string()),
+///     &e,
+///     &PemError::MismatchedTags("A".to_string(), "B".to_string()),
 /// );
 /// assert_eq(
 ///     e.to_string(),
@@ -69,6 +76,15 @@ impl Display for PemError {
                 f.write_fmt(`mismatching BEGIN (\"${a}\") and END (\"${b}\") tags`)
             }
             PemError::InvalidData(e) => f.write_fmt(`invalid data: ${e}`),
+        }
+    }
+}
+
+impl Error for PemError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            PemError::InvalidData(e) => Some(e),
+            _ => None,
         }
     }
 }
@@ -254,7 +270,7 @@ pub fn encode(pem: &Pem) -> String {
     let mut i = 0;
     while i < b.len() {
         let end = if i + 64 < b.len() { i + 64 } else { b.len() };
-        out.push_str(&b[i..end]);
+        out.push_str(&b.as_str()[i..end]);
         out.push_str("\r\n");
         i = end;
     }
@@ -270,5 +286,3 @@ pub fn encode_many(pems: &[Pem]) -> String {
     }
     out
 }
-
-impl crate::error::Error for PemError {}

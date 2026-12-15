@@ -7,8 +7,10 @@
 //! options; [`FileExt`] reads and writes at an offset.
 
 use crate::{
+    convert::AsRef,
     fs::{File, FileType, Metadata, OpenOptions},
     io,
+    option::Option::{self, None, Some},
     path::Path,
 };
 
@@ -37,7 +39,11 @@ use crate::{
 /// }
 /// ```
 pub fn symlink_file<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
-    crate::sys::symlink(original.as_ref().as_str(), link.as_ref().as_str(), false)
+    crate::sys::symlink(
+        original.as_ref().as_os_str(),
+        link.as_ref().as_os_str(),
+        false,
+    )
 }
 
 /// Creates a new symlink to a directory on the filesystem.
@@ -63,7 +69,11 @@ pub fn symlink_file<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io:
 /// }
 /// ```
 pub fn symlink_dir<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Result<()> {
-    crate::sys::symlink(original.as_ref().as_str(), link.as_ref().as_str(), true)
+    crate::sys::symlink(
+        original.as_ref().as_os_str(),
+        link.as_ref().as_os_str(),
+        true,
+    )
 }
 
 /// Windows-specific extensions to [`Metadata`].
@@ -206,11 +216,11 @@ pub trait FileTypeExt {
 
 impl FileTypeExt for FileType {
     fn is_symlink_dir(&self) -> bool {
-        self.is_symlink() && self.attrib & 0x10 != 0
+        self.is_symlink() && self.attrib() & 0x10 != 0
     }
 
     fn is_symlink_file(&self) -> bool {
-        self.is_symlink() && self.attrib & 0x10 == 0
+        self.is_symlink() && self.attrib() & 0x10 == 0
     }
 }
 
@@ -311,10 +321,10 @@ pub trait FileExt {
 
 impl FileExt for File {
     fn seek_read(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        crate::sys::pread(self.fd.raw(), buf, offset)
+        crate::sys::pread(self.as_inner().raw(), buf, offset)
     }
 
     fn seek_write(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
-        crate::sys::pwrite(self.fd.raw(), buf, offset)
+        crate::sys::pwrite(self.as_inner().raw(), buf, offset)
     }
 }

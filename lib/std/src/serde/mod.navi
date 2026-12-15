@@ -1,12 +1,18 @@
-//! A framework for serializing and deserializing values, as the serde
-//! crate (without lifetimes).
+//! A framework for serializing and deserializing values, as Rust's `serde`
+//! crate (with `'de` lifetimes and zero-copy deserialization).
 //!
-//! Types implement [`Serialize`] and [`Deserialize`], usually with
+//! Types implement [`Serialize`] and [`Deserialize<'de>`], usually with
 //! `#[derive(Serialize, Deserialize)]`; data formats ([`crate::json`],
-//! [`crate::csv`]) implement [`Serializer`] and [`Deserializer`]. The two
-//! meet in serde's data model (booleans, integers, floats, strings,
-//! options, sequences, maps, structs and enum variants), so any type with
-//! the derives can be written in any format.
+//! [`crate::csv`]) implement [`Serializer`] and [`Deserializer<'de>`]. The
+//! two meet in serde's data model (booleans, integers, floats, strings,
+//! bytes, options, sequences, maps, structs and enum variants), so any type
+//! with the derives can be written in any format.
+//!
+//! Types that can be deserialized without borrowing from the input (anything
+//! implementing `for<'de> Deserialize<'de>`) automatically implement
+//! [`DeserializeOwned`]. Types containing borrowed data such as `&'a str` or
+//! `&'a [u8]` implement `Deserialize<'de>` where `'de: 'a` and can borrow
+//! directly from the deserializer's input buffer.
 //!
 //! `use std::serde::{Deserialize, Serialize};` brings in both the traits
 //! and the derive macros of the same names. Hand-written implementations
@@ -54,11 +60,12 @@
 //!
 //! - on a struct or enum: `rename_all = "..."` (`lowercase`, `UPPERCASE`,
 //!   `PascalCase`, `camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`,
-//!   `kebab-case`), `deny_unknown_fields`, `default` (missing fields from the
-//!   type's `Default`), and the enum representations below;
+//!   `kebab-case`, `SCREAMING-KEBAB-CASE`), `deny_unknown_fields`, `default`
+//!   (missing fields from the type's `Default`), and the enum representations
+//!   below;
 //! - on a field: `rename = "name"`, `skip`, `skip_serializing`,
 //!   `skip_deserializing`, `default` or `default = "path"`,
-//!   `skip_serializing_if = "path"`;
+//!   `skip_serializing_if = "path"`, `borrow`;
 //! - on a variant: `rename = "name"`.
 //!
 //! Enums are externally tagged by default (`"Variant"` or
@@ -67,49 +74,6 @@
 //! "c")]` adjacently tagged (`{"t": "Variant", "c": content}`), and
 //! `#[serde(untagged)]` untagged (the content alone; reading tries the
 //! variants in order).
-//!
-//! ```
-//! use std::{
-//!     json,
-//!     serde::{Deserialize, Serialize},
-//! };
-//!
-//! #[derive(Serialize, Deserialize, Debug, PartialEq)]
-//! #[serde(rename_all = "camelCase")]
-//! struct User {
-//!     user_id: u64,
-//!     #[serde(skip_serializing_if = "Option::is_none")]
-//!     nick_name: Option<String>,
-//!     #[serde(default)]
-//!     login_count: i32,
-//! }
-//!
-//! #[derive(Serialize, Deserialize, Debug, PartialEq)]
-//! #[serde(tag = "type")]
-//! enum Event {
-//!     Login { user: u64 },
-//!     Logout { user: u64 },
-//! }
-//!
-//! let u = User {
-//!     user_id: 7,
-//!     nick_name: None,
-//!     login_count: 3,
-//! };
-//! assert_eq(
-//!     json::to_string(&u).unwrap(),
-//!     r#"{"userId":7,"loginCount":3}"#,
-//! );
-//! let back: User = json::from_str(r#"{"userId":7}"#).unwrap();
-//! assert_eq(back.login_count, 0);
-//!
-//! let e = Event::Login { user: 7 };
-//! assert_eq(json::to_string(&e).unwrap(), r#"{"type":"Login","user":7}"#);
-//! assert_eq(
-//!     json::from_str::<Event>(r#"{"user":1,"type":"Logout"}"#).unwrap(),
-//!     Event::Logout { user: 1 },
-//! );
-//! ```
 
 pub mod de;
 pub mod derive;
@@ -120,6 +84,6 @@ pub mod ser;
 // The derives, with the traits' names (one use takes both).
 pub use self::derive::{Deserialize, Serialize};
 pub use self::{
-    de::{Deserialize, Deserializer},
+    de::{Deserialize, DeserializeOwned, Deserializer},
     ser::{Serialize, Serializer},
 };

@@ -2,8 +2,7 @@
 //! [`Ipv4Addr`], [`Ipv6Addr`], [`SocketAddr`], [`SocketAddrV4`] and
 //! [`SocketAddrV6`], with their parsing ([`FromStr`]) and display.
 //!
-//! These are plain values (no `Copy` in navi: assignment copies them anyway,
-//! and `clone()` is cheap).
+//! Plain values (Copy), as Rust's.
 
 use crate::{
     fmt::{self, Debug, Display, Formatter},
@@ -41,7 +40,7 @@ use crate::{
 /// assert("0000000.0.0.0".parse::<Ipv4Addr>().is_err()); // first octet is a zero in octal
 /// assert("0xcb.0x0.0x71.0x00".parse::<Ipv4Addr>().is_err()); // all octets are in hex
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Ipv4Addr {
     o: [u8; 4],
 }
@@ -352,9 +351,9 @@ impl Debug for Ipv4Addr {
 /// let err = "127.0.0.1:8080".parse::<IpAddr>().unwrap_err();
 /// assert_eq(err.to_string(), "invalid IP address syntax");
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddrParseError {
-    what: &str,
+    what: &'static str,
 }
 
 impl Display for AddrParseError {
@@ -443,7 +442,7 @@ impl FromStr for Ipv4Addr {
 ///     "2001:db8::1",
 /// );
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Ipv6Addr {
     s: [u16; 8],
 }
@@ -872,7 +871,7 @@ impl FromStr for Ipv6Addr {
 /// assert_eq(localhost_v4.is_ipv6(), false);
 /// assert_eq(localhost_v4.is_ipv4(), true);
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IpAddr {
     /// An IPv4 address.
     V4(Ipv4Addr),
@@ -1067,7 +1066,7 @@ impl From<Ipv6Addr> for IpAddr {
 /// assert_eq(socket.ip(), &Ipv4Addr::new(127, 0, 0, 1));
 /// assert_eq(socket.port(), 8080);
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SocketAddrV4 {
     ip: Ipv4Addr,
     port: u16,
@@ -1220,7 +1219,7 @@ impl Debug for SocketAddrV4 {
 ///     Ok(with_scope),
 /// );
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SocketAddrV6 {
     ip: Ipv6Addr,
     port: u16,
@@ -1431,7 +1430,7 @@ impl Debug for SocketAddrV6 {
 /// assert_eq(socket.port(), 8080);
 /// assert_eq(socket.is_ipv4(), true);
 /// ```
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SocketAddr {
     /// An IPv4 socket address.
     V4(SocketAddrV4),

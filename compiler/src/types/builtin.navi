@@ -236,7 +236,6 @@ impl FnCtx {
         }
 
         let k = self_ty.kind;
-        let own = self.owner.krate.ownership;
         match n {
             // Ownership semantics' (docs/ownership.md, B4).
             "Sized" => {
@@ -304,7 +303,7 @@ impl FnCtx {
                 }
                 // (A closure is if what it captures is, as Rust's: as Copy.)
                 if k == K_CLOSURE {
-                    if !own || self_ty.is_self {
+                    if self_ty.is_self {
                         return Some(sel);
                     }
                     if is_coroutine(self_ty) {
@@ -318,12 +317,9 @@ impl FnCtx {
                         None => Some(sel),
                     };
                 }
-                // &mut T is Clone too in the old semantics: every navi value
-                // can be copied, and cloning a reference copies the
-                // reference. (Not with ownership semantics: &mut T is
-                // unique.)
+                // &mut T is unique (not Clone).
                 match k {
-                    K_REF => return FnCtx::ok_if(sel, !own || !self_ty.is_mut),
+                    K_REF => return FnCtx::ok_if(sel, !self_ty.is_mut),
                     K_TUPLE => {
                         self.elemwise(sel, tr, &self_ty.elems);
                         return Some(sel);
@@ -500,10 +496,9 @@ impl FnCtx {
                     return Some(sel);
                 }
             }
-            // (Ownership semantics: char's is std's, which skips the
-            // surrogates.)
+            // char's Step is std's (skips the surrogates).
             "Step" => {
-                if is_int_t(self_ty) || k == K_CHAR && !own {
+                if is_int_t(self_ty) {
                     return Some(sel);
                 }
             }

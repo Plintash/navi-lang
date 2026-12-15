@@ -46,7 +46,7 @@ pub const PUBLIC_KEY_LENGTH: usize = 32;
 pub const SIGNATURE_LENGTH: usize = 64;
 
 /// A signature or key that does not check out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignatureError;
 
 impl fmt::Display for SignatureError {
@@ -76,7 +76,7 @@ const D2: Fe = Fe {
 };
 
 // A point in extended coordinates: x = X/Z, y = Y/Z, xy = T/Z.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Point {
     x: Fe,
     y: Fe,
@@ -130,6 +130,7 @@ fn generator() -> Point {
 // completed point an addition or doubling gives (x = X/Z, y = Y/T), the
 // projective point a doubling takes (x = X/Z, y = Y/Z), and the addends
 // with y + x, y - x and 2dT ready (cached: Z kept; affine: Z = 1).
+#[derive(Clone, Copy)]
 struct P1xP1 {
     x: Fe,
     y: Fe,
@@ -137,13 +138,14 @@ struct P1xP1 {
     t: Fe,
 }
 
+#[derive(Clone, Copy)]
 struct P2 {
     x: Fe,
     y: Fe,
     z: Fe,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Cached {
     yplusx: Fe,
     yminusx: Fe,
@@ -151,7 +153,7 @@ struct Cached {
     t2d: Fe,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Affine {
     yplusx: Fe,
     yminusx: Fe,
@@ -210,9 +212,9 @@ fn affine_from(p: &Point) -> Affine {
     v.yplusx.set_add(&p.y, &p.x);
     v.yminusx.set_sub(&p.y, &p.x);
     v.t2d.set_mul(&p.t, &D2);
-    v.yplusx.set_mul(&v.yplusx, &zi);
-    v.yminusx.set_mul(&v.yminusx, &zi);
-    v.t2d.set_mul(&v.t2d, &zi);
+    v.yplusx.set_mul_self(&zi);
+    v.yminusx.set_mul_self(&zi);
+    v.t2d.set_mul_self(&zi);
     v
 }
 
@@ -226,15 +228,15 @@ fn p1_add(v: &mut P1xP1, p: &Point, q: &Cached, neg: bool) {
     pp.set_add(&p.y, &p.x);
     mm.set_sub(&p.y, &p.x);
     if neg {
-        pp.set_mul(&pp, &q.yminusx);
-        mm.set_mul(&mm, &q.yplusx);
+        pp.set_mul_self(&q.yminusx);
+        mm.set_mul_self(&q.yplusx);
     } else {
-        pp.set_mul(&pp, &q.yplusx);
-        mm.set_mul(&mm, &q.yminusx);
+        pp.set_mul_self(&q.yplusx);
+        mm.set_mul_self(&q.yminusx);
     }
     tt.set_mul(&p.t, &q.t2d);
     zz.set_mul(&p.z, &q.z);
-    zz.set_add(&zz, &zz);
+    zz.set_double_self();
     v.x.set_sub(&pp, &mm);
     v.y.set_add(&pp, &mm);
     if neg {
@@ -255,11 +257,11 @@ fn p1_add_affine(v: &mut P1xP1, p: &Point, q: &Affine, neg: bool) {
     pp.set_add(&p.y, &p.x);
     mm.set_sub(&p.y, &p.x);
     if neg {
-        pp.set_mul(&pp, &q.yminusx);
-        mm.set_mul(&mm, &q.yplusx);
+        pp.set_mul_self(&q.yminusx);
+        mm.set_mul_self(&q.yplusx);
     } else {
-        pp.set_mul(&pp, &q.yplusx);
-        mm.set_mul(&mm, &q.yminusx);
+        pp.set_mul_self(&q.yplusx);
+        mm.set_mul_self(&q.yminusx);
     }
     tt.set_mul(&p.t, &q.t2d);
     zz.set_add(&p.z, &p.z);
@@ -283,9 +285,9 @@ fn p1_double(v: &mut P1xP1, p: &P2) {
     xx.set_square(&p.x);
     yy.set_square(&p.y);
     zz.set_square(&p.z);
-    zz.set_add(&zz, &zz);
+    zz.set_double_self();
     s.set_add(&p.x, &p.y);
-    s.set_square(&s);
+    s.set_square_self();
     v.y.set_add(&yy, &xx);
     v.z.set_sub(&yy, &xx);
     v.x.set_sub(&s, &v.y);
@@ -549,7 +551,7 @@ fn double_mult(a: &[u8], p: &Point, b: &[u8]) -> Point {
     let mut at: Vec<Cached> = Vec::with_capacity(8);
     let mut c = cached_zero();
     cached_from(&mut c, p);
-    at.push(c.clone());
+    at.push(c);
     let p2 = double(p);
     let mut acc = *p;
     let mut t = p1_zero();
@@ -558,7 +560,7 @@ fn double_mult(a: &[u8], p: &Point, b: &[u8]) -> Point {
         p1_add(&mut t, &p2, &at[j - 1], false);
         p3_from_p1(&mut acc, &t);
         cached_from(&mut c, &acc);
-        at.push(c.clone());
+        at.push(c);
         j += 1;
     }
     let an = naf(a, 5);
@@ -681,7 +683,7 @@ fn sha512(parts: &[&[u8]]) -> Vec<u8> {
 /// assert_eq(sig.to_bytes(), [0u8; 64]);
 /// assert(Signature::from_slice(&[0u8; 63]).is_err());
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signature {
     b: [u8; 64],
 }
@@ -747,7 +749,7 @@ impl Signature {
 /// assert(key.verify(b"", &Signature::from_bytes(&sig)).is_ok());
 /// assert(key.verify(b"x", &Signature::from_bytes(&sig)).is_err());
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyingKey {
     b: [u8; 32],
 }
@@ -798,7 +800,7 @@ impl VerifyingKey {
         if l.from_be(&sbe).is_none() {
             return Err(SignatureError);
         }
-        let k = limbs_le(&reduce64(&sha512(&[r, &self.b, msg])));
+        let k = limbs_le(&reduce64(&sha512(&[r, &self.b[..], msg])));
         // [k](-A) + [S]B == R
         let rp = double_mult(&k, &neg(&a), s);
         if encode(&rp)[..] != *r {
@@ -860,7 +862,7 @@ pub struct SigningKey {
 impl SigningKey {
     /// Makes the key of a 32-byte seed (RFC 8032 section 5.1.5).
     pub fn from_bytes(seed: &[u8; 32]) -> SigningKey {
-        let h = sha512(&[seed]);
+        let h = sha512(&[&seed[..]]);
         let mut a: [u8; 32] = [0; 32];
         a.copy_from_slice(&h[..32]);
         a[0] = a[0] & 248;
@@ -881,7 +883,7 @@ impl SigningKey {
     /// Generates a key from 32 random bytes of `rng`, which should be a
     /// cryptographically secure generator such as
     /// [`OsRng`](crate::rand::rngs::OsRng).
-    pub fn generate<R: RngCore>(rng: &mut R) -> SigningKey {
+    pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> SigningKey {
         let mut seed: [u8; 32] = [0; 32];
         rng.fill_bytes(&mut seed);
         SigningKey::from_bytes(&seed)
@@ -922,15 +924,15 @@ impl SigningKey {
 
     /// Returns the public key.
     pub fn verifying_key(&self) -> VerifyingKey {
-        self.public.clone()
+        self.public
     }
 
     /// Signs `msg` (RFC 8032 section 5.1.6). The signature is
     /// deterministic: the same key and message give the same signature.
     pub fn sign(&self, msg: &[u8]) -> Signature {
-        let r = reduce64(&sha512(&[&self.prefix, msg]));
+        let r = reduce64(&sha512(&[&self.prefix[..], msg]));
         let rb = encode(&base_mult(&limbs_le(&r)));
-        let k = reduce64(&sha512(&[&rb, &self.public.b, msg]));
+        let k = reduce64(&sha512(&[&rb[..], &self.public.b[..], msg]));
         let l = LazyLock::force(&L);
         let a = l.from_mont(&l.mont_mul(&limbs(&self.a), &l.to_mont(&l.one())));
         let s = mul_add(&k, &a, &r);

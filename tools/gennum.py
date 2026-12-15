@@ -50,12 +50,9 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 TEMPLATES = os.path.join(ROOT, "tools", "gennum")
 # (template, file, OWN: for lib/std2, ownership semantics' std.)
 FILES = [
-    ("num.navi", "lib/std/src/num.navi", False),
-    ("ext.navi", "lib/std/src/num/ext.navi", False),
-    ("atomic.navi", "lib/std/src/sync/atomic.navi", False),
-    ("num.navi", "lib/std2/src/num.navi", True),
-    ("ext.navi", "lib/std2/src/num/ext.navi", True),
-    ("atomic_own.navi", "lib/std2/src/sync/atomic.navi", True),
+    ("num.navi", "lib/std/src/num.navi", True),
+    ("ext.navi", "lib/std/src/num/ext.navi", True),
+    ("atomic_own.navi", "lib/std/src/sync/atomic.navi", True),
 ]
 
 SIGNED = ["i8", "i16", "i32", "i64", "isize"]

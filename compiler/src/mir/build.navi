@@ -5,27 +5,22 @@ use std::collections::HashMap;
 
 use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
-    mir::{boxing::box_address_taken, *},
+    mir::*,
     resolve::{self, Def, Local as RLocal, Node},
     syntax::{
-        ast::{self, Expr, ExprKind, Item, Stmt as AStmt},
+        ast::{self, Expr, ExprKind, Item},
         source::Pos,
-        walk::{self, Visit},
     },
     types::{self, Type, body::BodyInfo, collect::Info},
 };
 
 /// The MIR of all crates.
 /// Crates compiled separately (docs/crates.md): their non-generic
-/// functions are not built here but called by their stable symbols, with
-/// the escape summaries their own compilation found (by symbols::def_id).
+/// functions are not built here but called by their stable symbols.
 pub struct Ext {
     pub crates: HashMap<String, bool>,
-    pub summaries: HashMap<String, crate::mir::escape::Summary>,
-    /// How their functions may block (docs/effects.md), by symbols::def_id.
-    pub effects: HashMap<String, String>,
-    /// Ownership semantics, a test program: the #[test] functions its
-    /// entry runs (rt::testing::test_main).
+    /// A test program: the #[test] functions its entry runs
+    /// (rt::testing::test_main).
     pub tests: Vec<Mut<Def>>,
 }
 
@@ -35,12 +30,6 @@ pub struct Program {
     pub ext: Option<Mut<Ext>>,
     /// Bodiless stand-ins of their functions, by definition id.
     stubs: HashMap<u32, Mut<Func>>,
-    /// After build_program: each function's escape summary, by symbols::def_id
-    /// of its definition (what a crate compiled alone gives its users).
-    pub summaries: HashMap<String, crate::mir::escape::Summary>,
-    /// A crate compiled alone (build_program's library): how each of its
-    /// functions may block, by symbols::def_id (crate::mir::effects).
-    pub effects: HashMap<String, String>,
     /// Functions, methods, consts and statics by definition id.
     pub funcs: HashMap<u32, Mut<Func>>,
     /// The #[inline] functions of crates compiled separately, built from
@@ -59,8 +48,6 @@ pub struct Program {
     /// The Send and Sync errors reported for calls on closures (mono's
     /// closure_auto_bounds), by file, position and trait: once each.
     pub auto_errs: HashMap<String, bool>,
-    /// Whether boxing waits for escape analysis of the whole program.
-    pub escape: bool,
     /// The instances of generic functions (crate::mir::mono), by
     /// definition and type arguments.
     pub instances: HashMap<String, Mut<Func>>,
@@ -74,10 +61,8 @@ pub struct Program {
     /// (late_built: the code generator's) skipped them.
     pub optimized: bool,
     pub late_built: Vec<String>,
-    /// The program has ownership semantics (std's #![ownership]).
-    pub own: bool,
-    /// Ownership semantics, a program: its entry, rt::lang_start::<T>(main)
-    /// (made before monomorphization, which instantiates it).
+    /// A program's entry, rt::lang_start::<T>(main) (made before
+    /// monomorphization, which instantiates it).
     pub own_entry: Option<Mut<Func>>,
     /// Its bodies are built for code generation: moves marked and drops
     /// elaborated as each is finished (not when they are built to be
@@ -86,48 +71,35 @@ pub struct Program {
 }
 
 /// What every function the MIR builders make (bodies, closures, shims,
-/// thunks, the test harness) goes through when it is complete: i128
-/// arithmetic as calls to std::rt::int128, std::build's calls as constants
-/// and, for the functions escape analysis does not see (made after it, or
-/// with it off), the locals whose address is taken in heap cells.
+/// thunks, the test harness) goes through when it is complete: moves marked,
+/// drops elaborated, coroutines transformed, repeat expressions expanded,
+/// i128 arithmetic lowered, and std::build's calls rewritten as constants.
 pub fn finish_func(p: Mut<Program>, f: Mut<Func>) {
-    if p.own {
-        // (Nothing is boxed: values stay where they are.)
-        if !p.lower_own {
-            return;
-        }
-        crate::mir::own::mark_moves(p.info, f);
-        crate::mir::movecheck::elaborate(p.info, f);
-        if f.coroutine.is_some() {
-            crate::mir::coroutine::transform(p, f);
-        }
-        crate::mir::repeat::expand(p.info, f);
-        crate::mir::int128::lower(p, f);
-        crate::mir::buildinfo::rewrite(p.info, f);
+    if !p.lower_own {
         return;
     }
+    crate::mir::own::mark_moves(p.info, f);
+    crate::mir::movecheck::elaborate(p.info, f);
+    if f.coroutine.is_some() {
+        crate::mir::coroutine::transform(p, f);
+    }
+    crate::mir::repeat::expand(p.info, f);
     crate::mir::int128::lower(p, f);
     crate::mir::buildinfo::rewrite(p.info, f);
-    if !p.escape {
-        box_address_taken(p.info.ctx, f);
-    }
 }
 
 /// Lowers every body that type-checked.
 /// Builds the MIR of every body, or given roots (main, or the tests) only
-/// of the bodies they can reach (others are still built on first use,
-/// without escape analysis).
+/// of the bodies they can reach (others are still built on first use).
 pub fn build_program(
     info: Mut<Info>,
     roots: Option<Vec<Mut<Def>>>,
     ext: Option<Mut<Ext>>,
     library: bool,
 ) -> Mut<Program> {
-    // (-d noescape: the same pipeline, its conclusions ignored outside the
-    // runtime; see the boxing below.)
-    let escape = true;
-    let mut p = new_program(info, ext, escape);
-    p.lower_own = p.own;
+    let _ = library;
+    let mut p = new_program(info, ext);
+    p.lower_own = true;
     let defs = info.res.defs.clone();
     match roots {
         Some(rs) => p.build_reachable(rs),
@@ -139,17 +111,15 @@ pub fn build_program(
             }
         }
     }
-    build_rest(p, info, defs, escape, library)
+    build_rest(p, defs)
 }
 
 /// A program to build bodies into.
-pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>, escape: bool) -> Mut<Program> {
+pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>) -> Mut<Program> {
     let mut p = alloc_mut(Program {
         info,
         ext,
         stubs: HashMap::new(),
-        summaries: HashMap::new(),
-        effects: HashMap::new(),
         funcs: HashMap::new(),
         templates: HashMap::new(),
         lang_fns: HashMap::new(),
@@ -157,13 +127,11 @@ pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>, escape: bool) -> Mut<
         closure_base: 0,
         shims: HashMap::new(),
         auto_errs: HashMap::new(),
-        escape,
         instances: HashMap::new(),
         inst_depth: HashMap::new(),
         late: None,
         optimized: false,
         late_built: Vec::new(),
-        own: crate::mir::own::is_owned(info),
         own_entry: None,
         lower_own: false,
     });
@@ -171,298 +139,7 @@ pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>, escape: bool) -> Mut<
     p
 }
 
-// build_program after its bodies are built.
-fn build_rest(
-    mut p: Mut<Program>,
-    info: Mut<Info>,
-    defs: Vec<Mut<Def>>,
-    escape: bool,
-    library: bool,
-) -> Mut<Program> {
-    crate::driver::phase("mir: build");
-    if p.own {
-        return build_rest_own(p, defs);
-    }
-    if escape {
-        let mut all: Vec<Mut<Func>> = Vec::new();
-        for d in defs.iter() {
-            if let Some(f) = p.funcs.get(&d.id) {
-                all.push(*f);
-            }
-        }
-        for c in p.closures.iter() {
-            all.push(*c);
-        }
-        let mut tkeys: Vec<u32> = p.templates.keys().map(|k| *k).collect();
-        tkeys.sort();
-        for k in tkeys.iter() {
-            all.push(p.templates[k]);
-        }
-        // Sizes are measured on cleaned-up bodies (and instances are copies
-        // of them).
-        if !crate::dflags::on("noinline") {
-            crate::util::par_for(all.len(), 16, |i| {
-                crate::mir::simplify::simplify(all[i]);
-            });
-        }
-        mircheck(&all, "build");
-        if let Some(w) = crate::dflags::value("mirdumpb") {
-            for f in all.iter() {
-                if f.name == w || f.name.ends_with(`::${w}`.to_string().as_str()) {
-                    eprintln(f.to_string());
-                }
-            }
-        }
-        // Monomorphization: the optimizations get concrete code, generic
-        // bodies stay templates (crate::mir::mono).
-        let mono = !crate::dflags::on("nomono");
-        if mono {
-            let mut conc: Vec<Mut<Func>> = Vec::new();
-            for f in all.iter() {
-                if !crate::mir::mono::is_generic(p, *f) {
-                    conc.push(*f);
-                }
-            }
-            let made = crate::mir::mono::monomorphize(p, &conc);
-            for f in made.iter() {
-                conc.push(*f);
-            }
-            if crate::dflags::on("monostat") {
-                eprintln(
-                    `mono: ${all.len()} functions, ${conc.len() - made.len()} concrete, ${made.len()} instances`,
-                );
-            }
-            all = conc;
-        }
-        mircheck(&all, "mono");
-        crate::driver::phase("mir: simplify and mono");
-        // Inlining first, then escape analysis and boxing (as Go): a value
-        // whose address an inlined call took stays in the frame.
-        if !crate::dflags::on("noinline") {
-            // Inlined code is cleaned up in turn.
-            let mut changed = crate::mir::inline::inline_program(info, &all, None);
-            or_into(
-                &mut changed,
-                &crate::mir::inline::inline_closures(info, &all, None),
-            );
-            // Builtin comparisons and clones on primitives as operations;
-            // calls inlined code made concrete (Range::next's) get a second
-            // round.
-            crate::util::par_for(all.len(), 16, |i| {
-                if crate::mir::builtin::lower_builtin_calls(info.ctx, all[i]) {
-                    crate::mir::simplify::simplify(all[i]);
-                }
-            });
-            // Each round inlines what the last made concrete (a default
-            // method's self.next() in it: count, then Filter::next, then
-            // its iterator's next).
-            let mut round = 1;
-            while round < MAX_INLINE_ROUNDS && !crate::dflags::on("noinline2") {
-                let mut again = crate::mir::inline::inline_program(info, &all, Some(&changed));
-                or_into(
-                    &mut again,
-                    &crate::mir::inline::inline_closures(info, &all, Some(&changed)),
-                );
-                if !again.iter().any(|c| *c) {
-                    break;
-                }
-                crate::util::par_for(all.len(), 16, |i| {
-                    if again[i] {
-                        crate::mir::builtin::lower_builtin_calls(info.ctx, all[i]);
-                        crate::mir::simplify::simplify(all[i]);
-                    }
-                });
-                changed = again;
-                round += 1;
-            }
-            mircheck(&all, "inline");
-        }
-        // Copies and dead assignments go before escape analysis: a closure
-        // whose calls were inlined leaves its value dead (or read only for
-        // its environment), which would make what it captures escape
-        // (docs/refactor.md D5).
-        // (Aggregates split first: the closure value went into an adapter's
-        // field, Filter { pred }, which reads it back.)
-        if !crate::dflags::on("noinline")
-            && !crate::dflags::on("nocopyprop")
-            && !crate::dflags::on("nopre")
-        {
-            let mut ctx = info.ctx;
-            ctx.enter_threads();
-            let sroa = !crate::dflags::on("nosroa");
-            crate::util::par_for(all.len(), 16, |i| {
-                // (Only where closures are made: splitting before escape
-                // analysis everywhere doubled the time it all takes.)
-                if !makes_closure(all[i]) {
-                    return;
-                }
-                crate::mir::simplify::simplify(all[i]);
-                crate::mir::copyprop::propagate_early(all[i]);
-                // (&mut self of inlined methods: their fields as the
-                // local's, which then splits.)
-                crate::mir::refprop::forward_refs(all[i]);
-                crate::mir::copyprop::propagate_early(all[i]);
-                if sroa && crate::mir::sroa::split_closure_holders(info, all[i]) {
-                    crate::mir::copyprop::propagate_early(all[i]);
-                    crate::mir::simplify::simplify(all[i]);
-                }
-            });
-            ctx.leave_threads();
-        }
-        mircheck(&all, "before escape analysis");
-        crate::driver::phase("mir: inline");
-        if let Some(w) = crate::dflags::value("mirdump0") {
-            for f in all.iter() {
-                if f.name == w || f.name.ends_with(`::${w}`.to_string().as_str()) {
-                    eprintln(f.to_string());
-                }
-            }
-        }
-        let mut ctx = info.ctx;
-        ctx.enter_threads();
-        // The functions of crates compiled separately, with their summaries.
-        let mut ext_fns: Vec<(Mut<Func>, crate::mir::escape::Summary)> = Vec::new();
-        if let Some(x) = p.ext {
-            for d in defs.iter() {
-                if !p.is_external(*d) {
-                    continue;
-                }
-                if let Some(sm) = x.summaries.get(&crate::symbols::def_id(*d)) {
-                    ext_fns.push((p.stub(*d), sm.clone()));
-                }
-            }
-        }
-        // The generic bodies too: the summaries of the impls a dyn or builtin
-        // call may reach (the code generator instantiates some of them later,
-        // from the templates boxed as their summaries say).
-        let mut esc: Vec<Mut<Func>> = all.clone();
-        if mono {
-            let mut seen: HashMap<u32, bool> = HashMap::new();
-            for f in all.iter() {
-                seen.insert(f.id, true);
-            }
-            let mut more: Vec<Mut<Func>> = Vec::new();
-            for d in defs.iter() {
-                if let Some(f) = p.funcs.get(&d.id) {
-                    more.push(*f);
-                }
-            }
-            for c in p.closures.iter() {
-                more.push(*c);
-            }
-            for f in more.iter() {
-                if !seen.contains_key(&f.id) && crate::mir::mono::is_generic(p, *f) {
-                    seen.insert(f.id, true);
-                    esc.push(*f);
-                }
-            }
-        }
-        crate::driver::phase("mir: external summaries");
-        let (keep, sums) = crate::mir::escape::analyze_program(info, &esc, &ext_fns);
-        crate::driver::phase("mir: escape analysis");
-        for f in all.iter() {
-            if f.mono {
-                continue;
-            }
-            if let Some(d) = f.def {
-                // (A template's is its crate's, which has it already.)
-                if p.templates.contains_key(&d.id) {
-                    continue;
-                }
-                if let Some(sm) = sums.get(&f.id) {
-                    p.summaries.insert(crate::symbols::def_id(d), sm.clone());
-                }
-            }
-        }
-        // (-d noescape: every local whose address is taken goes to the heap
-        // but the runtime's, which must not allocate but for what it means
-        // to: escape analysis decides those.)
-        let noescape = crate::dflags::on("noescape");
-        crate::util::par_for(esc.len(), 16, |i| {
-            let all_box = noescape && !crate::mir::inline::func_in_runtime(esc[i], false);
-            let k = if all_box {
-                None
-            } else {
-                Some(&keep[&esc[i].id])
-            };
-            crate::mir::boxing::box_locals(info.ctx, esc[i], k);
-        });
-        mircheck(&esc, "boxing");
-        ctx.leave_threads();
-        if !crate::dflags::on("noinline") {
-            crate::util::par_for(all.len(), 16, |i| {
-                crate::mir::builtin::lower_builtin_calls(info.ctx, all[i]);
-                crate::mir::simplify::simplify(all[i]);
-                // Copies of references first (an inlined self is a copy of
-                // the caller's &mut), then their forwarding.
-                if !crate::dflags::on("nocopyprop") {
-                    crate::mir::copyprop::propagate(all[i]);
-                    crate::mir::simplify::simplify(all[i]);
-                }
-                crate::mir::refprop::forward_refs(all[i]);
-                if crate::mir::thread::thread_jumps(all[i]) {
-                    crate::mir::simplify::simplify(all[i]);
-                }
-            });
-        }
-        mircheck(&all, "cleanup");
-        // Aggregate locals into their fields (nested ones too).
-        if !crate::dflags::on("nosroa") {
-            ctx.enter_threads();
-            let only = crate::dflags::value("sroaonly");
-            crate::util::par_for(all.len(), 16, |i| {
-                if let Some(w) = &only {
-                    let mut hit = false;
-                    for part in w.split('+') {
-                        if all[i].name.contains(part) {
-                            hit = true;
-                        }
-                    }
-                    if !hit {
-                        return;
-                    }
-                }
-                if crate::mir::sroa::split(info, all[i]) {
-                    crate::mir::copyprop::propagate(all[i]);
-                    crate::mir::simplify::simplify(all[i]);
-                }
-            });
-            ctx.leave_threads();
-        }
-        mircheck(&all, "sroa");
-        // Effects (docs/effects.md): functions that #[forbid] one (after
-        // boxing: a local whose address escapes is a heap cell).
-        let ext_effects = match p.ext {
-            Some(x) => x.effects.clone(),
-            None => HashMap::new(),
-        };
-        p.effects = crate::mir::effects::check(info, &all, &ext_effects, library);
-        // (-d mirdump=name: the function's MIR as code generation gets it.)
-        if let Some(w) = crate::dflags::value("mirdump") {
-            for f in all.iter() {
-                if f.name == w || f.name.ends_with(`::${w}`.to_string().as_str()) {
-                    eprintln(f.to_string());
-                }
-            }
-        }
-        // Blocks have 1.3 statements on average but room for 4: the room
-        // is given back (MIR lives until code generation).
-        crate::util::par_for(all.len(), 16, |i| {
-            let f = all[i];
-            let mut bi = 0;
-            while bi < f.blocks.len() {
-                let mut b = f.blocks[bi];
-                b.stmts.shrink_to_fit();
-                bi += 1;
-            }
-        });
-        p.escape = false;
-    }
-    p.optimized = true;
-    p
-}
-
-// Ownership semantics: the function the entry calls for program main:
+// The function the entry calls for program main:
 // std's rt::lang_start::<T>(main), main's result T as an exit status (i32,
 // the function's result), as Rust's.
 fn own_entry(p: Mut<Program>, main: Mut<Def>, mf: Mut<Func>) -> Option<Mut<Func>> {
@@ -489,10 +166,9 @@ fn own_entry(p: Mut<Program>, main: Mut<Def>, mf: Mut<Func>) -> Option<Mut<Func>
     Some(f)
 }
 
-// build_rest of an ownership program (docs/codegen-own.md): cleaned up and
-// monomorphized; no escape analysis or boxing (values stay in their
-// frames), and none of the optimizations yet.
-fn build_rest_own(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
+// build_program after its bodies are built: cleaned up and monomorphized.
+fn build_rest(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
+    crate::driver::phase("mir: build");
     let mut all: Vec<Mut<Func>> = Vec::new();
     for d in defs.iter() {
         if let Some(f) = p.funcs.get(&d.id) {
@@ -576,7 +252,6 @@ fn build_rest_own(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
             }
         }
     }
-    p.escape = false;
     p.optimized = true;
     p
 }
@@ -600,35 +275,6 @@ fn mircheck(funcs: &Vec<Mut<Func>>, pass: &str) {
     }
     eprintln(`mircheck: ${pass}: ${funcs.len()} functions, ${n} problems`);
 }
-
-// Whether f makes a closure value.
-fn makes_closure(f: Mut<Func>) -> bool {
-    for b in f.blocks.iter() {
-        for s in b.stmts.iter() {
-            if let Stmt::Assign { rv, .. } = s {
-                if let Rvalue::Aggregate { kind, .. } = rv {
-                    if *kind == AGG_CLOSURE {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn or_into(a: &mut Vec<bool>, b: &Vec<bool>) {
-    let mut i = 0;
-    while i < a.len() {
-        if b[i] {
-            a[i] = true;
-        }
-        i += 1;
-    }
-}
-
-/// Rounds of inlining (an iterator adapter chain needs one per adapter).
-const MAX_INLINE_ROUNDS: usize = 5;
 
 /// The functions of std::rt::native that generated code calls by name
 /// (the code generator's Plan::runtime): roots of the MIR built ahead, so
@@ -686,20 +332,13 @@ pub const ALLOCATOR_FNS: [&str; 4] = [
     "global_realloc",
 ];
 
-const LANG_FNS: [&str; 7] = [
+const LANG_FNS: [&str; 5] = [
     "format=fmt::format",
     "str_eq=rt::lang::str_eq",
-    "select_wait=rt::lang::select_wait",
-    "select_now=rt::lang::select_now",
     "prepare_c=rt::sched::prepare_c",
     "enter_blocked=rt::sched::enter_blocked",
     "exit_blocked=rt::sched::exit_blocked",
 ];
-
-// Whether templates are wanted (inlining runs after escape analysis).
-fn escape_on(p: &Program) -> bool {
-    p.escape && !crate::dflags::on("noinline")
-}
 
 // Whether an external function's body came with its export data (not left
 // out).
@@ -775,7 +414,7 @@ impl Program {
         // The runtime functions generated code calls by name (see
         // codegen::build_plan); the rest of std::rt is reached through
         // calls, intrinsics included.
-        for name in RUNTIME_ROOTS.iter() {
+        for name in OWN_RUNTIME_ROOTS.iter() {
             if let Some(d) = self.native_fn(*name) {
                 work.push(d);
             }
@@ -810,7 +449,11 @@ impl Program {
                 // (A separately compiled crate's: called, not built; built
                 // as a template only if #[inline] and its body is there.)
                 if self.is_external(*d) {
-                    if escape_on(self) && crate::mir::inline::inline_hint(*d) && body_kept(*d) {
+                    if !self.optimized
+                        && !crate::dflags::on("noinline")
+                        && crate::mir::inline::inline_hint(*d)
+                        && body_kept(*d)
+                    {
                         level.push(*d);
                         template.push(true);
                     }
@@ -926,22 +569,18 @@ impl Program {
             info: self.info,
             ext: self.ext,
             stubs: HashMap::new(),
-            summaries: HashMap::new(),
-            effects: HashMap::new(),
             funcs: HashMap::new(),
             lang_fns: self.lang_fns.clone(),
             closures: Vec::new(),
             closure_base: 0,
             shims: HashMap::new(),
             auto_errs: HashMap::new(),
-            escape: self.escape,
             templates: HashMap::new(),
             instances: HashMap::new(),
             inst_depth: HashMap::new(),
             late: None,
             optimized: self.optimized,
             late_built: Vec::new(),
-            own: self.own,
             own_entry: self.own_entry,
             lower_own: self.lower_own,
         })
@@ -1116,7 +755,8 @@ impl Program {
             // makes those it reaches, monomorphized and cleaned up too.
             if self.late.is_some()
                 && !self.templates.contains_key(&def.id)
-                && escape_on(self)
+                && !self.optimized
+                && !crate::dflags::on("noinline")
                 && crate::mir::inline::inline_hint(def)
                 && body_kept(def)
             {
@@ -1317,10 +957,7 @@ pub struct DropScope {
 #[derive(Clone)]
 pub struct LoopScope {
     pub node: u32,
-    /// How many blocks with defers were open outside the loop (break and
-    /// continue run the defers of those inside it).
-    pub depth: usize,
-    /// How many drop scopes were open outside it (ownership semantics).
+    /// How many drop scopes were open outside it.
     pub drop_depth: usize,
     /// The block to go to on break.
     pub brk: usize,
@@ -1339,40 +976,25 @@ pub struct Builder {
     pub cur: i64,
     /// Resolver locals (by id) -> MIR locals.
     pub locals: HashMap<u32, usize>,
-    /// For closures: captured local -> index in the environment.
-    pub captures: HashMap<u32, usize>,
     pub env_local: usize,
     pub loops: Vec<LoopScope>,
     /// How many loops the code being built is in (Local::depth): a loop's
     /// head, condition, pattern and body count, its exit does not.
     pub ldepth: u32,
-    /// For each open block, how many defers it has registered.
-    pub defer_scopes: Vec<usize>,
     /// The closure being lowered (none for the item body).
     pub closure_node: Option<Ref<Expr>>,
-    /// For each closure in the body (by expr id), the locals it uses from
-    /// outside.
-    pub closure_caps: HashMap<u32, Vec<Mut<RLocal>>>,
-    /// The closures standing for `defer { ... }` blocks (by block expr id).
-    pub defer_closures: HashMap<u32, Ref<Expr>>,
     /// The places of the bindings of the or-pattern being lowered.
     pub or_bound: Option<HashMap<u32, Place>>,
-    /// The body is of ownership semantics: values not Copy are moved,
-    /// dropped as their scopes end (drops), their storage ended
-    /// (docs/borrowck.md).
-    pub own: bool,
     pub drops: Vec<DropScope>,
     /// Temporaries made now live as long as the innermost block.
     pub extend: bool,
-    /// The source position of what is being built (ownership semantics:
-    /// Func::stmt_pos).
+    /// The source position of what is being built (Func::stmt_pos).
     pub pos: Pos,
     /// Matching a match arm with a guard: its bindings by value are the
     /// places matched (read, not moved, by the guard; bound after it).
     pub guard_alias: Option<HashMap<u32, Place>>,
-    /// A closure body of ownership semantics: what it captures (paths of
-    /// the enclosing function's locals) and its environment's local
-    /// (crate::mir::ownclosure).
+    /// A closure body: what it captures (paths of the enclosing function's
+    /// locals) and its environment's local (crate::mir::ownclosure).
     pub cap_paths: Vec<crate::mir::ownclosure::CapPath>,
     pub cap_env: Option<Place>,
     /// In an async block's body: the local holding the Context (.await
@@ -1396,16 +1018,11 @@ fn new_builder(p: Mut<Program>, body: Mut<BodyInfo>) -> Builder {
         fn_: f,
         cur: -1,
         locals: HashMap::new(),
-        captures: HashMap::new(),
         env_local: 0,
         loops: Vec::new(),
         ldepth: 0,
-        defer_scopes: Vec::new(),
         closure_node: None,
-        closure_caps: HashMap::new(),
-        defer_closures: HashMap::new(),
         or_bound: None,
-        own: def.krate.ownership,
         drops: Vec::new(),
         extend: false,
         extend_refs: Vec::new(),
@@ -1425,7 +1042,6 @@ impl Builder {
 
     fn build(&mut self) -> Mut<Func> {
         let def = self.body.owner;
-        self.analyze_captures(&def.node);
         let unit = self.ctx().unit;
         self.new_local(unit, ""); // return place
         self.cur = self.new_block() as i64;
@@ -1483,25 +1099,12 @@ impl Builder {
         self.fn_
     }
 
-    // A static's initializer (a free constant's that is no integer known
-    // now: it lives in a static too, mir::expr). One of a type that may
-    // hold pointers writes it in place, its pointers with the write
-    // barrier: the collector scans the statics once a cycle, as it starts
-    // (docs/statics.md). Others write the result the entry point gives
-    // them, the static (tables: no address made at every store), as an
-    // associated constant's body does its caller's.
+    // A static's or constant's initializer writes its value into the return
+    // place.
     fn static_init(&mut self, def: Mut<Def>, value: Ref<Expr>) {
         let ty = self.info.consts[&def.id].ty;
-        let k = def.kind;
-        if k != resolve::DEF_STATIC && k != resolve::DEF_CONST && k != resolve::DEF_ASSOC_CONST
-            || crate::mir::escape::pointer_free(ty)
-        {
-            self.fn_.locals[0].m().ty = ty;
-            self.expr_into(value, local_place(0));
-        } else {
-            let place = self.static_place(def);
-            self.expr_into(value, place);
-        }
+        self.fn_.locals[0].m().ty = ty;
+        self.expr_into(value, local_place(0));
     }
 
     /// The declared return type, with opaque types replaced by the hidden
@@ -1522,7 +1125,7 @@ impl Builder {
     pub fn temp(&mut self, t: Ref<Type>) -> Place {
         let l = self.new_local(t, "");
         self.emit(Stmt::StorageLive(l));
-        if self.extend && self.own && self.extend_scope < self.drops.len() {
+        if self.extend && self.extend_scope < self.drops.len() {
             let i = self.extend_scope;
             self.drops[i].locals.push(l);
         } else {
@@ -1531,25 +1134,20 @@ impl Builder {
         local_place(l)
     }
 
-    // --- Drop scopes (ownership semantics) -----------------------------------
+    // --- Drop scopes ---------------------------------------------------------
 
     /// Opens a drop scope (a block's, or a statement's for its
     /// temporaries).
     pub fn push_scope(&mut self, block: bool) {
-        if self.own {
-            self.drops.push(DropScope {
-                locals: Vec::new(),
-                block,
-            });
-        }
+        self.drops.push(DropScope {
+            locals: Vec::new(),
+            block,
+        });
     }
 
     /// Closes the innermost drop scope: its locals dropped, last first, and
     /// their storage ended.
     pub fn pop_scope(&mut self) {
-        if !self.own {
-            return;
-        }
         let s = self.drops.pop().unwrap();
         self.exit_locals(&s.locals);
     }
@@ -1558,9 +1156,6 @@ impl Builder {
     /// locals, for the paths that left it elsewhere (a condition's or a
     /// pattern's failing: leave_locals there).
     pub fn pop_scope_keep(&mut self) -> Vec<usize> {
-        if !self.own {
-            return Vec::new();
-        }
         let s = self.drops.pop().unwrap();
         self.exit_locals(&s.locals);
         s.locals
@@ -1574,9 +1169,6 @@ impl Builder {
     /// Leaves the drop scopes above depth (break, continue, return) without
     /// closing them (the code after goes on inside them).
     pub fn exit_scopes_to(&mut self, depth: usize) {
-        if !self.own {
-            return;
-        }
         let mut i = self.drops.len();
         while i > depth {
             i -= 1;
@@ -1590,9 +1182,6 @@ impl Builder {
     /// Rust's, where values are dropped in the reverse order they were made
     /// in, not the order their locals were allocated in).
     pub fn rescope_local(&mut self, l: usize) {
-        if !self.own {
-            return;
-        }
         let mut i = self.drops.len();
         while i > 0 {
             i -= 1;
@@ -1613,9 +1202,6 @@ impl Builder {
 
     // Registers local l in the innermost drop scope (or block scope).
     pub fn scope_local(&mut self, l: usize, block: bool) {
-        if !self.own {
-            return;
-        }
         let mut i = self.drops.len();
         while i > 0 {
             i -= 1;
@@ -1690,9 +1276,7 @@ impl Builder {
         } // unreachable code
         let cur = self.cur as usize;
         self.fn_.blocks[cur].m().stmts.push(s);
-        if self.own {
-            self.fn_.stmt_pos[cur].push(self.pos);
-        }
+        self.fn_.stmt_pos[cur].push(self.pos);
     }
 
     pub fn assign(&mut self, p: Place, rv: Rvalue) {
@@ -1775,36 +1359,11 @@ impl Builder {
                 return p;
             }
         }
-        if let Some(i) = self.captures.get(&l.id) {
-            // env -> cell pointer -> value
-            return local_place(self.env_local).deref().field(*i).deref();
-        }
         let idx = match self.locals.get(&l.id) {
             Some(i) => *i,
             None => panic(`mir: local ${l.name} has no slot in ${self.fn_.name}`),
         };
         local_place(idx)
-    }
-
-    /// An operand with the address of a captured local (for building a
-    /// closure environment): the pointer in this closure's own environment,
-    /// or the address of the local.
-    pub fn cell_pointer(&mut self, l: Mut<RLocal>) -> Operand {
-        if let Some(i) = self.captures.get(&l.id) {
-            return copy(local_place(self.env_local).deref().field(*i));
-        }
-        let idx = self.locals[&l.id];
-        let rt = self.ctx().reference(true, self.fn_.locals[idx].ty);
-        let t = self.temp(rt);
-        self.assign(
-            t.clone(),
-            Rvalue::Ref {
-                is_mut: true,
-                place: local_place(idx),
-                kind: BK_PLAIN,
-            },
-        );
-        copy(t)
     }
 
     /// The checked type of an expression.
@@ -1816,92 +1375,5 @@ impl Builder {
             return self.type_of(*inner);
         }
         self.info.ctx.err
-    }
-
-    /// Finds the locals each closure in the body uses from outside (their
-    /// addresses go into its environment: escape analysis decides whether
-    /// they need heap cells, docs/closures.md).
-    fn analyze_captures(&mut self, root: &Node) {
-        self.closure_caps = HashMap::new();
-        let it = match root {
-            Node::Item(it) => *it,
-            _ => return,
-        };
-        let mut closures: Vec<Ref<Expr>> = Vec::new();
-        let mut defer_closures: HashMap<u32, Ref<Expr>> = HashMap::new();
-        let unit = self.ctx().unit;
-        let fn_unit = self.ctx().func(Vec::new(), unit, "");
-        let mut body = self.body;
-        walk::inspect_item(&it, |v| {
-            match v {
-                Visit::Expr(x) => {
-                    if let ExprKind::Closure { .. } = &x.kind {
-                        closures.push(x);
-                    }
-                }
-                Visit::Stmt(s) => {
-                    if let AStmt::Defer { x, .. } = s.r() {
-                        if let ExprKind::Block(blk) = &x.kind {
-                            // defer { ... } runs the block later, like a
-                            // closure.
-                            let c = ast::expr(ExprKind::Closure {
-                                pos: blk.lbrace,
-                                is_move: false,
-                                is_async: false,
-                                params: Vec::new(),
-                                result: None,
-                                body: *x,
-                            });
-                            defer_closures.insert(x.id, c);
-                            body.types.insert(c.id, fn_unit);
-                            closures.push(c);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            true
-        });
-        self.defer_closures = defer_closures;
-        for c in closures.iter() {
-            let cbody = match &c.kind {
-                ExprKind::Closure { body, .. } => *body,
-                _ => continue,
-            };
-            let mut inside: HashMap<u32, bool> = HashMap::new();
-            inside.insert(c.id, true);
-            walk::inspect_expr(cbody, |v| {
-                if let Visit::Expr(x) = v {
-                    if let ExprKind::Closure { .. } = &x.kind {
-                        inside.insert(x.id, true);
-                    }
-                }
-                true
-            });
-            let mut seen: HashMap<u32, bool> = HashMap::new();
-            let mut caps: Vec<Mut<RLocal>> = Vec::new();
-            let res = self.info.res;
-            walk::inspect_expr(cbody, |v| {
-                if let Visit::Expr(x) = v {
-                    if let ExprKind::Path(p) = &x.kind {
-                        if let Some(r) = res.paths.get(&p.id) {
-                            if r.kind == resolve::RES_LOCAL {
-                                let l = r.local.unwrap();
-                                if !inside.contains_key(&l.fn_node.id())
-                                    && !seen.contains_key(&l.id)
-                                {
-                                    seen.insert(l.id, true);
-                                    caps.push(l);
-                                }
-                            }
-                        }
-                    }
-                }
-                true
-            });
-            if caps.len() > 0 {
-                self.closure_caps.insert(c.id, caps);
-            }
-        }
     }
 }

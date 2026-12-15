@@ -1,23 +1,18 @@
 //! The compiled crates in the build cache (docs/crates.md): a crate compiled
-//! alone (its functions' escape summaries and how they may block, first,
-//! which a compile of a crate depending on it reads alone, docs/navih2.md;
-//! then its object) is stored in <key>.lib under
+//! alone (its object) is stored in <key>.lib under
 //! a key made of the compiler, the target, the options and the contents of
 //! the crate's source files, and taken from there by any later build, of
 //! any program, that has the same key.
 
-use std::{collections::HashMap, io::Read};
-
 use crate::{
     arena::Mut,
     cache,
-    mir::escape::{self, Summary},
     obj::{self, Object},
     sha256, util,
 };
 
 // The format of an entry (a different one is a miss).
-const MAGIC: &str = "navilib4";
+const MAGIC: &str = "navilib5";
 
 /// The key of crate name, whose files are under root, compiled for target
 /// on dependencies with the given keys ("name key" each, sorted): known
@@ -200,13 +195,7 @@ pub fn exists(key: &str) -> bool {
 }
 
 /// The crate stored under key.
-pub fn load(
-    key: &str,
-) -> Option<(
-    Mut<Object>,
-    HashMap<String, Summary>,
-    HashMap<String, String>,
-)> {
+pub fn load(key: &str) -> Option<Mut<Object>> {
     let p = path(key)?;
     let data = std::fs::read(p.as_str()).ok()?;
     let mut reader = Reader {
@@ -218,72 +207,22 @@ pub fn load(
     if r.str() != MAGIC {
         return None;
     }
-    let n = r.u64();
-    let (sums, effects) = decode_sums(r)?;
-    if r.bad || r.at != MAGIC.len() + 16 + n as usize {
-        return None;
-    }
     let o = decode(r)?;
     if r.bad || r.at != r.b.len() {
         return None;
     }
     cache::mark_used(p.as_str());
-    Some((o, sums, effects))
-}
-
-/// The escape summaries and how the functions may block of the crate
-/// stored under key, read without its object (the start of the file).
-pub fn load_summaries(key: &str) -> Option<(HashMap<String, Summary>, HashMap<String, String>)> {
-    let p = path(key)?;
-    let mut f = std::fs::File::open(p.as_str()).ok()?;
-    let mut head = [0u8; 32];
-    let hn = MAGIC.len() + 16;
-    f.read_exact(&mut head[..hn]).ok()?;
-    let mut hdr = Reader {
-        b: head[..hn].to_vec(),
-        at: 0,
-        bad: false,
-    };
-    let h = &mut hdr;
-    if h.str() != MAGIC {
-        return None;
-    }
-    let n = h.u64() as usize;
-    let mut data: Vec<u8> = Vec::new();
-    data.resize(n, 0);
-    f.read_exact(data.as_mut_slice()).ok()?;
-    let mut rdr = Reader {
-        b: data,
-        at: 0,
-        bad: false,
-    };
-    let r = &mut rdr;
-    let out = decode_sums(r)?;
-    if r.bad || r.at != r.b.len() {
-        return None;
-    }
-    cache::mark_used(p.as_str());
-    Some(out)
+    Some(o)
 }
 
 /// Stores a crate under key.
-pub fn store(
-    key: &str,
-    o: &Object,
-    sums: &HashMap<String, Summary>,
-    effects: &HashMap<String, String>,
-) {
+pub fn store(key: &str, o: &Object) {
     let p = match path(key) {
         Some(p) => p,
         None => return,
     };
-    // The magic, the summaries' length and them, then the object.
-    let mut ws: Vec<u8> = Vec::new();
-    encode_sums(&mut ws, sums, effects);
     let mut w: Vec<u8> = Vec::new();
     strw(&mut w, MAGIC);
-    u64w(&mut w, ws.len() as u64);
-    w.extend_from_slice(ws.as_slice());
     encode(&mut w, o);
     if !write_whole(p.as_str(), &w) {
         return;
@@ -407,41 +346,6 @@ fn encode(w: &mut Vec<u8>, o: &Object) {
     }
 }
 
-fn encode_sums(
-    w: &mut Vec<u8>,
-    sums: &HashMap<String, Summary>,
-    effects: &HashMap<String, String>,
-) {
-    let mut ids: Vec<String> = Vec::new();
-    for (d, _) in sums.iter() {
-        ids.push(d.clone());
-    }
-    ids.sort();
-    u64w(w, ids.len() as u64);
-    for d in ids.iter() {
-        strw(w, d.as_str());
-        let (esc, pairs) = escape::summary_parts(&sums[d]);
-        bytesw(w, esc.as_slice());
-        u64w(w, pairs.len() as u64);
-        for (a, b, c, e) in pairs.iter() {
-            w.push(*a);
-            w.push(*b);
-            w.push(*c);
-            w.push(*e);
-        }
-    }
-    let mut eids: Vec<String> = Vec::new();
-    for (d, _) in effects.iter() {
-        eids.push(d.clone());
-    }
-    eids.sort();
-    u64w(w, eids.len() as u64);
-    for d in eids.iter() {
-        strw(w, d.as_str());
-        strw(w, effects[d].as_str());
-    }
-}
-
 struct Reader {
     b: Vec<u8>,
     at: usize,
@@ -455,14 +359,6 @@ impl Reader {
             return false;
         }
         true
-    }
-
-    fn u8(&mut self) -> u8 {
-        if !self.has(1) {
-            return 0;
-        }
-        self.at += 1;
-        self.b[self.at - 1]
     }
 
     fn u32(&mut self) -> u32 {
@@ -655,37 +551,4 @@ fn decode(r: &mut Reader) -> Option<Mut<Object>> {
         return None;
     }
     Some(o)
-}
-
-fn decode_sums(r: &mut Reader) -> Option<(HashMap<String, Summary>, HashMap<String, String>)> {
-    let mut sums: HashMap<String, Summary> = HashMap::new();
-    let nsum = r.count(24);
-    let mut i = 0;
-    while i < nsum {
-        let d = r.str();
-        let esc = r.bytes();
-        let np = r.count(4);
-        let mut pairs: Vec<(u8, u8, u8, u8)> = Vec::new();
-        let mut k = 0;
-        while k < np {
-            pairs.push((r.u8(), r.u8(), r.u8(), r.u8()));
-            k += 1;
-        }
-        sums.insert(d, escape::summary_from(esc, pairs));
-        i += 1;
-    }
-    // How functions may block (crate::mir::effects), sorted by name.
-    let mut effects: HashMap<String, String> = HashMap::new();
-    let neff = r.count(16);
-    i = 0;
-    while i < neff {
-        let d = r.str();
-        let w = r.str();
-        effects.insert(d, w);
-        i += 1;
-    }
-    if r.bad {
-        return None;
-    }
-    Some((sums, effects))
 }

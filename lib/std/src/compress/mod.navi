@@ -36,11 +36,8 @@
 //!
 //! # Differences from flate2
 //!
-//! * There is no `Drop`: a `write::` encoder or decoder must be ended with
-//!   `finish()` (which returns the inner writer) or `try_finish()`; otherwise
-//!   the end of the stream is never written.
 //! * The `write::` decoders keep everything written to them and decompress it
-//!   all at `finish`/`try_finish`.
+//!   all at `finish`/`try_finish` (or `Drop`).
 //! * There are no `bufread::` types, no low-level `Compress`/`Decompress`, no
 //!   `GzHeader::mtime_as_datetime` and no zlib preset dictionaries.
 //!
@@ -57,7 +54,6 @@
 //! fn main() -> std::io::Result<()> {
 //!     let mut e = GzEncoder::new(Vec::new(), Compression::default());
 //!     e.write_all(b"hello, hello, hello")?;
-//!     // No Drop: finish writes the end of the stream and the trailer.
 //!     let gz: Vec<u8> = e.finish()?;
 //!     assert_eq(&gz[0..2], b"\x1f\x8b");
 //!
@@ -117,7 +113,6 @@ use deflate_enc::Deflater;
 use inflate::{Bits, Inflater};
 
 use crate::{
-    fmt::{self, Debug, Formatter},
     hash::{adler32::Adler32, crc32},
     io::{self, Read, Write},
 };
@@ -151,7 +146,7 @@ use crate::{
 /// assert(stored.len() > data.len());
 /// assert(best.len() < data.len() / 2);
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Compression(u32);
 
 impl Compression {
@@ -166,7 +161,7 @@ impl Compression {
     /// assert_eq(Compression::new(9), Compression::best());
     /// assert_eq(Compression::new(5).level(), 5);
     /// ```
-    pub fn new(level: u32) -> Compression {
+    pub const fn new(level: u32) -> Compression {
         Compression(level)
     }
 
@@ -180,7 +175,7 @@ impl Compression {
     ///
     /// assert_eq(Compression::none().level(), 0);
     /// ```
-    pub fn none() -> Compression {
+    pub const fn none() -> Compression {
         Compression(0)
     }
 
@@ -193,7 +188,7 @@ impl Compression {
     ///
     /// assert_eq(Compression::fast().level(), 1);
     /// ```
-    pub fn fast() -> Compression {
+    pub const fn fast() -> Compression {
         Compression(1)
     }
 
@@ -206,7 +201,7 @@ impl Compression {
     ///
     /// assert_eq(Compression::best().level(), 9);
     /// ```
-    pub fn best() -> Compression {
+    pub const fn best() -> Compression {
         Compression(9)
     }
 
@@ -219,7 +214,7 @@ impl Compression {
     ///
     /// assert_eq(Compression::default().level(), 6);
     /// ```
-    pub fn level(&self) -> u32 {
+    pub const fn level(&self) -> u32 {
         self.0
     }
 }
@@ -345,9 +340,10 @@ impl Enc {
     }
 }
 
-// A writer compressing into inner.
+// A writer compressing into inner (Option so finish() can take it out
+// while Drop finishes otherwise).
 struct EncW<W: Write> {
-    inner: W,
+    inner: Option<W>,
     e: Enc,
     total_out: u64,
 }
@@ -356,22 +352,26 @@ impl<W: Write> EncW<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let out = self.e.feed(buf);
         self.total_out += out.len() as u64;
-        self.inner.write_all(out.as_slice())?;
+        self.inner.as_mut().unwrap().write_all(out.as_slice())?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let out = self.e.sync();
         self.total_out += out.len() as u64;
-        self.inner.write_all(out.as_slice())?;
-        self.inner.flush()
+        let w = self.inner.as_mut().unwrap();
+        w.write_all(out.as_slice())?;
+        w.flush()
     }
 
     fn try_finish(&mut self) -> io::Result<()> {
         let out = self.e.finish();
         self.total_out += out.len() as u64;
-        self.inner.write_all(out.as_slice())?;
-        self.inner.flush()
+        if let Some(w) = self.inner.as_mut() {
+            w.write_all(out.as_slice())?;
+            w.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -600,8 +600,8 @@ impl GzHeader {
     }
 }
 
-fn bad(msg: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg)
+fn bad(msg: &'static str) -> io::Error {
+    io::Error::from_static(io::ErrorKind::InvalidInput, msg)
 }
 
 const D_HEADER: u8 = 0;
@@ -779,7 +779,7 @@ impl<R: Read> Dec<R> {
 // A writer decompressing into inner: the input is kept until finish (the
 // decoder pulls its input).
 struct DecW<W: Write> {
-    inner: W,
+    inner: Option<W>,
     fmt: u8,
     multi: bool,
     input: Vec<u8>,
@@ -792,6 +792,10 @@ impl<W: Write> DecW<W> {
             return Ok(());
         }
         self.done = true;
+        let w = match self.inner.as_mut() {
+            Some(w) => w,
+            None => return Ok(()),
+        };
         let src: &[u8] = self.input.as_slice();
         let mut d = Dec::new(src, self.fmt, self.multi);
         let mut buf = [0u8; 32768];
@@ -800,9 +804,9 @@ impl<W: Write> DecW<W> {
             if n == 0 {
                 break;
             }
-            self.inner.write_all(&buf[0..n])?;
+            w.write_all(&buf[0..n])?;
         }
-        self.inner.flush()
+        w.flush()
     }
 }
 
@@ -812,9 +816,9 @@ impl<W: Write> DecW<W> {
 ///
 /// By default the header has no file name, comment or extra field, a
 /// modification time of 0 (unknown) and an operating system of 255
-/// (unknown). The setters return a new builder (the builder is cloned), so
-/// they chain; [`GzBuilder::write`] and [`GzBuilder::read`] then make an
-/// encoder that writes this header.
+/// (unknown). The setters consume and return the builder so they chain;
+/// [`GzBuilder::write`] and [`GzBuilder::read`] then make an encoder that
+/// writes this header.
 ///
 /// # Examples
 ///
@@ -887,10 +891,9 @@ impl GzBuilder {
     /// assert_eq(gz[3], 0x08); // FNAME
     /// assert_eq(&gz[10..16], b"a.txt\x00");
     /// ```
-    pub fn filename<S: Into<Vec<u8>>>(&self, name: S) -> GzBuilder {
-        let mut b = self.clone();
-        b.h.filename = Some(name.into());
-        b
+    pub fn filename<S: Into<Vec<u8>>>(mut self, name: S) -> GzBuilder {
+        self.h.filename = Some(name.into());
+        self
     }
 
     /// Configures the comment in the gzip header (written with a terminating
@@ -912,10 +915,9 @@ impl GzBuilder {
     /// assert_eq(gz[3], 0x10); // FCOMMENT
     /// assert_eq(&gz[10..13], b"hi\x00");
     /// ```
-    pub fn comment<S: Into<Vec<u8>>>(&self, c: S) -> GzBuilder {
-        let mut b = self.clone();
-        b.h.comment = Some(c.into());
-        b
+    pub fn comment<S: Into<Vec<u8>>>(mut self, c: S) -> GzBuilder {
+        self.h.comment = Some(c.into());
+        self
     }
 
     /// Configures the `extra` field in the gzip header (at most 65535
@@ -939,10 +941,9 @@ impl GzBuilder {
     /// // The length (little-endian), then the field.
     /// assert_eq(&gz[10..17], b"\x05\x00AB\x01\x00z");
     /// ```
-    pub fn extra<S: Into<Vec<u8>>>(&self, x: S) -> GzBuilder {
-        let mut b = self.clone();
-        b.h.extra = Some(x.into());
-        b
+    pub fn extra<S: Into<Vec<u8>>>(mut self, x: S) -> GzBuilder {
+        self.h.extra = Some(x.into());
+        self
     }
 
     /// Configures the `mtime` field in the gzip header: the modification
@@ -963,10 +964,9 @@ impl GzBuilder {
     /// let gz = e.finish().unwrap();
     /// assert_eq(&gz[4..8], b"\x04\x03\x02\x01"); // little-endian
     /// ```
-    pub fn mtime(&self, t: u32) -> GzBuilder {
-        let mut b = self.clone();
-        b.h.mtime = t;
-        b
+    pub fn mtime(mut self, t: u32) -> GzBuilder {
+        self.h.mtime = t;
+        self
     }
 
     /// Configures the `operating_system` field in the gzip header (RFC 1952
@@ -988,11 +988,10 @@ impl GzBuilder {
     /// let gz = e.finish().unwrap();
     /// assert_eq(gz[9], 3);
     /// ```
-    pub fn operating_system(&self, os: u8) -> GzBuilder {
-        let mut b = self.clone();
-        b.h.operating_system = os;
-        b.has_os = true;
-        b
+    pub fn operating_system(mut self, os: u8) -> GzBuilder {
+        self.h.operating_system = os;
+        self.has_os = true;
+        self
     }
 
     fn bytes(&self, level: u32) -> Vec<u8> {
@@ -1064,11 +1063,12 @@ impl GzBuilder {
     /// GzDecoder::new(gz.as_slice()).read_to_end(&mut out).unwrap();
     /// assert_eq(out, b"some data");
     /// ```
-    pub fn write<W: Write>(&self, w: W, level: Compression) -> write::GzEncoder<W> {
+    pub fn write<W: Write>(self, w: W, level: Compression) -> write::GzEncoder<W> {
+        let hdr = self.bytes(level.0);
         write::GzEncoder {
             e: EncW {
-                inner: w,
-                e: Enc::new(GZIP, level.0, self.bytes(level.0)),
+                inner: Some(w),
+                e: Enc::new(GZIP, level.0, hdr),
                 total_out: 0,
             },
         }
@@ -1099,11 +1099,12 @@ impl GzBuilder {
     /// assert_eq(s, "some data");
     /// assert_eq(d.header().unwrap().comment(), Some(&b"from a reader"[..]));
     /// ```
-    pub fn read<R: Read>(&self, r: R, level: Compression) -> read::GzEncoder<R> {
+    pub fn read<R: Read>(self, r: R, level: Compression) -> read::GzEncoder<R> {
+        let hdr = self.bytes(level.0);
         read::GzEncoder {
             e: EncR {
                 inner: r,
-                e: Enc::new(GZIP, level.0, self.bytes(level.0)),
+                e: Enc::new(GZIP, level.0, hdr),
                 out: Vec::new(),
                 pos: 0,
                 eof: false,
@@ -1615,6 +1616,11 @@ pub mod read {
             &mut self.d.inf.src.inner
         }
 
+        /// Consumes this decoder, returning the underlying reader.
+        pub fn into_inner(self) -> R {
+            self.d.inf.src.inner
+        }
+
         /// Returns the number of decompressed bytes given so far.
         pub fn total_out(&self) -> u64 {
             self.d.total_out
@@ -1639,6 +1645,11 @@ pub mod read {
         /// Reading from it directly may corrupt the decompressed stream.
         pub fn get_mut(&mut self) -> &mut R {
             &mut self.d.inf.src.inner
+        }
+
+        /// Consumes this decoder, returning the underlying reader.
+        pub fn into_inner(self) -> R {
+            self.d.inf.src.inner
         }
 
         /// Returns the number of decompressed bytes given so far.
@@ -1675,6 +1686,11 @@ pub mod read {
         pub fn get_mut(&mut self) -> &mut R {
             &mut self.d.inf.src.inner
         }
+
+        /// Consumes this decoder, returning the underlying reader.
+        pub fn into_inner(self) -> R {
+            self.d.inf.src.inner
+        }
     }
 
     impl<R: Read> MultiGzDecoder<R> {
@@ -1704,6 +1720,11 @@ pub mod read {
         /// Reading from it directly may corrupt the decompressed stream.
         pub fn get_mut(&mut self) -> &mut R {
             &mut self.d.inf.src.inner
+        }
+
+        /// Consumes this decoder, returning the underlying reader.
+        pub fn into_inner(self) -> R {
+            self.d.inf.src.inner
         }
     }
 
@@ -1743,8 +1764,9 @@ pub mod write {
     /// to it into raw DEFLATE data (RFC 1951), which it writes to the
     /// underlying writer.
     ///
-    /// navi has no `Drop`: call [`DeflateEncoder::finish`] (or
-    /// [`DeflateEncoder::try_finish`]) to write the end of the stream.
+    /// Dropping the encoder finishes the stream (ignoring I/O errors); call
+    /// [`DeflateEncoder::finish`] or [`DeflateEncoder::try_finish`] to check
+    /// for errors.
     ///
     /// # Examples
     ///
@@ -1773,9 +1795,9 @@ pub mod write {
     /// it into a zlib stream (RFC 1950), which it writes to the underlying
     /// writer.
     ///
-    /// navi has no `Drop`: call [`ZlibEncoder::finish`] (or
-    /// [`ZlibEncoder::try_finish`]) to write the end of the stream and the
-    /// Adler-32.
+    /// Dropping the encoder finishes the stream (ignoring I/O errors); call
+    /// [`ZlibEncoder::finish`] or [`ZlibEncoder::try_finish`] to check for
+    /// errors.
     ///
     /// # Examples
     ///
@@ -1799,9 +1821,10 @@ pub mod write {
     /// writer.
     ///
     /// The header is the default one (no name, no modification time);
-    /// [`GzBuilder`](crate::compress::GzBuilder) sets its fields. navi has
-    /// no `Drop`: call [`GzEncoder::finish`] (or [`GzEncoder::try_finish`])
-    /// to write the end of the stream and the trailer.
+    /// [`GzBuilder`](crate::compress::GzBuilder) sets its fields. Dropping
+    /// the encoder finishes the stream (ignoring I/O errors); call
+    /// [`GzEncoder::finish`] or [`GzEncoder::try_finish`] to check for
+    /// errors.
     ///
     /// # Examples
     ///
@@ -1822,7 +1845,7 @@ pub mod write {
 
     fn enc<W: Write>(w: W, fmt: u8, level: Compression) -> EncW<W> {
         EncW {
-            inner: w,
+            inner: Some(w),
             e: Enc::new(fmt, level.level(), Vec::new()),
             total_out: 0,
         }
@@ -1840,7 +1863,6 @@ pub mod write {
         /// Writes the rest of the compressed data and the end of the
         /// stream to the underlying writer, keeping the encoder.
         ///
-        /// Call it or [`Self::finish`]: navi has no `Drop` to do it.
         /// Nothing may be written after it.
         ///
         /// # Errors
@@ -1858,19 +1880,19 @@ pub mod write {
         /// The underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.e.try_finish()?;
-            Ok(self.e.inner)
+            Ok(self.e.inner.take().unwrap())
         }
 
         /// Returns a reference to the underlying writer.
         pub fn get_ref(&self) -> &W {
-            &self.e.inner
+            self.e.inner.as_ref().unwrap()
         }
 
         /// Returns a mutable reference to the underlying writer.
         ///
         /// Writing to it directly may corrupt the compressed stream.
         pub fn get_mut(&mut self) -> &mut W {
-            &mut self.e.inner
+            self.e.inner.as_mut().unwrap()
         }
 
         /// Returns the number of uncompressed bytes written to the encoder so
@@ -1883,6 +1905,14 @@ pub mod write {
         /// writer so far.
         pub fn total_out(&self) -> u64 {
             self.e.total_out
+        }
+    }
+
+    impl<W: Write> Drop for DeflateEncoder<W> {
+        fn drop(&mut self) {
+            if self.e.inner.is_some() {
+                let _ = self.e.try_finish();
+            }
         }
     }
 
@@ -1898,8 +1928,7 @@ pub mod write {
         /// Writes the rest of the compressed data and the end of the stream
         /// (with the trailer) to the underlying writer, keeping the encoder.
         ///
-        /// Call it or [`Self::finish`]: navi has no `Drop` to do it. Nothing
-        /// may be written after it.
+        /// Nothing may be written after it.
         ///
         /// # Errors
         ///
@@ -1916,19 +1945,19 @@ pub mod write {
         /// The underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.e.try_finish()?;
-            Ok(self.e.inner)
+            Ok(self.e.inner.take().unwrap())
         }
 
         /// Returns a reference to the underlying writer.
         pub fn get_ref(&self) -> &W {
-            &self.e.inner
+            self.e.inner.as_ref().unwrap()
         }
 
         /// Returns a mutable reference to the underlying writer.
         ///
         /// Writing to it directly may corrupt the compressed stream.
         pub fn get_mut(&mut self) -> &mut W {
-            &mut self.e.inner
+            self.e.inner.as_mut().unwrap()
         }
 
         /// Returns the number of uncompressed bytes written to the encoder so
@@ -1944,6 +1973,14 @@ pub mod write {
         }
     }
 
+    impl<W: Write> Drop for ZlibEncoder<W> {
+        fn drop(&mut self) {
+            if self.e.inner.is_some() {
+                let _ = self.e.try_finish();
+            }
+        }
+    }
+
     impl<W: Write> GzEncoder<W> {
         /// Creates an encoder that writes a gzip member compressed at `level`,
         /// with a default header, to `w`.
@@ -1954,8 +1991,7 @@ pub mod write {
         /// Writes the rest of the compressed data and the end of the stream
         /// (with the trailer) to the underlying writer, keeping the encoder.
         ///
-        /// Call it or [`Self::finish`]: navi has no `Drop` to do it. Nothing
-        /// may be written after it.
+        /// Nothing may be written after it.
         ///
         /// # Errors
         ///
@@ -1972,19 +2008,27 @@ pub mod write {
         /// The underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.e.try_finish()?;
-            Ok(self.e.inner)
+            Ok(self.e.inner.take().unwrap())
         }
 
         /// Returns a reference to the underlying writer.
         pub fn get_ref(&self) -> &W {
-            &self.e.inner
+            self.e.inner.as_ref().unwrap()
         }
 
         /// Returns a mutable reference to the underlying writer.
         ///
         /// Writing to it directly may corrupt the compressed stream.
         pub fn get_mut(&mut self) -> &mut W {
-            &mut self.e.inner
+            self.e.inner.as_mut().unwrap()
+        }
+    }
+
+    impl<W: Write> Drop for GzEncoder<W> {
+        fn drop(&mut self) {
+            if self.e.inner.is_some() {
+                let _ = self.e.try_finish();
+            }
         }
     }
 
@@ -2022,9 +2066,8 @@ pub mod write {
     /// A DEFLATE decoder that decompresses the raw DEFLATE data (RFC 1951)
     /// written to it into the underlying writer.
     ///
-    /// The compressed data is kept until [`DeflateDecoder::try_finish`]
-    /// or [`DeflateDecoder::finish`], which decode it all (navi has no
-    /// `Drop`: call one of them).
+    /// The compressed data is kept until [`DeflateDecoder::try_finish`],
+    /// [`DeflateDecoder::finish`], or `Drop`, which decode it all.
     ///
     /// # Examples
     ///
@@ -2044,9 +2087,8 @@ pub mod write {
     /// A zlib decoder that decompresses the zlib stream (RFC 1950) written
     /// to it into the underlying writer.
     ///
-    /// The compressed data is kept until [`ZlibDecoder::try_finish`] or
-    /// [`ZlibDecoder::finish`], which decode it all (navi has no `Drop`:
-    /// call one of them).
+    /// The compressed data is kept until [`ZlibDecoder::try_finish`],
+    /// [`ZlibDecoder::finish`], or `Drop`, which decode it all.
     ///
     /// # Examples
     ///
@@ -2066,9 +2108,8 @@ pub mod write {
     /// A gzip decoder that decompresses the gzip member (RFC 1952) written
     /// to it into the underlying writer.
     ///
-    /// The compressed data is kept until [`GzDecoder::try_finish`] or
-    /// [`GzDecoder::finish`], which decode it all (navi has no `Drop`:
-    /// call one of them).
+    /// The compressed data is kept until [`GzDecoder::try_finish`],
+    /// [`GzDecoder::finish`], or `Drop`, which decode it all.
     ///
     /// # Examples
     ///
@@ -2096,16 +2137,15 @@ pub mod write {
     /// A gzip decoder that decompresses every gzip member written to it,
     /// one after another, into the underlying writer.
     ///
-    /// The compressed data is kept until [`MultiGzDecoder::try_finish`] or
-    /// [`MultiGzDecoder::finish`], which decode it all (navi has no `Drop`:
-    /// call one of them).
+    /// The compressed data is kept until [`MultiGzDecoder::try_finish`],
+    /// [`MultiGzDecoder::finish`], or `Drop`, which decode it all.
     pub struct MultiGzDecoder<W: Write> {
         d: DecW<W>,
     }
 
     fn dec<W: Write>(w: W, fmt: u8, multi: bool) -> DecW<W> {
         DecW {
-            inner: w,
+            inner: Some(w),
             fmt,
             multi,
             input: Vec::new(),
@@ -2140,17 +2180,25 @@ pub mod write {
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
-            Ok(self.d.inner)
+            Ok(self.d.inner.take().unwrap())
         }
 
         /// Returns a reference to the underlying writer.
         pub fn get_ref(&self) -> &W {
-            &self.d.inner
+            self.d.inner.as_ref().unwrap()
         }
 
         /// Returns a mutable reference to the underlying writer.
         pub fn get_mut(&mut self) -> &mut W {
-            &mut self.d.inner
+            self.d.inner.as_mut().unwrap()
+        }
+    }
+
+    impl<W: Write> Drop for DeflateDecoder<W> {
+        fn drop(&mut self) {
+            if self.d.inner.is_some() {
+                let _ = self.d.try_finish();
+            }
         }
     }
 
@@ -2181,17 +2229,25 @@ pub mod write {
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
-            Ok(self.d.inner)
+            Ok(self.d.inner.take().unwrap())
         }
 
         /// Returns a reference to the underlying writer.
         pub fn get_ref(&self) -> &W {
-            &self.d.inner
+            self.d.inner.as_ref().unwrap()
         }
 
         /// Returns a mutable reference to the underlying writer.
         pub fn get_mut(&mut self) -> &mut W {
-            &mut self.d.inner
+            self.d.inner.as_mut().unwrap()
+        }
+    }
+
+    impl<W: Write> Drop for ZlibDecoder<W> {
+        fn drop(&mut self) {
+            if self.d.inner.is_some() {
+                let _ = self.d.try_finish();
+            }
         }
     }
 
@@ -2222,17 +2278,25 @@ pub mod write {
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
-            Ok(self.d.inner)
+            Ok(self.d.inner.take().unwrap())
         }
 
         /// Returns a reference to the underlying writer.
         pub fn get_ref(&self) -> &W {
-            &self.d.inner
+            self.d.inner.as_ref().unwrap()
         }
 
         /// Returns a mutable reference to the underlying writer.
         pub fn get_mut(&mut self) -> &mut W {
-            &mut self.d.inner
+            self.d.inner.as_mut().unwrap()
+        }
+    }
+
+    impl<W: Write> Drop for GzDecoder<W> {
+        fn drop(&mut self) {
+            if self.d.inner.is_some() {
+                let _ = self.d.try_finish();
+            }
         }
     }
 
@@ -2263,17 +2327,25 @@ pub mod write {
         /// stream, and the underlying writer's errors.
         pub fn finish(mut self) -> io::Result<W> {
             self.d.try_finish()?;
-            Ok(self.d.inner)
+            Ok(self.d.inner.take().unwrap())
         }
 
         /// Returns a reference to the underlying writer.
         pub fn get_ref(&self) -> &W {
-            &self.d.inner
+            self.d.inner.as_ref().unwrap()
         }
 
         /// Returns a mutable reference to the underlying writer.
         pub fn get_mut(&mut self) -> &mut W {
-            &mut self.d.inner
+            self.d.inner.as_mut().unwrap()
+        }
+    }
+
+    impl<W: Write> Drop for MultiGzDecoder<W> {
+        fn drop(&mut self) {
+            if self.d.inner.is_some() {
+                let _ = self.d.try_finish();
+            }
         }
     }
 

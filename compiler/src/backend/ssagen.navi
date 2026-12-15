@@ -62,8 +62,6 @@ struct Builder {
     head: Vec<Mut<Value>>,
     /// Why the function cannot be built ("" if it can).
     fail: String,
-    /// The defer records made so far.
-    ndefers: i64,
 }
 
 static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -125,7 +123,6 @@ pub fn build(fg: &mut FnGen) -> Result<Mut<ssa::Func>, String> {
         fwd: Vec::new(),
         head: Vec::new(),
         fail: String::new(),
-        ndefers: 0,
     };
     b.run();
     if b.fail.len() > 0 {
@@ -152,10 +149,6 @@ impl Builder {
         let mem = self.value0(ssa::OP_INITMEM, ssa::T_MEM, 0);
         self.set_var(0, mem);
         let first = self.fg.first_arg();
-        if self.fg.ctx_env() && self.var_of[1] >= 0 {
-            let env = self.value0(ssa::OP_ARG, ssa::T_PTR, 1 << 1);
-            self.set_var(self.var_of[1] as usize, env);
-        }
         let mut a = first;
         while a <= mf.nargs {
             let v = self.var_of[a];
@@ -187,8 +180,7 @@ impl Builder {
                 // block has the block's landing pad, its values the panic
                 // stubs' tags: D4.)
                 let ns = mb.stmts.len();
-                let stmt_unw = if self.fg.g.p.own && si + 1 == ns && mir::stmt_panics(&mb.stmts[si])
-                {
+                let stmt_unw = if si + 1 == ns && mir::stmt_panics(&mb.stmts[si]) {
                     mf.unwinds.iter().position(|u| u.block == bi)
                 } else {
                     None
@@ -335,12 +327,6 @@ impl Builder {
                         }
                     }
                     Stmt::SetDiscr { place, .. } => mark_place(&mut bad, place, true),
-                    Stmt::PushDefer { fn_op, args } => {
-                        mark_op(&mut bad, fn_op);
-                        for a in args.iter() {
-                            mark_op(&mut bad, a);
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -802,7 +788,6 @@ impl Builder {
         while i < n {
             let t = self.fg.ltypes[i];
             let mut ok = i > mf.nargs
-                && !mf.locals[i].boxed
                 && (t.kind == types::K_ADT || t.kind == types::K_TUPLE)
                 && self.fg.size(t) > 0
                 && !mf
@@ -900,12 +885,6 @@ impl Builder {
                     Stmt::SetDiscr { place, .. } => {
                         if place.proj.len() != 0 {
                             cand[place.local] = false;
-                        }
-                    }
-                    Stmt::PushDefer { fn_op, args } => {
-                        agg_op(&mut cand, fn_op);
-                        for a in args.iter() {
-                            agg_op(&mut cand, a);
                         }
                     }
                     _ => {}
@@ -1247,41 +1226,10 @@ impl Builder {
         let _ = c;
     }
 
-    /// The write barrier of a place that may be in the heap (as Go's hybrid
-    /// barrier): before a store it shades the values overwritten (a G whose
-    /// stack the collector scanned may hold the only other reference), after
-    /// it the values stored (one whose stack is not scanned yet may drop its
-    /// own); while a mark runs.
-    fn barrier(&mut self, pl: &Place) {
-        // (Ownership semantics: no collector.)
-        if self.fg.g.p.own {
-            return;
-        }
-        let mut heap = false;
-        for pj in pl.proj.iter() {
-            if pj.kind == mir::P_DEREF {
-                heap = true;
-            }
-        }
-        if !heap {
-            return;
-        }
-        let ty = self.fg.place_type(pl);
-        if ty.kind == types::K_NEVER {
-            return;
-        }
-        let l = self.fg.g.lay_of(ty);
-        if l.ptrs.len() == 0 || l.unsized {
-            return;
-        }
-        let (p, _, _) = self.addr(pl);
-        self.mem_op1(ssa::OP_WB, l.size, p);
-    }
-
-    // An aggregate's kind as made: with ownership semantics a closure value
-    // is its environment, a tuple of the captures.
+    // An aggregate's kind as made: a closure value is its environment, a
+    // tuple of the captures.
     fn agg_kind(&self, k: mir::AggKind) -> mir::AggKind {
-        if k == mir::AGG_CLOSURE && self.fg.g.p.own {
+        if k == mir::AGG_CLOSURE {
             mir::AGG_TUPLE
         } else {
             k
@@ -1293,9 +1241,7 @@ impl Builder {
     fn stmt(&mut self, bi: usize, si: usize, st: &Stmt) {
         match st {
             Stmt::Assign { place, rv } => {
-                self.barrier(place);
                 self.assign(bi, si, place, rv);
-                self.barrier(place);
             }
             Stmt::SetDiscr { place, variant } => {
                 if place.proj.len() == 0 && self.agg_of[place.local] >= 0 {
@@ -1310,104 +1256,11 @@ impl Builder {
                 let mut s = self.mem_op1(ssa::OP_SETDISCR, *variant as i64, p);
                 s.aux = ssa::Aux::Ty(ty);
             }
-            Stmt::Box { local, ty } => {
-                let ct = self.fg.conc(*ty);
-                let size = self.fg.g.lay_of(ct).size;
-                let m = self.mem();
-                let mut a = self.value1(ssa::OP_ALLOC, ssa::T_TUPLE, size, m);
-                a.aux = ssa::Aux::Ty(ct);
-                let p = self.value1(ssa::OP_SELECT, ssa::T_PTR, 0, a);
-                let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, a);
-                self.set_var(0, m2);
-                let c = Class {
-                    kind: C_ONE,
-                    t0: ssa::T_PTR,
-                    t1: ssa::T_VOID,
-                };
-                self.assign_words(&mir::local_place(*local), &c, p, None);
-            }
-            Stmt::PushDefer { fn_op, args } => self.push_defer(fn_op, args),
-            Stmt::PopDefer => {
-                let mut d = self.f.new_value(ssa::OP_POPDEFER, ssa::T_MEM, 0);
-                d.args.clear();
-                let m = self.mem();
-                d.add_arg(m);
-                self.cur.unwrap().m().add(d);
-                self.set_var(0, d);
-            }
             _ => {}
         }
     }
 
-    /// A defer (docs/defer.md): its record [next, code, context, argument
-    /// bytes, result bytes, location, arguments...] filled in its frame
-    /// slot, then linked into the frame's defer list (OP_DEFER). A trait
-    /// method through dyn takes its code and context from the vtable and
-    /// only the receiver's data pointer as its first argument.
-    fn push_defer(&mut self, fn_op: &Operand, args: &Vec<Operand>) {
-        let dd = match abi::defer_record(self.fg.m(), fn_op, args) {
-            Some(x) => x,
-            None => return,
-        };
-        let k = self.ndefers;
-        self.ndefers += 1;
-        let mut rec = self.value0(ssa::OP_DEFERREC, ssa::T_PTR, k);
-        rec.aux = ssa::Aux::Defer(dd);
-        let mut first = 0;
-        let (code, ctx) = if dd.virt {
-            let rt = self.op_type(&args[0]);
-            let rc = self.class(rt);
-            let (data, vt) = self.operand(&args[0], &rc);
-            let p = self.off_ptr(rec, dd.offs[0]);
-            self.store(p, data);
-            first = 1;
-            let vt = vt.unwrap();
-            let cp = self.off_ptr(vt, 16 * dd.method);
-            let c = self.load(ssa::T_I64, cp);
-            let xp = self.off_ptr(vt, 16 * dd.method + 8);
-            (c, self.load(ssa::T_PTR, xp))
-        } else if fn_op.is_place() {
-            let ft = self.op_type(fn_op);
-            let fc = self.class(ft);
-            if fc.kind != C_TWO {
-                self.failf(`${self.mf.name}: defer of a ${ft}`.to_string());
-                return;
-            }
-            let (w0, w1) = self.operand(fn_op, &fc);
-            (w0, w1.unwrap())
-        } else {
-            // A function: its code, no context.
-            let mut c = self.value0(ssa::OP_CONSTSYM, ssa::T_I64, 0);
-            c.aux = ssa::Aux::Cnst(fn_op.constant());
-            (c, self.cnst(ssa::T_PTR, 0))
-        };
-        let p = self.off_ptr(rec, 8);
-        self.store(p, code);
-        let p = self.off_ptr(rec, 16);
-        self.store(p, ctx);
-        let p = self.off_ptr(rec, 24);
-        let x = self.cnst(ssa::T_I64, dd.arg_size);
-        self.store(p, x);
-        let p = self.off_ptr(rec, 32);
-        let x = self.cnst(ssa::T_I64, dd.ret_size);
-        self.store(p, x);
-        let loc = self.loc_ptr(self.mf.file, 0);
-        let p = self.off_ptr(rec, 40);
-        self.store(p, loc);
-        let mut i = first;
-        while i < args.len() {
-            let t = self.op_type(&args[i]);
-            let p = self.off_ptr(rec, dd.offs[i]);
-            self.store_operand(p, &args[i], t);
-            i += 1;
-        }
-        let m = self.mem();
-        let mut d = self.value2(ssa::OP_DEFER, ssa::T_MEM, k, rec, m);
-        d.aux = ssa::Aux::Defer(dd);
-        self.set_var(0, d);
-    }
-
-    /// The location a call or defer at pos passes: the one received
+    /// The location a call at pos passes: the one received
     /// (#[track_caller]), else pos's.
     fn loc_ptr(
         &mut self,
@@ -1549,28 +1402,9 @@ impl Builder {
                 ty,
                 variant,
                 ops,
-                closure,
+                ..
             } => {
                 let kind = self.agg_kind(*kind);
-                if kind == mir::AGG_CLOSURE {
-                    // ops[0] is the environment's address (a local tuple, in
-                    // the frame or a heap cell): its first word is unused
-                    // (it held a dictionary: docs/mono.md), zeroed; the
-                    // value's environment is the captures after it
-                    // (docs/closures.md).
-                    let et = self.op_type(&ops[0]);
-                    let ec = self.class(et);
-                    let (e, _) = self.operand(&ops[0], &ec);
-                    let z = self.cnst(ssa::T_I64, 0);
-                    self.store(e, z);
-                    let env = self.off_ptr(e, 8);
-                    let mut code = self.value0(ssa::OP_CLOSURECODE, ssa::T_I64, 0);
-                    let grp = self.fg.grp;
-                    let csym = self.fg.g.closure_sym(grp, closure.unwrap());
-                    code.aux = ssa::Aux::Str(csym);
-                    self.assign_words(place, &c, code, Some(env));
-                    return;
-                }
                 if c.kind != C_MEM {
                     self.failf(`${self.mf.name}: aggregate in a variable`.to_string());
                     return;
@@ -2166,8 +2000,7 @@ impl Builder {
             && dc.kind == C_MEM
             && dest.proj.len() == 0
             && self.var_of[dest.local] < 0
-            && self.agg_of[dest.local] < 0
-            && !self.mf.locals[dest.local].boxed;
+            && self.agg_of[dest.local] < 0;
         let mut v = self.f.new_value(
             ssa::OP_CALL,
             if nw > 0 { ssa::T_TUPLE } else { ssa::T_MEM },
@@ -2197,9 +2030,7 @@ impl Builder {
                 } else {
                     None
                 };
-                self.barrier(dest);
                 self.assign_words(dest, &dc, w0, w1);
-                self.barrier(dest);
             } else {
                 self.words_to(dest, dt, v, nw);
             }
@@ -2269,9 +2100,7 @@ impl Builder {
         }
         if dc.kind == C_ONE {
             let w = self.value1(ssa::OP_SELECT, dc.t0, 0, v);
-            self.barrier(dest);
             self.assign_words(dest, dc, w, None);
-            self.barrier(dest);
         } else if dc.kind == C_MEM {
             self.words_to(dest, dt, v, 1);
         }
@@ -2327,48 +2156,13 @@ impl Builder {
             "unwind_jump" => {
                 self.c_routine("_navi_unw_jump".to_string(), args, 0, pos);
             }
-            // The runtime's routines (rtgen) under the C ABI.
-            "swap_context" => {
-                self.c_routine("_navi_swapctx".to_string(), args, 0, pos);
-            }
-            "save_context" | "scan_heap" | "scan_heap_bits" => {
-                let s = match name {
-                    "save_context" => "_navi_setjmp",
-                    "scan_heap" => "_navi_scanh",
-                    _ => "_navi_scanhb",
-                };
-                let c = self.c_routine(s.to_string(), args, 8, pos);
+            "save_context" => {
+                let c = self.c_routine("_navi_setjmp".to_string(), args, 8, pos);
                 res = Some(self.value1(ssa::OP_SELECT, dc.t0, 0, c));
-            }
-            "run_defers" => {
-                let (h, _) = self.operand(&args[0], &pc);
-                self.mem_op1(ssa::OP_RUNDEFERS, 0, h);
-            }
-            "alloc_array" => {
-                // n elements of T (at least a byte each).
-                let t = targ0.unwrap();
-                let es = self.fg.size(t);
-                let (n, _) = self.operand(&args[0], &ic);
-                let k = self.cnst(ssa::T_I64, if es == 0 { 1 } else { es });
-                let size = self.value2(ssa::OP_MUL, ssa::T_I64, 0, n, k);
-                let m = self.mem();
-                let mut a = self.value2(ssa::OP_ALLOCN, ssa::T_TUPLE, 0, size, m);
-                a.aux = ssa::Aux::Ty(t);
-                let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, a);
-                self.set_var(0, m2);
-                res = Some(self.value1(ssa::OP_SELECT, ssa::T_PTR, 0, a));
             }
             // Registers and the runtime's symbols.
             "frame_address" => res = Some(self.value0(ssa::OP_FRAMEADDR, dc.t0, 0)),
             "stack_pointer" => res = Some(self.value0(ssa::OP_STACKPTR, dc.t0, 0)),
-            "current_g" => {
-                let m = self.mem();
-                res = Some(self.value1(ssa::OP_GETG, dc.t0, 0, m));
-            }
-            "set_current_g" => {
-                let (g, _) = self.operand(&args[0], &ic);
-                self.mem_op1(ssa::OP_SETG, 0, g);
-            }
             "spill_registers" => {
                 let (p, _) = self.operand(&args[0], &pc);
                 self.mem_op1(ssa::OP_SPILLREGS, 0, p);
@@ -2377,10 +2171,8 @@ impl Builder {
                 let a = self.sym_addr(ssa::T_PTR, "_navi_stack_top".to_string());
                 res = Some(self.load(dc.t0, a));
             }
-            // (Ownership semantics: [profile] panic = "abort", the word the
-            // program's entry defines.)
-            // (Ownership semantics: std::any::TypeId::of, a hash of the
-            // type's name, as Rust's.)
+            // ([profile] panic = "abort", the word the program's entry defines.)
+            // (std::any::TypeId::of, a hash of the type's name, as Rust's.)
             "type_id" => {
                 let t = self.fg.conc(targ0.unwrap());
                 let mut canon = crate::symbols::new_canon();
@@ -2398,18 +2190,8 @@ impl Builder {
                 let a = self.sym_addr(ssa::T_PTR, "_navi_panic_abort".to_string());
                 res = Some(self.load(dc.t0, a));
             }
-            "data_start" | "data_end" | "func_table" | "gstart_address" | "mstart_address"
-            | "gc_marking_flag" | "tls_key_slot" => {
-                let s = match name {
-                    "data_start" => "_navi_data_start",
-                    "data_end" => "_navi_data_end",
-                    "func_table" => "_navi_ftab",
-                    "gstart_address" => "_navi_gstart",
-                    "mstart_address" => "_navi_mstart",
-                    "gc_marking_flag" => "_navi_gc_marking",
-                    _ => "_navi_tls_key",
-                };
-                res = Some(self.sym_addr(dc.t0, s.to_string()));
+            "func_table" => {
+                res = Some(self.sym_addr(dc.t0, "_navi_ftab".to_string()));
             }
             "type_desc" | "type_info" => {
                 let t = targ0.unwrap();
@@ -2519,10 +2301,8 @@ impl Builder {
                 let k = self.value1(ssa::OP_SELECT, ssa::T_BOOL, 1, t);
                 let p0 = field_place(dest, 0);
                 let p1 = field_place(dest, 1);
-                self.barrier(dest);
                 self.assign_words(&p0, &ic, w, None);
                 self.assign_words(&p1, &bc, k, None);
-                self.barrier(dest);
             }
             "mul_hi" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                 if dc.kind != C_ONE {
@@ -2652,9 +2432,7 @@ impl Builder {
             if dc.kind != want {
                 return false;
             }
-            self.barrier(dest);
             self.assign_words(dest, dc, w, res1);
-            self.barrier(dest);
         }
         self.finish_plain(self.blocks[target as usize]);
         true
@@ -2761,7 +2539,6 @@ impl Builder {
             k += 1;
         }
         let split = dest.proj.len() == 0 && self.agg_of[dest.local] >= 0;
-        self.barrier(dest);
         let p = if split {
             self.value0(ssa::OP_RESADDR, ssa::T_PTR, 0)
         } else {
@@ -2776,9 +2553,7 @@ impl Builder {
         }
         if split {
             self.load_agg(dest.local, p);
-            return;
         }
-        self.barrier(dest);
     }
 
     /// Copies the call result buffer to dest.
@@ -2789,7 +2564,6 @@ impl Builder {
 
     /// Copies the dt at r to dest.
     fn copy_to(&mut self, dest: &Place, dt: Ref<Type>, dc: &Class, r: Mut<Value>) {
-        self.barrier(dest);
         if dest.proj.len() == 0 && self.agg_of[dest.local] >= 0 {
             self.load_agg(dest.local, r);
             return;
@@ -2808,7 +2582,6 @@ impl Builder {
             };
             self.assign_words(dest, dc, w0, w1);
         }
-        self.barrier(dest);
     }
 }
 

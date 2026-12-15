@@ -172,7 +172,7 @@ fn split_round(info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
     let mut l = 0;
     while l < n {
         let lc = f.locals[l];
-        let ft = if l == 0 || l <= f.nargs || lc.boxed {
+        let ft = if l == 0 || l <= f.nargs {
             None
         } else if closures && !holds_closure(info, lc.ty, 0) {
             None
@@ -227,7 +227,6 @@ fn split_round(info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
                         cand[place.local] = false;
                     }
                 }
-                Stmt::Box { local, .. } => cand[*local] = false,
                 _ => {}
             }
         }
@@ -266,12 +265,6 @@ fn split_round(info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
                         | Rvalue::Unsize { x, .. }
                         | Rvalue::MakeDyn { x, .. } => whole_use(&mut cand, &mut flows, x, -1),
                         _ => {}
-                    }
-                }
-                Stmt::PushDefer { fn_op, args } => {
-                    whole_use(&mut cand, &mut flows, fn_op, -1);
-                    for o in args.iter() {
-                        whole_use(&mut cand, &mut flows, o, -1);
                     }
                 }
                 _ => {}
@@ -332,7 +325,6 @@ fn split_round(info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
                     } else {
                         String::new()
                     },
-                    boxed: false,
                     depth: dl,
                     mutable: true,
                 }));

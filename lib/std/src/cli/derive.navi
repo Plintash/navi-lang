@@ -173,7 +173,7 @@ impl FromAttrValue for Spec {
         Some(Spec::Auto)
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "a character or a string"
     }
 }
@@ -190,7 +190,7 @@ impl FromAttrValue for ActionCode {
         }
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "an ArgAction"
     }
 }
@@ -339,13 +339,13 @@ fn split_doc(doc: &Option<String>) -> (Option<String>, Option<String>) {
         Some(d) => d.trim().to_string(),
         None => return (None, None),
     };
-    if d.len() == 0 {
+    if d.is_empty() {
         return (None, None);
     }
     let mut first: Vec<String> = Vec::new();
     let mut more = false;
     for l in d.lines() {
-        if l.trim().len() == 0 {
+        if l.trim().is_empty() {
             more = true;
             break;
         }
@@ -427,8 +427,7 @@ fn id_of(f: &Field, aa: &ArgAttrs) -> String {
     }
 }
 
-// The Arg of field f: Arg::new(id) and its settings (the value the
-// builder methods' &mut Arg points to).
+// The Arg of field f: Arg::new(id) and its consuming builder chain.
 fn arg_code(f: &Field, aa: &ArgAttrs, s: &Shape) -> Result<Code, Error> {
     let name = `${f.ident()}`.to_string();
     let id = id_of(f, aa);
@@ -453,17 +452,17 @@ fn arg_code(f: &Field, aa: &ArgAttrs, s: &Shape) -> Result<Code, Error> {
             let l = kebab(name.as_str());
             a = quote`${a}.long(${l})`;
         }
-        Some(Spec::Given(g)) => a = quote`${a}.long(${g.clone()})`,
+        Some(Spec::Given(g)) => a = quote`${a}.long(${g})`,
         None => {}
     }
     let (help, long) = split_doc(&f.doc());
     match (&aa.help, help) {
-        (Some(h), _) => a = quote`${a}.help(${h.clone()})`,
+        (Some(h), _) => a = quote`${a}.help(${h})`,
         (None, Some(h)) => a = quote`${a}.help(${h})`,
         _ => {}
     }
     match (&aa.long_help, long) {
-        (Some(h), _) => a = quote`${a}.long_help(${h.clone()})`,
+        (Some(h), _) => a = quote`${a}.long_help(${h})`,
         (None, Some(h)) => a = quote`${a}.long_help(${h})`,
         _ => {}
     }
@@ -507,11 +506,11 @@ fn arg_code(f: &Field, aa: &ArgAttrs, s: &Shape) -> Result<Code, Error> {
         a = quote`${a}.required(true)`;
     }
     if let Some(v) = &aa.default_value {
-        a = quote`${a}.default_value(${v.clone()})`;
+        a = quote`${a}.default_value(${v})`;
     }
     // (clap's default value name: the field's in capitals.)
     match &aa.value_name {
-        Some(v) => a = quote`${a}.value_name(${v.clone()})`,
+        Some(v) => a = quote`${a}.value_name(${v})`,
         None => {
             if inner.is_some() && aa.action.is_none() {
                 let up = name.to_uppercase();
@@ -520,10 +519,10 @@ fn arg_code(f: &Field, aa: &ArgAttrs, s: &Shape) -> Result<Code, Error> {
         }
     }
     if let Some(v) = &aa.env {
-        a = quote`${a}.env(${v.clone()})`;
+        a = quote`${a}.env(${v})`;
     }
     if let Some(v) = &aa.alias {
-        a = quote`${a}.alias(${v.clone()})`;
+        a = quote`${a}.alias(${v})`;
     }
     if let Some(Spec::Given(g)) = &aa.short_alias {
         let ch = g.chars().next().unwrap_or('?');
@@ -533,10 +532,10 @@ fn arg_code(f: &Field, aa: &ArgAttrs, s: &Shape) -> Result<Code, Error> {
         a = quote`${a}.hide(true)`;
     }
     if let Some(v) = &aa.conflicts_with {
-        a = quote`${a}.conflicts_with(${v.clone()})`;
+        a = quote`${a}.conflicts_with(${v})`;
     }
     if let Some(v) = &aa.requires {
-        a = quote`${a}.requires(${v.clone()})`;
+        a = quote`${a}.requires(${v})`;
     }
     if aa.global {
         a = quote`${a}.global(true)`;
@@ -554,25 +553,25 @@ fn arg_code(f: &Field, aa: &ArgAttrs, s: &Shape) -> Result<Code, Error> {
     if a.is_empty() {
         Ok(base)
     } else {
-        Ok(quote`*${base}${a}`)
+        Ok(quote`${base}${a}`)
     }
 }
 
 // Statements adding fields' arguments (and subcommands) to cmd.
-fn augment(fields: &Vec<Field>) -> Result<Code, Error> {
+fn augment(fields: &[Field]) -> Result<Code, Error> {
     let mut out: Vec<Code> = Vec::new();
     for f in fields.iter() {
         match role(f)? {
             Role::Skip => {}
             Role::Sub(s) => match s {
-                Shape::One(t) => out.push(quote`let mut cmd = <${t} as ::std::cli::Subcommand>::augment_subcommands(cmd); cmd.subcommand_required(true).arg_required_else_help(true);`),
-                Shape::Optional(t) => out.push(quote`let mut cmd = <${t} as ::std::cli::Subcommand>::augment_subcommands(cmd);`),
+                Shape::One(t) => out.push(quote`cmd = <${t} as ::std::cli::Subcommand>::augment_subcommands(cmd).subcommand_required(true).arg_required_else_help(true);`),
+                Shape::Optional(t) => out.push(quote`cmd = <${t} as ::std::cli::Subcommand>::augment_subcommands(cmd);`),
                 _ => {}
             },
-            Role::Flatten(t) => out.push(quote`let mut cmd = <${t} as ::std::cli::Args>::augment_args(cmd);`),
+            Role::Flatten(t) => out.push(quote`cmd = <${t} as ::std::cli::Args>::augment_args(cmd);`),
             Role::Arg(aa, s) => {
                 let a = arg_code(f, &aa, &s)?;
-                out.push(quote`cmd.arg(${a});`);
+                out.push(quote`cmd = cmd.arg(${a});`);
             }
         }
     }
@@ -580,7 +579,7 @@ fn augment(fields: &Vec<Field>) -> Result<Code, Error> {
 }
 
 // The value of each field read from m: (field, expression).
-fn field_values(fields: &Vec<Field>) -> Result<Vec<Code>, Error> {
+fn field_values(fields: &[Field]) -> Result<Vec<Code>, Error> {
     let mut out: Vec<Code> = Vec::new();
     for f in fields.iter() {
         let v = match role(f)? {
@@ -666,34 +665,34 @@ fn args_impls(t: &TypeInfo) -> Result<Code, Error> {
 }
 
 // The settings #[command(...)] and the doc comment give a Command (a
-// chain of builder methods, empty if none).
+// chain of consuming builder methods, empty if none).
 fn command_settings(ca: &CommandAttrs, doc: &Option<String>) -> Code {
     let mut out: Vec<Code> = Vec::new();
     // (version and about alone: the package's, as clap's from Cargo.)
     match &ca.version {
-        Some(Spec::Given(v)) => out.push(quote`.version(${v.clone()})`),
+        Some(Spec::Given(v)) => out.push(quote`.version(${v})`),
         Some(Spec::Auto) => out.push(quote`.version(::std::build::package_version())`),
         None => {}
     }
     match &ca.author {
-        Some(Spec::Given(v)) => out.push(quote`.author(${v.clone()})`),
+        Some(Spec::Given(v)) => out.push(quote`.author(${v})`),
         Some(Spec::Auto) => out.push(quote`.author(::std::build::package_authors())`),
         None => {}
     }
     let (about, long) = split_doc(doc);
     match (&ca.about, about) {
-        (Some(Spec::Given(a)), _) => out.push(quote`.about(${a.clone()})`),
+        (Some(Spec::Given(a)), _) => out.push(quote`.about(${a})`),
         (Some(Spec::Auto), _) => out.push(quote`.about(::std::build::package_description())`),
         (None, Some(a)) => out.push(quote`.about(${a})`),
         _ => {}
     }
     match (&ca.long_about, long) {
-        (Some(a), _) => out.push(quote`.long_about(${a.clone()})`),
+        (Some(a), _) => out.push(quote`.long_about(${a})`),
         (None, Some(a)) => out.push(quote`.long_about(${a})`),
         _ => {}
     }
     if let Some(v) = &ca.after_help {
-        out.push(quote`.after_help(${v.clone()})`);
+        out.push(quote`.after_help(${v})`);
     }
     if ca.arg_required_else_help {
         out.push(quote`.arg_required_else_help(true)`);
@@ -713,12 +712,12 @@ fn command_settings(ca: &CommandAttrs, doc: &Option<String>) -> Code {
     quote`${out}`
 }
 
-// The Command named name with the settings (a chain of builder methods).
+// The Command named name with the settings (a consuming builder chain).
 fn new_command(name: Code, settings: Code) -> Code {
     if settings.is_empty() {
         quote`::std::cli::Command::new(${name})`
     } else {
-        quote`*::std::cli::Command::new(${name})${settings}`
+        quote`::std::cli::Command::new(${name})${settings}`
     }
 }
 
@@ -761,7 +760,7 @@ pub fn parser_derive(t: &TypeInfo) -> Result<Code, Error> {
     let ca: CommandAttrs = t.parse_attrs("command")?;
     let impls = args_impls(t)?;
     let name = match &ca.name {
-        Some(n) => quote`${n.clone()}`,
+        Some(n) => quote`${n}`,
         None => quote`::std::build::package_name()`,
     };
     let settings = command_settings(&ca, &t.doc());
@@ -875,11 +874,11 @@ pub fn subcommand_derive(t: &TypeInfo) -> Result<Code, Error> {
         };
         let settings = command_settings(&ca, &v.doc());
         let path = v.path();
-        let base = new_command(quote`${name.clone()}`, settings);
+        let base = new_command(quote`${name}`, settings);
         match v.kind() {
             Kind::Unit => {
-                adds.push(quote`cmd.subcommand(${base});`.at(v));
-                arms.push(quote`Some((${name.clone()}, _)) => Ok(${path}),`);
+                adds.push(quote`cmd = cmd.subcommand(${base});`.at(v));
+                arms.push(quote`Some((${name}, _)) => Ok(${path}),`);
             }
             Kind::Tuple => {
                 if v.fields().len() != 1 {
@@ -892,20 +891,22 @@ pub fn subcommand_derive(t: &TypeInfo) -> Result<Code, Error> {
                 let fc: FieldCommand = f.parse_attrs("command")?;
                 let ft = f.ty();
                 if fc.subcommand {
-                    adds.push(quote`cmd.subcommand({ let mut sub = <${ft} as ::std::cli::Subcommand>::augment_subcommands(${base}); sub.subcommand_required(true); sub });`.at(v));
+                    adds.push(quote`cmd = cmd.subcommand(<${ft} as ::std::cli::Subcommand>::augment_subcommands(${base}).subcommand_required(true));`.at(v));
                 } else {
                     adds.push(
-                        quote`cmd.subcommand(<${ft} as ::std::cli::Args>::augment_args(${base}));`
+                        quote`cmd = cmd.subcommand(<${ft} as ::std::cli::Args>::augment_args(${base}));`
                             .at(v),
                     );
                 }
-                arms.push(quote`Some((${name.clone()}, m)) => Ok(${path}(<${ft} as ::std::cli::FromArgMatches>::from_arg_matches(m)?)),`);
+                arms.push(quote`Some((${name}, m)) => Ok(${path}(<${ft} as ::std::cli::FromArgMatches>::from_arg_matches(m)?)),`);
             }
             Kind::Named => {
                 let aug = augment(v.fields())?;
                 let build = construct(v)?;
-                adds.push(quote`cmd.subcommand({ let mut cmd = ${base}; ${aug} cmd });`.at(v));
-                arms.push(quote`Some((${name.clone()}, m)) => Ok(${build}),`);
+                adds.push(
+                    quote`cmd = cmd.subcommand({ let mut cmd = ${base}; ${aug} cmd });`.at(v),
+                );
+                arms.push(quote`Some((${name}, m)) => Ok(${build}),`);
             }
         }
     }
@@ -973,22 +974,22 @@ pub fn value_enum_derive(t: &TypeInfo) -> Result<Code, Error> {
             None => kebab(`${v.name()}`.to_string().as_str()),
         };
         let path = v.path();
-        if names.len() > 0 {
+        if !names.is_empty() {
             names.push(c(","));
         }
-        names.push(quote`${name.clone()}`);
-        parse.push(quote`${name.clone()} => Ok(${path}),`);
-        show.push(quote`${path} => ${name.clone()},`);
+        names.push(quote`${name}`);
+        parse.push(quote`${name} => Ok(${path}),`);
+        show.push(quote`${path} => ${name},`);
         all.push(name);
     }
     let list = all.join(", ");
     let ve = t.impl_for_with(
         "::std::cli::ValueEnum",
         Code::new(),
-        quote`fn value_names() -> Vec<&str> { Vec::from([${names}]) }`,
+        quote`fn value_names() -> Vec<&'static str> { Vec::from([${names}]) }`,
     );
     let fs = t.impl_for_with("::std::str::FromStr", Code::new(), quote`type Err = String; fn from_str(s: &str) -> Result<Self, String> { match s { ${parse} _ => Err(::std::cli::derive::bad_value(s, ${list})), } }`);
-    let disp = t.impl_for_with("::std::fmt::Display", Code::new(), quote`fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { f.write_str(match *self { ${show} }) }`);
+    let disp = t.impl_for_with("::std::fmt::Display", Code::new(), quote`fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { f.write_str(match self { ${show} }) }`);
     Ok(quote`${ve} ${fs} ${disp}`)
 }
 

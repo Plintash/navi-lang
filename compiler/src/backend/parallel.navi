@@ -21,7 +21,7 @@ use crate::{
     backend::{lower::*, machine::*},
     codegen::Group,
     layout,
-    mir::{Func, Rvalue, Stmt},
+    mir::Func,
     obj,
     syntax::source::File,
 };
@@ -80,27 +80,13 @@ pub(crate) struct Job {
 }
 
 // The runtime symbols generated code refers to by name.
-pub(crate) const RUNTIME_SYMS: [&str; 20] = [
-    "_navi_argc",
-    "_navi_argv",
-    "_navi_data_end",
-    "_navi_data_start",
-    "_navi_g0boot",
-    "_navi_gc_marking",
-    "_navi_gstart",
+pub(crate) const RUNTIME_SYMS: [&str; 6] = [
+    "_navi_ftab",
     "_navi_longjmp",
-    "_navi_morestack",
-    "_navi_mstart",
-    "_navi_os_sp",
-    "_navi_overflow",
-    "_navi_rundefers",
-    "_navi_saved_greg",
-    "_navi_scanh",
+    "_navi_panic_abort",
     "_navi_setjmp",
-    "_navi_stack_lo",
     "_navi_stack_top",
-    "_navi_swapctx",
-    "_navi_tls_key",
+    "_navi_unw_jump",
 ];
 
 // The functions a worker takes at a time.
@@ -158,21 +144,6 @@ fn job_order(jobs: &Vec<Job>) -> Vec<usize> {
     order
 }
 
-fn collect_closures(f: Mut<Func>, todo: &mut Vec<Mut<Func>>) {
-    for b in f.blocks.iter() {
-        for s in b.stmts.iter() {
-            if let Stmt::Assign { rv, .. } = s {
-                if let Rvalue::Aggregate { closure, .. } = rv {
-                    if let Some(c) = closure {
-                        todo.push(*c);
-                        collect_closures(*c, todo);
-                    }
-                }
-            }
-        }
-    }
-}
-
 // %S<k> (1, k) or %L<k> (2, k); (0, 0) for a symbol.
 fn placeholder_index(s: &String) -> (u8, usize) {
     let b = s.as_bytes();
@@ -189,8 +160,7 @@ fn placeholder_index(s: &String) -> (u8, usize) {
 }
 
 impl Gen {
-    /// Every function to lower with its symbol, in the order of the
-    /// object (a group's closures are numbered within the group).
+    /// Every function to lower with its symbol, in the order of the object.
     pub(crate) fn jobs(&mut self) -> Vec<Job> {
         let p = self.p;
         let mut jobs: Vec<Job> = Vec::new();
@@ -200,24 +170,11 @@ impl Gen {
             if grp.external {
                 continue;
             }
-            let mut todo: Vec<Mut<Func>> = Vec::new();
-            // (Ownership semantics: closures are instances of their own.)
-            if !p.own {
-                collect_closures(grp.rep.func, &mut todo);
-            }
             jobs.push(Job {
                 grp,
                 f: grp.rep.func,
                 sym: grp.sym.clone(),
             });
-            let mut k = 0;
-            for c in todo.iter() {
-                let s = `${grp.sym}_c${k}`.to_string();
-                self.closure
-                    .insert(`${grp.sym}/${c.id}`.to_string(), s.clone());
-                jobs.push(Job { grp, f: *c, sym: s });
-                k += 1;
-            }
         }
         jobs
     }
@@ -327,7 +284,6 @@ impl Gen {
         // are safe to share while ctx.shared() is set).
         w.lay = layout::new_computer(self.p.info);
         w.statics = self.statics.clone();
-        w.closure = self.closure.clone();
         // The symbol numbers before any function is placed (the main
         // thread numbers more while the workers run).
         w.main_ids = ids;

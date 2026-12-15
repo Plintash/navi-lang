@@ -904,9 +904,6 @@ impl Interp {
         if f.closure {
             return Err(`calls the closure ${f.name}`.to_string());
         }
-        if f.has_defer {
-            return Err(`calls ${f.name}, which defers`.to_string());
-        }
         // (A function compiled with another crate: its body if that crate's
         // export data has it (a template), run in an instance of its own.)
         if f.blocks.len() == 0 || f.locals.len() <= f.nargs {
@@ -1271,13 +1268,7 @@ impl Interp {
                 let n = self.size(fr.types[*l]);
                 self.write(&a, &zero_val(n))
             }
-            Stmt::Box { local, ty } => {
-                let t = self.conc(fr.inst, *ty);
-                let v = self.heap_alloc(t, 1)?;
-                let a = self.local_addr(fr, *local);
-                self.write(&a, &v)
-            }
-            _ => Err("defers a call".to_string()),
+            Stmt::StorageDead(_) => Ok(()),
         }
     }
 

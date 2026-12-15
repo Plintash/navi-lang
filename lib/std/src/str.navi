@@ -1,335 +1,621 @@
-//! Utilities for the `str` primitive type: string slices.
-//!
-//! A `&str` is a view of UTF-8 text: a pointer and a length in bytes. String
-//! literals are `&str`s, and a [`String`] dereferences to one, so every
-//! method of `str` is also available on a `String`. Methods on `str` itself
-//! are declared in an inherent impl on the primitive type (only std may do
-//! that).
-//!
-//! This module also has the iterators returned by `str`'s methods
-//! ([`Chars`](crate::str::Chars), [`Split`](crate::str::Split),
-//! [`Lines`](crate::str::Lines) ...), the
-//! [`pattern::Pattern`](crate::str::pattern::Pattern) trait for the things a
-//! string can be searched for, [`from_utf8`](crate::str::from_utf8) to make a
-//! `&str` from bytes, and the [`FromStr`](crate::str::FromStr) trait behind
-//! `str::parse`.
-//!
-//! # Examples
-//!
-//! ```
-//! let hello = "Hello, world!";
-//! assert_eq(hello.len(), 13);
-//! assert(hello.starts_with("Hello"));
-//!
-//! let words: Vec<&str> = hello.split(", ").collect();
-//! assert_eq(words, ["Hello", "world!"]);
-//!
-//! let n: i32 = "42".parse().unwrap();
-//! assert_eq(n, 42);
-//! ```
+//! String slices, as Rust's std::str: UTF-8 text borrowed.
 
-use crate::string::String;
+use crate::{
+    intrinsics,
+    iter::{DoubleEndedIterator, Iterator},
+    ops::{Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive},
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    slice::{Bounds, SliceIndex, range_in},
+    string::String,
+};
 
-/// An iterator of the UTF-16 code units of a string.
-///
-/// This struct is created by `str::encode_utf16`.
-///
-/// # Examples
-///
-/// ```
-/// let units: Vec<u16> = "a😀".encode_utf16().collect();
-/// assert_eq(units, [0x61, 0xD83D, 0xDE00]);
-/// ```
-pub struct EncodeUtf16 {
-    chars: Chars,
-    extra: u16,
-}
-
-impl Iterator for EncodeUtf16 {
-    type Item = u16;
-    fn next(&mut self) -> Option<u16> {
-        if self.extra != 0 {
-            let u = self.extra;
-            self.extra = 0;
-            return Some(u);
-        }
-        let c = self.chars.next()? as u32;
-        if c < 0x10000 {
-            return Some(c as u16);
-        }
-        let v = c - 0x10000;
-        self.extra = (0xDC00 + (v & 0x3FF)) as u16;
-        Some((0xD800 + (v >> 10)) as u16)
+impl str {
+    /// The length of self in bytes.
+    pub fn len(&self) -> usize {
+        intrinsics::slice_len(intrinsics::str_as_bytes(self))
     }
-}
 
-/// An iterator over the `char`s of a string slice.
-///
-/// This struct is created by `str::chars`. It is double-ended: it can also
-/// be iterated from the back, and [`Chars::as_str`] gives the part not yet
-/// iterated.
-///
-/// # Examples
-///
-/// ```
-/// let mut chars = "añb".chars();
-/// assert_eq(chars.next(), Some('a'));
-/// assert_eq(chars.next_back(), Some('b'));
-/// assert_eq(chars.as_str(), "ñ");
-/// ```
-pub struct Chars {
-    bytes: &[u8],
-    pos: usize,
-    end: usize,
-}
+    /// Whether self has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
-impl DoubleEndedIterator for Chars {
-    fn next_back(&mut self) -> Option<char> {
-        if self.end <= self.pos {
-            return None;
+    /// The bytes of self.
+    pub fn as_bytes(&self) -> &[u8] {
+        intrinsics::str_as_bytes(self)
+    }
+
+    /// A pointer to the first byte of self.
+    pub fn as_ptr(&self) -> *const u8 {
+        intrinsics::slice_ptr(intrinsics::str_as_bytes(self))
+    }
+
+    /// Whether byte index i starts a char (or is the end).
+    pub fn is_char_boundary(&self, i: usize) -> bool {
+        let b = self.as_bytes();
+        i == b.len() || i < b.len() && b[i] & 0xC0 != 0x80
+    }
+
+    /// The char boundary at or before index (the length if index is past
+    /// it).
+    pub fn floor_char_boundary(&self, index: usize) -> usize {
+        if index >= self.len() {
+            return self.len();
         }
-        let b = self.bytes;
-        let mut i = self.end - 1;
-        while i > self.pos && b[i] & 0xC0 == 0x80 {
+        let mut i = index;
+        while !self.is_char_boundary(i) {
             i -= 1;
         }
-        let mut it = Chars {
-            bytes: b,
-            pos: i,
-            end: self.end,
-        };
-        let c = it.next();
-        self.end = i;
-        c
+        i
     }
-}
 
-impl Iterator for Chars {
-    type Item = char;
-    fn next(&mut self) -> Option<char> {
-        let b = self.bytes;
-        let n = self.end;
-        if self.pos >= n {
-            return None;
+    /// The char boundary at or after index (the length if index is past
+    /// it).
+    pub fn ceil_char_boundary(&self, index: usize) -> usize {
+        if index > self.len() {
+            return self.len();
         }
-        let c0 = b[self.pos] as u32;
-        let (len, init) = if c0 < 0x80 {
-            (1, c0)
-        } else if c0 < 0xE0 {
-            (2, c0 & 0x1F)
-        } else if c0 < 0xF0 {
-            (3, c0 & 0x0F)
-        } else {
-            (4, c0 & 0x07)
-        };
-        let mut c = init;
-        let mut i = 1;
-        while i < len {
-            c = (c << 6) | (b[self.pos + i] as u32 & 0x3F);
+        let mut i = index;
+        while !self.is_char_boundary(i) {
             i += 1;
         }
-        self.pos += len;
-        Some(char_from_u32(c))
+        i
     }
-}
 
-fn char_from_u32(c: u32) -> char {
-    unsafe { *(&c as *const u32 as *const char) }
-}
+    /// The parts before and after byte index mid (a char boundary).
+    #[track_caller]
+    pub fn split_at(&self, mid: usize) -> (&str, &str) {
+        match self.split_at_checked(mid) {
+            Some(pair) => pair,
+            None => slice_error_fail(self, 0, mid),
+        }
+    }
 
-/// An iterator over the bytes of a string slice.
-///
-/// This struct is created by `str::bytes`. It is double-ended and knows
-/// its exact length.
-///
-/// # Examples
-///
-/// ```
-/// let mut bytes = "abc".bytes();
-/// assert_eq(bytes.len(), 3);
-/// assert_eq(bytes.next(), Some(b'a'));
-/// assert_eq(bytes.next_back(), Some(b'c'));
-/// assert_eq(bytes.len(), 1);
-/// ```
-pub struct Bytes {
-    bytes: &[u8],
-    pos: usize,
-}
+    /// The parts before and after byte index mid, mutably.
+    #[track_caller]
+    pub fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
+        if !self.is_char_boundary(mid) {
+            slice_error_fail(self, 0, mid);
+        }
+        let n = self.len();
+        let p = self.as_ptr() as *mut u8;
+        unsafe { (str_mut(p, mid), str_mut(p.add(mid), n - mid)) }
+    }
 
-impl Iterator for Bytes {
-    type Item = u8;
-    fn next(&mut self) -> Option<u8> {
-        if self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            Some(b)
+    /// The parts before and after byte index mid, if it is a char
+    /// boundary.
+    pub fn split_at_checked(&self, mid: usize) -> Option<(&str, &str)> {
+        if self.is_char_boundary(mid) {
+            Some((self.sub(0, mid), self.sub(mid, self.len())))
         } else {
             None
         }
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (
-            self.bytes.len() - self.pos,
-            Some(self.bytes.len() - self.pos),
-        )
-    }
-}
-
-/// An iterator over the substrings of a string separated by a pattern.
-///
-/// This struct is created by `str::split`.
-///
-/// # Examples
-///
-/// ```
-/// let mut parts = "a,b".split(',');
-/// assert_eq(parts.next(), Some("a"));
-/// assert_eq(parts.next(), Some("b"));
-/// assert_eq(parts.next(), None);
-/// ```
-pub struct Split<P: Pattern> {
-    rest: &str,
-    pat: P,
-    done: bool,
-}
-
-impl<P: Pattern> Iterator for Split<P> {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        if self.done {
+    /// The parts before and after byte index mid, mutably, if it is a char
+    /// boundary.
+    pub fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut str, &mut str)> {
+        if !self.is_char_boundary(mid) {
             return None;
         }
-        match self.pat.next_match(self.rest, 0) {
-            Some((a, b)) => {
-                let head = &self.rest[0..a];
-                // An empty match still advances by one character.
-                self.rest = if b > 0 {
-                    &self.rest[b..]
-                } else {
-                    &self.rest[next_char(self.rest, 0)..]
-                };
-                Some(head)
+        let n = self.len();
+        let p = self.as_ptr() as *mut u8;
+        unsafe { Some((str_mut(p, mid), str_mut(p.add(mid), n - mid))) }
+    }
+
+    // self[a..b] (both boundaries).
+    fn sub(&self, a: usize, b: usize) -> &str {
+        unsafe { intrinsics::str_from_raw(self.as_ptr().add(a), b - a) }
+    }
+
+    // self[a..b], mutably (unchecked).
+    fn sub_mut(&mut self, a: usize, b: usize) -> &mut str {
+        unsafe {
+            &mut *(intrinsics::str_from_raw(self.as_ptr().add(a), b - a) as *const str as *mut str)
+        }
+    }
+
+    /// The part at range i, if it is in bounds and its ends are char
+    /// boundaries.
+    pub fn get<I: SliceIndex<str>>(&self, i: I) -> Option<&I::Output> {
+        i.get(self)
+    }
+
+    /// The part at range i, mutably.
+    pub fn get_mut<I: SliceIndex<str>>(&mut self, i: I) -> Option<&mut I::Output> {
+        i.get_mut(self)
+    }
+
+    /// The chars.
+    pub fn chars(&self) -> Chars {
+        Chars {
+            s: self.as_bytes(),
+            i: 0,
+            end: self.len(),
+        }
+    }
+
+    /// The chars with their byte indexes.
+    pub fn char_indices(&self) -> CharIndices {
+        CharIndices {
+            chars: self.chars(),
+        }
+    }
+
+    /// Its UTF-16 code units.
+    pub fn encode_utf16(&self) -> EncodeUtf16 {
+        EncodeUtf16 {
+            chars: self.chars(),
+            extra: 0,
+        }
+    }
+
+    /// The bytes.
+    pub fn bytes(&self) -> crate::iter::Copied<crate::slice::Iter<u8>> {
+        self.as_bytes().iter().copied()
+    }
+
+    /// Whether p matches somewhere in it.
+    pub fn contains<P: Pattern>(&self, p: P) -> bool {
+        self.find(p).is_some()
+    }
+
+    /// The byte index of p's first match.
+    pub fn find<P: Pattern>(&self, p: P) -> Option<usize> {
+        let mut p = p;
+        match p.find_in(self, 0) {
+            Some((a, _)) => Some(a),
+            None => None,
+        }
+    }
+
+    /// The byte index of p's last match.
+    pub fn rfind<P: Pattern>(&self, p: P) -> Option<usize> {
+        let mut p = p;
+        match p.rfind_in(self, self.len()) {
+            Some((a, _)) => Some(a),
+            None => None,
+        }
+    }
+
+    /// Whether it starts with p.
+    pub fn starts_with<P: Pattern>(&self, p: P) -> bool {
+        let mut p = p;
+        p.prefix_of(self).is_some()
+    }
+
+    /// Whether it ends with p.
+    pub fn ends_with<P: Pattern>(&self, p: P) -> bool {
+        let mut p = p;
+        p.suffix_of(self).is_some()
+    }
+
+    /// Without the prefix p, if it starts with it.
+    pub fn strip_prefix<P: Pattern>(&self, p: P) -> Option<&str> {
+        let mut p = p;
+        match p.prefix_of(self) {
+            Some(n) => Some(self.sub(n, self.len())),
+            None => None,
+        }
+    }
+
+    /// Without the suffix p, if it ends with it.
+    pub fn strip_suffix<P: Pattern>(&self, p: P) -> Option<&str> {
+        let mut p = p;
+        match p.suffix_of(self) {
+            Some(n) => Some(self.sub(0, self.len() - n)),
+            None => None,
+        }
+    }
+
+    /// The parts between p's matches.
+    pub fn split<P: Pattern>(&self, p: P) -> Split<P> {
+        Split {
+            s: self,
+            p,
+            from: 0,
+            at: 0,
+            done: false,
+        }
+    }
+
+    /// The parts between p's matches, at most n (the last the rest).
+    pub fn splitn<P: Pattern>(&self, n: usize, p: P) -> SplitN<P> {
+        SplitN {
+            inner: self.split(p),
+            left: n,
+        }
+    }
+
+    /// The parts between p's matches, from the end.
+    pub fn rsplit<P: Pattern>(&self, p: P) -> RSplit<P> {
+        RSplit {
+            s: self,
+            p,
+            end: self.len(),
+            back: Some(self.len()),
+            done: false,
+        }
+    }
+
+    /// The parts between p's matches from the end, at most n.
+    pub fn rsplitn<P: Pattern>(&self, n: usize, p: P) -> RSplitN<P> {
+        RSplitN {
+            inner: self.rsplit(p),
+            left: n,
+        }
+    }
+
+    /// split, without the empty part after a final match.
+    pub fn split_terminator<P: Pattern>(&self, p: P) -> SplitTerminator<P> {
+        SplitTerminator {
+            inner: self.split(p),
+            pending: None,
+        }
+    }
+
+    /// The parts up to and with each of p's matches.
+    pub fn split_inclusive<P: Pattern>(&self, p: P) -> SplitInclusive<P> {
+        SplitInclusive {
+            s: self,
+            p,
+            from: 0,
+        }
+    }
+
+    /// p's matches.
+    pub fn matches<P: Pattern>(&self, p: P) -> Matches<P> {
+        Matches {
+            inner: self.match_indices(p),
+        }
+    }
+
+    /// p's matches with their byte offsets.
+    pub fn match_indices<P: Pattern>(&self, p: P) -> MatchIndices<P> {
+        MatchIndices {
+            s: self,
+            p,
+            from: 0,
+        }
+    }
+
+    /// p's matches from the end with their byte offsets.
+    pub fn rmatch_indices<P: Pattern>(&self, p: P) -> RMatchIndices<P> {
+        RMatchIndices {
+            s: self,
+            p,
+            back: Some(self.len()),
+        }
+    }
+
+    /// p's matches, from the end.
+    pub fn rmatches<P: Pattern>(&self, p: P) -> RMatches<P> {
+        RMatches {
+            inner: self.rmatch_indices(p),
+        }
+    }
+
+    /// The parts before and after p's last match.
+    pub fn rsplit_once<P: Pattern>(&self, p: P) -> Option<(&str, &str)> {
+        let mut p = p;
+        let (a, b) = p.rfind_in(self, self.len())?;
+        Some((self.sub(0, a), self.sub(b, self.len())))
+    }
+
+    /// Without p's matches at the start.
+    pub fn trim_start_matches<P: Pattern>(&self, p: P) -> &str {
+        let mut p = p;
+        let mut s = self;
+        while let Some(n) = p.prefix_of(s) {
+            if n == 0 {
+                break;
             }
-            None => {
-                self.done = true;
-                Some(self.rest)
+            s = s.sub(n, s.len());
+        }
+        s
+    }
+
+    /// Without p's matches at the end.
+    pub fn trim_end_matches<P: Pattern>(&self, p: P) -> &str {
+        let mut p = p;
+        let mut s = self;
+        while let Some(n) = p.suffix_of(s) {
+            if n == 0 {
+                break;
             }
+            s = s.sub(0, s.len() - n);
+        }
+        s
+    }
+
+    /// With p's first count matches replaced by to.
+    pub fn replacen<P: Pattern>(&self, from: P, to: &str, count: usize) -> String {
+        let mut out = String::new();
+        let mut last = 0;
+        for (i, m) in self.match_indices(from).take(count) {
+            out.push_str(self.sub(last, i));
+            out.push_str(to);
+            last = i + m.len();
+        }
+        out.push_str(self.sub(last, self.len()));
+        out
+    }
+
+    /// The parts before and after p's first match.
+    pub fn split_once<P: Pattern>(&self, p: P) -> Option<(&str, &str)> {
+        let mut p = p;
+        let (a, b) = p.find_in(self, 0)?;
+        Some((self.sub(0, a), self.sub(b, self.len())))
+    }
+
+    /// The parts between runs of whitespace (none empty).
+    pub fn split_whitespace(&self) -> SplitWhitespace {
+        SplitWhitespace { s: self, i: 0 }
+    }
+
+    /// The lines (without \n or \r\n; no last empty line).
+    pub fn lines(&self) -> Lines {
+        Lines { s: self, i: 0 }
+    }
+
+    /// Without whitespace at either end.
+    pub fn trim(&self) -> &str {
+        self.trim_start().trim_end()
+    }
+
+    /// Without whitespace at the start.
+    pub fn trim_start(&self) -> &str {
+        let mut it = self.char_indices();
+        while let Some((i, c)) = it.next() {
+            if !c.is_whitespace() {
+                return self.sub(i, self.len());
+            }
+        }
+        ""
+    }
+
+    /// Without whitespace at the end.
+    pub fn trim_end(&self) -> &str {
+        let mut end = self.len();
+        let mut it = self.chars();
+        while let Some(c) = it.next_back() {
+            if !c.is_whitespace() {
+                break;
+            }
+            end -= c.len_utf8();
+        }
+        self.sub(0, end)
+    }
+
+    /// Without ASCII whitespace at either end.
+    pub fn trim_ascii(&self) -> &str {
+        self.trim_ascii_start().trim_ascii_end()
+    }
+
+    /// Without ASCII whitespace at the start.
+    pub fn trim_ascii_start(&self) -> &str {
+        let b = self.as_bytes();
+        let mut i = 0;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        self.sub(i, b.len())
+    }
+
+    /// Without ASCII whitespace at the end.
+    pub fn trim_ascii_end(&self) -> &str {
+        let b = self.as_bytes();
+        let mut n = b.len();
+        while n > 0 && b[n - 1].is_ascii_whitespace() {
+            n -= 1;
+        }
+        self.sub(0, n)
+    }
+
+    /// Without p's matches at either end.
+    pub fn trim_matches<P: Pattern>(&self, p: P) -> &str {
+        let mut p = p;
+        let mut s = self;
+        while let Some(n) = p.prefix_of(s) {
+            if n == 0 {
+                break;
+            }
+            s = s.sub(n, s.len());
+        }
+        while let Some(n) = p.suffix_of(s) {
+            if n == 0 {
+                break;
+            }
+            s = s.sub(0, s.len() - n);
+        }
+        s
+    }
+
+    /// A String of it with each match of from replaced by to.
+    pub fn replace<P: Pattern>(&self, from: P, to: &str) -> String {
+        let mut p = from;
+        let mut out = String::new();
+        let mut i = 0;
+        while let Some((a, b)) = p.find_in(self, i) {
+            out.push_str(self.sub(i, a));
+            out.push_str(to);
+            if b == a {
+                if a >= self.len() {
+                    i = a;
+                    break;
+                }
+                let n = next_boundary(self, a);
+                out.push_str(self.sub(a, n));
+                i = n;
+            } else {
+                i = b;
+            }
+        }
+        out.push_str(self.sub(i, self.len()));
+        out
+    }
+
+    /// It n times.
+    pub fn repeat(&self, n: usize) -> String {
+        let mut out = String::with_capacity(self.len() * n);
+        let mut k = 0;
+        while k < n {
+            out.push_str(self);
+            k += 1;
+        }
+        out
+    }
+
+    /// Its bytes, mutably (unsafe: they must stay UTF-8).
+    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+        let n = self.len();
+        intrinsics::slice_from_raw_mut(self.as_ptr() as *mut u8, n)
+    }
+
+    /// Makes its ASCII letters upper case, in place.
+    pub fn make_ascii_uppercase(&mut self) {
+        let b = unsafe { self.as_bytes_mut() };
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] >= b'a' && b[i] <= b'z' {
+                b[i] -= 32;
+            }
+            i += 1;
+        }
+    }
+
+    /// Makes its ASCII letters lower case, in place.
+    pub fn make_ascii_lowercase(&mut self) {
+        let b = unsafe { self.as_bytes_mut() };
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] >= b'A' && b[i] <= b'Z' {
+                b[i] += 32;
+            }
+            i += 1;
+        }
+    }
+
+    /// Its ASCII letters in upper case.
+    pub fn to_ascii_uppercase(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        let mut it = self.chars();
+        while let Some(c) = it.next() {
+            out.push(c.to_ascii_uppercase());
+        }
+        out
+    }
+
+    /// Its ASCII letters in lower case.
+    pub fn to_ascii_lowercase(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        let mut it = self.chars();
+        while let Some(c) = it.next() {
+            out.push(c.to_ascii_lowercase());
+        }
+        out
+    }
+
+    /// In upper case: each char's full Unicode mapping (char::to_uppercase;
+    /// 'ß' becomes "SS").
+    pub fn to_uppercase(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        let mut it = self.chars();
+        while let Some(c) = it.next() {
+            out.extend(c.to_uppercase());
+        }
+        out
+    }
+
+    /// In lower case: each char's full Unicode mapping (char::to_lowercase),
+    /// with 'Σ' as 'ς' at the end of a word, else 'σ'.
+    pub fn to_lowercase(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        let mut it = self.char_indices();
+        while let Some((i, c)) = it.next() {
+            if c == 'Σ' {
+                // (Final_Sigma, the one contextual mapping in
+                // SpecialCasing.txt, as Rust's.)
+                let word_final = cased_after_ignorable(self.sub(0, i).chars(), true)
+                    && !cased_after_ignorable(self.sub(i + 2, self.len()).chars(), false);
+                out.push(if word_final { 'ς' } else { 'σ' });
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        }
+        out
+    }
+
+    /// Whether it equals other ignoring ASCII case.
+    pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
+        let a = self.as_bytes();
+        let b = other.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if lower(a[i]) != lower(b[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Whether every char is ASCII.
+    pub fn is_ascii(&self) -> bool {
+        let b = self.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] >= 0x80 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// It parsed as an F (FromStr).
+    pub fn parse<F: FromStr>(&self) -> Result<F, F::Err> {
+        F::from_str(self)
+    }
+
+    /// A String of it.
+    pub fn to_owned(&self) -> String {
+        String::from(self)
+    }
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+// s[..n] of a mutable str at p.
+unsafe fn str_mut<'a>(p: *mut u8, n: usize) -> &'a mut str {
+    &mut *(intrinsics::str_from_raw(p, n) as *const str as *mut str)
+}
+
+// Whether the first char of it (from the back if back) that is not
+// Case_Ignorable is Cased (str::to_lowercase's Final_Sigma test).
+fn cased_after_ignorable(it: Chars, back: bool) -> bool {
+    let mut it = it;
+    loop {
+        let c = if back { it.next_back() } else { it.next() };
+        match c {
+            Some(c) => {
+                if !crate::unicode::is_case_ignorable(c as u32) {
+                    return crate::unicode::is_cased(c as u32);
+                }
+            }
+            None => return false,
         }
     }
 }
 
-/// An iterator over at most a given number of substrings of a string
-/// separated by a pattern; the last one is the rest of the string.
-///
-/// This struct is created by `str::splitn`.
-///
-/// # Examples
-///
-/// ```
-/// let mut parts = "a=b=c".splitn(2, '=');
-/// assert_eq(parts.next(), Some("a"));
-/// assert_eq(parts.next(), Some("b=c"));
-/// assert_eq(parts.next(), None);
-/// ```
-pub struct SplitN<P: Pattern> {
-    it: Split<P>,
-    left: usize,
-}
-
-impl<P: Pattern> Iterator for SplitN<P> {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        if self.left == 0 {
-            if self.it.done {
-                return None;
-            }
-            self.it.done = true;
-            return Some(self.it.rest);
-        }
-        self.it.next()
-    }
-}
-
-/// An iterator over the lines of a string.
-///
-/// This struct is created by `str::lines`.
-///
-/// # Examples
-///
-/// ```
-/// let mut lines = "one\r\ntwo\n".lines();
-/// assert_eq(lines.next(), Some("one"));
-/// assert_eq(lines.next(), Some("two"));
-/// assert_eq(lines.next(), None);
-/// ```
-pub struct Lines {
-    rest: &str,
-}
-
-impl Iterator for Lines {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let line = match self.rest.find('\n') {
-            Some(i) => {
-                let l = &self.rest[0..i];
-                self.rest = &self.rest[i + 1..];
-                l
-            }
-            None => {
-                let l = self.rest;
-                self.rest = "";
-                l
-            }
-        };
-        Some(match line.strip_suffix('\r') {
-            Some(l) => l,
-            None => line,
-        })
-    }
-}
-
-/// An iterator over the `char`s of a string slice and their byte
-/// positions.
-///
-/// This struct is created by `str::char_indices`. It is double-ended.
-///
-/// # Examples
-///
-/// ```
-/// let mut it = "añb".char_indices();
-/// assert_eq(it.next(), Some((0, 'a')));
-/// assert_eq(it.next(), Some((1, 'ñ')));
-/// assert_eq(it.next(), Some((3, 'b')));
-/// assert_eq(it.next(), None);
-/// ```
-pub struct CharIndices {
-    s: &str,
-    pos: usize,
-}
-
-impl Iterator for CharIndices {
-    type Item = (usize, char);
-    fn next(&mut self) -> Option<(usize, char)> {
-        if self.pos >= self.s.len() {
-            return None;
-        }
-        let i = self.pos;
-        let c = self.s[i..].chars().next().unwrap();
-        self.pos += c.len_utf8();
-        Some((i, c))
-    }
-}
-
-// The byte index of the character after the one at i.
-fn next_char(s: &str, i: usize) -> usize {
+// The boundary after the char at i.
+fn next_boundary(s: &str, i: usize) -> usize {
     let b = s.as_bytes();
     let mut j = i + 1;
     while j < b.len() && b[j] & 0xC0 == 0x80 {
@@ -338,1636 +624,769 @@ fn next_char(s: &str, i: usize) -> usize {
     j
 }
 
-/// The string pattern API: the [`Pattern`](crate::str::pattern::Pattern) trait
-/// for what the searching methods of `str` take.
-pub mod pattern {
-    /// Something to search for in a string.
-    ///
-    /// The searching and splitting methods of `str` (`str::find`,
-    /// `str::split`, `str::trim_matches`, `str::replace` ...) take
-    /// any `Pattern`, as in Rust's `std::str::pattern`. It is implemented
-    /// for:
-    ///
-    /// - `&str` and `&String`: a substring;
-    /// - `char`: one character;
-    /// - `fn(char) -> bool` (a closure taking a `char`): a character for which
-    ///   it returns `true`;
-    /// - `&[char]`, `[char; N]` and `&[char; N]`: any one of the characters.
-    ///
-    /// The positions a pattern reports are byte indices into the haystack,
-    /// always on character boundaries.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Hello, world!";
-    /// assert_eq(s.find("world"), Some(7));
-    /// assert_eq(s.find('o'), Some(4));
-    /// assert_eq(s.find(|c: char| c.is_ascii_punctuation()), Some(5));
-    /// assert_eq(s.find(['w', 'r']), Some(7));
-    /// assert_eq(s.find(&['x', '!'][..]), Some(12));
-    /// ```
-    ///
-    /// Using the trait's methods directly:
-    ///
-    /// ```
-    /// use std::str::pattern::Pattern;
-    ///
-    /// assert_eq("ab".next_match("xabab", 2), Some((3, 5)));
-    /// assert_eq('b'.last_match("abab"), Some((3, 4)));
-    /// assert_eq("x".prefix_len("xyz"), Some(1));
-    /// assert_eq('z'.suffix_len("xyz"), Some(1));
-    /// ```
-    pub trait Pattern {
-        /// Returns the first match in `hay` starting at or after byte
-        /// index `from`, as the byte range `(start, end)`, or `None` if
-        /// there is none.
-        fn next_match(&self, hay: &str, from: usize) -> Option<(usize, usize)>;
-        /// Returns the last match in `hay`, as the byte range
-        /// `(start, end)`, or `None` if there is none.
-        fn last_match(&self, hay: &str) -> Option<(usize, usize)>;
-        /// Returns the length in bytes of a match at the start of `hay`, or
-        /// `None` if `hay` does not start with a match.
-        fn prefix_len(&self, hay: &str) -> Option<usize>;
-        /// Returns the length in bytes of a match at the end of `hay`, or
-        /// `None` if `hay` does not end with a match.
-        fn suffix_len(&self, hay: &str) -> Option<usize>;
+// The boundary before the char ending at i (i > 0).
+fn prev_boundary(s: &str, i: usize) -> usize {
+    let b = s.as_bytes();
+    let mut j = i - 1;
+    while j > 0 && b[j] & 0xC0 == 0x80 {
+        j -= 1;
     }
+    j
+}
 
-    // The first occurrence of p in h at or after from (as Go's
-    // strings.Index): the first byte found with memchr and the rest
-    // compared, until that fails too often for the bytes looked at; then
-    // Rabin-Karp, linear whatever the input.
-    pub(crate) fn find_bytes(h: &[u8], p: &[u8], from: usize) -> Option<usize> {
-        let (n, m) = (h.len(), p.len());
-        if from > n || m > n - from {
-            return None;
-        }
-        if m == 0 {
-            return Some(from);
-        }
-        let hp = h.as_ptr();
-        let pp = p.as_ptr();
-        let mut i = from;
-        let mut fails = 0;
-        while i + m <= n {
-            let k = crate::rt::native::mem_find(unsafe { hp.add(i) }, p[0], n - m + 1 - i);
-            if k == n - m + 1 - i {
+/// Panics for s[begin..end] (an end out of bounds, the ends reversed or
+/// not char boundaries) with Rust's message; s is shown up to 256 bytes.
+#[track_caller]
+pub(crate) fn slice_error_fail(s: &str, begin: usize, end: usize) -> ! {
+    let n = s.len();
+    let trunc = s.floor_char_boundary(256);
+    let shown = s.sub(0, trunc);
+    let ellipsis = if trunc < n { "[...]" } else { "" };
+    if begin > n || end > n {
+        let oob = if begin > n { begin } else { end };
+        panic(`byte index ${oob} is out of bounds of \`${shown}\`${ellipsis}`);
+    }
+    if begin > end {
+        panic(`begin <= end (${begin} <= ${end}) when slicing \`${shown}\`${ellipsis}`);
+    }
+    let index = if !s.is_char_boundary(begin) {
+        begin
+    } else {
+        end
+    };
+    let start = s.floor_char_boundary(index);
+    let c = s.sub(start, n).chars().next().unwrap();
+    let to = start + c.len_utf8();
+    panic(
+        `byte index ${index} is not a char boundary; it is inside ${c:?} (bytes ${start}..${to}) of \`${shown}\`${ellipsis}`,
+    );
+}
+
+/// What str's searching methods search for (Rust's Pattern, simplified):
+/// a &str, a &String, a char, chars ([char; N], &[char; N], &[char]: any
+/// of them) or a char predicate.
+pub trait Pattern {
+    /// The first match in s at or after byte from: its (start, end).
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)>;
+
+    /// The length of a match at s's start, if there is one.
+    fn prefix_of(&mut self, s: &str) -> Option<usize>;
+
+    /// The length of a match at s's end, if there is one.
+    fn suffix_of(&mut self, s: &str) -> Option<usize>;
+
+    /// The last match in s ending at or before byte end (the one starting
+    /// last): its (start, end).
+    fn rfind_in(&mut self, s: &str, end: usize) -> Option<(usize, usize)> {
+        let mut i = end;
+        loop {
+            if s.is_char_boundary(i) {
+                if let Some(n) = self.prefix_of(s.sub(i, end)) {
+                    return Some((i, i + n));
+                }
+            }
+            if i == 0 {
                 return None;
             }
-            i += k;
-            if crate::rt::native::mem_compare(unsafe { hp.add(i) }, pp, m) == 0 {
-                return Some(i);
+            i -= 1;
+        }
+    }
+}
+
+// Whether c is one of set.
+fn in_set(set: &[char], c: char) -> bool {
+    let mut i = 0;
+    while i < set.len() {
+        if set[i] == c {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// The first char of set in s at or after byte from.
+fn find_in_set(set: &[char], s: &str, from: usize) -> Option<(usize, usize)> {
+    let mut it = s.sub(from, s.len()).char_indices();
+    while let Some((i, c)) = it.next() {
+        if in_set(set, c) {
+            return Some((from + i, from + i + c.len_utf8()));
+        }
+    }
+    None
+}
+
+// The length of s's first char if it is one of set.
+fn prefix_in_set(set: &[char], s: &str) -> Option<usize> {
+    match s.chars().next() {
+        Some(c) if in_set(set, c) => Some(c.len_utf8()),
+        _ => None,
+    }
+}
+
+// The length of s's last char if it is one of set.
+fn suffix_in_set(set: &[char], s: &str) -> Option<usize> {
+    match s.chars().next_back() {
+        Some(c) if in_set(set, c) => Some(c.len_utf8()),
+        _ => None,
+    }
+}
+
+impl<const N: usize> Pattern for [char; N] {
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        find_in_set(self.as_slice(), s, from)
+    }
+
+    fn prefix_of(&mut self, s: &str) -> Option<usize> {
+        prefix_in_set(self.as_slice(), s)
+    }
+
+    fn suffix_of(&mut self, s: &str) -> Option<usize> {
+        suffix_in_set(self.as_slice(), s)
+    }
+}
+
+impl<'b, const N: usize> Pattern for &'b [char; N] {
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        find_in_set(self.as_slice(), s, from)
+    }
+
+    fn prefix_of(&mut self, s: &str) -> Option<usize> {
+        prefix_in_set(self.as_slice(), s)
+    }
+
+    fn suffix_of(&mut self, s: &str) -> Option<usize> {
+        suffix_in_set(self.as_slice(), s)
+    }
+}
+
+impl<'b> Pattern for &'b [char] {
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        find_in_set(*self, s, from)
+    }
+
+    fn prefix_of(&mut self, s: &str) -> Option<usize> {
+        prefix_in_set(*self, s)
+    }
+
+    fn suffix_of(&mut self, s: &str) -> Option<usize> {
+        suffix_in_set(*self, s)
+    }
+}
+
+impl<'b> Pattern for &'b str {
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        let h = s.as_bytes();
+        let n = self.as_bytes();
+        if n.len() > h.len() {
+            return None;
+        }
+        let mut i = from;
+        while i + n.len() <= h.len() {
+            let mut k = 0;
+            while k < n.len() && h[i + k] == n[k] {
+                k += 1;
+            }
+            if k == n.len() {
+                return Some((i, i + n.len()));
             }
             i += 1;
-            fails += 1;
-            if fails > 4 + ((i - from) >> 4) {
-                return rabin_karp(h, p, i);
+        }
+        None
+    }
+
+    fn prefix_of(&mut self, s: &str) -> Option<usize> {
+        let n = self.len();
+        if n <= s.len() && crate::rt::lang::eq_slices(&s.as_bytes()[0..n], self.as_bytes()) {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    fn suffix_of(&mut self, s: &str) -> Option<usize> {
+        let n = self.len();
+        let m = s.len();
+        if n <= m && crate::rt::lang::eq_slices(&s.as_bytes()[m - n..m], self.as_bytes()) {
+            Some(n)
+        } else {
+            None
+        }
+    }
+}
+
+impl<'b> Pattern for &'b String {
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        let mut p = self.as_str();
+        p.find_in(s, from)
+    }
+
+    fn prefix_of(&mut self, s: &str) -> Option<usize> {
+        let mut p = self.as_str();
+        p.prefix_of(s)
+    }
+
+    fn suffix_of(&mut self, s: &str) -> Option<usize> {
+        let mut p = self.as_str();
+        p.suffix_of(s)
+    }
+}
+
+impl Pattern for char {
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        let mut buf = [0u8; 4];
+        let n = crate::fmt::rt::utf8(*self, &mut buf);
+        let mut p = unsafe { intrinsics::str_from_raw(buf.as_ptr(), n) };
+        p.find_in(s, from)
+    }
+
+    fn prefix_of(&mut self, s: &str) -> Option<usize> {
+        match s.chars().next() {
+            Some(c) => {
+                if c == *self {
+                    Some(c.len_utf8())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    fn suffix_of(&mut self, s: &str) -> Option<usize> {
+        match s.chars().next_back() {
+            Some(c) => {
+                if c == *self {
+                    Some(c.len_utf8())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+}
+
+impl<F: crate::ops::FnMut(char) -> bool> Pattern for F {
+    fn find_in(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        let mut it = s.char_indices();
+        while let Some((i, c)) = it.next() {
+            if i >= from && self(c) {
+                return Some((i, i + c.len_utf8()));
             }
         }
         None
     }
 
-    const PRIME_RK: u32 = 16777619;
+    fn prefix_of(&mut self, s: &str) -> Option<usize> {
+        match s.chars().next() {
+            Some(c) => {
+                if self(c) {
+                    Some(c.len_utf8())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
 
-    fn rabin_karp(h: &[u8], p: &[u8], from: usize) -> Option<usize> {
-        let (n, m) = (h.len(), p.len());
-        if m > n - from {
+    fn suffix_of(&mut self, s: &str) -> Option<usize> {
+        match s.chars().next_back() {
+            Some(c) => {
+                if self(c) {
+                    Some(c.len_utf8())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+}
+
+/// str::chars'.
+#[derive(Clone)]
+pub struct Chars<'a> {
+    s: &'a [u8],
+    i: usize,
+    end: usize,
+}
+
+impl<'a> Chars<'a> {
+    /// What is left of the string.
+    pub fn as_str(&self) -> &'a str {
+        unsafe { intrinsics::str_from_raw(self.s.as_ptr().add(self.i), self.end - self.i) }
+    }
+}
+
+impl<'a> Iterator for Chars<'a> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if self.i >= self.end {
             return None;
         }
-        // The hash of p, and PRIME_RK^m (to take a byte out).
-        let mut hash_p: u32 = 0;
-        let mut pow: u32 = 1;
-        let mut j = 0;
-        while j < m {
-            hash_p = hash_p.wrapping_mul(PRIME_RK).wrapping_add(p[j] as u32);
-            pow = pow.wrapping_mul(PRIME_RK);
-            j += 1;
+        let b0 = self.s[self.i] as u32;
+        let mut c = b0;
+        let mut n = 1;
+        if b0 >= 0xF0 {
+            c = (b0 & 0x07) << 18
+                | (self.s[self.i + 1] as u32 & 0x3F) << 12
+                | (self.s[self.i + 2] as u32 & 0x3F) << 6
+                | (self.s[self.i + 3] as u32 & 0x3F);
+            n = 4;
+        } else if b0 >= 0xE0 {
+            c = (b0 & 0x0F) << 12
+                | (self.s[self.i + 1] as u32 & 0x3F) << 6
+                | (self.s[self.i + 2] as u32 & 0x3F);
+            n = 3;
+        } else if b0 >= 0x80 {
+            c = (b0 & 0x1F) << 6 | (self.s[self.i + 1] as u32 & 0x3F);
+            n = 2;
         }
-        let mut hh: u32 = 0;
-        j = 0;
-        while j < m {
-            hh = hh.wrapping_mul(PRIME_RK).wrapping_add(h[from + j] as u32);
-            j += 1;
-        }
-        let mut i = from;
-        loop {
-            if hh == hash_p
-                && crate::rt::native::mem_compare(unsafe { h.as_ptr().add(i) }, p.as_ptr(), m) == 0
-            {
-                return Some(i);
-            }
-            if i + m >= n {
-                return None;
-            }
-            hh = hh
-                .wrapping_mul(PRIME_RK)
-                .wrapping_add(h[i + m] as u32)
-                .wrapping_sub(pow.wrapping_mul(h[i] as u32));
-            i += 1;
-        }
+        self.i += n;
+        Some(unsafe { crate::char::from_u32_unchecked(c) })
     }
 
-    impl Pattern for &str {
-        fn next_match(&self, hay: &str, from: usize) -> Option<(usize, usize)> {
-            match find_bytes(hay.as_bytes(), self.as_bytes(), from) {
-                Some(i) => Some((i, i + self.len())),
-                None => None,
-            }
-        }
-
-        fn last_match(&self, hay: &str) -> Option<(usize, usize)> {
-            let n = hay.len();
-            let m = self.len();
-            if m > n {
-                return None;
-            }
-            let (h, p) = (hay.as_bytes(), self.as_bytes());
-            let mut i = n - m + 1;
-            while i > 0 {
-                i -= 1;
-                if &h[i..i + m] == p {
-                    return Some((i, i + m));
-                }
-            }
-            None
-        }
-
-        fn prefix_len(&self, hay: &str) -> Option<usize> {
-            if hay.len() >= self.len() && &hay.as_bytes()[0..self.len()] == self.as_bytes() {
-                Some(self.len())
-            } else {
-                None
-            }
-        }
-
-        fn suffix_len(&self, hay: &str) -> Option<usize> {
-            let n = hay.len();
-            if n >= self.len() && &hay.as_bytes()[n - self.len()..] == self.as_bytes() {
-                Some(self.len())
-            } else {
-                None
-            }
-        }
-    }
-
-    impl Pattern for &String {
-        fn next_match(&self, hay: &str, from: usize) -> Option<(usize, usize)> {
-            self.as_str().next_match(hay, from)
-        }
-
-        fn last_match(&self, hay: &str) -> Option<(usize, usize)> {
-            self.as_str().last_match(hay)
-        }
-
-        fn prefix_len(&self, hay: &str) -> Option<usize> {
-            self.as_str().prefix_len(hay)
-        }
-
-        fn suffix_len(&self, hay: &str) -> Option<usize> {
-            self.as_str().suffix_len(hay)
-        }
-    }
-
-    impl Pattern for char {
-        fn next_match(&self, hay: &str, from: usize) -> Option<(usize, usize)> {
-            // (UTF-8 is self-synchronizing: the bytes of a char are found
-            // only where the char is.)
-            let mut buf = [0u8; 4];
-            let p = self.encode_utf8(&mut buf).as_bytes();
-            match find_bytes(hay.as_bytes(), p, from) {
-                Some(i) => Some((i, i + p.len())),
-                None => None,
-            }
-        }
-
-        fn last_match(&self, hay: &str) -> Option<(usize, usize)> {
-            let mut it = hay.chars();
-            let mut end = hay.len();
-            while let Some(c) = it.next_back() {
-                let start = end - c.len_utf8();
-                if c == *self {
-                    return Some((start, end));
-                }
-                end = start;
-            }
-            None
-        }
-
-        fn prefix_len(&self, hay: &str) -> Option<usize> {
-            match hay.chars().next() {
-                Some(c) => {
-                    if c == *self {
-                        Some(c.len_utf8())
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        }
-
-        fn suffix_len(&self, hay: &str) -> Option<usize> {
-            match hay.chars().next_back() {
-                Some(c) => {
-                    if c == *self {
-                        Some(c.len_utf8())
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        }
-    }
-
-    // A closure or function of a char (as Rust's FnMut impl; called on a
-    // copy, which shares what it captures).
-    impl<F: FnMut(char) -> bool> Pattern for F {
-        fn next_match(&self, hay: &str, from: usize) -> Option<(usize, usize)> {
-            let mut f = *self;
-            for (i, c) in hay[from..].char_indices() {
-                if f(c) {
-                    return Some((from + i, from + i + c.len_utf8()));
-                }
-            }
-            None
-        }
-
-        fn last_match(&self, hay: &str) -> Option<(usize, usize)> {
-            let mut f = *self;
-            let mut it = hay.chars();
-            let mut end = hay.len();
-            while let Some(c) = it.next_back() {
-                let start = end - c.len_utf8();
-                if f(c) {
-                    return Some((start, end));
-                }
-                end = start;
-            }
-            None
-        }
-
-        fn prefix_len(&self, hay: &str) -> Option<usize> {
-            let mut f = *self;
-            match hay.chars().next() {
-                Some(c) => {
-                    if f(c) {
-                        Some(c.len_utf8())
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        }
-
-        fn suffix_len(&self, hay: &str) -> Option<usize> {
-            let mut f = *self;
-            match hay.chars().next_back() {
-                Some(c) => {
-                    if f(c) {
-                        Some(c.len_utf8())
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.end - self.i;
+        ((n + 3) / 4, Some(n))
     }
 }
 
-pub use self::pattern::Pattern;
-
-/// An iterator over the whitespace-separated words of a string.
-///
-/// This struct is created by `str::split_whitespace`.
-///
-/// # Examples
-///
-/// ```
-/// let mut words = "  hello \t world\n".split_whitespace();
-/// assert_eq(words.next(), Some("hello"));
-/// assert_eq(words.next(), Some("world"));
-/// assert_eq(words.next(), None);
-/// ```
-pub struct SplitWhitespace {
-    rest: &str,
-}
-
-impl Iterator for SplitWhitespace {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        let s = self.rest.trim_start();
-        if s.is_empty() {
-            self.rest = s;
+impl<'a> DoubleEndedIterator for Chars<'a> {
+    fn next_back(&mut self) -> Option<char> {
+        if self.i >= self.end {
             return None;
         }
-        let b = s.as_bytes();
-        let mut i = 0;
-        while i < b.len() && ws_len(s, i) == 0 {
-            i += utf8_seq_len(b, i);
+        let mut j = self.end - 1;
+        while j > self.i && self.s[j] & 0xC0 == 0x80 {
+            j -= 1;
         }
-        self.rest = &s[i..];
-        Some(&s[0..i])
-    }
-}
-
-// The length of the whitespace character (Unicode White_Space, as
-// char::is_whitespace) at byte i of s; 0 if it is not one.
-fn ws_len(s: &str, i: usize) -> usize {
-    let x = s.as_bytes()[i];
-    if x < 0x80 {
-        return if x == b' ' || (x >= 9 && x <= 13) {
-            1
-        } else {
-            0
+        let mut c = Chars {
+            s: self.s,
+            i: j,
+            end: self.end,
         };
+        let r = c.next();
+        self.end = j;
+        r
     }
-    let c = s[i..].chars().next().unwrap();
-    if c.is_whitespace() { c.len_utf8() } else { 0 }
 }
 
-// The same for the character that ends at byte end.
-fn ws_len_before(s: &str, end: usize) -> usize {
-    let x = s.as_bytes()[end - 1];
-    if x < 0x80 {
-        return if x == b' ' || (x >= 9 && x <= 13) {
-            1
+/// str::encode_utf16's.
+#[derive(Clone)]
+pub struct EncodeUtf16<'a> {
+    chars: Chars<'a>,
+    // (A char's second unit, or 0.)
+    extra: u16,
+}
+
+impl<'a> Iterator for EncodeUtf16<'a> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<u16> {
+        if self.extra != 0 {
+            let u = self.extra;
+            self.extra = 0;
+            return Some(u);
+        }
+        let mut buf = [0u16; 2];
+        let n = self.chars.next()?.encode_utf16(buf.as_mut_slice()).len();
+        if n == 2 {
+            self.extra = buf[1];
+        }
+        Some(buf[0])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (low, high) = self.chars.size_hint();
+        let e = if self.extra == 0 { 0 } else { 1 };
+        // (Each char is one or two units; at most one per byte.)
+        (
+            low + e,
+            match high {
+                Some(h) => Some(h + e),
+                None => None,
+            },
+        )
+    }
+}
+
+/// str::char_indices'.
+#[derive(Clone)]
+pub struct CharIndices<'a> {
+    chars: Chars<'a>,
+}
+
+impl<'a> Iterator for CharIndices<'a> {
+    type Item = (usize, char);
+
+    fn next(&mut self) -> Option<(usize, char)> {
+        let i = self.chars.i;
+        let c = self.chars.next()?;
+        Some((i, c))
+    }
+}
+
+impl<'a> DoubleEndedIterator for CharIndices<'a> {
+    fn next_back(&mut self) -> Option<(usize, char)> {
+        let c = self.chars.next_back()?;
+        Some((self.chars.end, c))
+    }
+}
+
+/// str::split's.
+pub struct Split<'a, P> {
+    s: &'a str,
+    p: P,
+    // (The next part's start; where the next match is looked for, past an
+    // empty match's char.)
+    from: usize,
+    at: usize,
+    done: bool,
+}
+
+impl<'a, P: Pattern> Iterator for Split<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let s = self.s;
+        let m = if self.at > s.len() {
+            None
         } else {
-            0
+            self.p.find_in(s, self.at)
         };
+        match m {
+            Some((a, b)) => {
+                let part = s.sub(self.from, a);
+                self.from = b;
+                self.at = if b > a { b } else { next_boundary(s, a) };
+                Some(part)
+            }
+            None => {
+                self.done = true;
+                Some(s.sub(self.from, s.len()))
+            }
+        }
     }
-    let c = s[..end].chars().next_back().unwrap();
-    if c.is_whitespace() { c.len_utf8() } else { 0 }
 }
 
-/// Returns the length of the valid UTF-8 sequence starting at `b[i]`, or 0
-/// if the bytes there are not a valid sequence.
-///
-/// A sequence is invalid if it is truncated, has a bad continuation byte,
-/// is an overlong encoding, encodes a surrogate (U+D800 to U+DFFF) or a
-/// value above U+10FFFF.
-///
-/// # Panics
-///
-/// Panics if `i` is out of bounds.
-///
-/// # Examples
-///
-/// ```
-/// use std::str::utf8_seq_len;
-///
-/// let b = "aé😀".as_bytes();
-/// assert_eq(utf8_seq_len(b, 0), 1);
-/// assert_eq(utf8_seq_len(b, 1), 2);
-/// assert_eq(utf8_seq_len(b, 3), 4);
-/// assert_eq(utf8_seq_len(b, 2), 0); // a continuation byte
-/// assert_eq(utf8_seq_len(&[0xC0, 0x80], 0), 0); // overlong
-/// ```
-pub fn utf8_seq_len(b: &[u8], i: usize) -> usize {
-    let c = b[i];
-    let (n, min) = if c < 0x80 {
-        return 1;
-    } else if c & 0xE0 == 0xC0 {
-        (2, 0x80)
-    } else if c & 0xF0 == 0xE0 {
-        (3, 0x800)
-    } else if c & 0xF8 == 0xF0 {
-        (4, 0x10000)
+// The last match of p in s ending at or before back (None: no more), and
+// where the one before it is looked for.
+fn rnext_match<P: Pattern>(
+    p: &mut P,
+    s: &str,
+    back: Option<usize>,
+) -> Option<((usize, usize), Option<usize>)> {
+    let (a, b) = p.rfind_in(s, back?)?;
+    let next = if b > a {
+        Some(a)
+    } else if a == 0 {
+        None
     } else {
-        return 0;
+        Some(prev_boundary(s, a))
     };
-    if i + n > b.len() {
-        return 0;
-    }
-    let mut v = (c as u32) & (0x7F >> n);
-    let mut j = 1;
-    while j < n {
-        if b[i + j] & 0xC0 != 0x80 {
-            return 0;
-        }
-        v = (v << 6) | (b[i + j] as u32 & 0x3F);
-        j += 1;
-    }
-    if v < min || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
-        return 0;
-    }
-    n
+    Some(((a, b), next))
 }
 
-/// Returns `true` if the bytes are valid UTF-8.
-///
-/// # Examples
-///
-/// ```
-/// use std::str::utf8_valid;
-///
-/// assert(utf8_valid("héllo".as_bytes()));
-/// assert(utf8_valid(&[]));
-/// assert(!utf8_valid(&[0x61, 0xFF]));
-/// ```
-pub fn utf8_valid(b: &[u8]) -> bool {
-    let len = b.len();
-    let p = crate::rt::slice_ptr(b);
-    let mut i = 0;
-    while i < len {
-        // ASCII eight bytes at a time (as Go's utf8.Valid): source text is
-        // almost all ASCII.
-        if b[i] < 0x80 {
-            while i + 8 <= len {
-                let w = unsafe { *(p.byte_add(i) as *const u64) };
-                if w & 0x8080808080808080 != 0 {
-                    break;
-                }
-                i += 8;
+/// str::splitn's.
+pub struct SplitN<'a, P> {
+    inner: Split<'a, P>,
+    left: usize,
+}
+
+impl<'a, P: Pattern> Iterator for SplitN<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            if self.inner.done {
+                return None;
             }
-            while i < len && b[i] < 0x80 {
-                i += 1;
+            self.inner.done = true;
+            let s = self.inner.s;
+            return Some(s.sub(self.inner.from, s.len()));
+        }
+        self.inner.next()
+    }
+}
+
+/// str::rsplit's.
+pub struct RSplit<'a, P> {
+    s: &'a str,
+    p: P,
+    // (The next part's end; where the next match must end by.)
+    end: usize,
+    back: Option<usize>,
+    done: bool,
+}
+
+impl<'a, P: Pattern> Iterator for RSplit<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let s = self.s;
+        match rnext_match(&mut self.p, s, self.back) {
+            Some(((a, b), back)) => {
+                let part = s.sub(b, self.end);
+                self.end = a;
+                self.back = back;
+                Some(part)
             }
-            continue;
-        }
-        let n = utf8_seq_len(b, i);
-        if n == 0 {
-            return false;
-        }
-        i += n;
-    }
-    true
-}
-
-/// Converts a slice of bytes to a string slice.
-///
-/// The `&str` shares the bytes: nothing is copied. To get an owned
-/// [`String`] instead, see [`String::from_utf8`].
-///
-/// # Errors
-///
-/// Returns [`Utf8Error`] if the bytes are not valid UTF-8.
-///
-/// # Examples
-///
-/// ```
-/// use std::str;
-///
-/// let sparkle_heart = [240u8, 159, 146, 150];
-/// assert_eq(str::from_utf8(&sparkle_heart), Ok("💖"));
-///
-/// let invalid = [0u8, 159, 146, 150];
-/// assert(str::from_utf8(&invalid).is_err());
-/// ```
-pub fn from_utf8(b: &[u8]) -> Result<&str, Utf8Error> {
-    if utf8_valid(b) {
-        Ok(crate::rt::str_from_raw(crate::rt::slice_ptr(b), b.len()))
-    } else {
-        Err(Utf8Error)
-    }
-}
-
-/// Converts a slice of bytes to a string slice without checking that it is
-/// valid UTF-8.
-///
-/// # Safety
-///
-/// The bytes must be valid UTF-8; the methods of `str` assume it, and may
-/// panic or return garbage otherwise. See [`from_utf8`](crate::str::from_utf8)
-/// for the checked version.
-///
-/// # Examples
-///
-/// ```
-/// use std::str;
-///
-/// let sparkle_heart = [240u8, 159, 146, 150];
-/// let s = unsafe { str::from_utf8_unchecked(&sparkle_heart) };
-/// assert_eq(s, "💖");
-/// ```
-#[inline]
-pub unsafe fn from_utf8_unchecked(b: &[u8]) -> &str {
-    crate::rt::str_from_raw(crate::rt::slice_ptr(b), b.len())
-}
-
-/// The error returned by [`from_utf8`](crate::str::from_utf8) when the bytes
-/// are not valid UTF-8.
-///
-/// Unlike Rust's, it carries no position (there is no `valid_up_to` or
-/// `error_len`).
-///
-/// # Examples
-///
-/// ```
-/// use std::str::{self, Utf8Error};
-///
-/// assert_eq(str::from_utf8(&[0xFFu8]), Err(Utf8Error));
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Utf8Error;
-
-// Returns `true` if two strings are equal (byte for byte), used by string
-// literal patterns.
-#[inline]
-pub(crate) fn str_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && crate::rt::native::mem_compare(a.as_ptr(), b.as_ptr(), a.len()) == 0
-}
-
-impl str {
-    /// Returns the length of `self` in bytes.
-    ///
-    /// This is not the number of `char`s or graphemes: a character may
-    /// take up to four bytes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("foo".len(), 3);
-    /// assert_eq("ƒoo".len(), 4); // fancy f!
-    /// assert_eq("ƒoo".chars().count(), 3);
-    /// ```
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.as_bytes().len()
-    }
-
-    /// Returns `true` if `self` has a length of zero bytes.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert("".is_empty());
-    /// assert(!"not empty".is_empty());
-    /// ```
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Converts a string slice to a byte slice.
-    ///
-    /// To convert the bytes back, use [`from_utf8`](crate::str::from_utf8).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let bytes = "bors".as_bytes();
-    /// assert_eq(bytes, b"bors");
-    /// ```
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        crate::rt::str_as_bytes(self)
-    }
-
-    /// Returns a raw pointer to the first byte of the string slice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Hello";
-    /// let ptr = s.as_ptr();
-    /// assert_eq(unsafe { *ptr }, b'H');
-    /// ```
-    #[inline]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.as_bytes().as_ptr()
-    }
-
-    /// Returns an iterator over the `char`s of a string slice.
-    ///
-    /// A `char` is a Unicode scalar value, which is not always what is
-    /// meant by a "character": a letter with a combining accent is two
-    /// `char`s.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut chars = "goodbye".chars();
-    /// assert_eq(chars.next(), Some('g'));
-    /// assert_eq(chars.next_back(), Some('e'));
-    ///
-    /// let count = "ñandú".chars().count();
-    /// assert_eq(count, 5);
-    ///
-    /// let reversed: String = "abc".chars().rev().collect();
-    /// assert_eq(reversed, "cba");
-    /// ```
-    #[inline]
-    pub fn chars(&self) -> Chars {
-        Chars {
-            bytes: self.as_bytes(),
-            pos: 0,
-            end: self.len(),
-        }
-    }
-
-    /// Returns an iterator of the string's UTF-16 code units.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let text = "Zażółć gęślą jaźń";
-    /// let utf8_len = text.len();
-    /// let utf16_len = text.encode_utf16().count();
-    /// assert(utf16_len <= utf8_len);
-    ///
-    /// let units: Vec<u16> = "a😀".encode_utf16().collect();
-    /// assert_eq(units, [0x61, 0xD83D, 0xDE00]);
-    /// ```
-    #[inline]
-    pub fn encode_utf16(&self) -> EncodeUtf16 {
-        EncodeUtf16 {
-            chars: self.chars(),
-            extra: 0,
-        }
-    }
-
-    /// Returns an iterator over the bytes of a string slice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut bytes = "bors".bytes();
-    /// assert_eq(bytes.next(), Some(b'b'));
-    /// assert_eq(bytes.next(), Some(b'o'));
-    /// assert_eq(bytes.next(), Some(b'r'));
-    /// assert_eq(bytes.next(), Some(b's'));
-    /// assert_eq(bytes.next(), None);
-    /// ```
-    #[inline]
-    pub fn bytes(&self) -> Bytes {
-        Bytes {
-            bytes: self.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    /// Returns an iterator over the substrings of this string slice,
-    /// separated by matches of a pattern.
-    ///
-    /// The pattern can be a `&str`, a `char`, a slice or array of `char`s,
-    /// or a closure that decides whether a `char` matches (see
-    /// [`Pattern`]).
-    ///
-    /// If there are no matches, the iterator yields the whole string. Two
-    /// adjacent separators, or a separator at the start or end, give empty
-    /// substrings; use `str::split_whitespace` or
-    /// `str::split_terminator` to avoid some of them.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<&str> = "Mary had a little lamb".split(' ').collect();
-    /// assert_eq(v, ["Mary", "had", "a", "little", "lamb"]);
-    ///
-    /// let v: Vec<&str> = "lionXXtigerXleopard".split('X').collect();
-    /// assert_eq(v, ["lion", "", "tiger", "leopard"]);
-    ///
-    /// let v: Vec<&str> = "lion::tiger::leopard".split("::").collect();
-    /// assert_eq(v, ["lion", "tiger", "leopard"]);
-    ///
-    /// let v: Vec<&str> = "abc1defXghi"
-    ///     .split(|c: char| c == '1' || c == 'X')
-    ///     .collect();
-    /// assert_eq(v, ["abc", "def", "ghi"]);
-    ///
-    /// let v: Vec<&str> = "2020-11-03 23:59".split(['-', ' ', ':']).collect();
-    /// assert_eq(v, ["2020", "11", "03", "23", "59"]);
-    ///
-    /// let v: Vec<&str> = ",a,,b,".split(',').collect();
-    /// assert_eq(v, ["", "a", "", "b", ""]);
-    /// ```
-    #[inline]
-    pub fn split<P: Pattern>(&self, pat: P) -> Split<P> {
-        Split {
-            rest: self,
-            pat,
-            done: false,
-        }
-    }
-
-    /// Returns an iterator over at most `n` substrings of this string
-    /// slice, separated by a pattern.
-    ///
-    /// The last substring returned is the rest of the string, separators
-    /// included. With `n` 0 the iterator is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<&str> = "Mary had a little lambda".splitn(3, ' ').collect();
-    /// assert_eq(v, ["Mary", "had", "a little lambda"]);
-    ///
-    /// let v: Vec<&str> = "lionXXtigerXleopard".splitn(3, "X").collect();
-    /// assert_eq(v, ["lion", "", "tigerXleopard"]);
-    ///
-    /// let v: Vec<&str> = "abcXdef".splitn(1, 'X').collect();
-    /// assert_eq(v, ["abcXdef"]);
-    ///
-    /// let v: Vec<&str> = "".splitn(1, 'X').collect();
-    /// assert_eq(v, [""]);
-    /// ```
-    #[inline]
-    pub fn splitn<P: Pattern>(&self, n: usize, pat: P) -> SplitN<P> {
-        SplitN {
-            it: self.split(pat),
-            left: n,
-        }
-    }
-
-    /// Returns an iterator over the whitespace-separated words of a string
-    /// slice.
-    ///
-    /// Whitespace is Unicode's White_Space (as `char::is_whitespace`). Runs
-    /// of whitespace and whitespace at either end give no empty words.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut iter = "A few words".split_whitespace();
-    /// assert_eq(Some("A"), iter.next());
-    /// assert_eq(Some("few"), iter.next());
-    /// assert_eq(Some("words"), iter.next());
-    /// assert_eq(None, iter.next());
-    ///
-    /// let words: Vec<&str> = "  Mary   had\ta\nlittle  \r\n lamb  "
-    ///     .split_whitespace()
-    ///     .collect();
-    /// assert_eq(words, ["Mary", "had", "a", "little", "lamb"]);
-    ///
-    /// assert_eq("   ".split_whitespace().next(), None);
-    /// ```
-    #[inline]
-    pub fn split_whitespace(&self) -> SplitWhitespace {
-        SplitWhitespace { rest: self }
-    }
-
-    /// Returns an iterator over the lines of a string, as string slices.
-    ///
-    /// Lines end with a newline (`\n`) or a carriage return followed by a
-    /// newline (`\r\n`); the line terminators are not part of the lines.
-    /// The final line ending is optional: a string that ends with one gives
-    /// the same lines as without it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let text = "foo\r\nbar\n\nbaz\n";
-    /// let mut lines = text.lines();
-    /// assert_eq(Some("foo"), lines.next());
-    /// assert_eq(Some("bar"), lines.next());
-    /// assert_eq(Some(""), lines.next());
-    /// assert_eq(Some("baz"), lines.next());
-    /// assert_eq(None, lines.next());
-    ///
-    /// assert_eq("no ending".lines().count(), 1);
-    /// assert_eq("".lines().count(), 0);
-    /// ```
-    #[inline]
-    pub fn lines(&self) -> Lines {
-        Lines { rest: self }
-    }
-
-    /// Returns an iterator over the `char`s of a string slice, and their
-    /// byte positions.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<(usize, char)> = "goodbye".char_indices().take(3).collect();
-    /// assert_eq(v, [(0, 'g'), (1, 'o'), (2, 'o')]);
-    ///
-    /// // multi-byte characters advance the position by more than one
-    /// let v: Vec<(usize, char)> = "yés".char_indices().collect();
-    /// assert_eq(v, [(0, 'y'), (1, 'é'), (3, 's')]);
-    /// ```
-    #[inline]
-    pub fn char_indices(&self) -> CharIndices {
-        CharIndices { s: self, pos: 0 }
-    }
-
-    /// Splits the string on the first match of a pattern.
-    ///
-    /// Returns the parts before and after the match (the match itself is
-    /// in neither), or `None` if the pattern does not match.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("cfg".split_once('='), None);
-    /// assert_eq("cfg=".split_once('='), Some(("cfg", "")));
-    /// assert_eq("cfg=foo".split_once('='), Some(("cfg", "foo")));
-    /// assert_eq("cfg=foo=bar".split_once('='), Some(("cfg", "foo=bar")));
-    /// ```
-    pub fn split_once<P: Pattern>(&self, pat: P) -> Option<(&str, &str)> {
-        let (a, b) = pat.next_match(self, 0)?;
-        Some((&self[0..a], &self[b..]))
-    }
-
-    /// Splits the string on the last match of a pattern.
-    ///
-    /// Returns the parts before and after the match, or `None` if the
-    /// pattern does not match.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("cfg".rsplit_once('='), None);
-    /// assert_eq("cfg=foo".rsplit_once('='), Some(("cfg", "foo")));
-    /// assert_eq("cfg=foo=bar".rsplit_once('='), Some(("cfg=foo", "bar")));
-    /// ```
-    pub fn rsplit_once<P: Pattern>(&self, pat: P) -> Option<(&str, &str)> {
-        let (a, b) = pat.last_match(self)?;
-        Some((&self[0..a], &self[b..]))
-    }
-
-    /// Divides one string slice into two at a byte index.
-    ///
-    /// The first slice has the bytes `[0, mid)`, the second `[mid, len)`.
-    /// See `str::split_at_checked` for a version that returns `None`
-    /// instead of panicking.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mid` is past the end of the string. Unlike Rust, `mid` is
-    /// not checked to be on a `char` boundary: splitting a character in
-    /// two gives slices that are not valid UTF-8.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Per Martin-Löf";
-    /// let (first, last) = s.split_at(3);
-    /// assert_eq("Per", first);
-    /// assert_eq(" Martin-Löf", last);
-    /// ```
-    #[inline]
-    pub fn split_at(&self, mid: usize) -> (&str, &str) {
-        (&self[0..mid], &self[mid..])
-    }
-
-    /// Returns the string slice with a prefix removed.
-    ///
-    /// If the string starts with the pattern, returns the rest after one
-    /// match, in `Some`; otherwise `None`. Unlike
-    /// `str::trim_start_matches`, this removes the prefix exactly once.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("foo:bar".strip_prefix("foo:"), Some("bar"));
-    /// assert_eq("foo:bar".strip_prefix("bar"), None);
-    /// assert_eq("foofoo".strip_prefix("foo"), Some("foo"));
-    /// ```
-    pub fn strip_prefix<P: Pattern>(&self, pat: P) -> Option<&str> {
-        let n = pat.prefix_len(self)?;
-        Some(&self[n..])
-    }
-
-    /// Returns the string slice with a suffix removed.
-    ///
-    /// If the string ends with the pattern, returns what comes before one
-    /// match, in `Some`; otherwise `None`. Unlike `str::trim_end_matches`,
-    /// this removes the suffix exactly once.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("bar:foo".strip_suffix(":foo"), Some("bar"));
-    /// assert_eq("bar:foo".strip_suffix("bar"), None);
-    /// assert_eq("foofoo".strip_suffix("foo"), Some("foo"));
-    /// ```
-    pub fn strip_suffix<P: Pattern>(&self, pat: P) -> Option<&str> {
-        let n = pat.suffix_len(self)?;
-        Some(&self[0..self.len() - n])
-    }
-
-    /// Returns a string slice with all prefixes that match a pattern
-    /// repeatedly removed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("11foo1bar11".trim_start_matches('1'), "foo1bar11");
-    /// assert_eq(
-    ///     "123foo1bar123".trim_start_matches(|c: char| c.is_numeric()),
-    ///     "foo1bar123",
-    /// );
-    /// assert_eq("xyxyz".trim_start_matches("xy"), "z");
-    /// ```
-    pub fn trim_start_matches<P: Pattern>(&self, pat: P) -> &str {
-        let mut s = self;
-        loop {
-            match pat.prefix_len(s) {
-                Some(n) => {
-                    if n == 0 {
-                        return s;
-                    }
-                    s = &s[n..];
-                }
-                None => return s,
+            None => {
+                self.done = true;
+                Some(s.sub(0, self.end))
             }
         }
     }
+}
 
-    /// Returns a string slice with all suffixes that match a pattern
-    /// repeatedly removed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("11foo1bar11".trim_end_matches('1'), "11foo1bar");
-    /// assert_eq(
-    ///     "123foo1bar123".trim_end_matches(|c: char| c.is_numeric()),
-    ///     "123foo1bar",
-    /// );
-    /// assert_eq("1fooX".trim_end_matches(['X', 'o']), "1f");
-    /// ```
-    pub fn trim_end_matches<P: Pattern>(&self, pat: P) -> &str {
-        let mut s = self;
-        loop {
-            match pat.suffix_len(s) {
-                Some(n) => {
-                    if n == 0 {
-                        return s;
-                    }
-                    s = &s[0..s.len() - n];
-                }
-                None => return s,
-            }
+/// str::rsplitn's.
+pub struct RSplitN<'a, P> {
+    inner: RSplit<'a, P>,
+    left: usize,
+}
+
+impl<'a, P: Pattern> Iterator for RSplitN<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.left == 0 {
+            return None;
         }
+        self.left -= 1;
+        if self.left == 0 {
+            if self.inner.done {
+                return None;
+            }
+            self.inner.done = true;
+            return Some(self.inner.s.sub(0, self.inner.end));
+        }
+        self.inner.next()
     }
+}
 
-    /// Replaces all matches of a pattern with another string.
-    ///
-    /// `replace` creates a new [`String`] and copies the data from this
-    /// string slice into it. While doing so, it searches for matches of the
-    /// pattern; each one is replaced by `to`. Matches do not overlap: the
-    /// search goes on after the end of each match.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "this is old";
-    /// assert_eq(s.replace("old", "new"), "this is new");
-    /// assert_eq(s.replace("is", "an"), "than an old");
-    ///
-    /// // the pattern may be anything that is a Pattern
-    /// assert_eq("a-b_c".replace(['-', '_'], " "), "a b c");
-    ///
-    /// // no match: the string is copied unchanged
-    /// assert_eq(s.replace("cookie monster", "little lamb"), s);
-    /// ```
-    pub fn replace<P: Pattern>(&self, from: P, to: &str) -> String {
-        let mut out = String::new();
-        let mut pos = 0;
-        loop {
-            match from.next_match(self, pos) {
-                Some((a, b)) => {
-                    out.push_str(&self[pos..a]);
-                    out.push_str(to);
-                    if b == a {
-                        if a >= self.len() {
-                            return out;
-                        }
-                        let n = next_char(self, a);
-                        out.push_str(&self[a..n]);
-                        pos = n;
-                    } else {
-                        pos = b;
-                    }
-                }
-                None => {
-                    out.push_str(&self[pos..]);
-                    return out;
+/// str::split_terminator's.
+pub struct SplitTerminator<'a, P> {
+    inner: Split<'a, P>,
+    pending: Option<&'a str>,
+}
+
+impl<'a, P: Pattern> Iterator for SplitTerminator<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let cur = match self.pending.take() {
+            Some(x) => x,
+            None => self.inner.next()?,
+        };
+        match self.inner.next() {
+            Some(nx) => {
+                self.pending = Some(nx);
+                Some(cur)
+            }
+            None => {
+                if cur.len() == 0 {
+                    None
+                } else {
+                    Some(cur)
                 }
             }
         }
     }
+}
 
-    /// Creates a new [`String`] by repeating a string `n` times.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the length of the result overflows `usize`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("abc".repeat(4), "abcabcabcabc");
-    /// assert_eq("abc".repeat(0), "");
-    /// ```
-    pub fn repeat(&self, n: usize) -> String {
-        let mut out = String::new();
-        let mut i = 0;
-        while i < n {
-            out.push_str(self);
-            i += 1;
+/// str::split_inclusive's.
+pub struct SplitInclusive<'a, P> {
+    s: &'a str,
+    p: P,
+    from: usize,
+}
+
+impl<'a, P: Pattern> Iterator for SplitInclusive<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.s;
+        if self.from >= s.len() {
+            return None;
         }
-        out
-    }
-
-    /// Converts the string slice to an owned [`String`].
-    ///
-    /// The same as [`ToString::to_string`](crate::string::ToString::to_string)
-    /// (which formats through `Display`), without the formatting machinery.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s: String = "hello".to_string();
-    /// assert_eq(s, "hello");
-    /// ```
-    #[inline]
-    pub fn to_string(&self) -> String {
-        String::from(self)
-    }
-
-    /// Creates an owned [`String`] with a copy of this string slice.
-    ///
-    /// The same as `str::to_string`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s: &str = "a";
-    /// let mut owned: String = s.to_owned();
-    /// owned.push('b');
-    /// assert_eq(owned, "ab");
-    /// assert_eq(s, "a");
-    /// ```
-    #[inline]
-    pub fn to_owned(&self) -> String {
-        String::from(self)
-    }
-
-    /// Converts the string slice to an owned [`String`].
-    ///
-    /// In Rust this converts a `Box<str>`; in navi it copies the text, as
-    /// `str::to_string`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "hello";
-    /// assert_eq(s.into_string(), String::from("hello"));
-    /// ```
-    #[inline]
-    pub fn into_string(&self) -> String {
-        self.to_string()
-    }
-
-    /// Checks that the `index`-th byte is the first byte of a UTF-8
-    /// sequence or the end of the string.
-    ///
-    /// The start and end of the string (`index == 0` and
-    /// `index == self.len()`) are boundaries. Returns `false` if `index` is
-    /// greater than `self.len()`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Löwe 老虎 Léopard";
-    /// assert(s.is_char_boundary(0));
-    /// // start of `老`
-    /// assert(s.is_char_boundary(6));
-    /// assert(s.is_char_boundary(s.len()));
-    ///
-    /// // second byte of `ö`
-    /// assert(!s.is_char_boundary(2));
-    ///
-    /// // third byte of `老`
-    /// assert(!s.is_char_boundary(8));
-    ///
-    /// assert(!s.is_char_boundary(100));
-    /// ```
-    pub fn is_char_boundary(&self, i: usize) -> bool {
-        if i == 0 || i == self.len() {
-            return true;
-        }
-        if i > self.len() {
-            return false;
-        }
-        self.as_bytes()[i] & 0xC0 != 0x80
-    }
-
-    /// Checks that two strings are an ASCII case-insensitive match.
-    ///
-    /// The same as `to_ascii_lowercase(a) == to_ascii_lowercase(b)`, but
-    /// without making new strings. Non-ASCII characters must be equal.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert("Ferris".eq_ignore_ascii_case("FERRIS"));
-    /// assert("Ferrös".eq_ignore_ascii_case("FERRöS"));
-    /// assert(!"Ferrös".eq_ignore_ascii_case("FERRÖS"));
-    /// ```
-    pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
-        if self.len() != other.len() {
-            return false;
-        }
-        let a = self.as_bytes();
-        let b = other.as_bytes();
-        let mut i = 0;
-        while i < a.len() {
-            if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
-                return false;
+        let end = match self.p.find_in(s, self.from) {
+            Some((a, b)) => {
+                if b > a {
+                    b
+                } else {
+                    next_boundary(s, a)
+                }
             }
-            i += 1;
+            None => s.len(),
+        };
+        let part = s.sub(self.from, end);
+        self.from = end;
+        Some(part)
+    }
+}
+
+/// str::match_indices's.
+pub struct MatchIndices<'a, P> {
+    s: &'a str,
+    p: P,
+    from: usize,
+}
+
+impl<'a, P: Pattern> Iterator for MatchIndices<'a, P> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let s = self.s;
+        if self.from > s.len() {
+            return None;
         }
-        true
+        let (a, b) = self.p.find_in(s, self.from)?;
+        self.from = if b > a { b } else { next_boundary(s, a) };
+        Some((a, s.sub(a, b)))
     }
+}
 
-    /// Returns a string slice with leading and trailing whitespace removed.
-    ///
-    /// Whitespace is Unicode's White_Space (as `char::is_whitespace`); see
-    /// `str::trim_ascii` for ASCII whitespace only and `str::trim_matches`
-    /// for other characters.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "\n Hello\tworld\t\r\n";
-    /// assert_eq("Hello\tworld", s.trim());
-    /// ```
-    #[inline]
-    pub fn trim(&self) -> &str {
-        self.trim_start().trim_end()
+/// str::rmatch_indices's.
+pub struct RMatchIndices<'a, P> {
+    s: &'a str,
+    p: P,
+    back: Option<usize>,
+}
+
+impl<'a, P: Pattern> Iterator for RMatchIndices<'a, P> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        let s = self.s;
+        let ((a, b), back) = rnext_match(&mut self.p, s, self.back)?;
+        self.back = back;
+        Some((a, s.sub(a, b)))
     }
+}
 
-    /// Returns a string slice with leading whitespace removed.
-    ///
-    /// Whitespace is Unicode's White_Space, as in `str::trim`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "\n Hello\tworld\t\n";
-    /// assert_eq("Hello\tworld\t\n", s.trim_start());
-    /// ```
-    pub fn trim_start(&self) -> &str {
-        let mut i = 0;
-        while i < self.len() {
-            let n = ws_len(self, i);
-            if n == 0 {
-                break;
-            }
-            i += n;
-        }
-        &self[i..]
-    }
+/// str::rmatches's.
+pub struct RMatches<'a, P> {
+    inner: RMatchIndices<'a, P>,
+}
 
-    /// Returns a string slice with trailing whitespace removed.
-    ///
-    /// Whitespace is Unicode's White_Space, as in `str::trim`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "\n Hello\tworld\t\n";
-    /// assert_eq("\n Hello\tworld", s.trim_end());
-    /// ```
-    pub fn trim_end(&self) -> &str {
-        let mut n = self.len();
-        while n > 0 {
-            let k = ws_len_before(self, n);
-            if k == 0 {
-                break;
-            }
-            n -= k;
-        }
-        &self[0..n]
-    }
+impl<'a, P: Pattern> Iterator for RMatches<'a, P> {
+    type Item = &'a str;
 
-    /// Returns `true` if the given pattern matches a prefix of this string
-    /// slice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let bananas = "bananas";
-    /// assert(bananas.starts_with("bana"));
-    /// assert(!bananas.starts_with("nana"));
-    /// assert(bananas.starts_with('b'));
-    /// assert(bananas.starts_with(|c: char| c.is_lowercase()));
-    /// assert(bananas.starts_with(""));
-    /// ```
-    #[inline]
-    pub fn starts_with<P: Pattern>(&self, pat: P) -> bool {
-        pat.prefix_len(self).is_some()
-    }
-
-    /// Returns `true` if the given pattern matches a suffix of this string
-    /// slice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let bananas = "bananas";
-    /// assert(bananas.ends_with("anas"));
-    /// assert(!bananas.ends_with("nana"));
-    /// assert(bananas.ends_with(['a', 's']));
-    /// ```
-    #[inline]
-    pub fn ends_with<P: Pattern>(&self, pat: P) -> bool {
-        pat.suffix_len(self).is_some()
-    }
-
-    /// Returns the byte index of the first character of this string slice
-    /// that matches the pattern, or `None` if it doesn't match.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Löwe 老虎 Léopard Gepardi";
-    /// assert_eq(s.find('L'), Some(0));
-    /// assert_eq(s.find('é'), Some(14));
-    /// assert_eq(s.find("pard"), Some(17));
-    ///
-    /// // with a closure or an array of chars
-    /// assert_eq(
-    ///     s.find(|c: char| c.is_whitespace() || c.is_lowercase()),
-    ///     Some(1),
-    /// );
-    /// assert_eq(s.find(['老', '虎']), Some(6));
-    ///
-    /// assert_eq(s.find("x"), None);
-    /// ```
-    pub fn find<P: Pattern>(&self, pat: P) -> Option<usize> {
-        match pat.next_match(self, 0) {
-            Some((a, _)) => Some(a),
+    fn next(&mut self) -> Option<&'a str> {
+        match self.inner.next() {
+            Some((_, m)) => Some(m),
             None => None,
         }
     }
+}
 
-    /// Returns the byte index of the start of the last match of the pattern
-    /// in this string slice, or `None` if it doesn't match.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Löwe 老虎 Léopard Gepardi";
-    /// assert_eq(s.rfind('L'), Some(13));
-    /// assert_eq(s.rfind('é'), Some(14));
-    /// assert_eq(s.rfind("pard"), Some(24));
-    /// assert_eq(s.rfind(|c: char| c.is_whitespace()), Some(21));
-    /// assert_eq(s.rfind("x"), None);
-    /// ```
-    pub fn rfind<P: Pattern>(&self, pat: P) -> Option<usize> {
-        match pat.last_match(self) {
-            Some((a, _)) => Some(a),
+/// str::matches's.
+pub struct Matches<'a, P> {
+    inner: MatchIndices<'a, P>,
+}
+
+impl<'a, P: Pattern> Iterator for Matches<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        match self.inner.next() {
+            Some((_, m)) => Some(m),
             None => None,
         }
     }
+}
 
-    /// Returns `true` if the given pattern matches a substring of this
-    /// string slice.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let bananas = "bananas";
-    /// assert(bananas.contains("nana"));
-    /// assert(!bananas.contains("apples"));
-    /// assert(bananas.contains('s'));
-    /// assert(bananas.contains(""));
-    /// ```
-    #[inline]
-    pub fn contains<P: Pattern>(&self, pat: P) -> bool {
-        pat.next_match(self, 0).is_some()
-    }
+/// str::split_whitespace's.
+pub struct SplitWhitespace<'a> {
+    s: &'a str,
+    i: usize,
+}
 
-    /// Returns the number of non-overlapping matches of a pattern in this
-    /// string slice.
-    ///
-    /// The same as `self.matches(pat).count()` (see `str::matches`), a
-    /// navi addition.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("abcXXXabcYYYabc".matches_count("abc"), 3);
-    /// assert_eq("aaaa".matches_count("aa"), 2);
-    /// assert_eq("1abc2".matches_count(|c: char| c.is_numeric()), 2);
-    /// assert_eq("abc".matches_count('x'), 0);
-    /// ```
-    pub fn matches_count<P: Pattern>(&self, pat: P) -> usize {
-        let mut n = 0;
-        let mut pos = 0;
-        while let Some((a, b)) = pat.next_match(self, pos) {
-            n += 1;
-            pos = if b > a { b } else { next_char(self, a) };
-            if pos > self.len() {
-                break;
+impl<'a> Iterator for SplitWhitespace<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.s;
+        let n = s.len();
+        let mut it = s.sub(self.i, n).char_indices();
+        let mut start: Option<usize> = None;
+        while let Some((k, c)) = it.next() {
+            let at = self.i + k;
+            if c.is_whitespace() {
+                if let Some(st) = start {
+                    self.i = at;
+                    return Some(s.sub(st, at));
+                }
+            } else if start.is_none() {
+                start = Some(at);
             }
         }
-        n
-    }
-
-    /// Parses this string slice into another type.
-    ///
-    /// `parse` can parse into any type that implements the
-    /// [`FromStr`](crate::str::FromStr) trait. Because it is so general, the
-    /// type often has to be given, either with a type annotation on the result
-    /// or with the "turbofish" `::<>`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(F::Err)` if the string cannot be parsed into the type
-    /// (the error type of `F`'s `FromStr` impl, such as [`ParseIntError`]).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let four: u32 = "4".parse().unwrap();
-    /// assert_eq(four, 4);
-    ///
-    /// let four = "4".parse::<u32>();
-    /// assert_eq(four, Ok(4));
-    ///
-    /// let nope = "j".parse::<u32>();
-    /// assert(nope.is_err());
-    ///
-    /// assert_eq("-1.5".parse::<f64>(), Ok(-1.5));
-    /// assert_eq("true".parse::<bool>(), Ok(true));
-    /// ```
-    #[inline]
-    pub fn parse<F: FromStr>(&self) -> Result<F, F::Err> {
-        F::from_str(self)
+        self.i = n;
+        match start {
+            Some(st) => Some(s.sub(st, n)),
+            None => None,
+        }
     }
 }
 
-/// Parse a value from a string.
-///
-/// `FromStr`'s [`from_str`](FromStr::from_str) method is often used
-/// implicitly, through `str::parse`. It is implemented for the integer
-/// types, `f32`, `f64`, `bool` and [`String`], and can be implemented for
-/// your own types.
-///
-/// # Examples
-///
-/// ```
-/// use std::str::FromStr;
-///
-/// #[derive(Debug, PartialEq)]
-/// struct Point {
-///     x: i32,
-///     y: i32,
-/// }
-///
-/// #[derive(Debug, PartialEq)]
-/// struct ParsePointError;
-///
-/// impl FromStr for Point {
-///     type Err = ParsePointError;
-///     fn from_str(s: &str) -> Result<Point, ParsePointError> {
-///         let (x, y) = s
-///             .strip_prefix('(')
-///             .and_then(|s: &str| -> Option<&str> { s.strip_suffix(')') })
-///             .and_then(|s: &str| -> Option<(&str, &str)> { s.split_once(',') })
-///             .ok_or(ParsePointError)?;
-///         let x = x
-///             .parse::<i32>()
-///             .map_err(|_e: std::str::ParseIntError| -> ParsePointError { ParsePointError })?;
-///         let y = y
-///             .parse::<i32>()
-///             .map_err(|_e: std::str::ParseIntError| -> ParsePointError { ParsePointError })?;
-///         Ok(Point { x, y })
-///     }
-/// }
-///
-/// assert_eq(Point::from_str("(1,2)"), Ok(Point { x: 1, y: 2 }));
-/// assert_eq("(1,2)".parse::<Point>(), Ok(Point { x: 1, y: 2 }));
-/// assert(Point::from_str("(1 2)").is_err());
-/// ```
-pub trait FromStr {
-    /// The associated error which can be returned from parsing.
+/// str::lines'.
+pub struct Lines<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.s;
+        let b = s.as_bytes();
+        if self.i >= b.len() {
+            return None;
+        }
+        let start = self.i;
+        let mut j = start;
+        while j < b.len() && b[j] != b'\n' {
+            j += 1;
+        }
+        self.i = if j < b.len() { j + 1 } else { j };
+        let end = if j > start && b[j - 1] == b'\r' {
+            j - 1
+        } else {
+            j
+        };
+        Some(s.sub(start, end))
+    }
+}
+
+/// A type made by parsing a string (str::parse).
+pub trait FromStr: crate::marker::Sized {
     type Err;
-    /// Parses a string `s` to return a value of this type.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(Self::Err)` if the string is not a valid
-    /// representation of a value of this type.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::str::FromStr;
-    ///
-    /// let s = "5";
-    /// let x = i32::from_str(s).unwrap();
-    /// assert_eq(5, x);
-    /// assert(i32::from_str("five").is_err());
-    /// ```
+
     fn from_str(s: &str) -> Result<Self, Self::Err>;
 }
 
-/// The error returned when parsing an integer fails.
-///
-/// This error is the `Err` of the [`FromStr`](crate::str::FromStr) impls of the
-/// integer types (and of their `from_str_radix`). Unlike Rust's, it has no
-/// `kind`: an empty string, a bad digit and an out-of-range value all give the
-/// same error, which displays as "invalid digit found in string".
-///
-/// # Examples
-///
-/// ```
-/// use std::str::ParseIntError;
-///
-/// assert_eq("12a".parse::<i32>(), Err(ParseIntError));
-/// assert_eq("256".parse::<u8>(), Err(ParseIntError));
-/// assert_eq("".parse::<u8>(), Err(ParseIntError));
-///
-/// let e = "x".parse::<i32>().unwrap_err();
-/// assert_eq(e.to_string(), "invalid digit found in string");
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseIntError;
+/// The error of parsing a bool.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ParseBoolError;
 
-impl crate::fmt::Display for ParseIntError {
+impl crate::fmt::Display for ParseBoolError {
     fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-        f.pad("invalid digit found in string")
-    }
-}
-
-/// Parses an optionally signed integer in the given radix, returning the
-/// sign (`true` if negative) and the magnitude.
-///
-/// The string is an optional `+` (or `-` if `signed`) followed by one or
-/// more digits of the radix (`0`-`9`, then `a`-`z` or `A`-`Z`). Returns
-/// `None` if it is empty, has a bad digit, or the magnitude overflows
-/// `u64`. This is the helper behind the integer types' `from_str_radix`.
-///
-/// # Examples
-///
-/// ```
-/// use std::str::parse_radix;
-///
-/// assert_eq(parse_radix("-ff", 16, true), Some((true, 255)));
-/// assert_eq(parse_radix("+101", 2, false), Some((false, 5)));
-/// assert_eq(parse_radix("-1", 10, false), None);
-/// assert_eq(parse_radix("12", 2, false), None);
-/// assert_eq(parse_radix("", 10, true), None);
-/// ```
-pub fn parse_radix(s: &str, radix: u32, signed: bool) -> Option<(bool, u64)> {
-    if radix < 2 || radix > 36 {
-        crate::panic::panic(
-            `from_str_radix_int: must lie in the range \`[2, 36]\` - found ${radix}`,
-        );
-    }
-    let b = s.as_bytes();
-    if b.len() == 0 {
-        return None;
-    }
-    let mut i = 0;
-    let mut neg = false;
-    if b[0] == b'-' || b[0] == b'+' {
-        neg = b[0] == b'-';
-        if neg && !signed {
-            return None;
-        }
-        i = 1;
-        if b.len() == 1 {
-            return None;
-        }
-    }
-    let r = radix as u64;
-    let mut v: u64 = 0;
-    while i < b.len() {
-        let c = b[i];
-        let d = if c >= b'0' && c <= b'9' {
-            (c - b'0') as u64
-        } else if c >= b'a' && c <= b'z' {
-            (c - b'a') as u64 + 10
-        } else if c >= b'A' && c <= b'Z' {
-            (c - b'A') as u64 + 10
-        } else {
-            return None;
-        };
-        if d >= r {
-            return None;
-        }
-        let (m, o1) = v.overflowing_mul(r);
-        let (a, o2) = m.overflowing_add(d);
-        if o1 || o2 {
-            return None;
-        }
-        v = a;
-        i += 1;
-    }
-    Some((neg, v))
-}
-
-impl FromStr for i8 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<i8, ParseIntError> {
-        i8::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for i16 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<i16, ParseIntError> {
-        i16::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for i32 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<i32, ParseIntError> {
-        i32::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for i64 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<i64, ParseIntError> {
-        i64::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for isize {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<isize, ParseIntError> {
-        isize::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for u8 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<u8, ParseIntError> {
-        u8::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for u16 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<u16, ParseIntError> {
-        u16::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for u32 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<u32, ParseIntError> {
-        u32::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for u64 {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<u64, ParseIntError> {
-        u64::from_str_radix(s, 10)
-    }
-}
-
-impl FromStr for usize {
-    type Err = ParseIntError;
-    fn from_str(s: &str) -> Result<usize, ParseIntError> {
-        usize::from_str_radix(s, 10)
-    }
-}
-
-/// The error returned when parsing a float fails.
-///
-/// This error is the `Err` of the [`FromStr`](crate::str::FromStr) impls of
-/// `f32` and `f64`. It displays as "invalid float literal".
-///
-/// # Examples
-///
-/// ```
-/// use std::str::ParseFloatError;
-///
-/// assert_eq("3.25".parse::<f64>(), Ok(3.25));
-/// assert_eq("1e3".parse::<f32>(), Ok(1000.0));
-/// assert_eq("x1.0".parse::<f64>(), Err(ParseFloatError));
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseFloatError;
-
-impl crate::fmt::Display for ParseFloatError {
-    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-        f.pad("invalid float literal")
-    }
-}
-
-impl FromStr for f64 {
-    type Err = ParseFloatError;
-    fn from_str(s: &str) -> Result<f64, ParseFloatError> {
-        match crate::rt::float::parse(s) {
-            Some(v) => Ok(v),
-            None => Err(ParseFloatError),
-        }
-    }
-}
-
-impl FromStr for f32 {
-    type Err = ParseFloatError;
-    fn from_str(s: &str) -> Result<f32, ParseFloatError> {
-        match crate::rt::float::parse(s) {
-            Some(v) => Ok(v as f32),
-            None => Err(ParseFloatError),
-        }
+        f.pad("provided string was not `true` or `false`")
     }
 }
 
@@ -1984,1143 +1403,284 @@ impl FromStr for bool {
     }
 }
 
-/// The error returned when parsing a `bool` fails.
-///
-/// `bool`'s [`FromStr`](crate::str::FromStr) accepts exactly `"true"` and
-/// `"false"`.
-///
-/// # Examples
-///
-/// ```
-/// use std::str::ParseBoolError;
-///
-/// assert_eq("true".parse::<bool>(), Ok(true));
-/// assert_eq("false".parse::<bool>(), Ok(false));
-/// assert_eq("yes".parse::<bool>(), Err(ParseBoolError));
-/// assert_eq("True".parse::<bool>(), Err(ParseBoolError));
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseBoolError;
-
-// Helpers for the compiler's builtin impls on str.
-
-// Compares two strings lexicographically by their bytes; the compiler's
-// builtin `Ord` for `str` uses it.
-#[inline]
-pub(crate) fn str_cmp(a: &str, b: &str) -> crate::cmp::Ordering {
-    crate::slice::cmp_bytes(a.as_bytes(), b.as_bytes())
-}
-
-// Feeds a string into a [`Hasher`](crate::hash::Hasher); the compiler's
-// builtin `Hash` for `str` uses it.
-//
-// It writes the bytes followed by a `0xFF` byte, so that `("ab", "c")`
-// and `("a", "bc")` hash differently.
-pub(crate) fn str_hash<H: crate::hash::Hasher>(s: &str, state: &mut H) {
-    state.write(s.as_bytes());
-    state.write(crate::rt::slice_from_raw(&255u8 as *const u8, 1));
-}
-
-// Returns the substring of the bytes `start..end`; the compiler uses it
-// for indexing a `str` with a range (`&s[a..b]`).
-//
-// # Panics
-//
-// Panics if `start > end`, `end > s.len()`, or an index is not on a `char`
-// boundary.
-#[track_caller]
-pub(crate) fn str_index_range(s: &str, start: usize, end: usize) -> &str {
-    let b = crate::slice::index_range(s.as_bytes(), start, end);
-    let a = s.as_bytes();
-    if start < a.len() && a[start] & 0xC0 == 0x80 {
-        not_a_boundary(s, start);
-    }
-    if end < a.len() && a[end] & 0xC0 == 0x80 {
-        not_a_boundary(s, end);
-    }
-    crate::rt::str_from_raw(b.as_ptr(), b.len())
-}
-
-/// Panics as Rust does for an index inside a character of s.
-#[doc(hidden)]
-#[track_caller]
-pub fn not_a_boundary(s: &str, i: usize) -> ! {
-    let mut c = i;
-    while c > 0 && s.as_bytes()[c] & 0xC0 == 0x80 {
-        c -= 1;
-    }
-    let ch = s[c..].chars().next().unwrap();
-    let shown = if s.len() > 256 { "the string" } else { s };
-    crate::panic::panic(
-        `byte index ${i} is not a char boundary; it is inside ${ch:?} (bytes ${c}..${c + ch.len_utf8()}) of \`${shown}\``,
-    )
-}
-
-// ---------------------------------------------------------------------------
-
-// The byte index of the start of the character before i.
-fn prev_char(s: &str, i: usize) -> usize {
-    let b = s.as_bytes();
-    let mut j = i - 1;
-    while j > 0 && b[j] & 0xC0 == 0x80 {
-        j -= 1;
-    }
-    j
-}
-
-impl pattern::Pattern for &[char] {
-    fn next_match(&self, hay: &str, from: usize) -> Option<(usize, usize)> {
-        for (i, c) in hay[from..].char_indices() {
-            if self.contains(&c) {
-                return Some((from + i, from + i + c.len_utf8()));
-            }
-        }
-        None
-    }
-
-    fn last_match(&self, hay: &str) -> Option<(usize, usize)> {
-        let mut end = hay.len();
-        while end > 0 {
-            let i = prev_char(hay, end);
-            let c = hay[i..end].chars().next().unwrap();
-            if self.contains(&c) {
-                return Some((i, end));
-            }
-            end = i;
-        }
-        None
-    }
-
-    fn prefix_len(&self, hay: &str) -> Option<usize> {
-        match hay.chars().next() {
-            Some(c) => {
-                if self.contains(&c) {
-                    Some(c.len_utf8())
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
-    }
-
-    fn suffix_len(&self, hay: &str) -> Option<usize> {
-        match hay.chars().next_back() {
-            Some(c) => {
-                if self.contains(&c) {
-                    Some(c.len_utf8())
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
-    }
-}
-
-/// An iterator over the substrings of a string separated by a pattern,
-/// from the end.
-///
-/// This struct is created by `str::rsplit`.
-///
-/// # Examples
-///
-/// ```
-/// let mut parts = "a,b".rsplit(',');
-/// assert_eq(parts.next(), Some("b"));
-/// assert_eq(parts.next(), Some("a"));
-/// assert_eq(parts.next(), None);
-/// ```
-pub struct RSplit<P: Pattern> {
-    rest: &str,
-    pat: P,
-    done: bool,
-}
-
-impl<P: Pattern> Iterator for RSplit<P> {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        if self.done {
-            return None;
-        }
-        match self.pat.last_match(self.rest) {
-            Some((a, b)) => {
-                let tail = &self.rest[b..];
-                // An empty match still moves back by one character.
-                self.rest = if b > a {
-                    &self.rest[0..a]
-                } else if a > 0 {
-                    &self.rest[0..prev_char(self.rest, a)]
-                } else {
-                    self.done = true;
-                    ""
-                };
-                Some(tail)
-            }
-            None => {
-                self.done = true;
-                Some(self.rest)
-            }
-        }
-    }
-}
-
-/// An iterator over at most a given number of substrings of a string
-/// separated by a pattern, from the end; the last one is the rest of the
-/// string.
-///
-/// This struct is created by `str::rsplitn`.
-///
-/// # Examples
-///
-/// ```
-/// let mut parts = "a=b=c".rsplitn(2, '=');
-/// assert_eq(parts.next(), Some("c"));
-/// assert_eq(parts.next(), Some("a=b"));
-/// assert_eq(parts.next(), None);
-/// ```
-pub struct RSplitN<P: Pattern> {
-    it: RSplit<P>,
-    left: usize,
-}
-
-impl<P: Pattern> Iterator for RSplitN<P> {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        if self.left == 0 {
-            return None;
-        }
-        self.left -= 1;
-        if self.left == 0 {
-            if self.it.done {
-                return None;
-            }
-            self.it.done = true;
-            return Some(self.it.rest);
-        }
-        self.it.next()
-    }
-}
-
-/// An iterator over the substrings of a string separated by a pattern,
-/// without a trailing empty substring.
-///
-/// This struct is created by `str::split_terminator`.
-///
-/// # Examples
-///
-/// ```
-/// let v: Vec<&str> = "a;b;".split_terminator(';').collect();
-/// assert_eq(v, ["a", "b"]);
-/// ```
-pub struct SplitTerminator<P: Pattern> {
-    it: Split<P>,
-    peeked: Option<&str>,
-}
-
-impl<P: Pattern> Iterator for SplitTerminator<P> {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        let cur = match self.peeked.take() {
-            Some(s) => s,
-            None => self.it.next()?,
-        };
-        match self.it.next() {
-            Some(n) => {
-                self.peeked = Some(n);
-                Some(cur)
-            }
-            None => {
-                if cur.is_empty() {
-                    None
-                } else {
-                    Some(cur)
-                }
-            }
-        }
-    }
-}
-
-/// An iterator over the substrings of a string each ending with a match
-/// of a pattern (the match is kept).
-///
-/// This struct is created by `str::split_inclusive`.
-///
-/// # Examples
-///
-/// ```
-/// let v: Vec<&str> = "a\nb\nc".split_inclusive('\n').collect();
-/// assert_eq(v, ["a\n", "b\n", "c"]);
-/// ```
-pub struct SplitInclusive<P: Pattern> {
-    rest: &str,
-    pat: P,
-}
-
-impl<P: Pattern> Iterator for SplitInclusive<P> {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        if self.rest.is_empty() {
-            return None;
-        }
-        let end = match self.pat.next_match(self.rest, 0) {
-            Some((a, b)) => {
-                if b > 0 {
-                    b
-                } else {
-                    next_char(self.rest, a)
-                }
-            }
-            None => self.rest.len(),
-        };
-        let end = if end > self.rest.len() {
-            self.rest.len()
-        } else {
-            end
-        };
-        let head = &self.rest[0..end];
-        self.rest = &self.rest[end..];
-        Some(head)
-    }
-}
-
-/// An iterator over the non-overlapping matches of a pattern in a string,
-/// with their byte positions.
-///
-/// This struct is created by `str::match_indices`.
-///
-/// # Examples
-///
-/// ```
-/// let v: Vec<(usize, &str)> = "a1b22".match_indices(|c: char| c.is_numeric()).collect();
-/// assert_eq(v, [(1, "1"), (3, "2"), (4, "2")]);
-/// ```
-pub struct MatchIndices<P: Pattern> {
-    s: &str,
-    pat: P,
-    pos: usize,
-}
-
-impl<P: Pattern> Iterator for MatchIndices<P> {
-    type Item = (usize, &str);
-    fn next(&mut self) -> Option<(usize, &str)> {
-        if self.pos > self.s.len() {
-            return None;
-        }
-        let (a, b) = self.pat.next_match(self.s, self.pos)?;
-        self.pos = if b > a { b } else { next_char(self.s, a) };
-        Some((a, &self.s[a..b]))
-    }
-}
-
-/// An iterator over the non-overlapping matches of a pattern in a string.
-///
-/// This struct is created by `str::matches`.
-///
-/// # Examples
-///
-/// ```
-/// let mut it = "1a2".matches(|c: char| c.is_numeric());
-/// assert_eq(it.next(), Some("1"));
-/// assert_eq(it.next(), Some("2"));
-/// assert_eq(it.next(), None);
-/// ```
-pub struct Matches<P: Pattern> {
-    it: MatchIndices<P>,
-}
-
-impl<P: Pattern> Iterator for Matches<P> {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        match self.it.next() {
-            Some((_, m)) => Some(m),
-            None => None,
-        }
-    }
-}
-
-/// An iterator over the non-overlapping matches of a pattern in a string,
-/// with their byte positions, from the end.
-///
-/// This struct is created by `str::rmatch_indices`.
-///
-/// # Examples
-///
-/// ```
-/// let v: Vec<(usize, &str)> = "abab".rmatch_indices("ab").collect();
-/// assert_eq(v, [(2, "ab"), (0, "ab")]);
-/// ```
-pub struct RMatchIndices<P: Pattern> {
-    s: &str,
-    pat: P,
-    done: bool,
-}
-
-impl<P: Pattern> Iterator for RMatchIndices<P> {
-    type Item = (usize, &str);
-    fn next(&mut self) -> Option<(usize, &str)> {
-        if self.done {
-            return None;
-        }
-        let (a, b) = match self.pat.last_match(self.s) {
-            Some(m) => m,
-            None => {
-                self.done = true;
-                return None;
-            }
-        };
-        let m = &self.s[a..b];
-        if b > a {
-            self.s = &self.s[0..a];
-        } else if a > 0 {
-            self.s = &self.s[0..prev_char(self.s, a)];
-        } else {
-            self.done = true;
-        }
-        Some((a, m))
-    }
-}
-
-/// An iterator over the words of a string separated by ASCII whitespace.
-///
-/// This struct is created by `str::split_ascii_whitespace`.
-///
-/// # Examples
-///
-/// ```
-/// let v: Vec<&str> = " a  b\tc ".split_ascii_whitespace().collect();
-/// assert_eq(v, ["a", "b", "c"]);
-/// ```
-pub struct SplitAsciiWhitespace {
-    rest: &str,
-}
-
-impl Iterator for SplitAsciiWhitespace {
-    type Item = &str;
-    fn next(&mut self) -> Option<&str> {
-        let s = self.rest.trim_ascii_start();
-        if s.is_empty() {
-            self.rest = s;
-            return None;
-        }
-        let b = s.as_bytes();
-        let mut i = 0;
-        while i < b.len() && !b[i].is_ascii_whitespace() {
+/// s as a str, if it is UTF-8.
+pub fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
+    // (Unicode's table 3-7, as Rust's: no overlong forms, surrogates or
+    // code points past U+10FFFF.)
+    let n = v.len();
+    let mut i = 0;
+    while i < n {
+        let b = v[i];
+        if b < 0x80 {
             i += 1;
+            continue;
         }
-        self.rest = &s[i..];
-        Some(&s[0..i])
-    }
-}
-
-impl Chars {
-    /// Views the underlying data as a subslice of the original data: the
-    /// part of the string not yet iterated.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut chars = "abc".chars();
-    /// assert_eq(chars.as_str(), "abc");
-    /// chars.next();
-    /// assert_eq(chars.as_str(), "bc");
-    /// chars.next_back();
-    /// assert_eq(chars.as_str(), "b");
-    /// ```
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        crate::rt::str_from_raw(
-            crate::rt::ptr_offset(self.bytes.as_ptr(), self.pos),
-            self.end - self.pos,
-        )
-    }
-}
-
-impl Clone for Chars {
-    fn clone(&self) -> Chars {
-        Chars {
-            bytes: self.bytes,
-            pos: self.pos,
-            end: self.end,
-        }
-    }
-}
-
-impl CharIndices {
-    /// Views the underlying data as a subslice of the original data: the
-    /// part of the string not yet iterated.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut it = "abc".char_indices();
-    /// it.next();
-    /// assert_eq(it.as_str(), "bc");
-    /// ```
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        &self.s[self.pos..]
-    }
-
-    /// Returns the byte position of the next character, or the length of
-    /// the string if there are no more characters.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut it = "añb".char_indices();
-    /// assert_eq(it.offset(), 0);
-    /// it.next();
-    /// assert_eq(it.offset(), 1);
-    /// it.next();
-    /// assert_eq(it.offset(), 3);
-    /// it.next();
-    /// assert_eq(it.offset(), 4);
-    /// ```
-    #[inline]
-    pub fn offset(&self) -> usize {
-        self.pos
-    }
-}
-
-impl DoubleEndedIterator for CharIndices {
-    fn next_back(&mut self) -> Option<(usize, char)> {
-        if self.pos >= self.s.len() {
-            return None;
-        }
-        let n = self.s.len();
-        let i = prev_char(self.s, n);
-        let c = self.s[i..n].chars().next().unwrap();
-        self.s = &self.s[0..i];
-        Some((i, c))
-    }
-}
-
-impl Clone for CharIndices {
-    fn clone(&self) -> CharIndices {
-        CharIndices {
-            s: self.s,
-            pos: self.pos,
-        }
-    }
-}
-
-impl DoubleEndedIterator for Bytes {
-    fn next_back(&mut self) -> Option<u8> {
-        if self.pos < self.bytes.len() {
-            let n = self.bytes.len() - 1;
-            let b = self.bytes[n];
-            self.bytes = &self.bytes[0..n];
-            Some(b)
+        let (w, lo, hi) = if b >= 0xC2 && b <= 0xDF {
+            (2, 0x80u8, 0xBFu8)
+        } else if b == 0xE0 {
+            (3, 0xA0, 0xBF)
+        } else if b >= 0xE1 && b <= 0xEC || b == 0xEE || b == 0xEF {
+            (3, 0x80, 0xBF)
+        } else if b == 0xED {
+            (3, 0x80, 0x9F)
+        } else if b == 0xF0 {
+            (4, 0x90, 0xBF)
+        } else if b >= 0xF1 && b <= 0xF3 {
+            (4, 0x80, 0xBF)
+        } else if b == 0xF4 {
+            (4, 0x80, 0x8F)
         } else {
-            None
-        }
-    }
-}
-
-impl ExactSizeIterator for Bytes {}
-impl Clone for Bytes {
-    fn clone(&self) -> Bytes {
-        Bytes {
-            bytes: self.bytes,
-            pos: self.pos,
-        }
-    }
-}
-
-impl str {
-    /// Returns an iterator over the substrings of this string slice,
-    /// separated by matches of a pattern, in reverse order.
-    ///
-    /// It yields the same substrings as `str::split`, last first.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<&str> = "Mary had a little lamb".rsplit(' ').collect();
-    /// assert_eq(v, ["lamb", "little", "a", "had", "Mary"]);
-    ///
-    /// let v: Vec<&str> = "lionXXtigerXleopard".rsplit('X').collect();
-    /// assert_eq(v, ["leopard", "tiger", "", "lion"]);
-    ///
-    /// let v: Vec<&str> = "lion::tiger::leopard".rsplit("::").collect();
-    /// assert_eq(v, ["leopard", "tiger", "lion"]);
-    /// ```
-    #[inline]
-    pub fn rsplit<P: Pattern>(&self, pat: P) -> RSplit<P> {
-        RSplit {
-            rest: self,
-            pat,
-            done: false,
-        }
-    }
-
-    /// Returns an iterator over at most `n` substrings of this string
-    /// slice, separated by a pattern, starting from the end of the string.
-    ///
-    /// The last substring returned is the rest of the string (its
-    /// beginning). With `n` 0 the iterator is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<&str> = "Mary had a little lamb".rsplitn(3, ' ').collect();
-    /// assert_eq(v, ["lamb", "little", "Mary had a"]);
-    ///
-    /// let v: Vec<&str> = "lionXXtigerXleopard".rsplitn(3, 'X').collect();
-    /// assert_eq(v, ["leopard", "tiger", "lionX"]);
-    ///
-    /// let v: Vec<&str> = "lion::tiger::leopard".rsplitn(2, "::").collect();
-    /// assert_eq(v, ["leopard", "lion::tiger"]);
-    /// ```
-    #[inline]
-    pub fn rsplitn<P: Pattern>(&self, n: usize, pat: P) -> RSplitN<P> {
-        RSplitN {
-            it: self.rsplit(pat),
-            left: n,
-        }
-    }
-
-    /// Returns an iterator over the substrings of this string slice,
-    /// separated by a pattern, without a trailing empty substring.
-    ///
-    /// Equivalent to `str::split`, except that if the string ends with a
-    /// match (as in a list of terminated items), the empty substring after
-    /// it is skipped.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<&str> = "A.B.".split_terminator('.').collect();
-    /// assert_eq(v, ["A", "B"]);
-    ///
-    /// let v: Vec<&str> = "A..B..".split_terminator(".").collect();
-    /// assert_eq(v, ["A", "", "B", ""]);
-    ///
-    /// let v: Vec<&str> = "A.B:C.D".split_terminator(['.', ':']).collect();
-    /// assert_eq(v, ["A", "B", "C", "D"]);
-    /// ```
-    #[inline]
-    pub fn split_terminator<P: Pattern>(&self, pat: P) -> SplitTerminator<P> {
-        SplitTerminator {
-            it: self.split(pat),
-            peeked: None,
-        }
-    }
-
-    /// Returns an iterator over the substrings of this string slice, each
-    /// ending with a match of a pattern.
-    ///
-    /// Differs from `str::split` in that the matched part is kept, as
-    /// the end of each substring. A match at the end of the string gives no
-    /// empty substring after it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<&str> = "Mary had a little lamb\nlittle lamb\nlittle lamb.\n"
-    ///     .split_inclusive('\n')
-    ///     .collect();
-    /// assert_eq(
-    ///     v,
-    ///     [
-    ///         "Mary had a little lamb\n",
-    ///         "little lamb\n",
-    ///         "little lamb.\n",
-    ///     ],
-    /// );
-    ///
-    /// let v: Vec<&str> = "a1b2c".split_inclusive(|c: char| c.is_numeric()).collect();
-    /// assert_eq(v, ["a1", "b2", "c"]);
-    /// ```
-    #[inline]
-    pub fn split_inclusive<P: Pattern>(&self, pat: P) -> SplitInclusive<P> {
-        SplitInclusive { rest: self, pat }
-    }
-
-    /// Returns an iterator over the words of a string slice, separated by
-    /// ASCII whitespace.
-    ///
-    /// ASCII whitespace is space, tab, newline, form feed and carriage return
-    /// (as `u8::is_ascii_whitespace`); see `str::split_whitespace` for
-    /// Unicode's.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut iter = " Mary   had\ta little  \n\t lamb".split_ascii_whitespace();
-    /// assert_eq(Some("Mary"), iter.next());
-    /// assert_eq(Some("had"), iter.next());
-    /// assert_eq(Some("a"), iter.next());
-    /// assert_eq(Some("little"), iter.next());
-    /// assert_eq(Some("lamb"), iter.next());
-    /// assert_eq(None, iter.next());
-    /// ```
-    #[inline]
-    pub fn split_ascii_whitespace(&self) -> SplitAsciiWhitespace {
-        SplitAsciiWhitespace { rest: self }
-    }
-
-    /// Returns an iterator over the non-overlapping matches of a pattern
-    /// within this string slice.
-    ///
-    /// To only count them, see `str::matches_count`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<&str> = "abcXXXabcYYYabc".matches("abc").collect();
-    /// assert_eq(v, ["abc", "abc", "abc"]);
-    ///
-    /// let v: Vec<&str> = "1abc2abc3".matches(|c: char| c.is_numeric()).collect();
-    /// assert_eq(v, ["1", "2", "3"]);
-    /// ```
-    #[inline]
-    pub fn matches<P: Pattern>(&self, pat: P) -> Matches<P> {
-        Matches {
-            it: self.match_indices(pat),
-        }
-    }
-
-    /// Returns an iterator over the non-overlapping matches of a pattern
-    /// within this string slice, with the byte index where each starts.
-    ///
-    /// When matches overlap, only the first one of them is returned.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<(usize, &str)> = "abcXXXabcYYYabc".match_indices("abc").collect();
-    /// assert_eq(v, [(0, "abc"), (6, "abc"), (12, "abc")]);
-    ///
-    /// let v: Vec<(usize, &str)> = "1abcabc2".match_indices("abc").collect();
-    /// assert_eq(v, [(1, "abc"), (4, "abc")]);
-    ///
-    /// let v: Vec<(usize, &str)> = "ababa".match_indices("aba").collect();
-    /// assert_eq(v, [(0, "aba")]); // only the first `aba`
-    /// ```
-    #[inline]
-    pub fn match_indices<P: Pattern>(&self, pat: P) -> MatchIndices<P> {
-        MatchIndices {
-            s: self,
-            pat,
-            pos: 0,
-        }
-    }
-
-    /// Returns an iterator over the non-overlapping matches of a pattern
-    /// within this string slice, with their byte indices, in reverse order.
-    ///
-    /// When matches overlap, only the last one of them is returned.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v: Vec<(usize, &str)> = "abcXXXabcYYYabc".rmatch_indices("abc").collect();
-    /// assert_eq(v, [(12, "abc"), (6, "abc"), (0, "abc")]);
-    ///
-    /// let v: Vec<(usize, &str)> = "ababa".rmatch_indices("aba").collect();
-    /// assert_eq(v, [(2, "aba")]); // only the last `aba`
-    /// ```
-    #[inline]
-    pub fn rmatch_indices<P: Pattern>(&self, pat: P) -> RMatchIndices<P> {
-        RMatchIndices {
-            s: self,
-            pat,
-            done: false,
-        }
-    }
-
-    /// Returns a string slice with all prefixes and suffixes that match a
-    /// pattern repeatedly removed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("11foo1bar11".trim_matches('1'), "foo1bar");
-    /// assert_eq(
-    ///     "123foo1bar123".trim_matches(|c: char| c.is_numeric()),
-    ///     "foo1bar",
-    /// );
-    /// assert_eq("1foo1barXX".trim_matches(['1', 'X']), "foo1bar");
-    /// assert_eq("xyfooxyxy".trim_matches("xy"), "foo");
-    /// ```
-    #[inline]
-    pub fn trim_matches<P: Pattern>(&self, pat: P) -> &str {
-        self.trim_start_matches(pat).trim_end_matches(pat)
-    }
-
-    /// Replaces the first `count` matches of a pattern with another string.
-    ///
-    /// `replacen` creates a new [`String`] and copies the data from this
-    /// string slice into it, replacing at most `count` matches of the
-    /// pattern by `to`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "foo foo 123 foo";
-    /// assert_eq(s.replacen("foo", "new", 2), "new new 123 foo");
-    /// assert_eq(s.replacen('o', "e", 3), "fee feo 123 foo");
-    /// assert_eq(
-    ///     "foo1bar2".replacen(|c: char| c.is_numeric(), "!", 1),
-    ///     "foo!bar2",
-    /// );
-    ///
-    /// // no match: the string is copied unchanged
-    /// assert_eq(
-    ///     "this is old".replacen("cookie monster", "little lamb", 10),
-    ///     "this is old",
-    /// );
-    /// ```
-    pub fn replacen<P: Pattern>(&self, pat: P, to: &str, count: usize) -> String {
-        let mut out = String::with_capacity(self.len());
-        let mut pos = 0;
-        let mut n = 0;
-        while n < count {
-            match pat.next_match(self, pos) {
-                Some((a, b)) => {
-                    out.push_str(&self[pos..a]);
-                    out.push_str(to);
-                    n += 1;
-                    if b == a {
-                        if a >= self.len() {
-                            return out;
-                        }
-                        let e = next_char(self, a);
-                        out.push_str(&self[a..e]);
-                        pos = e;
-                    } else {
-                        pos = b;
-                    }
-                }
-                None => break,
-            }
-        }
-        out.push_str(&self[pos..]);
-        out
-    }
-
-    /// Returns a subslice of `str` for a range of byte indices.
-    ///
-    /// This is the non-panicking alternative to indexing the `str` with a
-    /// range (`&s[a..b]`). Returns `None` whenever the range is out of
-    /// bounds, reversed, or does not start and end on `char` boundaries.
-    /// Unlike Rust's, it only takes ranges, not a single index.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let v = "🗻∈🌏";
-    /// assert_eq(v.get(0..4), Some("🗻"));
-    /// assert_eq(v.get(4..), Some("∈🌏"));
-    /// assert_eq(v.get(..=3), Some("🗻"));
-    ///
-    /// // indices not on UTF-8 sequence boundaries
-    /// assert(v.get(1..).is_none());
-    /// assert(v.get(..8).is_none());
-    ///
-    /// // out of bounds
-    /// assert(v.get(..42).is_none());
-    /// ```
-    pub fn get<R: crate::ops::RangeBounds<usize>>(&self, range: R) -> Option<&str> {
-        let n = self.len();
-        let start = match range.start_bound() {
-            crate::ops::Bound::Included(s) => *s,
-            crate::ops::Bound::Excluded(s) => *s + 1,
-            crate::ops::Bound::Unbounded => 0,
+            return Err(Utf8Error {
+                valid_up_to: i,
+                error_len: Some(1),
+            });
         };
-        let end = match range.end_bound() {
-            crate::ops::Bound::Included(e) => *e + 1,
-            crate::ops::Bound::Excluded(e) => *e,
-            crate::ops::Bound::Unbounded => n,
-        };
-        if start > end || end > n || !self.is_char_boundary(start) || !self.is_char_boundary(end) {
-            return None;
-        }
-        Some(&self[start..end])
-    }
-
-    /// Divides one string slice into two at a byte index, returning `None`
-    /// if the index is out of bounds or not on a `char` boundary.
-    ///
-    /// The first slice has the bytes `[0, mid)`, the second `[mid, len)`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Per Martin-Löf";
-    /// assert_eq(s.split_at_checked(3), Some(("Per", " Martin-Löf")));
-    ///
-    /// assert_eq(s.split_at_checked(13), None); // inside “ö”
-    /// assert_eq(s.split_at_checked(16), None); // beyond the string length
-    /// ```
-    pub fn split_at_checked(&self, mid: usize) -> Option<(&str, &str)> {
-        if mid > self.len() || !self.is_char_boundary(mid) {
-            return None;
-        }
-        Some((&self[0..mid], &self[mid..]))
-    }
-
-    /// Checks if all characters in this string are within the ASCII range.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let ascii = "hello!\n";
-    /// let non_ascii = "Grüße, Jürgen ❤";
-    ///
-    /// assert(ascii.is_ascii());
-    /// assert(!non_ascii.is_ascii());
-    /// ```
-    #[inline]
-    pub fn is_ascii(&self) -> bool {
-        self.as_bytes().is_ascii()
-    }
-
-    /// Returns a copy of this string where each character is mapped to its
-    /// ASCII upper case equivalent.
-    ///
-    /// ASCII letters `a` to `z` are mapped to `A` to `Z`; other characters
-    /// are unchanged. To uppercase all letters, use `str::to_uppercase`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Grüße, Jürgen ❤";
-    /// assert_eq(s.to_ascii_uppercase(), "GRüßE, JüRGEN ❤");
-    /// ```
-    pub fn to_ascii_uppercase(&self) -> String {
-        let mut s = String::with_capacity(self.len());
-        for c in self.chars() {
-            s.push(c.to_ascii_uppercase());
-        }
-        s
-    }
-
-    /// Returns a copy of this string where each character is mapped to its
-    /// ASCII lower case equivalent.
-    ///
-    /// ASCII letters `A` to `Z` are mapped to `a` to `z`; other characters
-    /// are unchanged. To lowercase all letters, use `str::to_lowercase`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let s = "Grüße, Jürgen ❤";
-    /// assert_eq(s.to_ascii_lowercase(), "grüße, jürgen ❤");
-    /// ```
-    pub fn to_ascii_lowercase(&self) -> String {
-        let mut s = String::with_capacity(self.len());
-        for c in self.chars() {
-            s.push(c.to_ascii_lowercase());
-        }
-        s
-    }
-
-    /// Converts this string to its ASCII upper case equivalent in-place.
-    ///
-    /// ASCII letters `a` to `z` are mapped to `A` to `Z`; other characters
-    /// are unchanged. To return a new uppercased value without modifying the
-    /// existing one, use [`to_ascii_uppercase`](str::to_ascii_uppercase).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut s = String::from("Grüße, Jürgen ❤");
-    /// s.make_ascii_uppercase();
-    /// assert_eq(s, "GRüßE, JüRGEN ❤");
-    /// ```
-    pub fn make_ascii_uppercase(&mut self) {
-        unsafe { self.as_bytes_mut() }.make_ascii_uppercase();
-    }
-
-    /// Converts this string to its ASCII lower case equivalent in-place.
-    ///
-    /// ASCII letters `A` to `Z` are mapped to `a` to `z`; other characters
-    /// are unchanged. To return a new lowercased value without modifying the
-    /// existing one, use [`to_ascii_lowercase`](str::to_ascii_lowercase).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut s = String::from("GRÜßE, JÜRGEN ❤");
-    /// s.make_ascii_lowercase();
-    /// assert_eq(s, "grÜße, jÜrgen ❤");
-    /// ```
-    pub fn make_ascii_lowercase(&mut self) {
-        unsafe { self.as_bytes_mut() }.make_ascii_lowercase();
-    }
-
-    /// Converts a mutable string slice to a mutable byte slice.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the content of the slice is valid UTF-8
-    /// before the borrow ends and the underlying `str` is used.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let mut s = String::from("Hello");
-    /// let bytes = unsafe { s.as_mut_str().as_bytes_mut() };
-    /// bytes[0] = b'J';
-    /// assert_eq(s, "Jello");
-    /// ```
-    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
-        crate::rt::slice_from_raw_mut(self.as_ptr() as *mut u8, self.len())
-    }
-
-    /// Returns the uppercase equivalent of this string slice, as a new
-    /// [`String`].
-    ///
-    /// Each character is mapped with `char::to_uppercase`, so one
-    /// character may become several (`ß` becomes `SS`); characters without
-    /// case are unchanged.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("hello".to_uppercase(), "HELLO");
-    /// assert_eq("tschüß".to_uppercase(), "TSCHÜSS");
-    /// assert_eq("привет".to_uppercase(), "ПРИВЕТ");
-    ///
-    /// // characters without case are not changed
-    /// assert_eq("农历新年".to_uppercase(), "农历新年");
-    /// ```
-    pub fn to_uppercase(&self) -> String {
-        let mut s = String::with_capacity(self.len());
-        for c in self.chars() {
-            if (c as u32) < 128 {
-                s.push(c.to_ascii_uppercase());
-            } else {
-                for u in c.to_uppercase() {
-                    s.push(u);
-                }
+        let mut k = 1;
+        while k < w {
+            if i + k >= n {
+                return Err(Utf8Error {
+                    valid_up_to: i,
+                    error_len: None,
+                });
             }
-        }
-        s
-    }
-
-    /// Returns the lowercase equivalent of this string slice, as a new
-    /// [`String`].
-    ///
-    /// Each character is mapped with `char::to_lowercase`, except that, as in
-    /// Rust, a `Σ` at the end of a word becomes `ς` rather than `σ`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("HELLO".to_lowercase(), "hello");
-    /// assert_eq("ΣΑΣ".to_lowercase(), "σας");
-    /// assert_eq("ΑΣ ΣΑ".to_lowercase(), "ας σα");
-    ///
-    /// // characters without case are not changed
-    /// assert_eq("农历新年".to_lowercase(), "农历新年");
-    /// ```
-    pub fn to_lowercase(&self) -> String {
-        let mut s = String::with_capacity(self.len());
-        for (i, c) in self.char_indices() {
-            if (c as u32) < 128 {
-                s.push(c.to_ascii_lowercase());
-            } else if c == 'Σ'
-                && i > 0
-                && self[0..i].chars().next_back().unwrap().is_alphabetic()
-                && !self[i + 2..].starts_with(|d: char| d.is_alphabetic())
-            {
-                s.push('ς');
+            let c = v[i + k];
+            let ok = if k == 1 {
+                c >= lo && c <= hi
             } else {
-                for l in c.to_lowercase() {
-                    s.push(l);
-                }
+                c & 0xC0 == 0x80
+            };
+            if !ok {
+                return Err(Utf8Error {
+                    valid_up_to: i,
+                    error_len: Some(k as u8),
+                });
             }
+            k += 1;
         }
-        s
+        i += w;
     }
-
-    /// Returns a string slice with leading ASCII whitespace removed.
-    ///
-    /// ASCII whitespace is space, tab, newline, form feed and carriage
-    /// return (as `u8::is_ascii_whitespace`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq(
-    ///     " \t \u{3000}hello world\n".trim_ascii_start(),
-    ///     "\u{3000}hello world\n",
-    /// );
-    /// assert_eq("  ".trim_ascii_start(), "");
-    /// assert_eq("".trim_ascii_start(), "");
-    /// ```
-    pub fn trim_ascii_start(&self) -> &str {
-        let b = self.as_bytes();
-        let mut i = 0;
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        &self[i..]
-    }
-
-    /// Returns a string slice with trailing ASCII whitespace removed.
-    ///
-    /// ASCII whitespace is space, tab, newline, form feed and carriage
-    /// return (as `u8::is_ascii_whitespace`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq(
-    ///     "\r hello world\u{3000}\n ".trim_ascii_end(),
-    ///     "\r hello world\u{3000}",
-    /// );
-    /// assert_eq("  ".trim_ascii_end(), "");
-    /// assert_eq("".trim_ascii_end(), "");
-    /// ```
-    pub fn trim_ascii_end(&self) -> &str {
-        let b = self.as_bytes();
-        let mut n = b.len();
-        while n > 0 && b[n - 1].is_ascii_whitespace() {
-            n -= 1;
-        }
-        &self[0..n]
-    }
-
-    /// Returns a string slice with leading and trailing ASCII whitespace
-    /// removed.
-    ///
-    /// ASCII whitespace is space, tab, newline, form feed and carriage
-    /// return (as `u8::is_ascii_whitespace`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq("\r hello world\n ".trim_ascii(), "hello world");
-    /// assert_eq("  ".trim_ascii(), "");
-    /// assert_eq("".trim_ascii(), "");
-    /// ```
-    #[inline]
-    pub fn trim_ascii(&self) -> &str {
-        self.trim_ascii_start().trim_ascii_end()
-    }
+    Ok(unsafe { from_utf8_unchecked(v) })
 }
 
-impl crate::fmt::Display for ParseBoolError {
-    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-        f.pad("provided string was not `true` or `false`")
-    }
+/// v as a str.
+///
+/// # Safety
+///
+/// v must be UTF-8.
+pub unsafe fn from_utf8_unchecked(v: &[u8]) -> &str {
+    intrinsics::str_from_raw(v.as_ptr(), v.len())
 }
 
-impl crate::error::Error for ParseBoolError {}
+/// The error of str::from_utf8.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Utf8Error {
+    valid_up_to: usize,
+    error_len: Option<u8>,
+}
 
-impl crate::error::Error for ParseFloatError {}
+impl Utf8Error {
+    /// How many bytes from the start are valid UTF-8.
+    pub fn valid_up_to(&self) -> usize {
+        self.valid_up_to
+    }
 
-impl crate::error::Error for ParseIntError {}
+    /// How many bytes after the valid ones are invalid (None: the input
+    /// ended in the middle of a char).
+    pub fn error_len(&self) -> Option<usize> {
+        match self.error_len {
+            Some(n) => Some(n as usize),
+            None => None,
+        }
+    }
+}
 
 impl crate::fmt::Display for Utf8Error {
     fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
-        f.pad("invalid utf-8 sequence")
+        match self.error_len {
+            Some(n) => {
+                f.write_fmt(`invalid utf-8 sequence of ${n} bytes from index ${self.valid_up_to}`)
+            }
+            None => f.write_fmt(`incomplete utf-8 byte sequence from index ${self.valid_up_to}`),
+        }
     }
 }
 
-impl crate::error::Error for Utf8Error {}
+impl SliceIndex<str> for Range<usize> {
+    type Output = str;
+
+    fn get(self, s: &str) -> Option<&str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub(a, b))
+    }
+
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub_mut(a, b))
+    }
+
+    #[track_caller]
+    fn index(self, s: &str) -> &str {
+        let (a, b) = str_index(&self, s);
+        s.sub(a, b)
+    }
+
+    #[track_caller]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        let (a, b) = str_index(&self, s);
+        s.sub_mut(a, b)
+    }
+}
+
+impl SliceIndex<str> for RangeFrom<usize> {
+    type Output = str;
+
+    fn get(self, s: &str) -> Option<&str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub(a, b))
+    }
+
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub_mut(a, b))
+    }
+
+    #[track_caller]
+    fn index(self, s: &str) -> &str {
+        let (a, b) = str_index(&self, s);
+        s.sub(a, b)
+    }
+
+    #[track_caller]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        let (a, b) = str_index(&self, s);
+        s.sub_mut(a, b)
+    }
+}
+
+impl SliceIndex<str> for RangeTo<usize> {
+    type Output = str;
+
+    fn get(self, s: &str) -> Option<&str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub(a, b))
+    }
+
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub_mut(a, b))
+    }
+
+    #[track_caller]
+    fn index(self, s: &str) -> &str {
+        let (a, b) = str_index(&self, s);
+        s.sub(a, b)
+    }
+
+    #[track_caller]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        let (a, b) = str_index(&self, s);
+        s.sub_mut(a, b)
+    }
+}
+
+impl SliceIndex<str> for RangeFull {
+    type Output = str;
+
+    fn get(self, s: &str) -> Option<&str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub(a, b))
+    }
+
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub_mut(a, b))
+    }
+
+    #[track_caller]
+    fn index(self, s: &str) -> &str {
+        let (a, b) = str_index(&self, s);
+        s.sub(a, b)
+    }
+
+    #[track_caller]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        let (a, b) = str_index(&self, s);
+        s.sub_mut(a, b)
+    }
+}
+
+impl SliceIndex<str> for RangeInclusive<usize> {
+    type Output = str;
+
+    fn get(self, s: &str) -> Option<&str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub(a, b))
+    }
+
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub_mut(a, b))
+    }
+
+    #[track_caller]
+    fn index(self, s: &str) -> &str {
+        let (a, b) = str_index(&self, s);
+        s.sub(a, b)
+    }
+
+    #[track_caller]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        let (a, b) = str_index(&self, s);
+        s.sub_mut(a, b)
+    }
+}
+
+impl SliceIndex<str> for RangeToInclusive<usize> {
+    type Output = str;
+
+    fn get(self, s: &str) -> Option<&str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub(a, b))
+    }
+
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        let (a, b) = str_range_in(&self, s)?;
+        Some(s.sub_mut(a, b))
+    }
+
+    #[track_caller]
+    fn index(self, s: &str) -> &str {
+        let (a, b) = str_index(&self, s);
+        s.sub(a, b)
+    }
+
+    #[track_caller]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        let (a, b) = str_index(&self, s);
+        s.sub_mut(a, b)
+    }
+}
+
+// r's bounds if they are in s and char boundaries.
+fn str_range_in<B: Bounds>(r: &B, s: &str) -> Option<(usize, usize)> {
+    let (a, b) = range_in(r, s.len())?;
+    if s.is_char_boundary(a) && s.is_char_boundary(b) {
+        Some((a, b))
+    } else {
+        None
+    }
+}
+
+// r's bounds in s, or Rust's panic if they are not in it or not char
+// boundaries.
+#[track_caller]
+fn str_index<B: Bounds>(r: &B, s: &str) -> (usize, usize) {
+    let (a, b) = match r.bounds(s.len()) {
+        Some(ab) => ab,
+        None => panic("attempted to index str up to maximum usize"),
+    };
+    if a > b || !s.is_char_boundary(a) || !s.is_char_boundary(b) {
+        slice_error_fail(s, a, b);
+    }
+    (a, b)
+}

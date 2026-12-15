@@ -28,10 +28,13 @@
 //! assert_eq(hex::encode(&block), "00112233445566778899aabbccddeeff");
 //! ```
 
+use super::{be32, debug_on, put_be32};
 use crate::{
-    bytes::{be32, put_be32},
+    clone::Clone,
     crypto::aead::InvalidLength,
+    result::Result::{self, Err, Ok},
     sync::LazyLock,
+    vec::Vec,
 };
 
 const SBOX: [u8; 256] = [
@@ -163,7 +166,7 @@ static HW: LazyLock<bool> = LazyLock::new(detect_now);
 
 // (NAVI_DEBUG=noaes: the software code even with the instructions, to test it.)
 fn detect_now() -> bool {
-    if crate::rt::native::debug_on("noaes") {
+    if debug_on("noaes") {
         return false;
     }
     detect()
@@ -223,11 +226,14 @@ impl Key {
             i += 1;
         }
         let mut xk: Vec<u8> = Vec::with_capacity(4 * total);
-        for w in ek.iter() {
-            xk.push((*w >> 24) as u8);
-            xk.push((*w >> 16) as u8);
-            xk.push((*w >> 8) as u8);
-            xk.push(*w as u8);
+        let mut j = 0;
+        while j < ek.len() {
+            let w = ek[j];
+            xk.push((w >> 24) as u8);
+            xk.push((w >> 16) as u8);
+            xk.push((w >> 8) as u8);
+            xk.push(w as u8);
+            j += 1;
         }
         Ok(Key {
             rounds,
@@ -338,8 +344,9 @@ impl Key {
 
     /// Encrypts a 16-byte block in place.
     pub fn encrypt_block(&self, block: &mut [u8]) {
-        let src = block[..16].to_vec();
-        self.encrypt_blocks(src.as_slice(), block);
+        let mut src = [0u8; 16];
+        src.copy_from_slice(&block[..16]);
+        self.encrypt_blocks(&src, block);
     }
 
     /// Decrypts a 16-byte block in place (in software).
@@ -402,7 +409,7 @@ fn hw_encrypt(xk: &[u8], rounds: usize, src: &[u8], dst: &mut [u8], n: usize) {
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn hw_encrypt(xk: &[u8], rounds: usize, src: &[u8], dst: &mut [u8], n: usize) {}
+fn hw_encrypt(_xk: &[u8], _rounds: usize, _src: &[u8], _dst: &mut [u8], _n: usize) {}
 
 /// The AES-128 block cipher (16-byte keys, 16-byte blocks).
 ///

@@ -7,19 +7,16 @@ use crate::io::Read;
 use crate::rand::core::OsError;
 
 #[cfg(target_os = "macos")]
-#[nonblocking]
 extern "C" {
     fn getentropy(buf: *mut u8, n: usize) -> i32;
 }
 
 #[cfg(target_os = "linux")]
-#[nonblocking]
 extern "C" {
     fn syscall(n: i64, ...) -> i64;
 }
 
 #[cfg(target_os = "windows")]
-#[nonblocking]
 extern "C" {
     fn rand_s(v: *mut u32) -> i32;
 }
@@ -37,7 +34,7 @@ pub fn fill(dest: &mut [u8]) -> Result<(), OsError> {
         };
         let r = unsafe { getentropy(dest.as_mut_ptr().add(i), n) };
         if r != 0 {
-            return Err(OsError::new(crate::sys::errno(), "getentropy failed"));
+            return Err(OsError::new(crate::sys::last_errno(), "getentropy failed"));
         }
         i += n;
     }
@@ -69,7 +66,7 @@ pub fn fill(dest: &mut [u8]) -> Result<(), OsError> {
             )
         };
         if r < 0 {
-            let e = crate::sys::errno();
+            let e = crate::sys::last_errno();
             if e == EINTR {
                 continue;
             }
@@ -95,22 +92,13 @@ fn fill_urandom(dest: &mut [u8]) -> Result<(), OsError> {
             ));
         }
     };
-    let r = f.read_exact(dest);
-    f.close();
-    match r {
+    match f.read_exact(dest) {
         Ok(()) => Ok(()),
         Err(e) => Err(OsError::new(
             e.raw_os_error().unwrap_or(0),
             "could not read /dev/urandom",
         )),
     }
-}
-
-// js-wasm32: crypto.getRandomValues (the glue's random import).
-#[cfg(target_os = "js")]
-pub fn fill(dest: &mut [u8]) -> Result<(), OsError> {
-    crate::rt::js::random(dest.as_mut_ptr(), dest.len());
-    Ok(())
 }
 
 #[cfg(target_os = "windows")]

@@ -155,10 +155,6 @@ impl FnGen {
                     m.adr_sym(r, s);
                 }
             }
-            crate::ssa::OP_DEFERREC => {
-                let o = self.defer_slot(v.aux_int);
-                m.addr_of(r, FP, o);
-            }
             crate::ssa::OP_CALLERLOC => m.load(8, r, FP, SLOT_LOC),
             crate::ssa::OP_FRAMEADDR => m.mov(r, FP),
             crate::ssa::OP_STACKPTR => m.mov(r, SP),
@@ -180,9 +176,6 @@ impl FnGen {
             if a.op == crate::ssa::OP_LOCALADDR {
                 return (FP, self.loff[a.aux_int as usize] + off);
             }
-            if a.op == crate::ssa::OP_DEFERREC {
-                return (FP, self.defer_slot(a.aux_int) + off);
-            }
             if a.op == crate::ssa::OP_RESADDR {
                 return (FP, self.res_off + off);
             }
@@ -190,44 +183,16 @@ impl FnGen {
         (self.ssa_in(a, scratch), off)
     }
 
-    /// The blocks' code, in the layout's order (blocklayout), with the
-    /// loop headers' polls and the calls' masks (ssa_masks).
+    /// The blocks' code, in the layout's order (blocklayout).
     pub(crate) fn ssa_blocks(&mut self, sf: Mut<crate::ssa::Func>, fused: &Vec<bool>) {
         let mut m = self.m;
         let al = self.ssa_alloc;
-        // The calls' tags (in emission order) index their masks.
-        let mut masks: Vec<u16> = Vec::new();
-        masks.push(0);
-        // And the spill slots live across each (stack_meta's bitmaps).
-        let mut lives: Vec<Vec<u64>> = Vec::new();
-        lives.push(Vec::new());
-        let mut areas: Vec<Vec<i64>> = Vec::new();
-        areas.push(Vec::new());
-        let mut locals: Vec<Vec<u64>> = Vec::new();
-        locals.push(Vec::new());
         let mut labels: Vec<Label> = Vec::new();
         for _ in sf.blocks.iter() {
             labels.push(m.new_label());
         }
-        let mut call_no = 0i64;
-        // The polls' tags and save area masks.
-        let mut poll_tab: Vec<(i64, u64)> = Vec::new();
-        // Loop headers (a block that dominates a predecessor) check the G's
-        // stack limit as prologues do, so that a loop calling nothing
-        // still stops for a collector (as a JVM's safepoint polls; Go
-        // interrupts the thread instead). Not in the runtime, whose code
-        // relies on having no stopping point between some instructions.
-        // (Code of no owner, generated: no polls, as the runtime's.)
-        let rt = crate::mir::inline::func_in_runtime(self.f, true);
-        // (-d nopoll: none, for comparing.) None on wasm: one thread, so
-        // no collector waits for a loop (as Go's js/wasm).
-        let lay = crate::backend::blocklayout::layout(
-            sf,
-            al,
-            !rt && !self.g.p.own && self.g.ti.loop_polls && !crate::dflags::on("nopoll"),
-        );
+        let lay = crate::backend::blocklayout::layout(sf, al);
         let to = lay.to;
-        let polls = lay.polls;
         let order = lay.order;
         let mut oi = 0;
         while oi < order.len() {
@@ -237,86 +202,20 @@ impl FnGen {
             if bi == 0 {
                 self.ssa_entry_args(sf, b);
             }
-            if polls[bi] {
-                let slow = m.new_label();
-                let back = m.new_label();
-                m.poll_check(slow);
-                m.bind(back);
-                // The poll's own entry, as a call's (docs/
-                // precisestops.md): what is live at the block's start, in
-                // the callee-saved registers (the mask), in the spill slots
-                // and the memory locals; and which words of the morestack
-                // stub's save area (the other registers) hold pointers.
-                masks.push(if bi < al.start_callee.len() {
-                    al.start_callee[bi] as u16
-                } else {
-                    0
-                });
-                lives.push(if bi < al.start_live.len() {
-                    al.start_live[bi].clone()
-                } else {
-                    Vec::new()
-                });
-                areas.push(Vec::new());
-                locals.push(if bi < self.ssa_local_start.len() {
-                    self.ssa_local_start[bi].clone()
-                } else {
-                    Vec::new()
-                });
-                call_no += 1;
-                let mut sm = 0u64;
-                let pr = if bi < al.start_ptrs.len() {
-                    al.start_ptrs[bi]
-                } else {
-                    0
-                };
-                let mut r = 0u32;
-                while r < 64 {
-                    if (pr >> r) & 1 != 0 {
-                        let k = m.ms_slot(r as Reg);
-                        if k >= 0 {
-                            sm = sm | 1u64 << k as u32;
-                        }
-                    }
-                    r += 1;
-                }
-                poll_tab.push((call_no, sm));
-                self.stub_list.push(Stub::Poll(slow, back, call_no));
-            }
             for vv in b.values.iter() {
                 let v = *vv;
                 if self.g.dwarf && v.pos > 0 {
                     self.note_line(v.pos);
                 }
-                if crate::ssa::regalloc::is_call(v) {
-                    masks.push(al.call_mask[v.id as usize] as u16);
-                    lives.push(if (v.id as usize) < al.call_live.len() {
-                        al.call_live[v.id as usize].clone()
-                    } else {
-                        Vec::new()
-                    });
-                    areas.push(self.call_area(v));
-                    locals.push(if (v.id as usize) < self.ssa_local_live.len() {
-                        self.ssa_local_live[v.id as usize].clone()
-                    } else {
-                        Vec::new()
-                    });
-                    call_no += 1;
-                    m.set_tag(call_no);
+                // A call's or panic's tag is its landing pad's index + 1 (D4).
+                self.cur_val_unw = match self.unw_of.get(&v.id) {
+                    Some(u) => *u,
+                    None => -1,
+                };
+                if self.cur_val_unw >= 0 {
+                    m.set_tag(self.cur_val_unw + 1);
                 } else {
                     m.set_tag(-1);
-                }
-                // (Ownership semantics: a call's or panic's tag is its
-                // landing pad's index + 1: D4.)
-                if self.g.p.own {
-                    self.cur_val_unw = match self.unw_of.get(&v.id) {
-                        Some(u) => *u,
-                        None => -1,
-                    };
-                    m.set_tag(self.cur_val_unw + 1);
-                    if self.cur_val_unw < 0 {
-                        m.set_tag(-1);
-                    }
                 }
                 if fused[v.id as usize] {
                     continue;
@@ -331,73 +230,6 @@ impl FnGen {
             self.ssa_block_end(sf, b, &to, &labels, next, fused);
             oi += 1;
         }
-        self.ssa_masks = masks;
-        self.ssa_polls = poll_tab;
-        self.ssa_lives = lives;
-        self.ssa_areas = areas;
-        self.ssa_locals = locals;
-    }
-
-    // The words of the call area (the outgoing area and the buffers at the
-    // frame's bottom) live while call v runs, from SP: a navi call's
-    // arguments there, by its descriptor (not the result it returns in the
-    // buffer: written as it returns, docs/stalewords.md); a C call's pointer
-    // arguments (abi::c_call: the words it takes them from); at a return
-    // that runs the defers, the staged result. Other calls (the runtime's,
-    // panics): [-1], the whole area taken conservatively.
-    fn call_area(&self, v: Mut<crate::ssa::Value>) -> Vec<i64> {
-        let mut out: Vec<i64> = Vec::new();
-        if v.op == crate::ssa::OP_CCALL {
-            if let crate::ssa::Aux::Call(d) = &v.aux {
-                for o in d.out_ptrs.iter() {
-                    out.push(*o / 8);
-                }
-                return out;
-            }
-        }
-        if v.op == crate::ssa::OP_CALL {
-            if let crate::ssa::Aux::Call(d) = &v.aux {
-                for o in d.out_ptrs.iter() {
-                    out.push(*o / 8);
-                }
-                return out;
-            }
-        }
-        if v.op == crate::ssa::OP_RETURN {
-            // (The result's words staged while the defers run, those that
-            // are pointers: ssa_return.)
-            if self.ssa_defers && v.args.len() > 1 {
-                let mut w = 0;
-                while w < 2 && w + 1 < v.args.len() {
-                    if v.args[w].ty == crate::ssa::T_PTR {
-                        out.push((self.frame + self.tmp_off + 8 * w as i64) / 8);
-                    }
-                    w += 1;
-                }
-            }
-            return out;
-        }
-        // The runtime's calls (call_runtime: arguments at SP, the result
-        // made in the buffer when it returns; docs/argslots.md): an
-        // allocation's are integers (or the address of a bitmap in data),
-        // a panic's point to data and it does not return, the deferred
-        // calls' runner takes its record in CTX, a float remainder has
-        // none; the write barrier's first is the address written.
-        if v.op == crate::ssa::OP_ALLOC
-            || v.op == crate::ssa::OP_ALLOCN
-            || v.op == crate::ssa::OP_PANIC
-            || v.op == crate::ssa::OP_RUNDEFERS
-            || v.op == crate::ssa::OP_POPDEFER
-            || v.op == crate::ssa::OP_FREM
-        {
-            return out;
-        }
-        if v.op == crate::ssa::OP_WB {
-            out.push(0);
-            return out;
-        }
-        out.push(-1);
-        out
     }
 
     /// The jump or branch that ends block b (none to the block placed
@@ -701,7 +533,6 @@ impl FnGen {
             | crate::ssa::OP_CONSTPARAM
             | crate::ssa::OP_VTABLE
             | crate::ssa::OP_CLOSURECODE
-            | crate::ssa::OP_DEFERREC
             | crate::ssa::OP_SYMADDR
             | crate::ssa::OP_CALLERLOC
             | crate::ssa::OP_FRAMEADDR
@@ -773,28 +604,10 @@ impl FnGen {
             crate::ssa::OP_LOAD
             | crate::ssa::OP_STORE
             | crate::ssa::OP_MOVE
-            | crate::ssa::OP_ZERO
-            | crate::ssa::OP_WB => self.ssa_memory(v),
+            | crate::ssa::OP_ZERO => self.ssa_memory(v),
             crate::ssa::OP_DISCR | crate::ssa::OP_SETDISCR => self.ssa_discr(v),
-            crate::ssa::OP_ALLOC | crate::ssa::OP_ALLOCN => self.ssa_alloc_object(v),
-            crate::ssa::OP_RUNDEFERS => {
-                let h = self.ssa_in(v.args[0], CTX);
-                if h != CTX {
-                    m.mov(CTX, h);
-                }
-                m.call(&self.g.sym_rundefers);
-            }
             crate::ssa::OP_SELECT => self.ssa_select(v),
             crate::ssa::OP_CALL => self.ssa_call(v),
-            crate::ssa::OP_GETG => {
-                let d = self.ssa_dst(v, V1);
-                m.mov(d, GREG);
-                self.ssa_out(v, d);
-            }
-            crate::ssa::OP_SETG => {
-                let g = self.ssa_in(v.args[0], V1);
-                m.mov(GREG, g);
-            }
             crate::ssa::OP_SPILLREGS
             | crate::ssa::OP_MEMCOPY
             | crate::ssa::OP_MEMFILL
@@ -803,7 +616,6 @@ impl FnGen {
             | crate::ssa::OP_ATOMICADD
             | crate::ssa::OP_ATOMICCAS => self.ssa_system(v),
             crate::ssa::OP_CCALL => self.ssa_ccall(v),
-            crate::ssa::OP_POPDEFER | crate::ssa::OP_DEFER => self.ssa_defer(v),
             crate::ssa::OP_PANIC => self.ssa_panic(v),
             crate::ssa::OP_RETURN => self.ssa_return(v),
             _ => self.g.errorf(
@@ -897,10 +709,6 @@ impl FnGen {
                 }
                 self.zero_mem(BASE, 0, v.aux_int);
             }
-            crate::ssa::OP_WB => {
-                self.ssa_into(v.args[0], BASE);
-                self.write_barrier(v.aux_int);
-            }
             _ => {}
         }
     }
@@ -938,52 +746,6 @@ impl FnGen {
         }
     }
 
-    /// A heap allocation (its pointer words told to the collector); an
-    /// array's (AllocN) by its element's.
-    pub(crate) fn ssa_alloc_object(&mut self, v: Mut<crate::ssa::Value>) {
-        let mut m = self.m;
-        let t = match &v.aux {
-            crate::ssa::Aux::Ty(t) => *t,
-            _ => return,
-        };
-        if v.op == crate::ssa::OP_ALLOCN {
-            // An array of t: its size in V1.
-            let n = self.ssa_in(v.args[0], V1);
-            if n != V1 {
-                m.mov(V1, n);
-            }
-            let (mask, words) = self.ptr_mask(t);
-            if mask == 0 && words != 0 {
-                m.store(8, V1, SP, 0);
-                m.mov_imm(V1, 1);
-                m.store(1, V1, SP, 8);
-                self.call_runtime("gc_alloc");
-            } else if words == 0 {
-                if let Some((sym, w)) = self.ptr_bitmap(t) {
-                    self.call_alloc_bitmap("gc_alloc_array", &sym, w);
-                } else {
-                    m.store(8, V1, SP, 0);
-                    m.store_zero(1, SP, 8);
-                    self.call_runtime("gc_alloc");
-                }
-            } else {
-                self.call_alloc_with("gc_alloc_array", mask, words);
-            }
-            return;
-        }
-        let (mask, words) = self.ptr_mask(t);
-        let bm = if words == 0 { self.ptr_bitmap(t) } else { None };
-        if let Some((sym, w)) = bm {
-            m.mov_imm(V1, v.aux_int);
-            self.call_alloc_bitmap("gc_alloc_typed", &sym, w);
-        } else if mask == 0 || words == 0 {
-            self.call_alloc(v.aux_int, mask == 0);
-        } else {
-            m.mov_imm(V1, v.aux_int);
-            self.call_alloc_typed(mask, words);
-        }
-    }
-
     /// A panic: an index out of bounds (aux_int 1) or with a message.
     pub(crate) fn ssa_panic(&mut self, v: Mut<crate::ssa::Value>) {
         let mut m = self.m;
@@ -1011,32 +773,6 @@ impl FnGen {
         self.call_panic(msg.as_str(), v.pos);
     }
 
-    /// Runs the frame's deferred calls (only a function that defers any
-    /// has them).
-    pub(crate) fn ssa_run_defers(&mut self) {
-        if !self.ssa_defers {
-            return;
-        }
-        let mut m = self.m;
-        m.load(8, CTX, FP, SLOT_DEFERS);
-        let skip = m.new_label();
-        m.branch_zero(CTX, skip);
-        m.call(&self.g.sym_rundefers);
-        m.bind(skip);
-    }
-
-    /// The frame offset of defer record k (ssa_defer_records).
-    pub(crate) fn defer_slot(&mut self, k: i64) -> i64 {
-        for d in self.defer_slots.iter() {
-            if d.0 as i64 == k {
-                return d.1;
-            }
-        }
-        self.g
-            .errorf(`${self.f.name}: defer record ${k} has no slot`.to_string());
-        0
-    }
-
     pub(crate) fn f_values(&self, id: i64) -> Mut<crate::ssa::Value> {
         self.ssa_func.unwrap().values[id as usize]
     }
@@ -1048,35 +784,12 @@ impl FnGen {
         self.size(t) == 16
     }
 
-    /// The out-of-line stubs (stack growth, panics).
+    /// The out-of-line panic stubs.
     pub(crate) fn emit_stubs(&mut self) {
         let mut m = self.m;
         let mut k = 0;
         while k < self.stub_list.len() {
             match &self.stub_list[k] {
-                Stub::Overflow(l, resume, need) => {
-                    let (l, resume, need) = (*l, *resume, *need);
-                    m.bind(l);
-                    m.set_tag(0);
-                    // Register arguments go to their stack slots around
-                    // morestack (Go spills them likewise): a moved stack
-                    // has the caller's outgoing area adjusted, not these
-                    // registers.
-                    self.ssa_spill_args(true);
-                    m.mov_imm(I1, need);
-                    m.call_morestack();
-                    self.ssa_spill_args(false);
-                    m.jump(resume);
-                }
-                Stub::Poll(l, back, tag) => {
-                    let (l, back, tag) = (*l, *back, *tag);
-                    m.bind(l);
-                    // The loop's frame by the poll's own entry, the saved
-                    // registers by its mask (docs/precisestops.md).
-                    m.set_tag(tag);
-                    m.call_poll();
-                    m.jump(back);
-                }
                 Stub::Panic {
                     label,
                     msg,
@@ -1085,11 +798,7 @@ impl FnGen {
                 } => {
                     let (label, ms, pos, unw) = (*label, msg.clone(), *pos, *unw);
                     m.bind(label);
-                    m.set_tag(if self.g.p.own && unw >= 0 {
-                        unw + 1
-                    } else {
-                        -1
-                    });
+                    m.set_tag(if unw >= 0 { unw + 1 } else { -1 });
                     if self.g.dwarf && pos > 0 {
                         self.note_line(pos);
                     }

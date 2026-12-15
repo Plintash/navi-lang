@@ -7,7 +7,7 @@ use super::{
     parse::{Hir, INF, Look},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Inst {
     /// A match of the pattern with this index (always 0 but in a RegexSet).
     Match(usize),
@@ -149,7 +149,7 @@ impl Compiler {
         let d = self.pc() - from;
         let mut i = from;
         while i < to {
-            let inst = match self.insts[i].clone() {
+            let inst = match self.insts[i] {
                 Inst::Split(x, y) => Inst::Split(x + d, y + d),
                 Inst::Jmp(x) => Inst::Jmp(x + d),
                 other => other,
@@ -253,11 +253,11 @@ impl Compiler {
                     | Look::WordEndHalf(false) => self.has_word = true,
                     _ => {}
                 }
-                self.emit(Inst::Look(l.clone()))?;
+                self.emit(Inst::Look(*l))?;
             }
             Hir::Capture(sub, i) => {
                 self.emit(Inst::Save(2 * *i))?;
-                self.c(*sub)?;
+                self.c(&**sub)?;
                 self.emit(Inst::Save(2 * *i + 1))?;
             }
             Hir::Concat(xs) => {
@@ -283,7 +283,7 @@ impl Compiler {
                     self.set(*j, Inst::Jmp(end));
                 }
             }
-            Hir::Repeat(sub, min, max, greedy) => self.repeat(*sub, *min, *max, *greedy)?,
+            Hir::Repeat(sub, min, max, greedy) => self.repeat(&**sub, *min, *max, *greedy)?,
         }
         Ok(())
     }
@@ -300,7 +300,6 @@ pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
         has_word: false,
     };
     let n = hirs.len();
-    let mut jumps: Vec<usize> = Vec::new();
     let mut k = 0;
     while k < n {
         let s = if k + 1 < n { c.emit(Inst::Fail)? } else { 0 };
@@ -369,7 +368,7 @@ pub fn compile(hirs: &[Hir], ncap: usize, limit: usize) -> Result<Prog, Error> {
 fn anchored(h: &Hir) -> bool {
     match h {
         Hir::Look(Look::Start) => true,
-        Hir::Capture(sub, _) => anchored(*sub),
+        Hir::Capture(sub, _) => anchored(&**sub),
         Hir::Concat(xs) => xs.len() > 0 && anchored(&xs[0]),
         Hir::Alt(xs) => {
             for x in xs.iter() {
@@ -401,7 +400,7 @@ fn literal_prefix(h: &Hir, out: &mut String) -> (bool, bool) {
         },
         Hir::Look(_) => (true, false),
         Hir::Capture(sub, _) => {
-            let (open, _) = literal_prefix(*sub, out);
+            let (open, _) = literal_prefix(&**sub, out);
             (open, false)
         }
         Hir::Concat(xs) => {
@@ -419,7 +418,7 @@ fn literal_prefix(h: &Hir, out: &mut String) -> (bool, bool) {
         }
         Hir::Repeat(sub, min, _, _) => {
             if *min > 0 {
-                literal_prefix(*sub, out);
+                literal_prefix(&**sub, out);
             }
             (false, false)
         }
@@ -433,7 +432,7 @@ fn first_chars(h: &Hir) -> (CharSet, bool) {
         Hir::Empty | Hir::Look(_) => (CharSet::new(), true),
         Hir::Lit(c) => (CharSet::range(*c, *c), false),
         Hir::Class(s) => (s.clone(), false),
-        Hir::Capture(sub, _) => first_chars(*sub),
+        Hir::Capture(sub, _) => first_chars(&**sub),
         Hir::Concat(xs) => {
             let mut acc = CharSet::new();
             for x in xs.iter() {
@@ -458,7 +457,7 @@ fn first_chars(h: &Hir) -> (CharSet, bool) {
             (acc, empty)
         }
         Hir::Repeat(sub, min, _, _) => {
-            let (s, e) = first_chars(*sub);
+            let (s, e) = first_chars(&**sub);
             (s, e || *min == 0)
         }
     }

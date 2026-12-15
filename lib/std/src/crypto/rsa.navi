@@ -53,7 +53,7 @@ use crate::{
 
 /// A bad key or a signature that does not verify (as the crate's
 /// `rsa::Error`, without detail for signatures).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The key is malformed, too small or inconsistent, or too small for
     /// the scheme and hash.
@@ -291,13 +291,15 @@ fn crt_of(p: &[u8], q: &[u8], dp: &[u8], dq: &[u8], qinv: &[u8]) -> Option<Crt> 
         return None;
     }
     let qi = pm.from_be(qinv)?;
+    let qinv_mont = pm.to_mont(&qi);
+    let q_limbs = qm.value();
     Some(Crt {
-        p: pm.clone(),
-        q: qm.clone(),
+        p: pm,
+        q: qm,
         dp: strip(dp),
         dq: strip(dq),
-        qinv: pm.to_mont(&qi),
-        q_limbs: qm.value(),
+        qinv: qinv_mont,
+        q_limbs,
     })
 }
 
@@ -588,7 +590,7 @@ impl SignatureScheme for Pkcs1v15Sign {
 }
 
 /// PSS signatures (RFC 8017 8.1), MGF1 with the same hash.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Pss {
     hash: fn(&[u8]) -> Vec<u8>,
     hash_len: usize,
@@ -596,12 +598,16 @@ pub struct Pss {
     salt_len: Option<usize>,
 }
 
+fn digest_fn<D: Digest>(b: &[u8]) -> Vec<u8> {
+    D::digest(b)
+}
+
 impl Pss {
     /// For hashes by D, the salt as long as the hash (as the crate's, and
     /// TLS 1.3's).
     pub fn new<D: Digest>() -> Pss {
         Pss {
-            hash: |b: &[u8]| -> Vec<u8> { D::digest(b) },
+            hash: digest_fn::<D>,
             hash_len: D::OUTPUT_SIZE,
             salt_len: Some(D::OUTPUT_SIZE),
         }
@@ -610,7 +616,7 @@ impl Pss {
     /// With a salt of len bytes.
     pub fn new_with_salt<D: Digest>(len: usize) -> Pss {
         Pss {
-            hash: |b: &[u8]| -> Vec<u8> { D::digest(b) },
+            hash: digest_fn::<D>,
             hash_len: D::OUTPUT_SIZE,
             salt_len: Some(len),
         }
@@ -619,7 +625,7 @@ impl Pss {
     /// With a salt of any length (as Go's PSSSaltLengthAuto).
     pub fn new_with_any_salt<D: Digest>() -> Pss {
         Pss {
-            hash: |b: &[u8]| -> Vec<u8> { D::digest(b) },
+            hash: digest_fn::<D>,
             hash_len: D::OUTPUT_SIZE,
             salt_len: None,
         }

@@ -13,6 +13,10 @@
 //! in advance; [`to_value`] and [`from_value`] convert between it and
 //! other types without going through text.
 //!
+//! [`from_str`] and [`from_slice`] support zero-copy deserialization of
+//! borrowed types such as `&'de str` and `#[serde(borrow)] Cow<'de, str>`
+//! when input strings contain no escape sequences.
+//!
 //! The types map to JSON as in serde's data model:
 //!
 //! - `bool`, integers and floats are JSON booleans and numbers (NaN and the
@@ -52,21 +56,36 @@
 mod read;
 
 use self::read::MapKey;
-pub use self::read::{Deserializer, IoRead, Read, SliceRead, StrRead, StreamDeserializer};
+pub use self::read::{Deserializer, IoRead, Read, Reference, SliceRead, StrRead, StreamDeserializer};
 use crate::{
+    clone::Clone,
+    cmp::{Eq, PartialEq},
     collections::BTreeMap,
+    convert::{From, Into},
+    default::Default,
     fmt::{self, Debug, Display},
     io,
+    iter::{ExactSizeIterator, IntoIterator, Iterator},
+    marker::{Copy, Sized},
+    option::Option::{self, None, Some},
+    panic::panic,
+    result::Result::{self as StdResult, Err, Ok},
     serde::{
         de::{
-            self, Deserialize, EnumAccess, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
+            self, Deserialize, DeserializeOwned, DeserializeSeed, EnumAccess, MapAccess, SeqAccess,
+            Unexpected, VariantAccess, Visitor,
         },
         ser::{
             self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
             SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer as _,
         },
     },
+    string::{String, ToString},
+    vec::Vec,
 };
+
+/// Alias for a `Result` with the error type [`Error`].
+pub type Result<T> = StdResult<T, Error>;
 
 /// An error writing or reading JSON.
 ///
@@ -96,7 +115,6 @@ use crate::{
 ///     "json: invalid value: integer `300`, expected u8 at offset 3",
 /// );
 /// ```
-#[derive(Clone)]
 pub struct Error {
     msg: String,
     // The byte offset in the input (usize::MAX: none).
@@ -109,7 +127,7 @@ pub struct Error {
 }
 
 /// The kinds of [`Error`] (serde_json's `Category`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     /// Reading or writing the underlying stream failed.
     Io,
@@ -193,7 +211,7 @@ impl Error {
     /// );
     /// ```
     pub fn classify(&self) -> Category {
-        self.category.clone()
+        self.category
     }
 
     /// The line of the input where the error was found, from 1 (0 for an
@@ -226,7 +244,7 @@ impl Error {
         }
     }
 
-    fn io(e: io::Error) -> Error {
+    pub(crate) fn io(e: io::Error) -> Error {
         let mut x = error(e.to_string(), usize::MAX, Category::Io);
         x.io = Some(e);
         x
@@ -259,6 +277,16 @@ impl ser::Error for Error {
 impl de::Error for Error {
     fn custom<T: Display>(msg: T) -> Error {
         error(`json: ${msg}`.to_string(), usize::MAX, Category::Data)
+    }
+}
+
+impl crate::error::Error for Error {
+    /// The I/O error, for an error of the reader or writer.
+    fn source(&self) -> Option<&(dyn crate::error::Error + 'static)> {
+        match &self.io {
+            Some(e) => Some(e),
+            None => None,
+        }
     }
 }
 
@@ -297,21 +325,21 @@ impl de::Error for Error {
 /// assert_eq(json::to_string(&Some(1.5)).unwrap(), "1.5");
 /// assert_eq(json::to_string(&(1, "a", true)).unwrap(), "[1,\"a\",true]");
 /// ```
-pub fn to_string<T: Serialize>(x: &T) -> Result<String, Error> {
+pub fn to_string<T: Serialize + ?Sized>(x: &T) -> Result<String> {
     let v = to_buf(x, CompactFormatter)?;
     Ok(unsafe { String::from_utf8_unchecked(v) })
 }
 
 // x's text in a buffer (to_vec's and to_string's: no writer).
-fn to_buf<T: Serialize, F: Formatter>(x: &T, formatter: F) -> Result<Vec<u8>, Error> {
-    let ser = &mut Serializer {
+fn to_buf<T: Serialize + ?Sized, F: Formatter>(x: &T, formatter: F) -> Result<Vec<u8>> {
+    let mut ser = Serializer {
         writer: io::sink(),
         formatter,
         out: Vec::with_capacity(128),
         depth: 0,
         keep: true,
     };
-    x.serialize(&mut *ser)?;
+    x.serialize(&mut ser)?;
     Ok(ser.out)
 }
 
@@ -339,12 +367,16 @@ fn to_buf<T: Serialize, F: Formatter>(x: &T, formatter: F) -> Result<Vec<u8>, Er
 /// let s = json::to_string_pretty(&Point { x: 1, y: 2 }).unwrap();
 /// assert_eq(s, "{\n  \"x\": 1,\n  \"y\": 2\n}");
 /// ```
-pub fn to_string_pretty<T: Serialize>(x: &T) -> Result<String, Error> {
+pub fn to_string_pretty<T: Serialize + ?Sized>(x: &T) -> Result<String> {
     let v = to_buf(x, PrettyFormatter::new())?;
     Ok(unsafe { String::from_utf8_unchecked(v) })
 }
 
 /// Deserializes a value of type `T` from a string of JSON text.
+///
+/// Strings without escape sequences may be borrowed directly from `s` for
+/// zero-copy deserialization into types containing `&'a str` or
+/// `#[serde(borrow)] Cow<'a, str>`.
 ///
 /// Whitespace is allowed around the value; anything else after it is an
 /// error. Unknown fields of a struct are skipped (unless the struct has
@@ -386,12 +418,13 @@ pub fn to_string_pretty<T: Serialize>(x: &T) -> Result<String, Error> {
 /// assert(json::from_str::<Point>("{\"x\": 1}").is_err());
 /// assert(json::from_str::<i32>("1 2").is_err());
 /// ```
-pub fn from_str<T: Deserialize>(s: &str) -> Result<T, Error> {
+pub fn from_str<'a, T: Deserialize<'a>>(s: &'a str) -> Result<T> {
     read::from_trait(Deserializer::from_str(s))
 }
 
 /// Deserializes a value of type `T` from bytes of JSON text (as
-/// [`from_str`]; bytes that are not UTF-8 are an error).
+/// [`from_str`]; bytes that are not UTF-8 are an error). Strings without
+/// escape sequences may be borrowed directly from `v`.
 ///
 /// # Examples
 ///
@@ -402,7 +435,7 @@ pub fn from_str<T: Deserialize>(s: &str) -> Result<T, Error> {
 /// assert_eq(v, [1, 2]);
 /// assert(json::from_slice::<String>(b"\"\xff\"").is_err());
 /// ```
-pub fn from_slice<T: Deserialize>(v: &[u8]) -> Result<T, Error> {
+pub fn from_slice<'a, T: Deserialize<'a>>(v: &'a [u8]) -> Result<T> {
     read::from_trait(Deserializer::from_slice(v))
 }
 
@@ -427,7 +460,7 @@ pub fn from_slice<T: Deserialize>(v: &[u8]) -> Result<T, Error> {
 /// let v: json::Value = json::from_reader(r).unwrap();
 /// assert_eq(v.get("a").unwrap().as_i64(), Some(1));
 /// ```
-pub fn from_reader<R: io::Read, T: Deserialize>(rdr: R) -> Result<T, Error> {
+pub fn from_reader<R: io::Read, T: DeserializeOwned>(rdr: R) -> Result<T> {
     read::from_trait(Deserializer::from_reader(rdr))
 }
 
@@ -440,13 +473,13 @@ pub fn from_reader<R: io::Read, T: Deserialize>(rdr: R) -> Result<T, Error> {
 ///
 /// assert_eq(json::to_vec(&[1, 2]).unwrap(), b"[1,2]".to_vec());
 /// ```
-pub fn to_vec<T: Serialize>(x: &T) -> Result<Vec<u8>, Error> {
+pub fn to_vec<T: Serialize + ?Sized>(x: &T) -> Result<Vec<u8>> {
     to_buf(x, CompactFormatter)
 }
 
 /// Serializes a value as a pretty-printed JSON byte vector (as
 /// [`to_string_pretty`]).
-pub fn to_vec_pretty<T: Serialize>(x: &T) -> Result<Vec<u8>, Error> {
+pub fn to_vec_pretty<T: Serialize + ?Sized>(x: &T) -> Result<Vec<u8>> {
     to_buf(x, PrettyFormatter::new())
 }
 
@@ -471,16 +504,16 @@ pub fn to_vec_pretty<T: Serialize>(x: &T) -> Result<Vec<u8>, Error> {
 /// json::to_writer(&mut out, &(1, "a")).unwrap();
 /// assert_eq(out, b"[1,\"a\"]".to_vec());
 /// ```
-pub fn to_writer<W: io::Write, T: Serialize>(writer: W, x: &T) -> Result<(), Error> {
-    let ser = &mut Serializer::new(writer);
-    x.serialize(ser)
+pub fn to_writer<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -> Result<()> {
+    let mut ser = Serializer::new(writer);
+    x.serialize(&mut ser)
 }
 
 /// Serializes a value as pretty-printed JSON into a writer (as
 /// [`to_string_pretty`] and [`to_writer`]).
-pub fn to_writer_pretty<W: io::Write, T: Serialize>(writer: W, x: &T) -> Result<(), Error> {
-    let ser = &mut Serializer::pretty(writer);
-    x.serialize(ser)
+pub fn to_writer_pretty<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -> Result<()> {
+    let mut ser = Serializer::pretty(writer);
+    x.serialize(&mut ser)
 }
 
 // --- Writing -----------------------------------------------------------------
@@ -534,12 +567,29 @@ impl<W: io::Write> Serializer<W> {
     }
 }
 
-impl<W: io::Write> Serializer<W, PrettyFormatter> {
+impl<W: io::Write> Serializer<W, PrettyFormatter<'static>> {
     /// A serializer writing pretty-printed JSON into `writer`: each array
     /// element and object member on a line of its own, indented by two
     /// spaces per level (as [`to_string_pretty`]).
-    pub fn pretty(writer: W) -> Serializer<W, PrettyFormatter> {
+    pub fn pretty(writer: W) -> Serializer<W, PrettyFormatter<'static>> {
         Serializer::with_formatter(writer, PrettyFormatter::new())
+    }
+}
+
+impl<W, F> Serializer<W, F> {
+    /// Returns a reference to the underlying writer.
+    pub fn get_ref(&self) -> &W {
+        &self.writer
+    }
+
+    /// Returns a mutable reference to the underlying writer.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// The writer, which has the text of the values written.
+    pub fn into_inner(self) -> W {
+        self.writer
     }
 }
 
@@ -572,13 +622,8 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
         }
     }
 
-    /// The writer, which has the text of the values written.
-    pub fn into_inner(self) -> W {
-        self.writer
-    }
-
     // Hands the text gathered to the writer.
-    fn hand(&mut self) -> Result<(), Error> {
+    fn hand(&mut self) -> Result<()> {
         if self.keep || self.out.len() == 0 {
             return Ok(());
         }
@@ -592,7 +637,7 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
 
     // Before an element: once SPILL bytes have gathered, they go to the
     // writer.
-    fn spill(&mut self) -> Result<(), Error> {
+    fn spill(&mut self) -> Result<()> {
         if self.out.len() >= SPILL {
             return self.hand();
         }
@@ -601,7 +646,7 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
 
     // After a value: a whole one (nothing open around it) goes to the
     // writer.
-    fn done(&mut self) -> Result<(), Error> {
+    fn done(&mut self) -> Result<()> {
         if self.depth == 0 {
             return self.hand();
         }
@@ -652,7 +697,7 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
     }
 
     // A key and what follows it, before the value.
-    fn key(&mut self, k: &str, first: bool) -> Result<(), Error> {
+    fn key(&mut self, k: &str, first: bool) -> Result<()> {
         self.spill()?;
         self.formatter.begin_object_key(&mut self.out, first);
         self.string(k);
@@ -662,13 +707,13 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
     }
 
     // {"variant": (the content follows)
-    fn variant_open(&mut self, variant: &str) -> Result<(), Error> {
+    fn variant_open(&mut self, variant: &str) -> Result<()> {
         self.open(false);
         self.key(variant, true)
     }
 
     // The } of {"variant": content}.
-    fn variant_close(&mut self) -> Result<(), Error> {
+    fn variant_close(&mut self) -> Result<()> {
         self.formatter.end_object_value(&mut self.out);
         self.depth -= 1;
         self.formatter.end_object(&mut self.out);
@@ -676,7 +721,7 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
     }
 }
 
-const HEX: &[u8] = "0123456789abcdef".as_bytes();
+const HEX: &[u8] = b"0123456789abcdef";
 
 // How much text gathers before a Serializer hands it to its writer.
 const SPILL: usize = 32768;
@@ -706,7 +751,7 @@ pub trait Formatter {
     }
 
     /// After an element.
-    fn end_array_value(&mut self, out: &mut Vec<u8>) {}
+    fn end_array_value(&mut self, _out: &mut Vec<u8>) {}
 
     /// Before an object's first member: `{`.
     fn begin_object(&mut self, out: &mut Vec<u8>) {
@@ -726,7 +771,7 @@ pub trait Formatter {
     }
 
     /// After a member's key.
-    fn end_object_key(&mut self, out: &mut Vec<u8>) {}
+    fn end_object_key(&mut self, _out: &mut Vec<u8>) {}
 
     /// Before a member's value: `:`.
     fn begin_object_value(&mut self, out: &mut Vec<u8>) {
@@ -734,7 +779,7 @@ pub trait Formatter {
     }
 
     /// After a member's value.
-    fn end_object_value(&mut self, out: &mut Vec<u8>) {}
+    fn end_object_value(&mut self, _out: &mut Vec<u8>) {}
 }
 
 /// Compact JSON: no whitespace (serde_json's `CompactFormatter`).
@@ -748,21 +793,23 @@ impl Formatter for CompactFormatter {}
 /// (two spaces by default), `": "` after a key, and `[]` and `{}` for
 /// empty arrays and objects.
 #[derive(Clone, Debug)]
-pub struct PrettyFormatter {
-    indent: &[u8],
+pub struct PrettyFormatter<'a> {
+    indent: &'a [u8],
     current_indent: usize,
     has_value: bool,
 }
 
-impl PrettyFormatter {
+impl PrettyFormatter<'static> {
     /// Two spaces per level.
-    pub fn new() -> PrettyFormatter {
-        PrettyFormatter::with_indent("  ".as_bytes())
+    pub fn new() -> PrettyFormatter<'static> {
+        PrettyFormatter::with_indent(b"  ")
     }
+}
 
+impl<'a> PrettyFormatter<'a> {
     /// `indent` per level (spaces or tabs: it is put into the text as it
     /// is).
-    pub fn with_indent(indent: &[u8]) -> PrettyFormatter {
+    pub fn with_indent(indent: &'a [u8]) -> PrettyFormatter<'a> {
         PrettyFormatter {
             indent,
             current_indent: 0,
@@ -780,13 +827,13 @@ impl PrettyFormatter {
     }
 }
 
-impl Default for PrettyFormatter {
-    fn default() -> PrettyFormatter {
+impl Default for PrettyFormatter<'static> {
+    fn default() -> PrettyFormatter<'static> {
         PrettyFormatter::new()
     }
 }
 
-impl Formatter for PrettyFormatter {
+impl<'a> Formatter for PrettyFormatter<'a> {
     fn begin_array(&mut self, out: &mut Vec<u8>) {
         self.current_indent += 1;
         self.has_value = false;
@@ -808,7 +855,7 @@ impl Formatter for PrettyFormatter {
         self.newline(out);
     }
 
-    fn end_array_value(&mut self, out: &mut Vec<u8>) {
+    fn end_array_value(&mut self, _out: &mut Vec<u8>) {
         self.has_value = true;
     }
 
@@ -837,7 +884,7 @@ impl Formatter for PrettyFormatter {
         out.extend_from_slice(": ".as_bytes());
     }
 
-    fn end_object_value(&mut self, out: &mut Vec<u8>) {
+    fn end_object_value(&mut self, _out: &mut Vec<u8>) {
         self.has_value = true;
     }
 }
@@ -849,18 +896,18 @@ impl Formatter for PrettyFormatter {
 /// other compound serializers of [`crate::serde::ser`]; `end` writes the
 /// closing `]` or `}` (for an enum variant's content, also the `}` of the
 /// `{"Variant": ...}` around it).
-pub struct Compound<W, F> {
-    ser: &mut Serializer<W, F>,
+pub struct Compound<'a, W, F> {
+    ser: &'a mut Serializer<W, F>,
     first: bool,
     array: bool,
     variant: bool,
 }
 
-fn compound<W: io::Write, F: Formatter>(
-    ser: &mut Serializer<W, F>,
+fn compound<'a, W: io::Write, F: Formatter>(
+    ser: &'a mut Serializer<W, F>,
     array: bool,
     variant: bool,
-) -> Compound<W, F> {
+) -> Compound<'a, W, F> {
     ser.open(array);
     Compound {
         ser,
@@ -870,8 +917,8 @@ fn compound<W: io::Write, F: Formatter>(
     }
 }
 
-impl<W: io::Write, F: Formatter> Compound<W, F> {
-    fn element<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+impl<'a, W: io::Write, F: Formatter> Compound<'a, W, F> {
+    fn element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.ser.spill()?;
         self.ser
             .formatter
@@ -882,7 +929,7 @@ impl<W: io::Write, F: Formatter> Compound<W, F> {
         Ok(())
     }
 
-    fn field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+    fn field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
         self.ser.key(key, self.first)?;
         self.first = false;
         value.serialize(&mut *self.ser)?;
@@ -890,7 +937,7 @@ impl<W: io::Write, F: Formatter> Compound<W, F> {
         Ok(())
     }
 
-    fn finish(self) -> Result<(), Error> {
+    fn finish(self) -> Result<()> {
         let ser = self.ser;
         ser.depth -= 1;
         if self.array {
@@ -905,24 +952,24 @@ impl<W: io::Write, F: Formatter> Compound<W, F> {
     }
 }
 
-impl<W: io::Write, F: Formatter> ser::Serializer for &mut Serializer<W, F> {
+impl<'a, W: io::Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
     type Ok = ();
     type Error = Error;
-    type SerializeSeq = Compound<W, F>;
-    type SerializeTuple = Compound<W, F>;
-    type SerializeTupleStruct = Compound<W, F>;
-    type SerializeTupleVariant = Compound<W, F>;
-    type SerializeMap = Compound<W, F>;
-    type SerializeStruct = Compound<W, F>;
-    type SerializeStructVariant = Compound<W, F>;
+    type SerializeSeq = Compound<'a, W, F>;
+    type SerializeTuple = Compound<'a, W, F>;
+    type SerializeTupleStruct = Compound<'a, W, F>;
+    type SerializeTupleVariant = Compound<'a, W, F>;
+    type SerializeMap = Compound<'a, W, F>;
+    type SerializeStruct = Compound<'a, W, F>;
+    type SerializeStructVariant = Compound<'a, W, F>;
 
-    fn serialize_bool(self, v: bool) -> Result<(), Error> {
+    fn serialize_bool(self, v: bool) -> Result<()> {
         self.out
             .extend_from_slice(if v { "true" } else { "false" }.as_bytes());
         self.done()
     }
 
-    fn serialize_i64(self, v: i64) -> Result<(), Error> {
+    fn serialize_i64(self, v: i64) -> Result<()> {
         if v < 0 {
             self.out.push(b'-');
         }
@@ -930,37 +977,37 @@ impl<W: io::Write, F: Formatter> ser::Serializer for &mut Serializer<W, F> {
         self.done()
     }
 
-    fn serialize_u64(self, v: u64) -> Result<(), Error> {
+    fn serialize_u64(self, v: u64) -> Result<()> {
         push_u64(&mut self.out, v);
         self.done()
     }
 
-    fn serialize_i128(self, v: i128) -> Result<(), Error> {
+    fn serialize_i128(self, v: i128) -> Result<()> {
         self.out.extend_from_slice(`${v}`.to_string().as_bytes());
         self.done()
     }
 
-    fn serialize_u128(self, v: u128) -> Result<(), Error> {
+    fn serialize_u128(self, v: u128) -> Result<()> {
         self.out.extend_from_slice(`${v}`.to_string().as_bytes());
         self.done()
     }
 
-    fn serialize_f32(self, v: f32) -> Result<(), Error> {
+    fn serialize_f32(self, v: f32) -> Result<()> {
         push_float(&mut self.out, v as f64, 16);
         self.done()
     }
 
-    fn serialize_f64(self, v: f64) -> Result<(), Error> {
+    fn serialize_f64(self, v: f64) -> Result<()> {
         push_float(&mut self.out, v, 0);
         self.done()
     }
 
-    fn serialize_str(self, v: &str) -> Result<(), Error> {
+    fn serialize_str(self, v: &str) -> Result<()> {
         self.string(v);
         self.done()
     }
 
-    fn serialize_bytes(self, v: &[u8]) -> Result<(), Error> {
+    fn serialize_bytes(self, v: &[u8]) -> Result<()> {
         let mut c = compound(self, true, false);
         for b in v.iter() {
             c.element(b)?;
@@ -968,143 +1015,143 @@ impl<W: io::Write, F: Formatter> ser::Serializer for &mut Serializer<W, F> {
         c.finish()
     }
 
-    fn serialize_none(self) -> Result<(), Error> {
+    fn serialize_none(self) -> Result<()> {
         self.serialize_unit()
     }
 
-    fn serialize_some<T: Serialize>(self, value: &T) -> Result<(), Error> {
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
         value.serialize(self)
     }
 
-    fn serialize_unit(self) -> Result<(), Error> {
+    fn serialize_unit(self) -> Result<()> {
         self.out.extend_from_slice("null".as_bytes());
         self.done()
     }
 
-    fn serialize_unit_struct(self, name: &str) -> Result<(), Error> {
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
         self.serialize_unit()
     }
 
-    fn serialize_unit_variant(
-        self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-    ) -> Result<(), Error> {
+    fn serialize_unit_variant(self, _name: &str, _variant_index: u32, variant: &str) -> Result<()> {
         self.serialize_str(variant)
     }
 
-    fn serialize_newtype_struct<T: Serialize>(self, name: &str, value: &T) -> Result<(), Error> {
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &str, value: &T) -> Result<()> {
         value.serialize(self)
     }
 
-    fn serialize_newtype_variant<T: Serialize>(
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
         value: &T,
-    ) -> Result<(), Error> {
+    ) -> Result<()> {
         self.variant_open(variant)?;
         value.serialize(&mut *self)?;
         self.variant_close()
     }
 
-    fn serialize_seq(self, len: Option<usize>) -> Result<Compound<W, F>, Error> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
         Ok(compound(self, true, false))
     }
 
-    fn serialize_tuple(self, len: usize) -> Result<Compound<W, F>, Error> {
+    fn serialize_tuple(self, _len: usize) -> Result<Compound<'a, W, F>> {
         Ok(compound(self, true, false))
     }
 
-    fn serialize_tuple_struct(self, name: &str, len: usize) -> Result<Compound<W, F>, Error> {
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
         Ok(compound(self, true, false))
     }
 
     fn serialize_tuple_variant(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
-        len: usize,
-    ) -> Result<Compound<W, F>, Error> {
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
         self.variant_open(variant)?;
         Ok(compound(self, true, true))
     }
 
-    fn serialize_map(self, len: Option<usize>) -> Result<Compound<W, F>, Error> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
         Ok(compound(self, false, false))
     }
 
-    fn serialize_struct(self, name: &str, len: usize) -> Result<Compound<W, F>, Error> {
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
         Ok(compound(self, false, false))
     }
 
     fn serialize_struct_variant(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
-        len: usize,
-    ) -> Result<Compound<W, F>, Error> {
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
         self.variant_open(variant)?;
         Ok(compound(self, false, true))
     }
 }
 
-impl<W: io::Write, F: Formatter> SerializeSeq for Compound<W, F> {
+impl<'a, W: io::Write, F: Formatter> SerializeSeq for Compound<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<(), Error> {
+    fn end(self) -> Result<()> {
         self.finish()
     }
 }
 
-impl<W: io::Write, F: Formatter> SerializeTuple for Compound<W, F> {
+impl<'a, W: io::Write, F: Formatter> SerializeTuple for Compound<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<(), Error> {
+    fn end(self) -> Result<()> {
         self.finish()
     }
 }
 
-impl<W: io::Write, F: Formatter> SerializeTupleStruct for Compound<W, F> {
+impl<'a, W: io::Write, F: Formatter> SerializeTupleStruct for Compound<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<(), Error> {
+    fn end(self) -> Result<()> {
         self.finish()
     }
 }
 
-impl<W: io::Write, F: Formatter> SerializeTupleVariant for Compound<W, F> {
+impl<'a, W: io::Write, F: Formatter> SerializeTupleVariant for Compound<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<(), Error> {
+    fn end(self) -> Result<()> {
         self.finish()
     }
 }
 
-impl<W: io::Write, F: Formatter> SerializeMap for Compound<W, F> {
+impl<'a, W: io::Write, F: Formatter> SerializeMap for Compound<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    fn serialize_key<T: Serialize>(&mut self, key: &T) -> Result<(), Error> {
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
         self.ser.spill()?;
         self.ser
             .formatter
@@ -1118,37 +1165,39 @@ impl<W: io::Write, F: Formatter> SerializeMap for Compound<W, F> {
         Ok(())
     }
 
-    fn serialize_value<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         value.serialize(&mut *self.ser)?;
         self.ser.formatter.end_object_value(&mut self.ser.out);
         Ok(())
     }
 
-    fn end(self) -> Result<(), Error> {
+    fn end(self) -> Result<()> {
         self.finish()
     }
 }
 
-impl<W: io::Write, F: Formatter> SerializeStruct for Compound<W, F> {
+impl<'a, W: io::Write, F: Formatter> SerializeStruct for Compound<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
         self.field(key, value)
     }
 
-    fn end(self) -> Result<(), Error> {
+    fn end(self) -> Result<()> {
         self.finish()
     }
 }
 
-impl<W: io::Write, F: Formatter> SerializeStructVariant for Compound<W, F> {
+impl<'a, W: io::Write, F: Formatter> SerializeStructVariant for Compound<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
         self.field(key, value)
     }
 
-    fn end(self) -> Result<(), Error> {
+    fn end(self) -> Result<()> {
         self.finish()
     }
 }
@@ -1199,26 +1248,26 @@ fn key_error() -> Error {
 }
 
 // A map's key: a string, an integer, a bool or a char (written as a string).
-struct KeyWriter<W, F> {
-    ser: &mut Serializer<W, F>,
+struct KeyWriter<'a, W, F> {
+    ser: &'a mut Serializer<W, F>,
 }
 
-impl<W: io::Write, F: Formatter> ser::Serializer for KeyWriter<W, F> {
+impl<'a, W: io::Write, F: Formatter> ser::Serializer for KeyWriter<'a, W, F> {
     type Ok = ();
     type Error = Error;
-    type SerializeSeq = Compound<W, F>;
-    type SerializeTuple = Compound<W, F>;
-    type SerializeTupleStruct = Compound<W, F>;
-    type SerializeTupleVariant = Compound<W, F>;
-    type SerializeMap = Compound<W, F>;
-    type SerializeStruct = Compound<W, F>;
-    type SerializeStructVariant = Compound<W, F>;
+    type SerializeSeq = Compound<'a, W, F>;
+    type SerializeTuple = Compound<'a, W, F>;
+    type SerializeTupleStruct = Compound<'a, W, F>;
+    type SerializeTupleVariant = Compound<'a, W, F>;
+    type SerializeMap = Compound<'a, W, F>;
+    type SerializeStruct = Compound<'a, W, F>;
+    type SerializeStructVariant = Compound<'a, W, F>;
 
-    fn serialize_bool(self, v: bool) -> Result<(), Error> {
+    fn serialize_bool(self, v: bool) -> Result<()> {
         self.serialize_str(if v { "true" } else { "false" })
     }
 
-    fn serialize_i64(self, v: i64) -> Result<(), Error> {
+    fn serialize_i64(self, v: i64) -> Result<()> {
         let out = &mut self.ser.out;
         out.push(b'"');
         if v < 0 {
@@ -1229,7 +1278,7 @@ impl<W: io::Write, F: Formatter> ser::Serializer for KeyWriter<W, F> {
         Ok(())
     }
 
-    fn serialize_u64(self, v: u64) -> Result<(), Error> {
+    fn serialize_u64(self, v: u64) -> Result<()> {
         let out = &mut self.ser.out;
         out.push(b'"');
         push_u64(out, v);
@@ -1237,115 +1286,111 @@ impl<W: io::Write, F: Formatter> ser::Serializer for KeyWriter<W, F> {
         Ok(())
     }
 
-    fn serialize_i128(self, v: i128) -> Result<(), Error> {
+    fn serialize_i128(self, v: i128) -> Result<()> {
         self.serialize_str(`${v}`.to_string().as_str())
     }
 
-    fn serialize_u128(self, v: u128) -> Result<(), Error> {
+    fn serialize_u128(self, v: u128) -> Result<()> {
         self.serialize_str(`${v}`.to_string().as_str())
     }
 
-    fn serialize_f64(self, v: f64) -> Result<(), Error> {
+    fn serialize_f64(self, _v: f64) -> Result<()> {
         Err(key_error())
     }
 
-    fn serialize_str(self, v: &str) -> Result<(), Error> {
+    fn serialize_str(self, v: &str) -> Result<()> {
         self.ser.string(v);
         Ok(())
     }
 
-    fn serialize_bytes(self, v: &[u8]) -> Result<(), Error> {
+    fn serialize_bytes(self, _v: &[u8]) -> Result<()> {
         Err(key_error())
     }
 
-    fn serialize_none(self) -> Result<(), Error> {
+    fn serialize_none(self) -> Result<()> {
         Err(key_error())
     }
 
-    fn serialize_some<T: Serialize>(self, value: &T) -> Result<(), Error> {
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
         value.serialize(self)
     }
 
-    fn serialize_unit(self) -> Result<(), Error> {
+    fn serialize_unit(self) -> Result<()> {
         Err(key_error())
     }
 
-    fn serialize_unit_struct(self, name: &str) -> Result<(), Error> {
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
         Err(key_error())
     }
 
-    fn serialize_unit_variant(
-        self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-    ) -> Result<(), Error> {
+    fn serialize_unit_variant(self, _name: &str, _variant_index: u32, variant: &str) -> Result<()> {
         self.serialize_str(variant)
     }
 
-    fn serialize_newtype_struct<T: Serialize>(self, name: &str, value: &T) -> Result<(), Error> {
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &str, value: &T) -> Result<()> {
         value.serialize(self)
     }
 
-    fn serialize_newtype_variant<T: Serialize>(
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-        value: &T,
-    ) -> Result<(), Error> {
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _value: &T,
+    ) -> Result<()> {
         Err(key_error())
     }
 
-    fn serialize_seq(self, len: Option<usize>) -> Result<Compound<W, F>, Error> {
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
         Err(key_error())
     }
 
-    fn serialize_tuple(self, len: usize) -> Result<Compound<W, F>, Error> {
+    fn serialize_tuple(self, _len: usize) -> Result<Compound<'a, W, F>> {
         Err(key_error())
     }
 
-    fn serialize_tuple_struct(self, name: &str, len: usize) -> Result<Compound<W, F>, Error> {
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
         Err(key_error())
     }
 
     fn serialize_tuple_variant(
         self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-        len: usize,
-    ) -> Result<Compound<W, F>, Error> {
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
         Err(key_error())
     }
 
-    fn serialize_map(self, len: Option<usize>) -> Result<Compound<W, F>, Error> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<Compound<'a, W, F>> {
         Err(key_error())
     }
 
-    fn serialize_struct(self, name: &str, len: usize) -> Result<Compound<W, F>, Error> {
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<Compound<'a, W, F>> {
         Err(key_error())
     }
 
     fn serialize_struct_variant(
         self,
-        name: &str,
-        variant_index: u32,
-        variant: &str,
-        len: usize,
-    ) -> Result<Compound<W, F>, Error> {
+        _name: &str,
+        _variant_index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<Compound<'a, W, F>> {
         Err(key_error())
     }
 }
 
-// A variant's name (of the text or a Value), as an identifier.
+// A variant's name (of a Value), as an identifier.
 struct Name {
     s: String,
 }
 
-impl de::Deserializer for Name {
+impl<'de> de::Deserializer<'de> for Name {
     type Error = Error;
-    fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         v.visit_string(self.s)
     }
 }
@@ -1636,7 +1681,7 @@ impl Value {
     /// let v: Value = json::from_str("{\"b\": 2, \"a\": 1}").unwrap();
     /// let o = v.as_object().unwrap();
     /// assert_eq(o.len(), 2);
-    /// assert_eq(o.get(&"a".to_string()).unwrap().as_i64(), Some(1));
+    /// assert_eq(o.get("a").unwrap().as_i64(), Some(1));
     /// ```
     pub fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
         match self {
@@ -1688,7 +1733,7 @@ impl Display for Value {
 }
 
 impl Serialize for Number {
-    fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: ser::Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
         match self {
             Number::PosInt(n) => s.serialize_u64(*n),
             Number::NegInt(n) => s.serialize_i64(*n),
@@ -1698,7 +1743,7 @@ impl Serialize for Number {
 }
 
 impl Serialize for Value {
-    fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: ser::Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
         match self {
             Value::Null => s.serialize_unit(),
             Value::Bool(b) => s.serialize_bool(*b),
@@ -1712,17 +1757,18 @@ impl Serialize for Value {
 
 struct ValueVisitor;
 
-impl Visitor for ValueVisitor {
+impl<'de> Visitor<'de> for ValueVisitor {
     type Value = Value;
+
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("any JSON value")
     }
 
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+    fn visit_bool<E: de::Error>(self, v: bool) -> StdResult<Value, E> {
         Ok(Value::Bool(v))
     }
 
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+    fn visit_i64<E: de::Error>(self, v: i64) -> StdResult<Value, E> {
         Ok(Value::Number(if v < 0 {
             Number::NegInt(v)
         } else {
@@ -1730,55 +1776,53 @@ impl Visitor for ValueVisitor {
         }))
     }
 
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+    fn visit_u64<E: de::Error>(self, v: u64) -> StdResult<Value, E> {
         Ok(Value::Number(Number::PosInt(v)))
     }
 
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+    fn visit_f64<E: de::Error>(self, v: f64) -> StdResult<Value, E> {
         Ok(Value::Number(Number::Float(v)))
     }
 
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+    fn visit_str<E: de::Error>(self, v: &str) -> StdResult<Value, E> {
         Ok(Value::String(v.to_string()))
     }
 
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
+    fn visit_string<E: de::Error>(self, v: String) -> StdResult<Value, E> {
         Ok(Value::String(v))
     }
 
-    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+    fn visit_none<E: de::Error>(self) -> StdResult<Value, E> {
         Ok(Value::Null)
     }
 
-    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+    fn visit_unit<E: de::Error>(self) -> StdResult<Value, E> {
         Ok(Value::Null)
     }
 
-    fn visit_some<D: de::Deserializer>(self, d: D) -> Result<Value, D::Error> {
+    fn visit_some<D: de::Deserializer<'de>>(self, d: D) -> StdResult<Value, D::Error> {
         Value::deserialize(d)
     }
 
-    fn visit_seq<A: SeqAccess>(self, seq: A) -> Result<Value, A::Error> {
-        let mut s = seq;
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> StdResult<Value, A::Error> {
         let mut out = Vec::new();
-        while let Some(x) = s.next_element::<Value>()? {
+        while let Some(x) = seq.next_element::<Value>()? {
             out.push(x);
         }
         Ok(Value::Array(out))
     }
 
-    fn visit_map<A: MapAccess>(self, map: A) -> Result<Value, A::Error> {
-        let mut m = map;
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> StdResult<Value, A::Error> {
         let mut out = BTreeMap::new();
-        while let Some((k, v)) = m.next_entry::<String, Value>()? {
+        while let Some((k, v)) = map.next_entry::<String, Value>()? {
             out.insert(k, v);
         }
         Ok(Value::Object(out))
     }
 }
 
-impl Deserialize for Value {
-    fn deserialize<D: de::Deserializer>(d: D) -> Result<Value, D::Error> {
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> StdResult<Value, D::Error> {
         d.deserialize_any(ValueVisitor)
     }
 }
@@ -1826,7 +1870,7 @@ pub type Map<K, V> = BTreeMap<K, V>;
 /// assert_eq(v[0].as_i64(), Some(1));
 /// assert_eq(v[1], Value::from("a"));
 /// ```
-pub fn to_value<T: Serialize>(x: &T) -> Result<Value, Error> {
+pub fn to_value<T: Serialize + ?Sized>(x: &T) -> Result<Value> {
     x.serialize(ValueSerializer)
 }
 
@@ -1863,20 +1907,20 @@ pub fn to_value<T: Serialize>(x: &T) -> Result<Value, Error> {
 /// );
 /// assert(json::from_value::<u8>(Value::from(300)).is_err());
 /// ```
-pub fn from_value<T: Deserialize>(v: Value) -> Result<T, Error> {
-    T::deserialize(v)
+pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T> {
+    T::deserialize(value)
 }
 
 impl Value {
     // What the value is, for an error.
-    fn unexpected(&self) -> Unexpected {
+    fn unexpected(&self) -> Unexpected<'_> {
         match self {
             Value::Null => Unexpected::Unit,
             Value::Bool(b) => Unexpected::Bool(*b),
             Value::Number(Number::PosInt(n)) => Unexpected::Unsigned(*n),
             Value::Number(Number::NegInt(n)) => Unexpected::Signed(*n),
             Value::Number(Number::Float(x)) => Unexpected::Float(*x),
-            Value::String(s) => Unexpected::Str(s.clone()),
+            Value::String(s) => Unexpected::Str(s.as_str()),
             Value::Array(_) => Unexpected::Seq,
             Value::Object(_) => Unexpected::Map,
         }
@@ -1885,7 +1929,7 @@ impl Value {
 
 impl Number {
     // The number to a visitor, as the reader gives it.
-    fn visit<V: Visitor>(&self, v: V) -> Result<V::Value, Error> {
+    fn visit<'de, V: Visitor<'de>>(&self, v: V) -> Result<V::Value> {
         match self {
             Number::PosInt(n) => v.visit_u64(*n),
             Number::NegInt(n) => v.visit_i64(*n),
@@ -1899,39 +1943,28 @@ fn wrong_type(v: &Value, what: &str) -> Error {
     invalid_type(v.unexpected(), what)
 }
 
-fn invalid_type(u: Unexpected, what: &str) -> Error {
-    <Error as de::Error>::invalid_type(u, &Want { s: what })
+fn invalid_type(u: Unexpected<'_>, what: &str) -> Error {
+    <Error as de::Error>::invalid_type(u, &what)
 }
 
-fn invalid_value(u: Unexpected, what: &str) -> Error {
-    <Error as de::Error>::invalid_value(u, &Want { s: what })
+fn invalid_value(u: Unexpected<'_>, what: &str) -> Error {
+    <Error as de::Error>::invalid_value(u, &what)
 }
 
 fn invalid_length(len: usize, what: &str) -> Error {
-    <Error as de::Error>::invalid_length(len, &Want { s: what })
+    <Error as de::Error>::invalid_length(len, &what)
 }
 
-// What was expected, for an error's message.
-struct Want {
-    s: &str,
-}
-
-impl de::Expected for Want {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(self.s)
-    }
-}
-
-// --- Value as a Deserializer
-// --------------------------------------------------
+// --- Value as a Deserializer -------------------------------------------------
 
 /// A `Value` is a [`Deserializer`](crate::serde::Deserializer) (as
-/// serde_json's): [`from_value`] reads any `T: Deserialize` from one, taking
-/// its strings without copying them. `&Value` is one too, leaving the value as
-/// it is.
-impl de::Deserializer for Value {
+/// serde_json's): [`from_value`] reads any `T: DeserializeOwned` from one,
+/// taking its strings without copying them. `&'de Value` is one too, leaving
+/// the value as it is and borrowing its strings for `'de`.
+impl<'de> de::Deserializer<'de> for Value {
     type Error = Error;
-    fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         match self {
             Value::Null => v.visit_unit(),
             Value::Bool(b) => v.visit_bool(b),
@@ -1945,23 +1978,23 @@ impl de::Deserializer for Value {
         }
     }
 
-    fn deserialize_option<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         match self {
             Value::Null => v.visit_none(),
             x => v.visit_some(x),
         }
     }
 
-    fn deserialize_newtype_struct<V: Visitor>(self, name: &str, v: V) -> Result<V::Value, Error> {
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &str, v: V) -> Result<V::Value> {
         v.visit_newtype_struct(self)
     }
 
-    fn deserialize_enum<V: Visitor>(
+    fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &str,
-        variants: &[&str],
+        _name: &str,
+        _variants: &[&str],
         v: V,
-    ) -> Result<V::Value, Error> {
+    ) -> Result<V::Value> {
         match self {
             Value::String(s) => v.visit_enum(ValueEnum {
                 variant: s,
@@ -1969,7 +2002,7 @@ impl de::Deserializer for Value {
             }),
             Value::Object(o) => {
                 if o.len() != 1 {
-                    return Err(invalid_value(Unexpected::Map, &"a map with a single key"));
+                    return Err(invalid_value(Unexpected::Map, "a map with a single key"));
                 }
                 let (k, x) = o.into_iter().next().unwrap();
                 v.visit_enum(ValueEnum {
@@ -1981,37 +2014,40 @@ impl de::Deserializer for Value {
         }
     }
 
-    fn deserialize_ignored_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         v.visit_unit()
     }
 }
 
 // An array's elements to the visitor, which must take all of them.
-fn visit_array<V: Visitor>(a: Vec<Value>, v: V) -> Result<V::Value, Error> {
+fn visit_array<'de, V: Visitor<'de>>(a: Vec<Value>, v: V) -> Result<V::Value> {
     let len = a.len();
     let mut taken = 0;
-    let at = &mut taken;
-    let out = v.visit_seq(Elements { items: a, at })?;
-    if *at < len {
-        return Err(invalid_length(len, &"fewer elements in array"));
+    let out = v.visit_seq(Elements {
+        items: a,
+        at: &mut taken,
+    })?;
+    if taken < len {
+        return Err(invalid_length(len, "fewer elements in array"));
     }
     Ok(out)
 }
 
-struct Elements {
+struct Elements<'a> {
     items: Vec<Value>,
-    at: &mut usize,
+    at: &'a mut usize,
 }
 
-impl SeqAccess for Elements {
+impl<'de, 'a> SeqAccess<'de> for Elements<'a> {
     type Error = Error;
-    fn next_element<T: Deserialize>(&mut self) -> Result<Option<T>, Error> {
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
         let i = *self.at;
         if i >= self.items.len() {
             return Ok(None);
         }
         *self.at = i + 1;
-        Ok(Some(T::deserialize(self.items[i].take())?))
+        Ok(Some(seed.deserialize(self.items[i].take())?))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -2024,14 +2060,15 @@ struct Entries {
     value: Option<Value>,
 }
 
-impl MapAccess for Entries {
+impl<'de> MapAccess<'de> for Entries {
     type Error = Error;
-    fn next_key<K: Deserialize>(&mut self) -> Result<Option<K>, Error> {
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
         match self.it.next() {
             Some((k, x)) => {
                 self.value = Some(x);
-                Ok(Some(K::deserialize(MapKey {
-                    s: k.as_str(),
+                Ok(Some(seed.deserialize(MapKey {
+                    s: Reference::Copied(k.as_str()),
                     at: usize::MAX,
                 })?))
             }
@@ -2039,9 +2076,9 @@ impl MapAccess for Entries {
         }
     }
 
-    fn next_value<V: Deserialize>(&mut self) -> Result<V, Error> {
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
         match self.value.take() {
-            Some(x) => V::deserialize(x),
+            Some(x) => seed.deserialize(x),
             None => Err(<Error as de::Error>::custom("value is missing")),
         }
     }
@@ -2057,11 +2094,12 @@ struct ValueEnum {
     value: Option<Value>,
 }
 
-impl EnumAccess for ValueEnum {
+impl<'de> EnumAccess<'de> for ValueEnum {
     type Error = Error;
     type Variant = ValueVariant;
-    fn variant<V: Deserialize>(self) -> Result<(V, ValueVariant), Error> {
-        let v = V::deserialize(Name { s: self.variant })?;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, ValueVariant)> {
+        let v = seed.deserialize(Name { s: self.variant })?;
         Ok((v, ValueVariant { value: self.value }))
     }
 }
@@ -2070,31 +2108,32 @@ struct ValueVariant {
     value: Option<Value>,
 }
 
-impl VariantAccess for ValueVariant {
+impl<'de> VariantAccess<'de> for ValueVariant {
     type Error = Error;
-    fn unit_variant(self) -> Result<(), Error> {
+
+    fn unit_variant(self) -> Result<()> {
         match self.value {
             None | Some(Value::Null) => Ok(()),
             Some(x) => Err(wrong_type(&x, "unit variant")),
         }
     }
 
-    fn newtype_variant<T: Deserialize>(self) -> Result<T, Error> {
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
         match self.value {
-            Some(x) => T::deserialize(x),
-            None => Err(invalid_type(Unexpected::UnitVariant, &"newtype variant")),
+            Some(x) => seed.deserialize(x),
+            None => Err(invalid_type(Unexpected::UnitVariant, "newtype variant")),
         }
     }
 
-    fn tuple_variant<V: Visitor>(self, len: usize, v: V) -> Result<V::Value, Error> {
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value> {
         match self.value {
             Some(Value::Array(a)) => visit_array(a, v),
             Some(x) => Err(wrong_type(&x, "tuple variant")),
-            None => Err(invalid_type(Unexpected::UnitVariant, &"tuple variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "tuple variant")),
         }
     }
 
-    fn struct_variant<V: Visitor>(self, fields: &[&str], v: V) -> Result<V::Value, Error> {
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], v: V) -> Result<V::Value> {
         match self.value {
             Some(Value::Object(o)) => v.visit_map(Entries {
                 it: o.into_iter(),
@@ -2102,20 +2141,21 @@ impl VariantAccess for ValueVariant {
             }),
             Some(Value::Array(a)) => visit_array(a, v),
             Some(x) => Err(wrong_type(&x, "struct variant")),
-            None => Err(invalid_type(Unexpected::UnitVariant, &"struct variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "struct variant")),
         }
     }
 }
 
-impl de::Deserializer for &Value {
+impl<'de> de::Deserializer<'de> for &'de Value {
     type Error = Error;
-    fn deserialize_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         match self {
             Value::Null => v.visit_unit(),
             Value::Bool(b) => v.visit_bool(*b),
             Value::Number(n) => n.visit(v),
-            Value::String(s) => v.visit_str(s.as_str()),
-            Value::Array(a) => visit_array_ref(a, v),
+            Value::String(s) => v.visit_borrowed_str(s.as_str()),
+            Value::Array(a) => visit_array_ref(a.as_slice(), v),
             Value::Object(o) => v.visit_map(EntriesRef {
                 it: o.iter(),
                 value: None,
@@ -2123,23 +2163,23 @@ impl de::Deserializer for &Value {
         }
     }
 
-    fn deserialize_option<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         match self {
             Value::Null => v.visit_none(),
             _ => v.visit_some(self),
         }
     }
 
-    fn deserialize_newtype_struct<V: Visitor>(self, name: &str, v: V) -> Result<V::Value, Error> {
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &str, v: V) -> Result<V::Value> {
         v.visit_newtype_struct(self)
     }
 
-    fn deserialize_enum<V: Visitor>(
+    fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &str,
-        variants: &[&str],
+        _name: &str,
+        _variants: &[&str],
         v: V,
-    ) -> Result<V::Value, Error> {
+    ) -> Result<V::Value> {
         match self {
             Value::String(s) => v.visit_enum(ValueEnumRef {
                 variant: s.as_str(),
@@ -2147,7 +2187,7 @@ impl de::Deserializer for &Value {
             }),
             Value::Object(o) => {
                 if o.len() != 1 {
-                    return Err(invalid_value(Unexpected::Map, &"a map with a single key"));
+                    return Err(invalid_value(Unexpected::Map, "a map with a single key"));
                 }
                 let (k, x) = o.iter().next().unwrap();
                 v.visit_enum(ValueEnumRef {
@@ -2159,35 +2199,38 @@ impl de::Deserializer for &Value {
         }
     }
 
-    fn deserialize_ignored_any<V: Visitor>(self, v: V) -> Result<V::Value, Error> {
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value> {
         v.visit_unit()
     }
 }
 
-fn visit_array_ref<V: Visitor>(a: &Vec<Value>, v: V) -> Result<V::Value, Error> {
+fn visit_array_ref<'de, V: Visitor<'de>>(a: &'de [Value], v: V) -> Result<V::Value> {
     let mut taken = 0;
-    let at = &mut taken;
-    let out = v.visit_seq(ElementsRef { items: a, at })?;
-    if *at < a.len() {
-        return Err(invalid_length(a.len(), &"fewer elements in array"));
+    let out = v.visit_seq(ElementsRef {
+        items: a,
+        at: &mut taken,
+    })?;
+    if taken < a.len() {
+        return Err(invalid_length(a.len(), "fewer elements in array"));
     }
     Ok(out)
 }
 
-struct ElementsRef {
-    items: &Vec<Value>,
-    at: &mut usize,
+struct ElementsRef<'de, 'a> {
+    items: &'de [Value],
+    at: &'a mut usize,
 }
 
-impl SeqAccess for ElementsRef {
+impl<'de, 'a> SeqAccess<'de> for ElementsRef<'de, 'a> {
     type Error = Error;
-    fn next_element<T: Deserialize>(&mut self) -> Result<Option<T>, Error> {
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
         let i = *self.at;
         if i >= self.items.len() {
             return Ok(None);
         }
         *self.at = i + 1;
-        Ok(Some(T::deserialize(&self.items[i])?))
+        Ok(Some(seed.deserialize(&self.items[i])?))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -2195,19 +2238,20 @@ impl SeqAccess for ElementsRef {
     }
 }
 
-struct EntriesRef {
-    it: crate::collections::btree_map::Iter<String, Value>,
-    value: Option<&Value>,
+struct EntriesRef<'de> {
+    it: crate::collections::btree_map::Iter<'de, String, Value>,
+    value: Option<&'de Value>,
 }
 
-impl MapAccess for EntriesRef {
+impl<'de> MapAccess<'de> for EntriesRef<'de> {
     type Error = Error;
-    fn next_key<K: Deserialize>(&mut self) -> Result<Option<K>, Error> {
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
         match self.it.next() {
             Some((k, x)) => {
                 self.value = Some(x);
-                Ok(Some(K::deserialize(MapKey {
-                    s: k.as_str(),
+                Ok(Some(seed.deserialize(MapKey {
+                    s: Reference::Borrowed(k.as_str()),
                     at: usize::MAX,
                 })?))
             }
@@ -2215,9 +2259,9 @@ impl MapAccess for EntriesRef {
         }
     }
 
-    fn next_value<V: Deserialize>(&mut self) -> Result<V, Error> {
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
         match self.value.take() {
-            Some(x) => V::deserialize(x),
+            Some(x) => seed.deserialize(x),
             None => Err(<Error as de::Error>::custom("value is missing")),
         }
     }
@@ -2227,66 +2271,70 @@ impl MapAccess for EntriesRef {
     }
 }
 
-struct ValueEnumRef {
-    variant: &str,
-    value: Option<&Value>,
+struct ValueEnumRef<'de> {
+    variant: &'de str,
+    value: Option<&'de Value>,
 }
 
-impl EnumAccess for ValueEnumRef {
+impl<'de> EnumAccess<'de> for ValueEnumRef<'de> {
     type Error = Error;
-    type Variant = ValueVariantRef;
-    fn variant<V: Deserialize>(self) -> Result<(V, ValueVariantRef), Error> {
-        let v = V::deserialize(MapKey {
-            s: self.variant,
+    type Variant = ValueVariantRef<'de>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, ValueVariantRef<'de>)> {
+        let v = seed.deserialize(MapKey {
+            s: Reference::Borrowed(self.variant),
             at: usize::MAX,
         })?;
         Ok((v, ValueVariantRef { value: self.value }))
     }
 }
 
-struct ValueVariantRef {
-    value: Option<&Value>,
+struct ValueVariantRef<'de> {
+    value: Option<&'de Value>,
 }
 
-impl VariantAccess for ValueVariantRef {
+impl<'de> VariantAccess<'de> for ValueVariantRef<'de> {
     type Error = Error;
-    fn unit_variant(self) -> Result<(), Error> {
+
+    fn unit_variant(self) -> Result<()> {
         match self.value {
             None | Some(Value::Null) => Ok(()),
             Some(x) => Err(wrong_type(x, "unit variant")),
         }
     }
 
-    fn newtype_variant<T: Deserialize>(self) -> Result<T, Error> {
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
         match self.value {
-            Some(x) => T::deserialize(x),
-            None => Err(invalid_type(Unexpected::UnitVariant, &"newtype variant")),
+            Some(x) => seed.deserialize(x),
+            None => Err(invalid_type(Unexpected::UnitVariant, "newtype variant")),
         }
     }
 
-    fn tuple_variant<V: Visitor>(self, len: usize, v: V) -> Result<V::Value, Error> {
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value> {
         match self.value {
-            Some(Value::Array(a)) => visit_array_ref(a, v),
+            Some(Value::Array(a)) => visit_array_ref(a.as_slice(), v),
             Some(x) => Err(wrong_type(x, "tuple variant")),
-            None => Err(invalid_type(Unexpected::UnitVariant, &"tuple variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "tuple variant")),
         }
     }
 
-    fn struct_variant<V: Visitor>(self, fields: &[&str], v: V) -> Result<V::Value, Error> {
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], v: V) -> Result<V::Value> {
         match self.value {
             Some(Value::Object(o)) => v.visit_map(EntriesRef {
                 it: o.iter(),
                 value: None,
             }),
-            Some(Value::Array(a)) => visit_array_ref(a, v),
+            Some(Value::Array(a)) => visit_array_ref(a.as_slice(), v),
             Some(x) => Err(wrong_type(x, "struct variant")),
-            None => Err(invalid_type(Unexpected::UnitVariant, &"struct variant")),
+            None => Err(invalid_type(Unexpected::UnitVariant, "struct variant")),
         }
     }
 }
 
-// --- Value from Serialize
-// -----------------------------------------------------
+// --- Value from Serialize ----------------------------------------------------
 
 /// The [`Serializer`](crate::serde::Serializer) whose output is a [`Value`]
 /// (serde_json's `value::Serializer`), behind [`to_value`].
@@ -2337,18 +2385,18 @@ fn variant_value(name: &str, v: Value) -> Value {
 }
 
 impl ValueCompound {
-    fn element<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+    fn element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.items.push(value.serialize(ValueSerializer)?);
         Ok(())
     }
 
-    fn field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+    fn field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
         self.map
             .insert(key.to_string(), value.serialize(ValueSerializer)?);
         Ok(())
     }
 
-    fn finish(self) -> Result<Value, Error> {
+    fn finish(self) -> Result<Value> {
         let v = if self.array {
             Value::Array(self.items)
         } else {
@@ -2363,7 +2411,7 @@ impl ValueCompound {
 
 // A map key's text, as JSON writes it: a string, or an integer's or a
 // bool's text.
-fn key_string(v: Value) -> Result<String, Error> {
+fn key_string(v: Value) -> Result<String> {
     match v {
         Value::String(s) => Ok(s),
         Value::Number(Number::PosInt(n)) => Ok(n.to_string()),
@@ -2388,19 +2436,19 @@ impl ser::Serializer for ValueSerializer {
     type SerializeStruct = ValueCompound;
     type SerializeStructVariant = ValueCompound;
 
-    fn serialize_bool(self, v: bool) -> Result<Value, Error> {
+    fn serialize_bool(self, v: bool) -> Result<Value> {
         Ok(Value::Bool(v))
     }
 
-    fn serialize_i64(self, v: i64) -> Result<Value, Error> {
+    fn serialize_i64(self, v: i64) -> Result<Value> {
         Ok(Value::from(v))
     }
 
-    fn serialize_u64(self, v: u64) -> Result<Value, Error> {
+    fn serialize_u64(self, v: u64) -> Result<Value> {
         Ok(Value::Number(Number::PosInt(v)))
     }
 
-    fn serialize_i128(self, v: i128) -> Result<Value, Error> {
+    fn serialize_i128(self, v: i128) -> Result<Value> {
         if v >= 0 && v <= u64::MAX as i128 {
             return Ok(Value::Number(Number::PosInt(v as u64)));
         }
@@ -2410,22 +2458,22 @@ impl ser::Serializer for ValueSerializer {
         Err(out_of_range())
     }
 
-    fn serialize_u128(self, v: u128) -> Result<Value, Error> {
+    fn serialize_u128(self, v: u128) -> Result<Value> {
         if v <= u64::MAX as u128 {
             return Ok(Value::Number(Number::PosInt(v as u64)));
         }
         Err(out_of_range())
     }
 
-    fn serialize_f64(self, v: f64) -> Result<Value, Error> {
+    fn serialize_f64(self, v: f64) -> Result<Value> {
         Ok(Value::from(v))
     }
 
-    fn serialize_str(self, v: &str) -> Result<Value, Error> {
+    fn serialize_str(self, v: &str) -> Result<Value> {
         Ok(Value::String(v.to_string()))
     }
 
-    fn serialize_bytes(self, v: &[u8]) -> Result<Value, Error> {
+    fn serialize_bytes(self, v: &[u8]) -> Result<Value> {
         let mut a: Vec<Value> = Vec::with_capacity(v.len());
         for b in v.iter() {
             a.push(Value::Number(Number::PosInt(*b as u64)));
@@ -2433,82 +2481,86 @@ impl ser::Serializer for ValueSerializer {
         Ok(Value::Array(a))
     }
 
-    fn serialize_none(self) -> Result<Value, Error> {
+    fn serialize_none(self) -> Result<Value> {
         Ok(Value::Null)
     }
 
-    fn serialize_some<T: Serialize>(self, value: &T) -> Result<Value, Error> {
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value> {
         value.serialize(self)
     }
 
-    fn serialize_unit(self) -> Result<Value, Error> {
+    fn serialize_unit(self) -> Result<Value> {
         Ok(Value::Null)
     }
 
-    fn serialize_unit_struct(self, name: &str) -> Result<Value, Error> {
+    fn serialize_unit_struct(self, _name: &str) -> Result<Value> {
         Ok(Value::Null)
     }
 
     fn serialize_unit_variant(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value> {
         Ok(Value::String(variant.to_string()))
     }
 
-    fn serialize_newtype_struct<T: Serialize>(self, name: &str, value: &T) -> Result<Value, Error> {
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        value: &T,
+    ) -> Result<Value> {
         value.serialize(self)
     }
 
-    fn serialize_newtype_variant<T: Serialize>(
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
         value: &T,
-    ) -> Result<Value, Error> {
+    ) -> Result<Value> {
         Ok(variant_value(variant, value.serialize(ValueSerializer)?))
     }
 
-    fn serialize_seq(self, len: Option<usize>) -> Result<ValueCompound, Error> {
+    fn serialize_seq(self, len: Option<usize>) -> Result<ValueCompound> {
         Ok(value_compound(true, len.unwrap_or(0), None))
     }
 
-    fn serialize_tuple(self, len: usize) -> Result<ValueCompound, Error> {
+    fn serialize_tuple(self, len: usize) -> Result<ValueCompound> {
         Ok(value_compound(true, len, None))
     }
 
-    fn serialize_tuple_struct(self, name: &str, len: usize) -> Result<ValueCompound, Error> {
+    fn serialize_tuple_struct(self, _name: &str, len: usize) -> Result<ValueCompound> {
         Ok(value_compound(true, len, None))
     }
 
     fn serialize_tuple_variant(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
         len: usize,
-    ) -> Result<ValueCompound, Error> {
+    ) -> Result<ValueCompound> {
         Ok(value_compound(true, len, Some(variant.to_string())))
     }
 
-    fn serialize_map(self, len: Option<usize>) -> Result<ValueCompound, Error> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<ValueCompound> {
         Ok(value_compound(false, 0, None))
     }
 
-    fn serialize_struct(self, name: &str, len: usize) -> Result<ValueCompound, Error> {
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<ValueCompound> {
         Ok(value_compound(false, 0, None))
     }
 
     fn serialize_struct_variant(
         self,
-        name: &str,
-        variant_index: u32,
+        _name: &str,
+        _variant_index: u32,
         variant: &str,
-        len: usize,
-    ) -> Result<ValueCompound, Error> {
+        _len: usize,
+    ) -> Result<ValueCompound> {
         Ok(value_compound(false, 0, Some(variant.to_string())))
     }
 }
@@ -2516,11 +2568,12 @@ impl ser::Serializer for ValueSerializer {
 impl SerializeSeq for ValueCompound {
     type Ok = Value;
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<Value, Error> {
+    fn end(self) -> Result<Value> {
         self.finish()
     }
 }
@@ -2528,11 +2581,12 @@ impl SerializeSeq for ValueCompound {
 impl SerializeTuple for ValueCompound {
     type Ok = Value;
     type Error = Error;
-    fn serialize_element<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<Value, Error> {
+    fn end(self) -> Result<Value> {
         self.finish()
     }
 }
@@ -2540,11 +2594,12 @@ impl SerializeTuple for ValueCompound {
 impl SerializeTupleStruct for ValueCompound {
     type Ok = Value;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<Value, Error> {
+    fn end(self) -> Result<Value> {
         self.finish()
     }
 }
@@ -2552,11 +2607,12 @@ impl SerializeTupleStruct for ValueCompound {
 impl SerializeTupleVariant for ValueCompound {
     type Ok = Value;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.element(value)
     }
 
-    fn end(self) -> Result<Value, Error> {
+    fn end(self) -> Result<Value> {
         self.finish()
     }
 }
@@ -2564,12 +2620,13 @@ impl SerializeTupleVariant for ValueCompound {
 impl SerializeMap for ValueCompound {
     type Ok = Value;
     type Error = Error;
-    fn serialize_key<T: Serialize>(&mut self, key: &T) -> Result<(), Error> {
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
         self.key = Some(key_string(key.serialize(ValueSerializer)?)?);
         Ok(())
     }
 
-    fn serialize_value<T: Serialize>(&mut self, value: &T) -> Result<(), Error> {
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         let k = match self.key.take() {
             Some(k) => k,
             None => {
@@ -2582,7 +2639,7 @@ impl SerializeMap for ValueCompound {
         Ok(())
     }
 
-    fn end(self) -> Result<Value, Error> {
+    fn end(self) -> Result<Value> {
         self.finish()
     }
 }
@@ -2590,11 +2647,12 @@ impl SerializeMap for ValueCompound {
 impl SerializeStruct for ValueCompound {
     type Ok = Value;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
         self.field(key, value)
     }
 
-    fn end(self) -> Result<Value, Error> {
+    fn end(self) -> Result<Value> {
         self.finish()
     }
 }
@@ -2602,11 +2660,12 @@ impl SerializeStruct for ValueCompound {
 impl SerializeStructVariant for ValueCompound {
     type Ok = Value;
     type Error = Error;
-    fn serialize_field<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), Error> {
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
         self.field(key, value)
     }
 
-    fn end(self) -> Result<Value, Error> {
+    fn end(self) -> Result<Value> {
         self.finish()
     }
 }
@@ -2663,8 +2722,8 @@ impl From<f64> for Value {
     }
 }
 
-impl From<&str> for Value {
-    fn from(s: &str) -> Value {
+impl<'a> From<&'a str> for Value {
+    fn from(s: &'a str) -> Value {
         Value::String(s.to_string())
     }
 }
@@ -2686,9 +2745,9 @@ impl<T: Into<Value>> From<Vec<T>> for Value {
     }
 }
 
-impl<T: Clone + Into<Value>> From<&[T]> for Value {
+impl<'a, T: Clone + Into<Value>> From<&'a [T]> for Value {
     /// An array of the elements (copied).
-    fn from(a: &[T]) -> Value {
+    fn from(a: &'a [T]) -> Value {
         let mut out: Vec<Value> = Vec::with_capacity(a.len());
         for x in a.iter() {
             out.push(x.clone().into());
@@ -2742,7 +2801,7 @@ impl From<Number> for Value {
 
 impl From<()> for Value {
     /// `null`.
-    fn from(u: ()) -> Value {
+    fn from(_u: ()) -> Value {
         Value::Null
     }
 }
@@ -2765,8 +2824,9 @@ impl<T: Into<Value>> From<Option<T>> for Value {
 
 static NULL: Value = Value::Null;
 
-impl crate::ops::Index<&str> for Value {
+impl<'a> crate::ops::Index<&'a str> for Value {
     type Output = Value;
+
     /// The member named key of an object; `null` if there is none or this
     /// is not an object (serde_json's).
     ///
@@ -2779,7 +2839,7 @@ impl crate::ops::Index<&str> for Value {
     /// assert_eq(v["a"]["b"][1].as_i64(), Some(20));
     /// assert(v["missing"]["x"].is_null());
     /// ```
-    fn index(&self, key: &str) -> &Value {
+    fn index(&self, key: &'a str) -> &Value {
         match self.get(key) {
             Some(v) => v,
             None => &NULL,
@@ -2789,6 +2849,7 @@ impl crate::ops::Index<&str> for Value {
 
 impl crate::ops::Index<usize> for Value {
     type Output = Value;
+
     /// The element at i of an array; `null` if there is none or this is
     /// not an array.
     fn index(&self, i: usize) -> &Value {
@@ -2805,7 +2866,7 @@ impl crate::ops::Index<usize> for Value {
     }
 }
 
-impl crate::ops::IndexMut<&str> for Value {
+impl<'a> crate::ops::IndexMut<&'a str> for Value {
     /// The member named key of an object, added as `null` if there is none;
     /// a `null` value first becomes an empty object (serde_json's).
     ///
@@ -2823,7 +2884,7 @@ impl crate::ops::IndexMut<&str> for Value {
     /// v["c"] = Value::from(true);
     /// assert_eq(v.to_string(), "{\"a\":{\"b\":1},\"c\":true}");
     /// ```
-    fn index_mut(&mut self, key: &str) -> &mut Value {
+    fn index_mut(&mut self, key: &'a str) -> &mut Value {
         if self.is_null() {
             *self = Value::Object(BTreeMap::new());
         }
@@ -2834,7 +2895,10 @@ impl crate::ops::IndexMut<&str> for Value {
                 }
                 o.get_mut(key).unwrap()
             }
-            _ => panic(`cannot access key ${key:?} in JSON ${self.kind()}`),
+            _ => {
+                let kind = self.kind();
+                panic(`cannot access key ${key:?} in JSON ${kind}`)
+            }
         }
     }
 }
@@ -2865,21 +2929,21 @@ impl crate::ops::IndexMut<usize> for Value {
 /// member, a `usize` for an array's element.
 pub trait Index {
     /// The member or element of `v` it leads to, if any.
-    fn index_into(&self, v: &Value) -> Option<&Value>;
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value>;
 
     /// The member or element of `v` it leads to, if any, to change.
-    fn index_into_mut(&self, v: &mut Value) -> Option<&mut Value>;
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value>;
 }
 
 impl Index for usize {
-    fn index_into(&self, v: &Value) -> Option<&Value> {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
         match v {
             Value::Array(a) => a.get(*self),
             _ => None,
         }
     }
 
-    fn index_into_mut(&self, v: &mut Value) -> Option<&mut Value> {
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
         match v {
             Value::Array(a) => a.get_mut(*self),
             _ => None,
@@ -2887,45 +2951,45 @@ impl Index for usize {
     }
 }
 
-impl Index for &str {
-    fn index_into(&self, v: &Value) -> Option<&Value> {
+impl Index for str {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
         match v {
-            Value::Object(o) => o.get(*self),
+            Value::Object(o) => o.get(self),
             _ => None,
         }
     }
 
-    fn index_into_mut(&self, v: &mut Value) -> Option<&mut Value> {
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
         match v {
-            Value::Object(o) => o.get_mut(*self),
+            Value::Object(o) => o.get_mut(self),
             _ => None,
         }
     }
 }
 
 impl Index for String {
-    fn index_into(&self, v: &Value) -> Option<&Value> {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
         self.as_str().index_into(v)
     }
 
-    fn index_into_mut(&self, v: &mut Value) -> Option<&mut Value> {
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
         self.as_str().index_into_mut(v)
     }
 }
 
-impl Index for &String {
-    fn index_into(&self, v: &Value) -> Option<&Value> {
-        self.as_str().index_into(v)
+impl<'a, T: ?Sized + Index> Index for &'a T {
+    fn index_into<'v>(&self, v: &'v Value) -> Option<&'v Value> {
+        (**self).index_into(v)
     }
 
-    fn index_into_mut(&self, v: &mut Value) -> Option<&mut Value> {
-        self.as_str().index_into_mut(v)
+    fn index_into_mut<'v>(&self, v: &'v mut Value) -> Option<&'v mut Value> {
+        (**self).index_into_mut(v)
     }
 }
 
 impl Value {
     // What the value is, for a panic's message.
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         match self {
             Value::Null => "null",
             Value::Bool(_) => "boolean",
@@ -3076,8 +3140,9 @@ impl Default for Value {
 
 impl crate::str::FromStr for Value {
     type Err = Error;
+
     /// Reads JSON text (as [`from_str`]).
-    fn from_str(s: &str) -> Result<Value, Error> {
+    fn from_str(s: &str) -> Result<Value> {
         crate::json::from_str(s)
     }
 }
@@ -3159,15 +3224,5 @@ impl Value {
     /// The value, leaving `null` in its place.
     pub fn take(&mut self) -> Value {
         crate::mem::replace(self, Value::Null)
-    }
-}
-
-impl crate::error::Error for Error {
-    /// The I/O error, for an error of the reader or writer.
-    fn source(&self) -> Option<&dyn crate::error::Error> {
-        match &self.io {
-            Some(e) => Some(e),
-            None => None,
-        }
     }
 }

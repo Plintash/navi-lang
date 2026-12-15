@@ -1,20 +1,28 @@
-//! The harnesses of navi test and navi bench: the compiler generates an
-//! entry function that passes the #[test] or #[bench] functions here. The
-//! first command line argument that is not an option, if any, selects the
-//! names containing it.
+//! The harness of navi test: the compiler's entry passes the #[test]
+//! functions here. The first command line argument that is not an option,
+//! if any, selects the names containing it.
 //!
-//! Tests run in parallel as Rust's harness runs them: on
-//! --test-threads=N threads (else as many as the scheduler's), each test's
-//! print output and panic messages captured (and threads it starts) and
-//! shown only if it fails; --nocapture prints them as they come. The
-//! results are printed in the tests' order. A #[ignore] test is not run
-//! (printed as ignored) but with --ignored (those only) or
-//! --include-ignored (all), as Rust's. With --timeout=d (navi test's
-//! -timeout; d as 90s, 10m or 1h30m) a program still running then prints
-//! the tests that run, their output so far and the goroutines, and exits
-//! (as go test's -test.timeout panics).
+//! Tests run in parallel as Rust's harness runs them: each on a thread of
+//! its own named after it, at most --test-threads=N at a time (else as many
+//! as the machine has); what it prints and its panic's message (and those
+//! of threads it starts) are captured and shown only if it fails;
+//! --nocapture prints them as they come. The results are printed in the
+//! tests' order. A #[ignore] test is not run (printed as ignored) but with
+//! --ignored (those only) or --include-ignored (all), as Rust's. With
+//! --timeout=d (d as 90s, 10m or 1h30m) a program still running then
+//! prints the tests that run and their output so far, and exits with 2.
 
-use crate::bench::Bencher;
+use crate::{
+    any::Any,
+    boxed::Box,
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    string::String,
+    sync::{Arc, Mutex, mpsc},
+    vec::Vec,
+};
+
+type Capture = Arc<Mutex<Vec<u8>>>;
 
 // The harness's options: the name filter, the threads, whether output is
 // captured, the timeout (ns; 0: none), which tests run by #[ignore]
@@ -25,7 +33,8 @@ struct Options {
     threads: usize,
     capture: bool,
     timeout: u64,
-    ignored: u8, // 0 not them, 1 only them, 2 all
+    // 0 not them, 1 only them, 2 all
+    ignored: u8,
 }
 
 // A duration as Go's time.ParseDuration takes it (numbers with units ns,
@@ -65,6 +74,11 @@ fn parse_duration(s: &str) -> Option<u64> {
     Some(total)
 }
 
+fn usage_error(msg: String) -> ! {
+    eprintln(msg);
+    crate::process::exit(2)
+}
+
 fn options() -> Options {
     let mut o = Options {
         filter: None,
@@ -77,10 +91,9 @@ fn options() -> Options {
         if let Some(v) = a.strip_prefix("--test-threads=") {
             match v.parse::<usize>() {
                 Ok(n) if n > 0 => o.threads = n,
-                _ => {
-                    eprintln(`--test-threads: not a positive number: ${v}`);
-                    crate::process::exit(2);
-                }
+                _ => usage_error(crate::fmt::format(
+                    `--test-threads: not a positive number: ${v}`,
+                )),
             }
         } else if a == "--nocapture" || a == "--no-capture" {
             o.capture = false;
@@ -91,52 +104,26 @@ fn options() -> Options {
         } else if let Some(v) = a.strip_prefix("--timeout=") {
             match parse_duration(v) {
                 Some(ns) => o.timeout = ns,
-                None => {
-                    eprintln(`--timeout: not a duration (as 90s, 10m or 1h30m): ${v}`);
-                    crate::process::exit(2);
-                }
+                None => usage_error(crate::fmt::format(
+                    `--timeout: not a duration (as 90s, 10m or 1h30m): ${v}`,
+                )),
             }
         } else if o.filter.is_none() {
-            o.filter = Some(a.clone());
+            o.filter = Some(a);
         }
     }
     if o.threads == 0 {
         o.threads = match crate::thread::available_parallelism() {
-            Ok(n) => n,
+            Ok(n) => n.get(),
             Err(_) => 1,
         };
     }
     o
 }
 
-fn selected(o: &Options, name: &str) -> bool {
-    match &o.filter {
-        Some(f) => name.contains(f.as_str()),
-        None => true,
-    }
-}
-
-// Runs test i; None if it passed, else why not ("" if it panicked).
-fn run_one(test: fn(), panics: &str) -> Option<String> {
-    match (
-        crate::panic::catch_unwind(test),
-        panics.strip_prefix("panic:"),
-    ) {
-        (Ok(_), None) => None,
-        (Err(_), None) => Some(String::new()),
-        (Ok(_), Some(_)) => Some("test did not panic as expected".to_string()),
-        (Err(p), Some(want)) => {
-            if p.message().contains(want) {
-                None
-            } else {
-                Some(`panic did not contain expected string\n      panic message: ${p.message():?}\n expected substring: ${want:?}`.to_string())
-            }
-        }
-    }
-}
-
 // A test's spec (mir::harness::test_spec): whether it is ignored and why
-// (#[ignore = "reason"]), and what it must do (as run_one takes it).
+// (#[ignore = "reason"]), and what it must do: "" return, "panic:" panic,
+// "panic:text" panic with a message containing text.
 fn ignored_spec(spec: &str) -> (Option<&str>, &str) {
     match spec.strip_prefix("ignore:") {
         Some(rest) => match rest.find('\0') {
@@ -147,90 +134,144 @@ fn ignored_spec(spec: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// Runs the tests (see the module's comment), catching panics; exits with
-/// 1 if any failed. panics[i] is what test i must do (as Rust's
-/// #[should_panic]): "" return, "panic:" panic, "panic:text" panic with a
-/// message containing text; after "ignore:", its reason and a NUL if it is
-/// #[ignore] (run with --ignored or --include-ignored).
-pub fn run_tests(names: &[&str], tests: &[fn()], panics: &[&str]) {
+// A panic's message, as its payload holds it (a &str or a String).
+fn payload_message(p: &Box<dyn Any + Send>) -> &str {
+    if let Some(s) = p.downcast_ref::<&'static str>() {
+        return s;
+    }
+    if let Some(s) = p.downcast_ref::<String>() {
+        return s.as_str();
+    }
+    "Box<dyn Any>"
+}
+
+// How a test ended against what it must do: None if it passed, else why
+// not ("" if it panicked).
+fn judge(r: crate::thread::Result<()>, spec: &str) -> Option<String> {
+    match (r, spec.strip_prefix("panic:")) {
+        (Ok(()), None) => None,
+        (Err(_), None) => Some(String::new()),
+        (Ok(()), Some(_)) => Some(String::from("test did not panic as expected")),
+        (Err(p), Some(want)) => {
+            let msg = payload_message(&p);
+            if msg.contains(want) {
+                None
+            } else {
+                Some(crate::fmt::format(
+                    `panic did not contain expected string\n      panic message: ${msg:?}\n expected substring: ${want:?}`,
+                ))
+            }
+        }
+    }
+}
+
+// The bytes a capture holds.
+fn taken(c: &Option<Capture>) -> Vec<u8> {
+    match c {
+        Some(c) => match c.lock() {
+            Ok(mut g) => crate::mem::take(&mut *g),
+            Err(p) => crate::mem::take(&mut *p.into_inner()),
+        },
+        None => Vec::new(),
+    }
+}
+
+// Starts test i (its result k-th) on a thread of its own.
+fn start(
+    k: usize,
+    name: &str,
+    test: fn(),
+    spec: &str,
+    capture: Option<Capture>,
+    done: mpsc::Sender<(usize, Option<String>, Vec<u8>)>,
+) {
+    let spec = String::from(spec);
+    let r = crate::thread::Builder::new()
+        .name(String::from(name))
+        .spawn(move || {
+            crate::io::set_output_capture(capture.clone());
+            let r = crate::panic::catch_unwind(test);
+            crate::io::set_output_capture(None);
+            let why = judge(r, &spec);
+            let out = taken(&capture);
+            let _ = done.send((k, why, out));
+        });
+    if let Err(e) = r {
+        panic(`failed to start the thread of test ${name}: ${e}`);
+    }
+}
+
+/// Runs the tests (see the module's comment): the exit status, 1 if any
+/// failed. specs[i] is what test i must do and whether it is ignored
+/// (ignored_spec).
+pub fn test_main(names: &[&str], tests: &[fn()], specs: &[&str]) -> i32 {
+    crate::sys::init();
     let o = options();
+    // The tests selected, and per test the reason it is not run
+    // (#[ignore]), or None.
     let mut sel: Vec<usize> = Vec::new();
-    // Per test selected: the reason it is not run (#[ignore]), or None.
     let mut skip: Vec<Option<String>> = Vec::new();
     for i in 0..tests.len() {
-        if !selected(&o, names[i]) {
-            continue;
+        if let Some(f) = &o.filter {
+            if !names[i].contains(f.as_str()) {
+                continue;
+            }
         }
-        let why = ignored_spec(panics[i]).0;
+        let why = ignored_spec(specs[i]).0;
         if o.ignored == 1 && why.is_none() {
             continue;
         }
         sel.push(i);
         skip.push(match why {
-            Some(r) if o.ignored == 0 => Some(r.to_string()),
+            Some(r) if o.ignored == 0 => Some(String::from(r)),
             _ => None,
         });
     }
-    let (work_tx, work_rx) = crate::sync::mpmc::channel::<usize>();
-    let mut to_run = 0;
+    let mut queue: Vec<usize> = Vec::new();
     for k in 0..sel.len() {
         if skip[k].is_none() {
-            let _ = work_tx.send(k);
-            to_run += 1;
+            queue.push(k);
         }
     }
-    work_tx.close();
-    let (done_tx, done_rx) = crate::sync::mpmc::channel::<(usize, Option<String>, String)>();
-    let n = if o.threads < to_run {
-        o.threads
-    } else {
-        to_run
-    };
-    let capture = o.capture;
-    // Each test's capture while it runs (1 if not captured; for the timeout).
-    let mut running: Vec<usize> = Vec::new();
+    // Each test's capture, and whether it runs (for the timeout).
+    let mut caps: Vec<Option<Capture>> = Vec::new();
     for _ in 0..sel.len() {
-        running.push(0);
+        caps.push(if o.capture {
+            Some(Arc::new(Mutex::new(Vec::new())))
+        } else {
+            None
+        });
     }
+    let running: Arc<Mutex<Vec<bool>>> =
+        Arc::new(Mutex::new(crate::vec::from_elem(false, sel.len())));
     if o.timeout > 0 {
-        watchdog(o.timeout, names, &sel, &running);
+        watchdog(o.timeout, names, &sel, &caps, running.clone());
     }
-    let mut workers = Vec::new();
-    for _ in 0..n {
-        workers.push(crate::thread::spawn(|| {
-            for k in work_rx.iter() {
-                let i = sel[k];
-                let c = if capture {
-                    crate::rt::native::capture_new()
-                } else {
-                    0
-                };
-                running[k] = if c != 0 { c } else { 1 };
-                crate::rt::sched::set_output_capture(c);
-                let why = run_one(tests[i], ignored_spec(panics[i]).1);
-                crate::rt::sched::set_output_capture(0);
-                running[k] = 0;
-                let out = if c != 0 {
-                    crate::rt::native::capture_take(c)
-                } else {
-                    String::new()
-                };
-                let _ = done_tx.send((k, why, out));
-            }
-        }));
-    }
-    // The results in the tests' order, each once it and those before it
-    // have ended.
-    let mut results: Vec<Option<(Option<String>, String)>> = Vec::new();
+    let (done_tx, done_rx) = mpsc::channel::<(usize, Option<String>, Vec<u8>)>();
+    let mut results: Vec<Option<(Option<String>, Vec<u8>)>> = Vec::new();
     for _ in 0..sel.len() {
         results.push(None);
     }
-    let mut shown = 0;
-    let mut passed = 0;
-    let mut failed = 0;
-    let mut ignored = 0;
-    let mut received = 0;
+    let (mut next, mut active, mut received) = (0, 0, 0);
+    let (mut shown, mut passed, mut failed, mut ignored) = (0, 0, 0, 0);
     loop {
+        while active < o.threads && next < queue.len() {
+            let k = queue[next];
+            let i = sel[k];
+            running.lock().unwrap()[k] = true;
+            start(
+                k,
+                names[i],
+                tests[i],
+                ignored_spec(specs[i]).1,
+                caps[k].clone(),
+                done_tx.clone(),
+            );
+            next += 1;
+            active += 1;
+        }
+        // The results in the tests' order, each once it and those before
+        // it have ended.
         while shown < sel.len() {
             let name = names[sel[shown]];
             if let Some(r) = &skip[shown] {
@@ -243,8 +284,8 @@ pub fn run_tests(names: &[&str], tests: &[fn()], panics: &[&str]) {
                 shown += 1;
                 continue;
             }
-            let (why, out) = match &results[shown] {
-                Some(r) => r.clone(),
+            let (why, out) = match results[shown].take() {
+                Some(r) => r,
                 None => break,
             };
             match why {
@@ -253,10 +294,10 @@ pub fn run_tests(names: &[&str], tests: &[fn()], panics: &[&str]) {
                     passed += 1;
                 }
                 Some(w) => {
-                    // (Its output indented, as go test prints a failed test's
-                    // log.)
+                    // (Its output indented, as go test prints a failed
+                    // test's log.)
                     println(`--- FAIL: ${name}`);
-                    for line in out.lines() {
+                    for line in String::from_utf8_lossy(&out).lines() {
                         println(`    ${line}`);
                     }
                     if w.len() > 0 {
@@ -267,88 +308,60 @@ pub fn run_tests(names: &[&str], tests: &[fn()], panics: &[&str]) {
             }
             shown += 1;
         }
-        if received == to_run {
+        if received == queue.len() {
             break;
         }
         let (k, why, out) = match done_rx.recv() {
             Ok(r) => r,
             Err(_) => break,
         };
+        running.lock().unwrap()[k] = false;
         results[k] = Some((why, out));
         received += 1;
-    }
-    for w in workers.iter() {
-        let _ = w.join();
+        active -= 1;
     }
     if ignored > 0 {
         println(`${passed} passed, ${failed} failed, ${ignored} ignored`);
     } else {
         println(`${passed} passed, ${failed} failed`);
     }
-    if failed > 0 {
-        crate::process::exit(1);
-    }
+    crate::io::flush_stdout();
+    if failed > 0 { 1 } else { 0 }
 }
 
-// After ns: the tests running (their output so far), the goroutines, exit.
-fn watchdog(ns: u64, names: &[&str], sel: &[usize], running: &[usize]) {
-    let _ = crate::thread::spawn(|| {
+// After ns: the tests running and their output so far; exits with 2 (as
+// go test's -test.timeout).
+fn watchdog(
+    ns: u64,
+    names: &[&str],
+    sel: &Vec<usize>,
+    caps: &Vec<Option<Capture>>,
+    running: Arc<Mutex<Vec<bool>>>,
+) {
+    let mut all: Vec<(String, Option<Capture>)> = Vec::new();
+    for k in 0..sel.len() {
+        all.push((String::from(names[sel[k]]), caps[k].clone()));
+    }
+    let _ = crate::thread::spawn(move || {
         crate::thread::sleep(crate::time::Duration::from_nanos(ns));
-        timed_out(ns, names, sel, running);
-    });
-}
-
-fn timed_out(ns: u64, names: &[&str], sel: &[usize], running: &[usize]) {
-    let mut text = `panic: test timed out after ${ns / 1000000000}s\nrunning tests:\n`.to_string();
-    for k in 0..sel.len() {
-        if running[k] != 0 {
-            text.push_str(`\t${names[sel[k]]}\n`.to_string().as_str());
-        }
-    }
-    for k in 0..sel.len() {
-        let c = running[k];
-        if c > 1 {
-            text.push_str(`--- output of ${names[sel[k]]}:\n`.to_string().as_str());
-            for line in crate::rt::native::capture_peek(c).lines() {
-                text.push_str(`    ${line}\n`.to_string().as_str());
+        let run = running.lock().unwrap().clone();
+        let mut text =
+            crate::fmt::format(`panic: test timed out after ${ns / 1000000000}s\nrunning tests:\n`);
+        for k in 0..all.len() {
+            if run[k] {
+                text.push_str(&crate::fmt::format(`\t${all[k].0}\n`));
             }
         }
-    }
-    eprint(text);
-    crate::rt::sched::print_threads(false, false);
-    crate::process::exit(2);
-}
-
-/// Runs each benchmark and prints the time per iteration.
-pub fn run_benches(names: &[&str], plain: &[fn()], bnames: &[&str], with_b: &[fn(&mut Bencher)]) {
-    let o = options();
-    let mut i = 0;
-    while i < plain.len() {
-        if selected(&o, names[i]) {
-            let f = plain[i];
-            let mut b = Bencher::new();
-            b.iter(|| f());
-            report(names[i], &b);
+        for k in 0..all.len() {
+            if run[k] && all[k].1.is_some() {
+                text.push_str(&crate::fmt::format(`--- output of ${all[k].0}:\n`));
+                let out = taken(&all[k].1);
+                for line in String::from_utf8_lossy(&out).lines() {
+                    text.push_str(&crate::fmt::format(`    ${line}\n`));
+                }
+            }
         }
-        i += 1;
-    }
-    i = 0;
-    while i < with_b.len() {
-        if selected(&o, bnames[i]) {
-            let mut b = Bencher::new();
-            with_b[i](&mut b);
-            report(bnames[i], &b);
-        }
-        i += 1;
-    }
-}
-
-fn report(name: &str, b: &Bencher) {
-    if b.iterations() == 0 {
-        println(`bench ${name} ... no iterations (call Bencher::iter)`);
-        return;
-    }
-    println(
-        `bench ${name:<30} ${b.ns_per_iter():>12} ns/iter ${b.bytes_per_iter():>8} B/iter ${b.allocs_per_iter():>6} allocs/iter (${b.iterations()} iterations)`,
-    );
+        eprint(text);
+        crate::process::exit(2);
+    });
 }

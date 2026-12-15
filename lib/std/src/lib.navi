@@ -1,21 +1,13 @@
 //! The navi standard library.
-//!
-//! Module paths, type names, trait names and method signatures follow Rust's
-//! std; deviations are listed in spec/std-diff.md. Beyond Rust's std it
-//! has what Go's standard library has (networking, HTTP, TLS, crypto,
-//! encodings, compression, time zones, command lines): those modules'
-//! APIs follow the Rust crates people use for them.
 
-pub mod intrinsics;
-pub mod prelude;
-
+pub mod alloc;
 pub mod any;
 pub mod array;
 pub mod base64;
-pub mod bench;
 pub mod borrow;
+pub mod boxed;
 pub mod build;
-mod bytes;
+pub mod cell;
 pub mod char;
 pub mod chrono;
 pub mod cli;
@@ -27,96 +19,66 @@ pub mod convert;
 pub mod crypto;
 pub mod csv;
 pub mod default;
-pub mod derive;
 pub mod env;
 pub mod error;
+pub mod f32;
+pub mod f64;
+pub mod ffi;
 pub mod fmt;
 pub mod fs;
-pub mod gc;
+pub mod future;
 pub mod hash;
 pub mod hex;
 pub mod hint;
 pub mod http;
+pub mod intrinsics;
 pub mod io;
 pub mod iter;
 pub mod json;
-// JavaScript, for js-wasm32 (docs/wasm.md); #[wasm_export] everywhere.
-pub mod js;
 pub mod log;
 pub mod macros;
 pub mod marker;
 pub mod mem;
 pub mod net;
+pub mod num;
 pub mod ops;
 pub mod option;
 pub mod os;
 pub mod panic;
+mod panicking;
 pub mod path;
 pub mod pem;
+pub mod pin;
+pub mod prelude;
 pub mod process;
 pub mod ptr;
 pub mod rand;
+pub mod rc;
 pub mod regex;
 pub mod registry;
 pub mod result;
+mod rt;
 pub mod serde;
 pub mod slice;
 pub mod str;
 pub mod string;
 pub mod sync;
 mod sys;
+pub mod task;
 pub mod thread;
 pub mod time;
 pub mod tls;
 mod unicode;
-pub mod unique;
 pub mod url;
 pub mod vec;
 
-pub mod f32;
-pub mod f64;
-pub mod num;
-
-mod rt;
-
-/// Includes a UTF-8 file as a string: the call is the file's contents,
-/// read when the call is compiled and kept in the program as a string
-/// literal is (Rust's `include_str!`, a function here: navi has no
-/// function-like macros). The path is a string literal, relative to the
-/// directory of the file the call is in (or absolute). A file that is not
-/// there, or not UTF-8, is an error at the call; changing it compiles the
-/// crate again.
-///
-/// # Examples
-///
-/// ```ignore
-/// // src/main.navi, with src/greeting.txt beside it.
-/// let g: &str = include_str("greeting.txt");
-/// println(g);
-/// ```
-///
-/// The path must be a literal:
-///
-/// ```compile_fail
-/// let name = "greeting.txt";
-/// let g = include_str(name);
-/// ```
+/// The contents of the file at path (relative to the calling file), read
+/// as the call is compiled; path is a string literal (Rust's
+/// include_str!).
 #[intrinsic]
-pub fn include_str(path: &str) -> &str;
+pub fn include_str(path: &str) -> &'static str;
 
-/// Includes a file as bytes: the call is the file's contents, read when
-/// the call is compiled and kept in the program as a byte string literal
-/// is (Rust's `include_bytes!`, which makes a `&[u8; N]`; here the slice).
-/// The path is a string literal, relative to the directory of the file the
-/// call is in (or absolute). A file that is not there is an error at the
-/// call; changing it compiles the crate again.
-///
-/// # Examples
-///
-/// ```ignore
-/// // src/main.navi, with src/logo.png beside it.
-/// let png: &[u8] = include_bytes("logo.png");
-/// assert(png.starts_with(b"\x89PNG"));
-/// ```
+/// The bytes of the file at path, read as the call is compiled (Rust's
+/// include_bytes!, a slice).
 #[intrinsic]
-pub fn include_bytes(path: &str) -> &[u8];
+pub fn include_bytes(path: &str) -> &'static [u8];

@@ -1270,17 +1270,6 @@ impl Ctx {
                 )
             }
             Stmt::Item(it) => (self.item_lo(it), self.item_end(it)),
-            Stmt::Defer { pos, x } => {
-                let e = self.expr_end(*x);
-                (
-                    *pos,
-                    if self.next_kind(e) == SEMI {
-                        self.next_pos(e) + 1
-                    } else {
-                        e
-                    },
-                )
-            }
             Stmt::Empty(p) => (*p, *p + 1),
         }
     }
@@ -1308,14 +1297,6 @@ impl Ctx {
                 Some(cat(r.as_str(), suffix))
             }
             Stmt::Item(it) => Some(self.item_or_source(it, indent, false)),
-            Stmt::Defer { x, .. } => {
-                let r = self.format_expr(*x, false, sh.offset_left(6)?.sub_width(1)?)?;
-                let block = match &x.kind {
-                    ExprKind::Block(_) => true,
-                    _ => false,
-                };
-                Some(cat3("defer ", r.as_str(), if block { "" } else { ";" }))
-            }
             Stmt::Empty(_) => Some(String::new()),
         }
     }

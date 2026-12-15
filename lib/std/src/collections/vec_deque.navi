@@ -1,1535 +1,549 @@
-//! A double-ended queue (deque) implemented with a growable ring buffer.
-//!
-//! This queue has *O*(1) inserts and removals from both ends of the
-//! container. It also has *O*(1) indexing like a vector.
-//!
-//! A [`VecDeque`] is a shared handle, as [`Vec`] is: copies share the buffer;
-//! use `clone()` for an independent copy.
-//!
-//! # Examples
-//!
-//! A breadth-first search uses a `VecDeque` as its queue:
-//!
-//! ```
-//! use std::collections::VecDeque;
-//!
-//! // The distance, in edges, from `start` to every node of a graph given as
-//! // adjacency lists (`None` for the nodes it cannot reach).
-//! fn distances(graph: &Vec<Vec<usize>>, start: usize) -> Vec<Option<usize>> {
-//!     let mut dist: Vec<Option<usize>> = graph.iter().map(|_| None).collect();
-//!     let mut queue = VecDeque::new();
-//!     dist[start] = Some(0);
-//!     queue.push_back(start);
-//!     while let Some(node) = queue.pop_front() {
-//!         let d = dist[node].unwrap();
-//!         for next in graph[node].iter() {
-//!             if dist[*next].is_none() {
-//!                 dist[*next] = Some(d + 1);
-//!                 queue.push_back(*next);
-//!             }
-//!         }
-//!     }
-//!     dist
-//! }
-//!
-//! let graph = Vec::from([
-//!     Vec::from([1, 2]),
-//!     Vec::from([3]),
-//!     Vec::from([3]),
-//!     Vec::new(),
-//!     Vec::from([0]),
-//! ]);
-//! assert_eq(
-//!     distances(&graph, 0),
-//!     Vec::from([Some(0), Some(1), Some(1), Some(2), None]),
-//! );
-//! ```
+//! A double-ended queue, as Rust's std::collections::vec_deque: a ring
+//! buffer that grows.
 
 use crate::{
-    fmt::{self, Debug, Formatter},
-    ops::{Index, IndexMut},
+    alloc::{self, Layout},
+    clone::Clone,
+    cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
+    default::Default,
+    fmt,
+    iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator},
+    marker::PhantomData,
+    mem,
+    ops::{Drop, FnMut, Index, IndexMut},
+    option::Option::{self, None, Some},
+    ptr,
+    vec::Vec,
 };
 
-/// A double-ended queue implemented with a growable ring buffer.
-///
-/// The "default" usage of this type as a queue is to use
-/// [`push_back`](VecDeque::push_back) to add to the queue, and
-/// [`pop_front`](VecDeque::pop_front) to remove from the queue.
-/// [`extend`](Extend::extend) and [`append`](VecDeque::append) push onto the
-/// back in this manner, and iterating over `VecDeque` goes front to back.
-///
-/// Since `VecDeque` is a ring buffer, its elements are not necessarily
-/// contiguous in memory. If you want to access the elements as a single
-/// slice, such as for efficient sorting, you can use
-/// [`make_contiguous`](VecDeque::make_contiguous).
-///
-/// Unlike Rust's, navi's `VecDeque` is a shared handle, as [`Vec`] is:
-/// assigning or passing a deque shares its buffer, so a change through one
-/// copy is seen through the others. Use [`clone`](Clone::clone) for an
-/// independent copy. Its capacity is always 0 or a power of two.
-///
-/// Indexing with `deque[i]` returns the element at `i` (the front is at 0),
-/// and panics if `i` is out of bounds.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::VecDeque;
-///
-/// let mut queue = VecDeque::new();
-/// queue.push_back("first");
-/// queue.push_back("second");
-/// queue.push_front("zeroth");
-///
-/// assert_eq(queue.len(), 3);
-/// assert_eq(queue[1], "first");
-/// assert_eq(queue.pop_front(), Some("zeroth"));
-/// assert_eq(queue.pop_front(), Some("first"));
-/// assert_eq(queue.pop_back(), Some("second"));
-/// assert(queue.is_empty());
-/// ```
-///
-/// Copies of a deque share it:
-///
-/// ```
-/// use std::collections::VecDeque;
-///
-/// let mut a: VecDeque<i32> = VecDeque::new();
-/// let mut b = a;
-/// b.push_back(1);
-/// assert_eq(a.len(), 1);
-///
-/// let mut c = a.clone();
-/// c.push_back(2);
-/// assert_eq(a.len(), 1);
-/// ```
-///
-/// A reference to an element (`&mut q[i]`, [`VecDeque::get_mut`], an
-/// iterator's items) points into the deque's buffer: once the deque grows
-/// its elements move to a new buffer, and a write through the reference
-/// then is lost; after other insertions and removals it may refer to
-/// another element. Take the reference again after changing the deque.
+/// A queue that can grow and shrink at both ends.
 pub struct VecDeque<T> {
-    r: &mut Ring<T>,
-}
-
-// The elements are ptr[(head + i) & (cap - 1)] for i < len; cap is 0 or a
-// power of two.
-struct Ring<T> {
-    ptr: *mut T,
+    buf: *mut T,
     cap: usize,
+    // The first element's index in buf, and how many there are.
     head: usize,
     len: usize,
+    _owns: PhantomData<T>,
 }
 
-impl<T> Ring<T> {
-    fn slot(&self, i: usize) -> *mut T {
-        unsafe { self.ptr.add((self.head + i) & (self.cap - 1)) }
-    }
+unsafe impl<T: crate::marker::Send> crate::marker::Send for VecDeque<T> {}
 
-    // Clears the slots of positions i..j, which no longer hold elements
-    // (crate::vec::vacate: the collector scans the whole buffer).
-    fn vacate(&self, i: usize, j: usize) {
-        if i >= j || self.cap == 0 {
-            return;
-        }
-        let a = (self.head + i) & (self.cap - 1);
-        let n = j - i;
-        let first = if a + n <= self.cap { n } else { self.cap - a };
-        crate::vec::vacate(unsafe { self.ptr.add(a) }, first);
-        if first < n {
-            crate::vec::vacate(self.ptr, n - first);
-        }
-    }
-
-    // Shortens to the first n elements.
-    fn cut(&mut self, n: usize) {
-        if n < self.len {
-            self.vacate(n, self.len);
-            self.len = n;
-        }
-    }
-
-    // Drops the first element's slot (read already).
-    fn advance(&mut self) {
-        self.vacate(0, 1);
-        self.head = (self.head + 1) & (self.cap - 1);
-        self.len -= 1;
-    }
-
-    fn read(&self, i: usize) -> T {
-        unsafe { self.slot(i).read() }
-    }
-
-    fn write(&mut self, i: usize, v: T) {
-        unsafe {
-            self.slot(i).write(v);
-        }
-    }
-
-    // Moves the elements into a new buffer of cap slots, from slot 0.
-    fn realloc(&mut self, cap: usize) {
-        let ptr = crate::rt::alloc_array::<T>(cap);
-        let n = self.len;
-        if n > 0 {
-            let first = if self.head + n <= self.cap {
-                n
-            } else {
-                self.cap - self.head
-            };
-            crate::rt::copy(unsafe { self.ptr.add(self.head) } as *const T, ptr, first);
-            if first < n {
-                crate::rt::copy(self.ptr as *const T, unsafe { ptr.add(first) }, n - first);
-            }
-        }
-        self.ptr = ptr;
-        self.cap = cap;
-        self.head = 0;
-    }
-}
+unsafe impl<T: crate::marker::Sync> crate::marker::Sync for VecDeque<T> {}
 
 impl<T> VecDeque<T> {
-    /// Creates an empty deque.
-    ///
-    /// It does not allocate until the first element is pushed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let deque: VecDeque<u32> = VecDeque::new();
-    /// assert(deque.is_empty());
-    /// ```
+    /// An empty deque (no allocation).
     pub fn new() -> VecDeque<T> {
         VecDeque {
-            r: &mut Ring {
-                ptr: crate::ptr::null_mut(),
-                cap: 0,
-                head: 0,
-                len: 0,
-            },
+            buf: mem::align_of::<T>() as *mut T,
+            cap: if mem::size_of::<T>() == 0 { !0usize } else { 0 },
+            head: 0,
+            len: 0,
+            _owns: PhantomData,
         }
     }
 
-    /// Creates an empty deque with space for at least `capacity` elements.
-    ///
-    /// The capacity is rounded up to a power of two (at least 4 if `capacity`
-    /// is not 0).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let deque: VecDeque<u32> = VecDeque::with_capacity(10);
-    /// assert(deque.capacity() >= 10);
-    /// ```
+    /// An empty deque with room for capacity elements.
     pub fn with_capacity(capacity: usize) -> VecDeque<T> {
         let mut d = VecDeque::new();
         d.reserve(capacity);
         d
     }
 
-    /// Returns the number of elements the deque can hold without reallocating.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let buf: VecDeque<i32> = VecDeque::with_capacity(10);
-    /// assert(buf.capacity() >= 10);
-    /// ```
+    /// How many elements it holds without growing.
     pub fn capacity(&self) -> usize {
-        self.r.cap
+        self.cap
     }
 
-    /// Returns the number of elements in the deque.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut deque = VecDeque::new();
-    /// assert_eq(deque.len(), 0);
-    /// deque.push_back(1);
-    /// assert_eq(deque.len(), 1);
-    /// ```
+    /// The number of elements.
     pub fn len(&self) -> usize {
-        self.r.len
+        self.len
     }
 
-    /// Returns `true` if the deque is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut deque = VecDeque::new();
-    /// assert(deque.is_empty());
-    /// deque.push_front(1);
-    /// assert(!deque.is_empty());
-    /// ```
+    /// Whether it has no elements.
     pub fn is_empty(&self) -> bool {
-        self.r.len == 0
+        self.len == 0
     }
 
-    /// Reserves capacity for at least `additional` more elements to be inserted
-    /// in the deque.
-    ///
-    /// The collection may reserve more space to speculatively avoid frequent
-    /// reallocations (the capacity at least doubles when it grows). Does
-    /// nothing if the capacity is already sufficient.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf: VecDeque<i32> = VecDeque::new();
-    /// buf.push_back(1);
-    /// buf.reserve(10);
-    /// assert(buf.capacity() >= 11);
-    /// ```
+    // The buffer index of element i (i < cap).
+    fn idx(&self, i: usize) -> usize {
+        let j = self.head + i;
+        if j >= self.cap { j - self.cap } else { j }
+    }
+
+    fn slot(&self, i: usize) -> *mut T {
+        unsafe { self.buf.add(self.idx(i)) }
+    }
+
+    /// Room for additional more elements.
     pub fn reserve(&mut self, additional: usize) {
-        let need = self.r.len + additional;
-        if need <= self.r.cap {
+        let need = match self.len.checked_add(additional) {
+            Some(n) => n,
+            None => crate::panic::panic("capacity overflow"),
+        };
+        if need <= self.cap {
             return;
         }
-        let mut cap = if self.r.cap == 0 { 4 } else { self.r.cap * 2 };
-        while cap < need {
-            cap = cap * 2;
+        let mut new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+        if new_cap < need {
+            new_cap = need;
         }
-        self.r.realloc(cap);
+        self.grow_to(new_cap);
     }
 
-    /// Appends an element to the back of the deque.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.push_back(1);
-    /// buf.push_back(3);
-    /// assert_eq(buf.back(), Some(&3));
-    /// ```
-    pub fn push_back(&mut self, value: T) {
-        if self.r.len == self.r.cap {
+    // A buffer of new_cap with the elements contiguous from 0.
+    fn grow_to(&mut self, new_cap: usize) {
+        let layout = array_layout::<T>(new_cap);
+        let nb = unsafe { alloc::alloc(layout) } as *mut T;
+        if nb.is_null() {
+            alloc::handle_alloc_error(layout);
+        }
+        let (a, b) = self.as_slices();
+        unsafe {
+            ptr::copy_nonoverlapping(a.as_ptr(), nb, a.len());
+            ptr::copy_nonoverlapping(b.as_ptr(), nb.add(a.len()), b.len());
+        }
+        self.free();
+        self.buf = nb;
+        self.cap = new_cap;
+        self.head = 0;
+    }
+
+    fn free(&mut self) {
+        if self.cap != 0 && mem::size_of::<T>() != 0 {
+            unsafe { alloc::dealloc(self.buf as *mut u8, array_layout::<T>(self.cap)) };
+        }
+    }
+
+    /// As little room as holds the elements.
+    pub fn shrink_to_fit(&mut self) {
+        if mem::size_of::<T>() == 0 || self.cap == self.len {
+            return;
+        }
+        if self.len == 0 {
+            self.free();
+            self.buf = mem::align_of::<T>() as *mut T;
+            self.cap = 0;
+            self.head = 0;
+            return;
+        }
+        let n = self.len;
+        self.grow_to(n);
+    }
+
+    /// Adds x at the back.
+    pub fn push_back(&mut self, x: T) {
+        if self.len == self.cap {
             self.reserve(1);
         }
-        let n = self.r.len;
-        self.r.write(n, value);
-        self.r.len += 1;
+        unsafe { ptr::write(self.slot(self.len), x) };
+        self.len += 1;
     }
 
-    /// Prepends an element to the deque.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut d = VecDeque::new();
-    /// d.push_front(1);
-    /// d.push_front(2);
-    /// assert_eq(d.front(), Some(&2));
-    /// ```
-    pub fn push_front(&mut self, value: T) {
-        if self.r.len == self.r.cap {
+    /// Adds x at the front.
+    pub fn push_front(&mut self, x: T) {
+        if self.len == self.cap {
             self.reserve(1);
         }
-        self.r.head = (self.r.head + self.r.cap - 1) & (self.r.cap - 1);
-        self.r.write(0, value);
-        self.r.len += 1;
+        self.head = if self.head == 0 {
+            self.cap - 1
+        } else {
+            self.head - 1
+        };
+        unsafe { ptr::write(self.buf.add(self.head), x) };
+        self.len += 1;
     }
 
-    /// Removes the last element and returns it, or [`None`] if the deque is
-    /// empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// assert_eq(buf.pop_back(), None);
-    /// buf.push_back(1);
-    /// buf.push_back(3);
-    /// assert_eq(buf.pop_back(), Some(3));
-    /// ```
+    /// Takes the back element out.
     pub fn pop_back(&mut self) -> Option<T> {
-        if self.r.len == 0 {
+        if self.len == 0 {
             return None;
         }
-        let v = self.r.read(self.r.len - 1);
-        self.r.cut(self.r.len - 1);
-        Some(v)
+        self.len -= 1;
+        Some(unsafe { ptr::read(self.slot(self.len) as *const T) })
     }
 
-    /// Removes the first element and returns it, or [`None`] if the deque is
-    /// empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut d = VecDeque::new();
-    /// d.push_back(1);
-    /// d.push_back(2);
-    ///
-    /// assert_eq(d.pop_front(), Some(1));
-    /// assert_eq(d.pop_front(), Some(2));
-    /// assert_eq(d.pop_front(), None);
-    /// ```
+    /// Takes the front element out.
     pub fn pop_front(&mut self) -> Option<T> {
-        if self.r.len == 0 {
+        if self.len == 0 {
             return None;
         }
-        let v = self.r.read(0);
-        self.r.advance();
-        Some(v)
+        let p = unsafe { self.buf.add(self.head) };
+        self.head = self.idx(1);
+        self.len -= 1;
+        Some(unsafe { ptr::read(p as *const T) })
     }
 
-    /// Provides a reference to the element at the given index, or [`None`] if
-    /// the index is out of bounds.
-    ///
-    /// Element at index 0 is the front of the queue.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.push_back(3);
-    /// buf.push_back(4);
-    /// buf.push_back(5);
-    /// buf.push_back(6);
-    /// assert_eq(buf.get(1), Some(&4));
-    /// assert_eq(buf.get(4), None);
-    /// ```
-    pub fn get(&self, index: usize) -> Option<&T> {
-        if index < self.r.len {
-            Some(unsafe { &*self.r.slot(index) })
+    /// The element at i.
+    pub fn get(&self, i: usize) -> Option<&T> {
+        if i < self.len {
+            Some(unsafe { &*self.slot(i) })
         } else {
             None
         }
     }
 
-    /// Provides a mutable reference to the element at the given index, or
-    /// [`None`] if the index is out of bounds.
-    ///
-    /// Element at index 0 is the front of the queue.
-    ///
-    /// The reference points into the deque's buffer: once the deque grows its
-    /// elements move, and a write through the reference then is lost; after
-    /// other insertions and removals it may refer to another element. Take it
-    /// again after changing the deque.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.push_back(3);
-    /// buf.push_back(4);
-    /// buf.push_back(5);
-    /// if let Some(elem) = buf.get_mut(1) {
-    ///     *elem = 7;
-    /// }
-    /// assert_eq(buf[1], 7);
-    /// ```
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        if index < self.r.len {
-            Some(unsafe { &mut *self.r.slot(index) })
+    /// The element at i, mutably.
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        if i < self.len {
+            Some(unsafe { &mut *self.slot(i) })
         } else {
             None
         }
     }
 
-    /// Provides a reference to the front element, or [`None`] if the deque is
-    /// empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut d = VecDeque::new();
-    /// assert_eq(d.front(), None);
-    ///
-    /// d.push_back(1);
-    /// d.push_back(2);
-    /// assert_eq(d.front(), Some(&1));
-    /// ```
+    /// The front element.
     pub fn front(&self) -> Option<&T> {
         self.get(0)
     }
 
-    /// Provides a mutable reference to the front element, or [`None`] if the
-    /// deque is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut d = VecDeque::new();
-    /// assert_eq(d.front_mut(), None);
-    ///
-    /// d.push_back(1);
-    /// d.push_back(2);
-    /// match d.front_mut() {
-    ///     Some(x) => *x = 9,
-    ///     None => (),
-    /// }
-    /// assert_eq(d.front(), Some(&9));
-    /// ```
+    /// The back element.
+    pub fn back(&self) -> Option<&T> {
+        if self.len == 0 {
+            None
+        } else {
+            self.get(self.len - 1)
+        }
+    }
+
+    /// The front element, mutably.
     pub fn front_mut(&mut self) -> Option<&mut T> {
         self.get_mut(0)
     }
 
-    /// Provides a reference to the back element, or [`None`] if the deque is
-    /// empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut d = VecDeque::new();
-    /// assert_eq(d.back(), None);
-    ///
-    /// d.push_back(1);
-    /// d.push_back(2);
-    /// assert_eq(d.back(), Some(&2));
-    /// ```
-    pub fn back(&self) -> Option<&T> {
-        if self.r.len == 0 {
-            None
-        } else {
-            self.get(self.r.len - 1)
-        }
-    }
-
-    /// Provides a mutable reference to the back element, or [`None`] if the
-    /// deque is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut d = VecDeque::new();
-    /// assert_eq(d.back(), None);
-    ///
-    /// d.push_back(1);
-    /// d.push_back(2);
-    /// match d.back_mut() {
-    ///     Some(x) => *x = 9,
-    ///     None => (),
-    /// }
-    /// assert_eq(d.back(), Some(&9));
-    /// ```
+    /// The back element, mutably.
     pub fn back_mut(&mut self) -> Option<&mut T> {
-        if self.r.len == 0 {
-            None
-        } else {
-            let n = self.r.len;
-            self.get_mut(n - 1)
-        }
+        let n = self.len;
+        if n == 0 { None } else { self.get_mut(n - 1) }
     }
 
-    /// Returns a front-to-back iterator.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.push_back(5);
-    /// buf.push_back(3);
-    /// buf.push_back(4);
-    /// let b: Vec<i32> = buf.iter().copied().collect();
-    /// assert_eq(b, Vec::from([5, 3, 4]));
-    /// let c: Vec<i32> = buf.iter().rev().copied().collect();
-    /// assert_eq(c, Vec::from([4, 3, 5]));
-    /// ```
-    pub fn iter(&self) -> Iter<T> {
-        Iter {
-            r: self.r,
-            i: 0,
-            end: self.r.len,
-        }
-    }
-
-    /// Returns a front-to-back iterator that returns mutable references.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.push_back(5);
-    /// buf.push_back(3);
-    /// buf.push_back(4);
-    /// for num in buf.iter_mut() {
-    ///     *num = *num - 2;
-    /// }
-    /// assert_eq(buf, VecDeque::from(Vec::from([3, 1, 2])));
-    /// ```
-    pub fn iter_mut(&mut self) -> IterMut<T> {
-        IterMut {
-            r: self.r,
-            i: 0,
-            end: self.r.len,
-        }
-    }
-
-    /// Removes all values from the deque.
-    ///
-    /// The capacity is kept. Every copy of the deque sees it empty, since they
-    /// share it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut deque = VecDeque::new();
-    /// deque.push_back(1);
-    /// deque.clear();
-    /// assert(deque.is_empty());
-    /// ```
-    pub fn clear(&mut self) {
-        self.r.cut(0);
-        self.r.head = 0;
-    }
-
-    /// Shortens the deque, keeping the first `len` elements and dropping the
-    /// rest.
-    ///
-    /// If `len` is greater or equal to the deque's current length, this has no
-    /// effect.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::from(Vec::from([5, 10, 15]));
-    /// buf.truncate(1);
-    /// assert_eq(buf, VecDeque::from(Vec::from([5])));
-    /// ```
-    pub fn truncate(&mut self, len: usize) {
-        self.r.cut(len);
-    }
-
-    /// Swaps elements at indices `i` and `j`.
-    ///
-    /// `i` and `j` may be equal. Element at index 0 is the front of the queue.
-    ///
-    /// # Panics
-    ///
-    /// Panics if either index is out of bounds.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::from(Vec::from([3, 4, 5]));
-    /// buf.swap(0, 2);
-    /// assert_eq(buf, VecDeque::from(Vec::from([5, 4, 3])));
-    /// ```
+    /// Swaps the elements at i and j.
     #[track_caller]
     pub fn swap(&mut self, i: usize, j: usize) {
-        let n = self.r.len;
-        if i >= n || j >= n {
-            panic(`swap index out of bounds: the len is ${n} but the indices are ${i} and ${j}`);
+        if i >= self.len || j >= self.len {
+            crate::panicking::panic_str(
+                "assertion failed: i < self.len()",
+                crate::panic::Location::caller(),
+            );
         }
-        let a = self.r.read(i);
-        let b = self.r.read(j);
-        self.r.write(i, b);
-        self.r.write(j, a);
+        unsafe { ptr::swap(self.slot(i), self.slot(j)) };
     }
 
-    /// Inserts an element at `index` within the deque, shifting all elements
-    /// with indices greater than or equal to `index` towards the back.
-    ///
-    /// Element at index 0 is the front of the queue. Only the shorter side of
-    /// the queue is moved: the elements before `index` move one place towards
-    /// the front instead when there are fewer of them.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is greater than the deque's length.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut vec_deque = VecDeque::from(Vec::from(['a', 'b', 'c']));
-    /// vec_deque.insert(1, 'd');
-    /// assert_eq(vec_deque, VecDeque::from(Vec::from(['a', 'd', 'b', 'c'])));
-    /// ```
+    /// Inserts x at i, the elements from i on one later.
     #[track_caller]
-    pub fn insert(&mut self, index: usize, value: T) {
-        let n = self.r.len;
-        if index > n {
-            panic(`index out of bounds: the len is ${n} but the index is ${index}`);
+    pub fn insert(&mut self, i: usize, x: T) {
+        if i > self.len {
+            crate::panicking::panic_str("index out of bounds", crate::panic::Location::caller());
         }
-        if self.r.len == self.r.cap {
-            self.reserve(1);
+        self.push_back(x);
+        let mut k = self.len - 1;
+        while k > i {
+            unsafe { ptr::swap(self.slot(k), self.slot(k - 1)) };
+            k -= 1;
         }
-        if index < n - index {
-            self.r.head = (self.r.head + self.r.cap - 1) & (self.r.cap - 1);
-            let mut i = 0;
-            while i < index {
-                let v = self.r.read(i + 1);
-                self.r.write(i, v);
-                i += 1;
-            }
-        } else {
-            let mut i = n;
-            while i > index {
-                let v = self.r.read(i - 1);
-                self.r.write(i, v);
-                i -= 1;
-            }
-        }
-        self.r.write(index, value);
-        self.r.len += 1;
     }
 
-    /// Removes and returns the element at `index` from the deque, or [`None`]
-    /// if `index` is out of bounds.
-    ///
-    /// Whichever end is closer to the removal point will be moved to make room,
-    /// and all the affected elements will be moved to new positions. Element at
-    /// index 0 is the front of the queue.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::from(Vec::from([1, 2, 3]));
-    /// assert_eq(buf.remove(1), Some(2));
-    /// assert_eq(buf.remove(5), None);
-    /// assert_eq(buf, VecDeque::from(Vec::from([1, 3])));
-    /// ```
-    pub fn remove(&mut self, index: usize) -> Option<T> {
-        let n = self.r.len;
-        if index >= n {
+    /// Removes the element at i, the later ones one earlier.
+    pub fn remove(&mut self, i: usize) -> Option<T> {
+        if i >= self.len {
             return None;
         }
-        let v = self.r.read(index);
-        if index < n - 1 - index {
-            let mut i = index;
-            while i > 0 {
-                let w = self.r.read(i - 1);
-                self.r.write(i, w);
-                i -= 1;
-            }
-            self.r.advance();
-        } else {
-            let mut i = index;
-            while i + 1 < n {
-                let w = self.r.read(i + 1);
-                self.r.write(i, w);
-                i += 1;
-            }
-            self.r.cut(n - 1);
+        let mut k = i;
+        while k + 1 < self.len {
+            unsafe { ptr::swap(self.slot(k), self.slot(k + 1)) };
+            k += 1;
         }
-        Some(v)
+        self.pop_back()
     }
 
-    /// Removes an element from anywhere in the deque and returns it, replacing
-    /// it with the first element.
-    ///
-    /// This does not preserve ordering, but is *O*(1). Returns [`None`] if
-    /// `index` is out of bounds. Element at index 0 is the front of the queue.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// assert_eq(buf.swap_remove_front(0), None);
-    /// buf.push_back(1);
-    /// buf.push_back(2);
-    /// buf.push_back(3);
-    ///
-    /// assert_eq(buf.swap_remove_front(2), Some(3));
-    /// assert_eq(buf, VecDeque::from(Vec::from([2, 1])));
-    /// ```
-    pub fn swap_remove_front(&mut self, index: usize) -> Option<T> {
-        if index >= self.r.len {
+    /// Removes the element at i, the back one put there.
+    pub fn swap_remove_back(&mut self, i: usize) -> Option<T> {
+        if i >= self.len {
             return None;
         }
-        let v = self.r.read(index);
-        let f = self.r.read(0);
-        self.r.write(index, f);
-        self.r.advance();
-        Some(v)
+        let last = self.len - 1;
+        if i != last {
+            self.swap(i, last);
+        }
+        self.pop_back()
     }
 
-    /// Removes an element from anywhere in the deque and returns it, replacing
-    /// it with the last element.
-    ///
-    /// This does not preserve ordering, but is *O*(1). Returns [`None`] if
-    /// `index` is out of bounds. Element at index 0 is the front of the queue.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// assert_eq(buf.swap_remove_back(0), None);
-    /// buf.push_back(1);
-    /// buf.push_back(2);
-    /// buf.push_back(3);
-    ///
-    /// assert_eq(buf.swap_remove_back(0), Some(1));
-    /// assert_eq(buf, VecDeque::from(Vec::from([3, 2])));
-    /// ```
-    pub fn swap_remove_back(&mut self, index: usize) -> Option<T> {
-        let n = self.r.len;
-        if index >= n {
+    /// Removes the element at i, the front one put there.
+    pub fn swap_remove_front(&mut self, i: usize) -> Option<T> {
+        if i >= self.len {
             return None;
         }
-        let v = self.r.read(index);
-        let b = self.r.read(n - 1);
-        self.r.write(index, b);
-        self.r.cut(n - 1);
-        Some(v)
+        if i != 0 {
+            self.swap(i, 0);
+        }
+        self.pop_front()
     }
 
-    /// Retains only the elements specified by the predicate.
-    ///
-    /// In other words, removes all elements `e` for which `f(&e)` returns
-    /// `false`. This method operates in place, visiting each element exactly
-    /// once in the original order, and preserves the order of the retained
-    /// elements.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.extend(1..5);
-    /// buf.retain(|x| *x % 2 == 0);
-    /// assert_eq(buf, VecDeque::from(Vec::from([2, 4])));
-    /// ```
-    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
-        let n = self.r.len;
-        let mut w = 0;
-        let mut i = 0;
-        while i < n {
-            let v = self.r.read(i);
-            if f(&v) {
-                self.r.write(w, v);
-                w += 1;
-            }
-            i += 1;
-        }
-        self.r.cut(w);
-    }
-
-    /// Retains only the elements specified by the predicate, which may change
-    /// them.
-    ///
-    /// In other words, removes all elements `e` for which `f(&mut e)` returns
-    /// `false`. This method operates in place, visiting each element exactly
-    /// once in the original order, and preserves the order of the retained
-    /// elements.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.extend(1..5);
-    /// buf.retain_mut(|x| {
-    ///     if *x % 2 == 0 {
-    ///         *x += 1;
-    ///         true
-    ///     } else {
-    ///         false
-    ///     }
-    /// });
-    /// assert_eq(buf, VecDeque::from(Vec::from([3, 5])));
-    /// ```
-    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
-        let n = self.r.len;
-        let mut w = 0;
-        let mut i = 0;
-        while i < n {
-            if f(unsafe { &mut *self.r.slot(i) }) {
-                let v = self.r.read(i);
-                self.r.write(w, v);
-                w += 1;
-            }
-            i += 1;
-        }
-        self.r.cut(w);
-    }
-
-    /// Rotates the double-ended queue `mid` places to the left.
-    ///
-    /// Equivalently, rotates the item at `mid` into the first position, pops
-    /// the first `mid` items and pushes them to the end.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mid` is greater than `len()`. Note that `mid == len()` does
-    /// _not_ panic and is a no-op rotation.
-    ///
-    /// # Complexity
-    ///
-    /// Takes *O*(min(mid, len() - mid)) time and no extra space.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf: VecDeque<i32> = (0..10).collect();
-    ///
-    /// buf.rotate_left(3);
-    /// assert_eq(
-    ///     buf,
-    ///     VecDeque::from(Vec::from([3, 4, 5, 6, 7, 8, 9, 0, 1, 2])),
-    /// );
-    ///
-    /// for i in 1..10 {
-    ///     assert_eq(i * 3 % 10, buf[0]);
-    ///     buf.rotate_left(3);
-    /// }
-    /// assert_eq(
-    ///     buf,
-    ///     VecDeque::from(Vec::from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])),
-    /// );
-    /// ```
-    #[track_caller]
-    pub fn rotate_left(&mut self, mid: usize) {
-        let n = self.r.len;
-        if mid > n {
-            panic(`rotate_left: mid (is ${mid}) should be <= len (is ${n})`);
-        }
-        if mid <= n - mid {
-            let mut i = 0;
-            while i < mid {
-                let v = self.r.read(0);
-                self.r.write(n, v);
-                self.r.head = (self.r.head + 1) & (self.r.cap - 1);
-                i += 1;
-            }
-        } else {
-            self.rotate_back(n - mid);
+    /// Keeps the first n elements, dropping the rest.
+    pub fn truncate(&mut self, n: usize) {
+        while self.len > n {
+            self.len -= 1;
+            unsafe { ptr::drop_in_place(self.slot(self.len)) };
         }
     }
 
-    /// Rotates the double-ended queue `k` places to the right.
-    ///
-    /// Equivalently, rotates the first item into position `k`, pops the last
-    /// `k` items and pushes them to the front.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `k` is greater than `len()`. Note that `k == len()` does _not_
-    /// panic and is a no-op rotation.
-    ///
-    /// # Complexity
-    ///
-    /// Takes *O*(min(k, len() - k)) time and no extra space.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf: VecDeque<i32> = (0..10).collect();
-    ///
-    /// buf.rotate_right(3);
-    /// assert_eq(
-    ///     buf,
-    ///     VecDeque::from(Vec::from([7, 8, 9, 0, 1, 2, 3, 4, 5, 6])),
-    /// );
-    ///
-    /// for i in 1..10 {
-    ///     assert_eq(buf[i * 3 % 10], 0);
-    ///     buf.rotate_right(3);
-    /// }
-    /// assert_eq(
-    ///     buf,
-    ///     VecDeque::from(Vec::from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])),
-    /// );
-    /// ```
-    #[track_caller]
-    pub fn rotate_right(&mut self, k: usize) {
-        let n = self.r.len;
-        if k > n {
-            panic(`rotate_right: k (is ${k}) should be <= len (is ${n})`);
-        }
-        if k <= n - k {
-            self.rotate_back(k);
-        } else {
-            self.rotate_left(n - k);
-        }
+    /// Drops every element.
+    pub fn clear(&mut self) {
+        self.truncate(0);
+        self.head = 0;
     }
 
-    // Moves the last k elements to the front, one by one.
-    fn rotate_back(&mut self, k: usize) {
-        let mut i = 0;
-        while i < k {
-            let n = self.r.len;
-            let v = self.r.read(n - 1);
-            self.r.head = (self.r.head + self.r.cap - 1) & (self.r.cap - 1);
-            self.r.write(0, v);
-            i += 1;
-        }
+    /// Whether an element equals x.
+    pub fn contains(&self, x: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.iter().any(|y: &T| *y == *x)
     }
 
-    /// Rearranges the internal storage of this deque so it is one contiguous
-    /// slice, which is then returned.
-    ///
-    /// This method does not allocate if the elements are already contiguous; if
-    /// they wrap around the end of the buffer, it moves them into a new buffer
-    /// of the same capacity. It does not change the order of the elements, and
-    /// the returned slice is a view of the deque's own storage, valid until the
-    /// deque changes.
-    ///
-    /// # Examples
-    ///
-    /// Sorting the content of a deque:
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::with_capacity(15);
-    ///
-    /// buf.push_back(2);
-    /// buf.push_back(1);
-    /// buf.push_front(3);
-    ///
-    /// // sorting the deque
-    /// buf.make_contiguous().sort();
-    /// assert_eq(buf.as_slices().0.to_vec(), Vec::from([1, 2, 3]));
-    /// assert(buf.as_slices().1.is_empty());
-    /// ```
-    pub fn make_contiguous(&mut self) -> &mut [T] {
-        if self.r.len == 0 {
-            return crate::rt::slice_from_raw_mut(self.r.ptr, 0);
-        }
-        if self.r.head + self.r.len > self.r.cap {
-            let cap = self.r.cap;
-            self.r.realloc(cap);
-        }
-        crate::rt::slice_from_raw_mut(unsafe { self.r.ptr.add(self.r.head) }, self.r.len)
-    }
-
-    /// Returns a pair of slices which contain, in order, the contents of the
-    /// deque.
-    ///
-    /// If [`make_contiguous`](VecDeque::make_contiguous) was previously called,
-    /// all elements of the deque will be in the first slice and the second
-    /// slice will be empty. Otherwise where the deque splits depends on how it
-    /// wraps around its buffer.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut deque = VecDeque::new();
-    ///
-    /// deque.push_back(0);
-    /// deque.push_back(1);
-    /// deque.push_back(2);
-    /// assert_eq(deque.as_slices().0.to_vec(), Vec::from([0, 1, 2]));
-    /// assert(deque.as_slices().1.is_empty());
-    ///
-    /// deque.push_front(10);
-    /// deque.push_front(9);
-    /// let (a, b) = deque.as_slices();
-    /// let mut all = a.to_vec();
-    /// all.extend_from_slice(b);
-    /// assert_eq(all, Vec::from([9, 10, 0, 1, 2]));
-    /// ```
+    /// The elements as two slices: the front part, then the rest.
     pub fn as_slices(&self) -> (&[T], &[T]) {
-        let n = self.r.len;
-        if n == 0 {
-            return (
-                crate::rt::slice_from_raw(self.r.ptr as *const T, 0),
-                crate::rt::slice_from_raw(self.r.ptr as *const T, 0),
-            );
-        }
-        let first = if self.r.head + n <= self.r.cap {
-            n
+        let first = if self.head + self.len <= self.cap {
+            self.len
         } else {
-            self.r.cap - self.r.head
+            self.cap - self.head
         };
-        let a =
-            crate::rt::slice_from_raw(unsafe { self.r.ptr.add(self.r.head) } as *const T, first);
-        let b = crate::rt::slice_from_raw(self.r.ptr as *const T, n - first);
-        (a, b)
+        unsafe {
+            (
+                crate::intrinsics::slice_from_raw(self.buf.add(self.head) as *const T, first),
+                crate::intrinsics::slice_from_raw(self.buf as *const T, self.len - first),
+            )
+        }
     }
 
-    /// Returns a pair of mutable slices which contain, in order, the contents
-    /// of the deque.
-    ///
-    /// If [`make_contiguous`](VecDeque::make_contiguous) was previously called,
-    /// all elements of the deque will be in the first slice and the second
-    /// slice will be empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut deque = VecDeque::new();
-    ///
-    /// deque.push_back(0);
-    /// deque.push_back(1);
-    /// deque.push_front(10);
-    /// deque.push_front(9);
-    ///
-    /// let (a, b) = deque.as_mut_slices();
-    /// for x in a.iter_mut() {
-    ///     *x *= 2;
-    /// }
-    /// for x in b.iter_mut() {
-    ///     *x *= 2;
-    /// }
-    /// assert_eq(deque, VecDeque::from(Vec::from([18, 20, 0, 2])));
-    /// ```
+    /// as_slices, mutably.
     pub fn as_mut_slices(&mut self) -> (&mut [T], &mut [T]) {
-        let n = self.r.len;
-        if n == 0 {
-            return (
-                crate::rt::slice_from_raw_mut(self.r.ptr, 0),
-                crate::rt::slice_from_raw_mut(self.r.ptr, 0),
-            );
-        }
-        let first = if self.r.head + n <= self.r.cap {
-            n
+        let first = if self.head + self.len <= self.cap {
+            self.len
         } else {
-            self.r.cap - self.r.head
+            self.cap - self.head
         };
-        let a = crate::rt::slice_from_raw_mut(unsafe { self.r.ptr.add(self.r.head) }, first);
-        let b = crate::rt::slice_from_raw_mut(self.r.ptr, n - first);
-        (a, b)
+        unsafe {
+            (
+                crate::intrinsics::slice_from_raw_mut(self.buf.add(self.head), first),
+                crate::intrinsics::slice_from_raw_mut(self.buf, self.len - first),
+            )
+        }
     }
 
-    /// Removes the specified range from the deque, returning the removed
-    /// elements as an iterator.
-    ///
-    /// Unlike Rust's, which removes them as the iterator is used, the deque is
-    /// already shortened when `drain` returns.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the starting point is greater than the end point or if the
-    /// end point is greater than the length of the deque.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut deque: VecDeque<i32> = [1, 2, 3].into_iter().collect();
-    /// let drained: Vec<i32> = deque.drain(2..).collect();
-    /// assert_eq(drained, [3]);
-    /// assert_eq(deque, VecDeque::from(Vec::from([1, 2])));
-    ///
-    /// // A full range clears all contents, like `clear()` does
-    /// deque.drain(..);
-    /// assert(deque.is_empty());
-    /// ```
-    pub fn drain<R: crate::ops::RangeBounds<usize>>(
-        &mut self,
-        range: R,
-    ) -> crate::vec::IntoIter<T> {
-        let mut all = crate::vec::Vec::with_capacity(self.r.len);
-        while let Some(x) = self.pop_front() {
-            all.push(x);
+    /// The elements made contiguous: one slice.
+    pub fn make_contiguous(&mut self) -> &mut [T] {
+        if self.head + self.len > self.cap {
+            let n = self.cap;
+            self.grow_to(n);
         }
-        let out = all.drain(range);
-        for x in all.iter() {
-            self.push_back(*x);
-        }
-        out
+        unsafe { crate::intrinsics::slice_from_raw_mut(self.buf.add(self.head), self.len) }
     }
 
-    /// Moves all the elements of `other` into `self`, leaving `other` empty.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `other` is this deque (a copy of it shares its elements; Rust
-    /// does not let one borrow a deque twice).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::from(Vec::from([1, 2]));
-    /// let mut buf2 = VecDeque::from(Vec::from([3, 4]));
-    /// buf.append(&mut buf2);
-    /// assert_eq(buf, VecDeque::from(Vec::from([1, 2, 3, 4])));
-    /// assert(buf2.is_empty());
-    /// ```
+    /// The elements front to back.
+    pub fn iter(&self) -> Iter<T> {
+        let (a, b) = self.as_slices();
+        Iter {
+            a: a.iter(),
+            b: b.iter(),
+        }
+    }
+
+    /// The elements, mutably.
+    pub fn iter_mut(&mut self) -> IterMut<T> {
+        let (a, b) = self.as_mut_slices();
+        IterMut {
+            a: a.iter_mut(),
+            b: b.iter_mut(),
+        }
+    }
+
+    /// Rotates left by n (the front n go to the back).
+    pub fn rotate_left(&mut self, n: usize) {
+        let mut k = 0;
+        while k < n {
+            let x = self.pop_front().unwrap();
+            self.push_back(x);
+            k += 1;
+        }
+    }
+
+    /// Rotates right by n (the back n go to the front).
+    pub fn rotate_right(&mut self, n: usize) {
+        let mut k = 0;
+        while k < n {
+            let x = self.pop_back().unwrap();
+            self.push_front(x);
+            k += 1;
+        }
+    }
+
+    /// Moves other's elements to the back, other left empty.
     pub fn append(&mut self, other: &mut VecDeque<T>) {
-        if crate::ptr::eq(self.r, other.r) {
-            crate::panic::panic("append: `other` is the deque itself");
+        self.reserve(other.len);
+        while let Some(x) = other.pop_front() {
+            self.push_back(x);
         }
-        let n = other.r.len;
-        self.reserve(n);
-        let mut i = 0;
-        while i < n {
-            let v = other.r.read(i);
-            self.push_back(v);
-            i += 1;
-        }
-        other.clear();
     }
 
-    /// Splits the deque into two at the given index.
-    ///
-    /// Returns a newly allocated `VecDeque`. `self` contains elements `[0,
-    /// at)`, and the returned deque contains elements `[at, len)`.
-    ///
-    /// Note that the capacity of `self` does not change.
-    ///
-    /// Element at index 0 is the front of the queue.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `at > len`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::from(Vec::from(['a', 'b', 'c']));
-    /// let buf2 = buf.split_off(1);
-    /// assert_eq(buf, VecDeque::from(Vec::from(['a'])));
-    /// assert_eq(buf2, VecDeque::from(Vec::from(['b', 'c'])));
-    /// ```
+    /// The elements from at on, taken out.
     #[track_caller]
     pub fn split_off(&mut self, at: usize) -> VecDeque<T> {
-        let n = self.r.len;
-        if at > n {
-            panic(`split_off: at (is ${at}) should be <= len (is ${n})`);
+        if at > self.len {
+            crate::panicking::panic_str("`at` out of bounds", crate::panic::Location::caller());
         }
-        let mut out = VecDeque::with_capacity(n - at);
-        let mut i = at;
-        while i < n {
-            out.push_back(self.r.read(i));
-            i += 1;
+        let mut out = VecDeque::with_capacity(self.len - at);
+        while self.len > at {
+            let i = at;
+            let p = self.slot(i);
+            out.push_back(unsafe { ptr::read(p as *const T) });
+            // (The rest move down one.)
+            let mut k = i;
+            while k + 1 < self.len {
+                unsafe { ptr::copy_nonoverlapping(self.slot(k + 1) as *const T, self.slot(k), 1) };
+                k += 1;
+            }
+            self.len -= 1;
         }
-        self.r.cut(at);
         out
     }
-}
 
-impl<T: PartialEq> VecDeque<T> {
-    /// Returns `true` if the deque contains an element equal to the given
-    /// value.
-    ///
-    /// This operation is *O*(*n*).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut deque: VecDeque<u32> = VecDeque::new();
-    ///
-    /// deque.push_back(0);
-    /// deque.push_back(1);
-    ///
-    /// assert_eq(deque.contains(&1), true);
-    /// assert_eq(deque.contains(&10), false);
-    /// ```
-    pub fn contains(&self, x: &T) -> bool {
-        let n = self.r.len;
+    /// Keeps the elements f holds for, in order.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
+        self.retain_mut(|x: &mut T| f(x));
+    }
+
+    /// retain, f given the elements mutably.
+    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
+        let n = self.len;
+        let mut kept = 0;
         let mut i = 0;
         while i < n {
-            if unsafe { &*self.r.slot(i) } == x {
-                return true;
+            if f(unsafe { &mut *self.slot(i) }) {
+                if kept != i {
+                    unsafe { ptr::swap(self.slot(kept), self.slot(i)) };
+                }
+                kept += 1;
             }
             i += 1;
         }
-        false
+        self.truncate(kept);
     }
-}
 
-impl<T: Clone> VecDeque<T> {
-    /// Modifies the deque in-place so that `len()` is equal to `new_len`,
-    /// either by removing excess elements from the back or by appending clones
-    /// of `value` to the back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::collections::VecDeque;
-    ///
-    /// let mut buf = VecDeque::new();
-    /// buf.push_back(5);
-    /// buf.push_back(10);
-    /// buf.push_back(15);
-    ///
-    /// buf.resize(2, 0);
-    /// assert_eq(buf, VecDeque::from(Vec::from([5, 10])));
-    ///
-    /// buf.resize(5, 20);
-    /// assert_eq(buf, VecDeque::from(Vec::from([5, 10, 20, 20, 20])));
-    /// ```
-    pub fn resize(&mut self, new_len: usize, value: T) {
-        if new_len < self.r.len {
-            self.truncate(new_len);
+    /// Resizes to n, new elements value's clones.
+    pub fn resize(&mut self, n: usize, value: T)
+    where
+        T: Clone,
+    {
+        if n < self.len {
+            self.truncate(n);
             return;
         }
-        self.reserve(new_len - self.r.len);
-        while self.r.len < new_len {
+        while self.len < n {
             self.push_back(value.clone());
         }
     }
-}
 
-/// An iterator over the elements of a `VecDeque`, front to back.
-///
-/// This struct is created by [`VecDeque::iter`]. Its items are `&T`; it can
-/// also be iterated from the back.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::VecDeque;
-///
-/// let d = VecDeque::from(Vec::from([1, 2, 3]));
-/// let mut iter = d.iter();
-/// assert_eq(iter.next(), Some(&1));
-/// assert_eq(iter.next_back(), Some(&3));
-/// assert_eq(iter.len(), 1);
-/// ```
-pub struct Iter<T> {
-    r: &Ring<T>,
-    i: usize,
-    end: usize,
-}
-
-impl<T> Iterator for Iter<T> {
-    type Item = &T;
-    fn next(&mut self) -> Option<&T> {
-        if self.i >= self.end {
-            return None;
+    /// The elements of range, taken out (all of them when the Drain is
+    /// dropped).
+    #[track_caller]
+    pub fn drain<R: crate::ops::RangeBounds<usize>>(&mut self, range: R) -> Drain<T> {
+        let (a, b) = crate::vec::bounds(&range, self.len);
+        let mut taken = VecDeque::with_capacity(b - a);
+        let mut k = a;
+        while k < b {
+            taken.push_back(unsafe { ptr::read(self.slot(k) as *const T) });
+            k += 1;
         }
-        let p = self.r.slot(self.i);
-        self.i += 1;
-        Some(unsafe { &*p })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.end - self.i;
-        (n, Some(n))
-    }
-}
-
-impl<T> DoubleEndedIterator for Iter<T> {
-    fn next_back(&mut self) -> Option<&T> {
-        if self.i >= self.end {
-            return None;
+        // (The rest move down.)
+        let mut i = a;
+        while i + (b - a) < self.len {
+            unsafe {
+                ptr::copy_nonoverlapping(self.slot(i + (b - a)) as *const T, self.slot(i), 1)
+            };
+            i += 1;
         }
-        self.end -= 1;
-        Some(unsafe { &*self.r.slot(self.end) })
-    }
-}
-
-impl<T> ExactSizeIterator for Iter<T> {}
-
-/// A mutable iterator over the elements of a `VecDeque`, front to back.
-///
-/// This struct is created by [`VecDeque::iter_mut`]. Its items are `&mut T`;
-/// it can also be iterated from the back.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::VecDeque;
-///
-/// let mut d = VecDeque::from(Vec::from([1, 2, 3]));
-/// for x in d.iter_mut().rev() {
-///     *x *= 10;
-/// }
-/// assert_eq(d, VecDeque::from(Vec::from([10, 20, 30])));
-/// ```
-pub struct IterMut<T> {
-    r: &mut Ring<T>,
-    i: usize,
-    end: usize,
-}
-
-impl<T> Iterator for IterMut<T> {
-    type Item = &mut T;
-    fn next(&mut self) -> Option<&mut T> {
-        if self.i >= self.end {
-            return None;
-        }
-        let p = self.r.slot(self.i);
-        self.i += 1;
-        Some(unsafe { &mut *p })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.end - self.i;
-        (n, Some(n))
-    }
-}
-
-impl<T> DoubleEndedIterator for IterMut<T> {
-    fn next_back(&mut self) -> Option<&mut T> {
-        if self.i >= self.end {
-            return None;
-        }
-        self.end -= 1;
-        Some(unsafe { &mut *self.r.slot(self.end) })
-    }
-}
-
-impl<T> ExactSizeIterator for IterMut<T> {}
-
-/// An owning iterator over the elements of a `VecDeque`, front to back.
-///
-/// This struct is created by the `into_iter` method on [`VecDeque`] (provided
-/// by the [`IntoIterator`] trait). It reads the deque's buffer, which it
-/// shares: the deque itself is not emptied.
-///
-/// # Examples
-///
-/// ```
-/// use std::collections::VecDeque;
-///
-/// let d = VecDeque::from(Vec::from([1, 2, 3]));
-/// let v: Vec<i32> = d.into_iter().collect();
-/// assert_eq(v, Vec::from([1, 2, 3]));
-/// ```
-pub struct IntoIter<T> {
-    r: &Ring<T>,
-    i: usize,
-    end: usize,
-}
-
-impl<T> Iterator for IntoIter<T> {
-    type Item = T;
-    fn next(&mut self) -> Option<T> {
-        if self.i >= self.end {
-            return None;
-        }
-        let v = self.r.read(self.i);
-        self.i += 1;
-        Some(v)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.end - self.i;
-        (n, Some(n))
-    }
-}
-
-impl<T> DoubleEndedIterator for IntoIter<T> {
-    fn next_back(&mut self) -> Option<T> {
-        if self.i >= self.end {
-            return None;
-        }
-        self.end -= 1;
-        Some(self.r.read(self.end))
-    }
-}
-
-impl<T> ExactSizeIterator for IntoIter<T> {}
-
-impl<T> IntoIterator for VecDeque<T> {
-    type Item = T;
-    type IntoIter = IntoIter<T>;
-    fn into_iter(self) -> IntoIter<T> {
-        IntoIter {
-            r: self.r,
-            i: 0,
-            end: self.r.len,
+        self.len -= b - a;
+        Drain {
+            inner: taken.into_iter(),
+            _a: PhantomData,
         }
     }
-}
 
-impl<T> IntoIterator for &VecDeque<T> {
-    type Item = &T;
-    type IntoIter = Iter<T>;
-    fn into_iter(self) -> Iter<T> {
-        self.iter()
+    /// Searches the sorted elements for x.
+    pub fn binary_search(&self, x: &T) -> crate::result::Result<usize, usize>
+    where
+        T: Ord,
+    {
+        self.binary_search_by(|e: &T| e.cmp(x))
+    }
+
+    /// binary_search by f.
+    pub fn binary_search_by<F: FnMut(&T) -> Ordering>(
+        &self,
+        mut f: F,
+    ) -> crate::result::Result<usize, usize> {
+        let mut lo = 0;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match f(self.get(mid).unwrap()) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return crate::result::Result::Ok(mid),
+            }
+        }
+        crate::result::Result::Err(lo)
     }
 }
 
-impl<T> IntoIterator for &mut VecDeque<T> {
-    type Item = &mut T;
-    type IntoIter = IterMut<T>;
-    fn into_iter(self) -> IterMut<T> {
-        self.iter_mut()
+fn array_layout<T>(n: usize) -> Layout {
+    let size = match mem::size_of::<T>().checked_mul(n) {
+        Some(s) => s,
+        None => crate::panic::panic("capacity overflow"),
+    };
+    unsafe { Layout::from_size_align_unchecked(size, mem::align_of::<T>()) }
+}
+
+// (Its drop only drops the T it holds: Rust's #[may_dangle].)
+#[may_dangle(T)]
+impl<T> Drop for VecDeque<T> {
+    fn drop(&mut self) {
+        self.truncate(0);
+        self.free();
     }
 }
 
 impl<T> Index<usize> for VecDeque<T> {
     type Output = T;
-    /// Returns a reference to the element at `index` (the front is at 0).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is out of bounds.
+
     #[track_caller]
-    fn index(&self, index: usize) -> &T {
-        match self.get(index) {
-            Some(v) => v,
-            None => panic("Out of bounds access"),
+    fn index(&self, i: usize) -> &T {
+        match self.get(i) {
+            Some(x) => x,
+            None => crate::panicking::panic_str(
+                "Out of bounds access",
+                crate::panic::Location::caller(),
+            ),
         }
     }
 }
 
 impl<T> IndexMut<usize> for VecDeque<T> {
-    /// Returns a mutable reference to the element at `index` (the front is at
-    /// 0).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` is out of bounds.
     #[track_caller]
-    fn index_mut(&mut self, index: usize) -> &mut T {
-        match self.get_mut(index) {
-            Some(v) => v,
-            None => panic("Out of bounds access"),
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        match self.get_mut(i) {
+            Some(x) => x,
+            None => crate::panicking::panic_str(
+                "Out of bounds access",
+                crate::panic::Location::caller(),
+            ),
         }
     }
 }
 
 impl<T: Clone> Clone for VecDeque<T> {
     fn clone(&self) -> VecDeque<T> {
-        let mut d = VecDeque::with_capacity(self.r.len);
+        let mut d = VecDeque::with_capacity(self.len);
         for x in self.iter() {
             d.push_back(x.clone());
         }
@@ -1537,45 +551,42 @@ impl<T: Clone> Clone for VecDeque<T> {
     }
 }
 
-impl<T: Debug> Debug for VecDeque<T> {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let mut l = f.debug_list();
-        for x in self.iter() {
-            l.entry(x);
-        }
-        l.finish()
-    }
-}
-
 impl<T: PartialEq> PartialEq for VecDeque<T> {
     fn eq(&self, other: &VecDeque<T>) -> bool {
-        let n = self.r.len;
-        if n != other.r.len {
-            return false;
-        }
-        let mut i = 0;
-        while i < n {
-            if unsafe { &*self.r.slot(i) } != unsafe { &*other.r.slot(i) } {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        self.len == other.len
+            && self
+                .iter()
+                .zip(other.iter())
+                .all(|(a, b): (&T, &T)| *a == *b)
     }
 }
 
 impl<T: Eq> Eq for VecDeque<T> {}
 
+impl<T: PartialOrd> PartialOrd for VecDeque<T> {
+    fn partial_cmp(&self, other: &VecDeque<T>) -> Option<Ordering> {
+        self.iter().partial_cmp(other.iter())
+    }
+}
+
+impl<T: Ord> Ord for VecDeque<T> {
+    fn cmp(&self, other: &VecDeque<T>) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+
 impl<T: crate::hash::Hash> crate::hash::Hash for VecDeque<T> {
     fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
-        let (a, b) = self.as_slices();
-        state.write_usize(self.r.len);
-        for x in a {
+        state.write_usize(self.len);
+        for x in self.iter() {
             x.hash(state);
         }
-        for x in b {
-            x.hash(state);
-        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for VecDeque<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -1588,41 +599,201 @@ impl<T> Default for VecDeque<T> {
 impl<T> FromIterator<T> for VecDeque<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> VecDeque<T> {
         let mut d = VecDeque::new();
-        for x in iter {
-            d.push_back(x);
-        }
+        d.extend(iter);
         d
     }
 }
 
 impl<T> Extend<T> for VecDeque<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        for x in iter {
+        let it = iter.into_iter();
+        let (lo, _) = it.size_hint();
+        self.reserve(lo);
+        for x in it {
             self.push_back(x);
         }
     }
 }
 
-impl<T> From<Vec<T>> for VecDeque<T> {
-    /// Turns a [`Vec<T>`] into a [`VecDeque<T>`], copying its elements into a
-    /// new buffer (the vector is left as it is).
+impl<'a, T: crate::marker::Copy> Extend<&'a T> for VecDeque<T> {
+    fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
+        for x in iter {
+            self.push_back(*x);
+        }
+    }
+}
+
+impl<T> crate::convert::From<Vec<T>> for VecDeque<T> {
     fn from(v: Vec<T>) -> VecDeque<T> {
         let mut d = VecDeque::with_capacity(v.len());
-        for x in v {
-            d.push_back(x);
-        }
+        d.extend(v);
         d
     }
 }
 
-impl<T> From<VecDeque<T>> for Vec<T> {
-    /// Turns a [`VecDeque<T>`] into a [`Vec<T>`], copying its elements front to
-    /// back into a new vector (the deque is left as it is).
+impl<T> crate::convert::From<VecDeque<T>> for Vec<T> {
     fn from(d: VecDeque<T>) -> Vec<T> {
         let mut v = Vec::with_capacity(d.len());
-        for x in d {
-            v.push(x);
-        }
+        v.extend(d);
         v
+    }
+}
+
+impl<T, const N: usize> crate::convert::From<[T; N]> for VecDeque<T> {
+    fn from(a: [T; N]) -> VecDeque<T> {
+        let mut d = VecDeque::with_capacity(N);
+        d.extend(a);
+        d
+    }
+}
+
+impl<T> IntoIterator for VecDeque<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter { inner: self }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a VecDeque<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut VecDeque<T> {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+
+    fn into_iter(self) -> IterMut<'a, T> {
+        self.iter_mut()
+    }
+}
+
+/// VecDeque::iter's.
+pub struct Iter<'a, T> {
+    a: crate::slice::Iter<'a, T>,
+    b: crate::slice::Iter<'a, T>,
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        match self.a.next() {
+            Some(x) => Some(x),
+            None => self.b.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.a.len() + self.b.len();
+        (n, Some(n))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        match self.b.next_back() {
+            Some(x) => Some(x),
+            None => self.a.next_back(),
+        }
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
+
+impl<'a, T> Clone for Iter<'a, T> {
+    fn clone(&self) -> Iter<'a, T> {
+        Iter {
+            a: self.a.clone(),
+            b: self.b.clone(),
+        }
+    }
+}
+
+/// VecDeque::iter_mut's.
+pub struct IterMut<'a, T> {
+    a: crate::slice::IterMut<'a, T>,
+    b: crate::slice::IterMut<'a, T>,
+}
+
+impl<'a, T> Iterator for IterMut<'a, T> {
+    type Item = &'a mut T;
+
+    fn next(&mut self) -> Option<&'a mut T> {
+        match self.a.next() {
+            Some(x) => Some(x),
+            None => self.b.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.a.len() + self.b.len();
+        (n, Some(n))
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
+    fn next_back(&mut self) -> Option<&'a mut T> {
+        match self.b.next_back() {
+            Some(x) => Some(x),
+            None => self.a.next_back(),
+        }
+    }
+}
+
+impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
+
+/// VecDeque's into_iter.
+pub struct IntoIter<T> {
+    inner: VecDeque<T>,
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.inner.pop_front()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.inner.len, Some(self.inner.len))
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.pop_back()
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<T> {}
+
+/// VecDeque::drain's.
+pub struct Drain<'a, T> {
+    inner: IntoIter<T>,
+    _a: PhantomData<&'a mut VecDeque<T>>,
+}
+
+impl<'a, T> Iterator for Drain<'a, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Drain<'a, T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
     }
 }

@@ -3,7 +3,6 @@
 //! instantiates them per GC shape.
 
 pub mod borrowck;
-pub mod boxing;
 pub mod build;
 pub mod buildinfo;
 pub mod builtin;
@@ -13,8 +12,6 @@ pub mod closure;
 pub mod copyprop;
 pub mod coroutine;
 pub mod devirt;
-pub mod effects;
-pub mod escape;
 pub mod expr;
 pub mod harness;
 pub mod inline;
@@ -87,8 +84,6 @@ pub struct Func {
     /// panic drops (crate::mir::movecheck::plan_unwinds; docs/codegen-own.md,
     /// D4).
     pub unwinds: Vec<Mut<Unwind>>,
-    /// Set when the function registers deferred calls.
-    pub has_defer: bool,
     /// Compiler-generated impl bodies; transparent for #[track_caller].
     pub shim: bool,
     /// Positions in other files or of inlined code: position EXT_POS + i
@@ -159,12 +154,11 @@ impl Func {
         -1
     }
 
-    /// A new unboxed local of depth depth (see Local::depth); its index.
+    /// A new local of depth depth (see Local::depth); its index.
     pub fn add_local(&mut self, ty: Ref<Type>, name: &str, depth: u32) -> usize {
         self.locals.push(alloc_mut(Local {
             ty,
             name: name.to_string(),
-            boxed: false,
             depth,
             mutable: true,
         }));
@@ -228,7 +222,6 @@ pub fn new_func(
         closure_id: 0,
         captures: Vec::new(),
         unwinds: Vec::new(),
-        has_defer: false,
         shim: false,
         ext: Vec::new(),
         inl: Vec::new(),
@@ -276,16 +269,9 @@ pub struct Local {
     pub ty: Ref<Type>,
     /// "" for temporaries.
     pub name: String,
-    /// Boxed locals live in a heap cell and the local holds a pointer to it.
-    pub boxed: bool,
-    /// How many loops it is declared in (as Go's escape analysis's
-    /// loopDepth): a local of depth d is a new variable each time round its
-    /// loop, so its address must not reach a local of smaller depth.
-    /// Locals passes make whose depth they cannot tell are 0 (outermost:
-    /// what they hold is kept longest).
+    /// How many loops it is declared in.
     pub depth: u32,
-    /// Not a let binding without mut (ownership semantics: such a binding
-    /// may be assigned once).
+    /// Not a let binding without mut (such a binding may be assigned once).
     pub mutable: bool,
 }
 
@@ -698,24 +684,9 @@ pub enum Stmt {
         place: Place,
         variant: usize,
     },
-    /// Allocates a heap cell for a local and stores its address in it
-    /// (made only by crate::mir::boxing).
-    Box {
-        local: usize,
-        ty: Ref<Type>,
-    },
-    /// Registers a call to run when its block ends, the function returns
-    /// or unwinds.
-    PushDefer {
-        fn_op: Operand,
-        args: Vec<Operand>,
-    },
-    /// Runs the last registered call and drops it (its block ends).
-    PopDefer,
-    /// Where a local starts a new life; removed by boxing.
+    /// Where a local starts a new life.
     StorageLive(usize),
-    /// Where a local's life ends (ownership semantics: what is borrowed
-    /// from it must be dead by then).
+    /// Where a local's life ends (what is borrowed from it must be dead by then).
     StorageDead(usize),
 }
 
@@ -784,9 +755,6 @@ impl Func {
             b.push_str(&`    let _${i}: ${l.ty}`.to_string());
             if l.name.len() > 0 {
                 b.push_str(&` // ${l.name}`.to_string());
-            }
-            if l.boxed {
-                b.push_str(" (boxed)");
             }
             if l.depth > 0 {
                 b.push_str(&` (depth ${l.depth})`.to_string());
@@ -961,11 +929,6 @@ pub fn stmt_string(s: &Stmt) -> String {
         Stmt::SetDiscr { place, variant } => {
             `discr ${place_string(place)} = ${variant}`.to_string()
         }
-        Stmt::Box { local, ty } => `_${local} = box ${ty}`.to_string(),
-        Stmt::PushDefer { fn_op, args } => {
-            `defer ${operand_string(fn_op)}(${ops_string(args)})`.to_string()
-        }
-        Stmt::PopDefer => "run defer".to_string(),
         Stmt::StorageLive(l) => `live _${l}`.to_string(),
         Stmt::StorageDead(l) => `dead _${l}`.to_string(),
     }

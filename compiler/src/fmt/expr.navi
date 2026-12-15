@@ -166,7 +166,6 @@ impl Ctx {
                 None => Some(s("return")),
             },
             ExprKind::Closure { .. } => self.closure(x, sh),
-            ExprKind::Select { pos, arms } => self.select_expr(*pos, x, arms, sh),
             ExprKind::Async { is_move, body, .. } => {
                 // (rustfmt's ExprKind::Gen.)
                 let prefix = if *is_move { "async move " } else { "async " };
@@ -1556,100 +1555,6 @@ impl Ctx {
         out.push('}');
         out
     }
-
-    // select { pat = op => body, ... }: as a match.
-    fn select_expr(
-        &self,
-        pos: Pos,
-        x: Ref<Expr>,
-        arms: &Vec<Ref<SelectArm>>,
-        sh: Shape,
-    ) -> Option<String> {
-        let open = self.find(pos, L_BRACE);
-        let close = self.expr_end(x) - 1;
-        if arms.len() == 0 {
-            return Some(s("select {}"));
-        }
-        let arm_shape = sh.block_indent(TAB).with_max_width();
-        let mut spans = Vec::new();
-        for a in arms.iter() {
-            let lo = match a.pat {
-                Some(p) => self.pat_start(p),
-                None => match a.op {
-                    Some(o) => self.expr_start(o),
-                    None => self.find(open + 1, IDENT),
-                },
-            };
-            let mut hi = self.expr_end(a.body);
-            if self.next_kind(hi) == COMMA {
-                hi = self.next_pos(hi) + 1;
-            }
-            spans.push((lo, hi));
-        }
-        let mut items = self.itemize(&spans, open + 1, close);
-        let mut i = 0;
-        while i < arms.len() {
-            let a = arms[i];
-            let mut lhs = String::new();
-            let mut ok = true;
-            if a.is_default {
-                lhs.push_str("default");
-            } else {
-                if let Some(p) = a.pat {
-                    match self.pat(p, arm_shape.clone()) {
-                        Some(ps) => {
-                            lhs.push_str(ps.as_str());
-                            lhs.push_str(" = ");
-                        }
-                        None => ok = false,
-                    }
-                }
-                if let Some(o) = a.op {
-                    match arm_shape.offset_left(lhs.len()) {
-                        Some(osh) => match self.expr(o, osh.sub_width(5).unwrap_or(osh)) {
-                            Some(os) => lhs.push_str(os.as_str()),
-                            None => ok = false,
-                        },
-                        None => ok = false,
-                    }
-                }
-                if let Some(g) = a.guard {
-                    lhs.push_str(" if ");
-                    match arm_shape.offset_left(lhs.len()) {
-                        Some(gsh) => match self.expr(g, gsh.sub_width(3).unwrap_or(gsh)) {
-                            Some(gs) => lhs.push_str(gs.as_str()),
-                            None => ok = false,
-                        },
-                        None => ok = false,
-                    }
-                }
-            }
-            items[i].item = if ok {
-                self.match_body(
-                    a.body,
-                    lhs.as_str(),
-                    arm_shape.clone(),
-                    false,
-                    String::new(),
-                    i + 1 == arms.len(),
-                )
-            } else {
-                None
-            };
-            i += 1;
-        }
-        let mut f = ListFormatting::new(arm_shape.clone());
-        f.sep = String::new();
-        f.preserve_newline = true;
-        let body = write_list(&items, &f)?;
-        let mut out = s("select {\n");
-        out.push_str(arm_shape.indent_str().as_str());
-        out.push_str(body.as_str());
-        out.push('\n');
-        out.push_str(sh.indent_str().as_str());
-        out.push('}');
-        Some(out)
-    }
 }
 
 /// An if, loop, while or for (rustfmt's ControlFlow).
@@ -1833,8 +1738,7 @@ fn can_flatten_block_around(x: Ref<Expr>) -> bool {
         | ExprKind::Call { .. }
         | ExprKind::MethodCall { .. }
         | ExprKind::StructLit { .. }
-        | ExprKind::Tuple { .. }
-        | ExprKind::Select { .. } => true,
+        | ExprKind::Tuple { .. } => true,
         ExprKind::Ref { x, .. } => can_flatten_block_around(*x),
         ExprKind::Try { x, .. } => can_flatten_block_around(*x),
         ExprKind::Unary { x, .. } => can_flatten_block_around(*x),

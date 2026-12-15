@@ -209,26 +209,52 @@ impl Display for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             Error::Parse(s) => f.write_fmt(`x509: ${s}`),
-            Error::Expired(s) => f.write_fmt(`x509: certificate has expired or is not yet valid: ${s}`),
-            Error::NotAuthorizedToSign => f.write_str("x509: certificate is not authorized to sign other certificates"),
-            Error::TooManyIntermediates => f.write_str("x509: too many intermediates for path length constraint"),
-            Error::IncompatibleUsage => f.write_str("x509: certificate specifies an incompatible key usage"),
-            Error::CANotAuthorizedForThisName(s) => f.write_fmt(`x509: a root or intermediate certificate is not authorized to sign for this name: ${s}`),
+            Error::Expired(s) => {
+                f.write_fmt(`x509: certificate has expired or is not yet valid: ${s}`)
+            }
+            Error::NotAuthorizedToSign => {
+                f.write_str("x509: certificate is not authorized to sign other certificates")
+            }
+            Error::TooManyIntermediates => {
+                f.write_str("x509: too many intermediates for path length constraint")
+            }
+            Error::IncompatibleUsage => {
+                f.write_str("x509: certificate specifies an incompatible key usage")
+            }
+            Error::CANotAuthorizedForThisName(s) => f.write_fmt(
+                `x509: a root or intermediate certificate is not authorized to sign for this name: ${s}`,
+            ),
             Error::Hostname { host, valid } => {
                 if valid.len() == 0 {
-                    if host.parse::<IpAddr>().is_ok() { return f.write_fmt(`x509: cannot validate certificate for ${host} because it doesn't contain any IP SANs`); }
-                    return f.write_fmt(`x509: certificate is not valid for any names, but wanted to match ${host}`);
+                    if host.parse::<IpAddr>().is_ok() {
+                        return f.write_fmt(
+                            `x509: cannot validate certificate for ${host} because it doesn't contain any IP SANs`,
+                        );
+                    }
+                    return f.write_fmt(
+                        `x509: certificate is not valid for any names, but wanted to match ${host}`,
+                    );
                 }
                 f.write_fmt(`x509: certificate is valid for ${valid.join(", ")}, not ${host}`)
             }
             Error::UnknownAuthority { hint, candidate } => {
-                if hint.len() == 0 { return f.write_str("x509: certificate signed by unknown authority"); }
-                f.write_fmt(`x509: certificate signed by unknown authority (possibly because of ${hint:?} while trying to verify candidate authority certificate ${candidate:?})`)
+                if hint.len() == 0 {
+                    return f.write_str("x509: certificate signed by unknown authority");
+                }
+                f.write_fmt(
+                    `x509: certificate signed by unknown authority (possibly because of ${hint:?} while trying to verify candidate authority certificate ${candidate:?})`,
+                )
             }
             Error::UnhandledCriticalExtension => f.write_str("x509: unhandled critical extension"),
-            Error::InsecureAlgorithm(a) => f.write_fmt(`x509: cannot verify signature: insecure algorithm ${a}`),
-            Error::UnsupportedAlgorithm => f.write_str("x509: cannot verify signature: algorithm unimplemented"),
-            Error::ConstraintViolation => f.write_str("x509: invalid signature: parent certificate cannot sign this kind of certificate"),
+            Error::InsecureAlgorithm(a) => {
+                f.write_fmt(`x509: cannot verify signature: insecure algorithm ${a}`)
+            }
+            Error::UnsupportedAlgorithm => {
+                f.write_str("x509: cannot verify signature: algorithm unimplemented")
+            }
+            Error::ConstraintViolation => f.write_str(
+                "x509: invalid signature: parent certificate cannot sign this kind of certificate",
+            ),
             Error::Signature(s) => f.write_str(s.as_str()),
             Error::SystemRoots(s) => f.write_fmt(`x509: failed to load system roots: ${s}`),
             Error::Platform(s) => f.write_fmt(`x509: ${s}`),
@@ -272,7 +298,7 @@ fn bad(what: &str) -> Error {
 /// );
 /// assert_eq(cert.signature_algorithm().to_string(), "ECDSA-SHA256");
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
     /// RSA PKCS#1 v1.5 with SHA-1 (insecure: not verified).
     Sha1WithRsa,
@@ -432,7 +458,7 @@ pub struct Name {
     attrs: Vec<(String, String)>,
 }
 
-fn short_name(oid: &str) -> Option<&str> {
+fn short_name(oid: &str) -> Option<&'static str> {
     match oid {
         "2.5.4.3" => Some("CN"),
         "2.5.4.5" => Some("SERIALNUMBER"),
@@ -449,8 +475,8 @@ fn short_name(oid: &str) -> Option<&str> {
 
 impl Name {
     /// The values of an attribute (dotted OID, "2.5.4.10" for O).
-    pub fn get(&self, oid: &str) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
+    pub fn get<'a>(&'a self, oid: &str) -> Vec<&'a str> {
+        let mut out: Vec<&'a str> = Vec::new();
         for a in self.attrs.iter() {
             if a.0 == oid {
                 out.push(a.1.as_str());
@@ -527,7 +553,7 @@ impl Display for Name {
 }
 
 /// A parsed X.509 certificate (Go's `Certificate`, with its fields as
-/// methods). Copies share the bytes.
+/// methods).
 ///
 /// # Examples
 ///
@@ -645,10 +671,9 @@ impl Certificate {
 
     /// The certificate of the first "CERTIFICATE" block of PEM text.
     pub fn from_pem(pem: &[u8]) -> Result<Certificate, Error> {
-        for p in crate::pem::parse_many(pem)
-            .map_err(|e: crate::pem::PemError| -> Error { Error::Parse(e.to_string()) })?
-            .iter()
-        {
+        let blocks = crate::pem::parse_many(pem)
+            .map_err(|e: crate::pem::PemError| -> Error { Error::Parse(e.to_string()) })?;
+        for p in blocks.iter() {
             if p.tag() == "CERTIFICATE" {
                 return Certificate::from_der(p.contents());
             }
@@ -658,11 +683,10 @@ impl Certificate {
 
     /// Every "CERTIFICATE" block of PEM text.
     pub fn from_pem_many(pem: &[u8]) -> Result<Vec<Certificate>, Error> {
+        let blocks = crate::pem::parse_many(pem)
+            .map_err(|e: crate::pem::PemError| -> Error { Error::Parse(e.to_string()) })?;
         let mut out: Vec<Certificate> = Vec::new();
-        for p in crate::pem::parse_many(pem)
-            .map_err(|e: crate::pem::PemError| -> Error { Error::Parse(e.to_string()) })?
-            .iter()
-        {
+        for p in blocks.iter() {
             if p.tag() == "CERTIFICATE" {
                 out.push(Certificate::from_der(p.contents())?);
             }
@@ -727,7 +751,7 @@ impl Certificate {
 
     /// Returns the algorithm the issuer signed the certificate with.
     pub fn signature_algorithm(&self) -> SignatureAlgorithm {
-        self.sig_alg.clone()
+        self.sig_alg
     }
 
     /// Returns the issuer's signature.
@@ -755,7 +779,7 @@ impl Certificate {
                 if self.key.len() != 32 {
                     return PublicKey::Unsupported("1.3.101.112".to_string());
                 }
-                b.copy_from_slice(self.key.as_slice());
+                b.as_mut_slice().copy_from_slice(self.key.as_slice());
                 match ed25519::VerifyingKey::from_bytes(&b) {
                     Ok(k) => PublicKey::Ed25519(k),
                     Err(_) => PublicKey::Unsupported("1.3.101.112".to_string()),
@@ -859,7 +883,7 @@ impl Certificate {
             return Err(Error::ConstraintViolation);
         }
         check_signature(
-            self.sig_alg.clone(),
+            self.sig_alg,
             self.raw_tbs.as_slice(),
             self.signature.as_slice(),
             &parent.public_key(),
@@ -955,7 +979,7 @@ impl Certificate {
                 now,
                 sig_checks: 0,
             };
-            chains = b.build(&start)?;
+            chains = b.build(start.as_slice())?;
         }
         // Go: the chains whose usages allow the requested ones and whose
         // names its CAs' constraints allow (certificate policies are not
@@ -981,6 +1005,7 @@ impl Certificate {
             }
             ok.push(ch.clone());
         }
+        let _ = incompatible;
         if ok.len() == 0 {
             if let Some(e) = constraints_err {
                 return Err(e);
@@ -997,6 +1022,8 @@ impl PartialEq for Certificate {
         self.raw == other.raw
     }
 }
+
+impl Eq for Certificate {}
 
 impl fmt::Debug for Certificate {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
@@ -1099,7 +1126,7 @@ pub fn parse_pkcs8_private_key(der_bytes: &[u8]) -> Result<PrivateKey, Error> {
             ));
         }
         let mut b: [u8; 32] = [0; 32];
-        b.copy_from_slice(seed);
+        b.as_mut_slice().copy_from_slice(seed);
         return Ok(PrivateKey::Ed25519(ed25519::SigningKey::from_bytes(&b)));
     }
     Err(Error::Parse(
@@ -1158,10 +1185,9 @@ fn ec_key(der_bytes: &[u8], curve: &str) -> Result<PrivateKey, Error> {
 /// The key of the first "PRIVATE KEY" (PKCS#8), "RSA PRIVATE KEY"
 /// (PKCS#1) or "EC PRIVATE KEY" (SEC 1) block of PEM text.
 pub fn parse_private_key_pem(pem: &[u8]) -> Result<PrivateKey, Error> {
-    for p in crate::pem::parse_many(pem)
-        .map_err(|e: crate::pem::PemError| -> Error { Error::Parse(e.to_string()) })?
-        .iter()
-    {
+    let blocks = crate::pem::parse_many(pem)
+        .map_err(|e: crate::pem::PemError| -> Error { Error::Parse(e.to_string()) })?;
+    for p in blocks.iter() {
         if p.tag() == "PRIVATE KEY" {
             return parse_pkcs8_private_key(p.contents());
         }
@@ -1179,7 +1205,7 @@ pub fn parse_private_key_pem(pem: &[u8]) -> Result<PrivateKey, Error> {
 
 // The certificate of a TBSCertificate (raw and signature unset) and its
 // signature algorithm identifier.
-fn parse_tbs(raw_tbs: &[u8]) -> Result<(Certificate, &[u8]), Error> {
+fn parse_tbs<'a>(raw_tbs: &'a [u8]) -> Result<(Certificate, &'a [u8]), Error> {
     let mut t0 = Reader::new(raw_tbs);
     let mut tbs = t0
         .read_nested(der::SEQUENCE)
@@ -1408,13 +1434,13 @@ fn pss_params(hash_oid_last: u8, salt: u8) -> Vec<u8> {
         0x05,
         0x00,
     ];
-    let mut out: Vec<u8> = [0x30, 0x34, 0xa0, 0x0f].to_vec();
-    out.extend_from_slice(&h);
+    let mut out: Vec<u8> = Vec::from([0x30u8, 0x34, 0xa0, 0x0f]);
+    out.extend_from_slice(h.as_slice());
     out.extend_from_slice(&[
-        0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08,
+        0xa1u8, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08,
     ]);
-    out.extend_from_slice(&h);
-    out.extend_from_slice(&[0xa2, 0x03, 0x02, 0x01, salt]);
+    out.extend_from_slice(h.as_slice());
+    out.extend_from_slice(&[0xa2u8, 0x03, 0x02, 0x01, salt]);
     out
 }
 
@@ -1537,8 +1563,7 @@ fn ascii(b: &[u8]) -> Option<String> {
     Some(s)
 }
 
-fn parse_extensions(c: &mut Certificate, exts: Reader) -> Result<(), Error> {
-    let mut exts = exts;
+fn parse_extensions<'a>(c: &mut Certificate, mut exts: Reader<'a>) -> Result<(), Error> {
     let mut seen: HashSet<String> = HashSet::new();
     while !exts.is_empty() {
         let mut e = exts
@@ -1853,8 +1878,8 @@ fn hostname_error(c: &Certificate, host: &str) -> Error {
 
 fn ip_bytes(ip: &IpAddr) -> Vec<u8> {
     match ip {
-        IpAddr::V4(a) => a.octets().to_vec(),
-        IpAddr::V6(a) => normalize_ip(&a.octets()),
+        IpAddr::V4(a) => a.octets().as_slice().to_vec(),
+        IpAddr::V6(a) => normalize_ip(a.octets().as_slice()),
     }
 }
 
@@ -2109,16 +2134,19 @@ fn check_constraints(nc: &NameConstraints, c: &Certificate) -> Result<(), String
         }
         for e in nc.excluded_ips.iter() {
             if ip_in(b.as_slice(), e) {
-                return Err(`IP address ${ip_string(b.as_slice()):?} is excluded by constraint ${ip_net_string(e):?}`.to_string());
+                return Err(
+                    `IP address ${ip_string(b.as_slice()):?} is excluded by constraint ${ip_net_string(e):?}`
+                        .to_string(),
+                );
             }
         }
     }
     for name in c.dns_names.iter() {
         let n = name.as_str();
-        if nc.permitted_dns.len() > 0 && dns_query(&nc.permitted_dns, n, true).is_none() {
+        if nc.permitted_dns.len() > 0 && dns_query(nc.permitted_dns.as_slice(), n, true).is_none() {
             return Err(`DNS name ${n:?} is not permitted by any constraint`.to_string());
         }
-        if let Some(e) = dns_query(&nc.excluded_dns, n, false) {
+        if let Some(e) = dns_query(nc.excluded_dns.as_slice(), n, false) {
             return Err(`DNS name ${n:?} is excluded by constraint ${e:?}`.to_string());
         }
     }
@@ -2209,9 +2237,9 @@ fn candidate_name(c: &Certificate) -> String {
 // maxChainSignatureChecks).
 const MAX_SIG_CHECKS: usize = 100;
 
-struct Builder {
-    roots: &CertPool,
-    intermediates: &CertPool,
+struct Builder<'a> {
+    roots: &'a CertPool,
+    intermediates: &'a CertPool,
     now: i64,
     sig_checks: usize,
 }
@@ -2227,7 +2255,7 @@ fn already_in_chain(c: &Certificate, chain: &[Certificate]) -> bool {
     false
 }
 
-impl Builder {
+impl<'a> Builder<'a> {
     // Every chain that extends chain (whose last is the certificate to
     // find a parent of) to a root, as Go's buildChains, errors included:
     // when none, the error of the last candidate that failed its checks
@@ -2247,7 +2275,8 @@ impl Builder {
             };
             let is_root = k == 0;
             k += 1;
-            for cand in pool.find_parents(&c).iter() {
+            let parents = pool.find_parents(&c);
+            for cand in parents.iter() {
                 if already_in_chain(cand, chain) {
                     continue;
                 }
@@ -2278,7 +2307,7 @@ impl Builder {
                 if is_root {
                     out.push(next);
                 } else {
-                    match self.build(&next) {
+                    match self.build(next.as_slice()) {
                         Ok(chs) => {
                             for ch in chs.iter() {
                                 out.push(ch.clone());
@@ -2389,13 +2418,15 @@ impl CertPool {
         }
         self.hashes.insert(h);
         let i = self.certs.len();
-        match self.by_subject.get_mut(&c.raw_subject) {
-            Some(v) => v.push(i),
-            None => {
-                let mut v: Vec<usize> = Vec::new();
-                v.push(i);
-                self.by_subject.insert(c.raw_subject.clone(), v);
-            }
+        let mut found = false;
+        if let Some(v) = self.by_subject.get_mut(&c.raw_subject) {
+            v.push(i);
+            found = true;
+        }
+        if !found {
+            let mut v: Vec<usize> = Vec::new();
+            v.push(i);
+            self.by_subject.insert(c.raw_subject.clone(), v);
         }
         self.certs.push(c);
     }
@@ -2471,7 +2502,7 @@ impl CertPool {
 
 static SYSTEM: LazyLock<Result<CertPool, String>> = LazyLock::new(load_system_roots);
 
-fn system_roots() -> Result<&CertPool, Error> {
+fn system_roots() -> Result<&'static CertPool, Error> {
     match LazyLock::force(&SYSTEM) {
         Ok(p) => Ok(p),
         Err(e) => Err(Error::SystemRoots(e.clone())),
@@ -2499,7 +2530,10 @@ const PLATFORM_VERIFIER: bool = true;
 const PLATFORM_VERIFIER: bool = false;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn platform_verify(c: &Certificate, opts: &VerifyOptions) -> Result<Vec<Vec<Certificate>>, Error> {
+fn platform_verify(
+    _c: &Certificate,
+    _opts: &VerifyOptions,
+) -> Result<Vec<Vec<Certificate>>, Error> {
     Err(Error::Platform("no platform verifier".to_string()))
 }
 
@@ -2545,8 +2579,9 @@ const CERT_DIRS: [&str; 3] = [
 fn load_system_roots() -> Result<CertPool, String> {
     let mut pool = CertPool::new();
     let mut files: Vec<String> = CERT_FILES
+        .as_slice()
         .iter()
-        .map(|s: &&str| -> String { s.to_string() })
+        .map(|s: &&str| -> String { (*s).to_string() })
         .collect();
     if let Ok(f) = crate::env::var("SSL_CERT_FILE") {
         if f.len() > 0 {
@@ -2568,8 +2603,9 @@ fn load_system_roots() -> Result<CertPool, String> {
         }
     }
     let mut dirs: Vec<String> = CERT_DIRS
+        .as_slice()
         .iter()
-        .map(|s: &&str| -> String { s.to_string() })
+        .map(|s: &&str| -> String { (*s).to_string() })
         .collect();
     if let Ok(d) = crate::env::var("SSL_CERT_DIR") {
         if d.len() > 0 {
@@ -2618,7 +2654,6 @@ fn vec_of_str(s: String) -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
-#[nonblocking]
 extern "C" {
     fn CFDataCreate(alloc: usize, bytes: *const u8, len: isize) -> usize;
     fn CFDataGetLength(d: usize) -> isize;
@@ -2655,7 +2690,6 @@ extern "C" {
 
 #[cfg(target_os = "macos")]
 #[link(name = "Security", kind = "framework")]
-#[nonblocking]
 extern "C" {
     fn SecCertificateCreateWithData(alloc: usize, data: usize) -> usize;
     fn SecCertificateCopyData(cert: usize) -> usize;
@@ -2663,13 +2697,6 @@ extern "C" {
     fn SecTrustCreateWithCertificates(certs: usize, policies: usize, trust: *mut usize) -> i32;
     fn SecTrustSetVerifyDate(trust: usize, date: usize) -> i32;
     fn SecTrustCopyCertificateChain(trust: usize) -> usize;
-}
-
-// May fetch intermediates or revocation status over the network: the call
-// counts its G as blocked.
-#[cfg(target_os = "macos")]
-#[link(name = "Security", kind = "framework")]
-extern "C" {
     fn SecTrustEvaluateWithError(trust: usize, err: *mut usize) -> u8;
 }
 
@@ -2703,6 +2730,7 @@ fn cf_string(s: usize) -> String {
     let n = unsafe { CFStringGetLength(s) };
     let mut buf: Vec<u8> = Vec::new();
     buf.resize(4 * n as usize + 1, 0);
+    let buf_len = buf.len() as isize;
     let mut used: isize = 0;
     unsafe {
         CFStringGetBytes(
@@ -2713,12 +2741,12 @@ fn cf_string(s: usize) -> String {
             b'?',
             0,
             buf.as_mut_ptr(),
-            buf.len() as isize,
+            buf_len,
             &mut used as *mut isize,
         )
     };
     buf.truncate(used as usize);
-    String::from_utf8_lossy(buf.as_slice())
+    String::from_utf8_lossy(buf.as_slice()).into_owned()
 }
 
 // The CF objects of a verification, released at the end.
@@ -2847,8 +2875,67 @@ fn platform_verify_in(
 // --- The platform's verifier on Windows (CryptoAPI, as Go) -------------------
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct SslExtraCertChainPolicyPara {
+    cb_size: u32,
+    dw_auth_type: u32,
+    fdw_checks: u32,
+    pwsz_server_name: *const u16,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct CertChainPolicyPara {
+    cb_size: u32,
+    dw_flags: u32,
+    pv_extra_policy_para: *const u8,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct CertChainPolicyStatus {
+    cb_size: u32,
+    dw_error: u32,
+    l_chain_index: i32,
+    l_element_index: i32,
+    pv_extra_policy_status: *mut u8,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct CertEnhkeyUsage {
+    c_usage_identifier: u32,
+    rgpsz_usage_identifier: *const *const u8,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct CertUsageMatch {
+    dw_type: u32,
+    usage: CertEnhkeyUsage,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct CertChainPara {
+    cb_size: u32,
+    requested_usage: CertUsageMatch,
+    requested_issuance_policy: CertUsageMatch,
+    dw_url_retrieval_timeout: u32,
+    f_check_revocation_freshness_time: i32,
+    dw_revocation_freshness_time: u32,
+    pft_cache_resync: *const FileTime,
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "crypt32")]
-#[nonblocking]
 extern "C" {
     fn CertCreateCertificateContext(enc: u32, data: *const u8, len: u32) -> usize;
     fn CertFreeCertificateContext(ctx: usize) -> i32;
@@ -2864,21 +2951,15 @@ extern "C" {
     fn CertVerifyCertificateChainPolicy(
         policy: usize,
         chain: usize,
-        para: *const u8,
-        status: *mut u8,
+        para: *const CertChainPolicyPara,
+        status: *mut CertChainPolicyStatus,
     ) -> i32;
-}
-
-// May fetch intermediates or revocation status over the network.
-#[cfg(target_os = "windows")]
-#[link(name = "crypt32")]
-extern "C" {
     fn CertGetCertificateChain(
         engine: usize,
         ctx: usize,
-        time: *const u8,
+        time: *const FileTime,
         store: usize,
-        para: *const u8,
+        para: *const CertChainPara,
         flags: u32,
         reserved: usize,
         out: *mut usize,
@@ -2904,31 +2985,6 @@ fn rd32(addr: usize) -> u32 {
 #[cfg(target_os = "windows")]
 fn rdp(addr: usize) -> usize {
     unsafe { *(addr as *const usize) }
-}
-
-#[cfg(target_os = "windows")]
-fn wr32(b: &mut [u8], at: usize, v: u32) {
-    let mut i = 0;
-    while i < 4 {
-        b[at + i] = (v >> (8 * i) as u32) as u8;
-        i += 1;
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn wrp(b: &mut [u8], at: usize, v: usize) {
-    let mut i = 0;
-    while i < 8 {
-        b[at + i] = (v >> (8 * i)) as u8;
-        i += 1;
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn zeroed(n: usize) -> Vec<u8> {
-    let mut b: Vec<u8> = Vec::new();
-    b.resize(n, 0);
-    b
 }
 
 // The certificate of a CERT_CONTEXT (pbCertEncoded at 8, cbCertEncoded at
@@ -2979,36 +3035,40 @@ fn verify_chain_context(
             };
             let mut wide: Vec<u16> = name.encode_utf16().collect();
             wide.push(0);
-            // SSL_EXTRA_CERT_CHAIN_POLICY_PARA: cbSize, dwAuthType
-            // (AUTHTYPE_SERVER), fdwChecks, pwszServerName (16).
-            let mut ssl = zeroed(24);
-            wr32(&mut ssl, 0, 24);
-            wr32(&mut ssl, 4, 2);
-            wrp(&mut ssl, 16, crate::ptr::untraced(wide.as_ptr()));
-            // CERT_CHAIN_POLICY_PARA: cbSize, dwFlags, pvExtraPolicyPara.
-            let mut para = zeroed(16);
-            wr32(&mut para, 0, 16);
-            wrp(&mut para, 8, crate::ptr::untraced(ssl.as_ptr()));
-            // CERT_CHAIN_POLICY_STATUS: cbSize, dwError, ...
-            let mut st = zeroed(24);
-            wr32(&mut st, 0, 24);
+            // SSL_EXTRA_CERT_CHAIN_POLICY_PARA (AUTHTYPE_SERVER = 2).
+            let ssl = SslExtraCertChainPolicyPara {
+                cb_size: crate::mem::size_of::<SslExtraCertChainPolicyPara>() as u32,
+                dw_auth_type: 2,
+                fdw_checks: 0,
+                pwsz_server_name: wide.as_ptr(),
+            };
+            let para = CertChainPolicyPara {
+                cb_size: crate::mem::size_of::<CertChainPolicyPara>() as u32,
+                dw_flags: 0,
+                pv_extra_policy_para: &ssl as *const SslExtraCertChainPolicyPara as *const u8,
+            };
+            let mut st = CertChainPolicyStatus {
+                cb_size: crate::mem::size_of::<CertChainPolicyStatus>() as u32,
+                dw_error: 0,
+                l_chain_index: 0,
+                l_element_index: 0,
+                pv_extra_policy_status: crate::ptr::null_mut(),
+            };
             // (CERT_CHAIN_POLICY_SSL is 4.)
             let ok = unsafe {
-                CertVerifyCertificateChainPolicy(4, chain_ctx, para.as_ptr(), st.as_mut_ptr())
+                CertVerifyCertificateChainPolicy(
+                    4,
+                    chain_ctx,
+                    &para as *const CertChainPolicyPara,
+                    &mut st as *mut CertChainPolicyStatus,
+                )
             };
-            // (para and ssl have the addresses as integers: what they point
-            // to is kept alive until the call is over, as Go's
-            // runtime.KeepAlive.)
-            crate::hint::black_box((&wide, &ssl, &para));
             if ok == 0 {
                 return Err(Error::Platform(
                     "CertVerifyCertificateChainPolicy failed".to_string(),
                 ));
             }
-            let e = (st[4] as u32)
-                | ((st[5] as u32) << 8)
-                | ((st[6] as u32) << 16)
-                | ((st[7] as u32) << 24);
+            let e = st.dw_error;
             if e != 0 {
                 if e == CERT_E_EXPIRED {
                     return Err(Error::Expired(String::new()));
@@ -3049,7 +3109,7 @@ fn verify_chain_context(
         let parent = &out[k];
         if parent.key_alg == KeyAlg::P256 || parent.key_alg == KeyAlg::P384 {
             check_signature(
-                out[k - 1].sig_alg.clone(),
+                out[k - 1].sig_alg,
                 out[k - 1].raw_tbs.as_slice(),
                 out[k - 1].signature.as_slice(),
                 &parent.public_key(),
@@ -3094,7 +3154,7 @@ fn platform_verify(c: &Certificate, opts: &VerifyOptions) -> Result<Vec<Vec<Cert
             CertCreateCertificateContext(X509_ENCODING, i.raw.as_ptr(), i.raw.len() as u32)
         };
         if ctx != 0 {
-            unsafe { CertAddCertificateContextToStore(store, ctx, 4, 0 as *mut usize) };
+            unsafe { CertAddCertificateContextToStore(store, ctx, 4, crate::ptr::null_mut()) };
             unsafe { CertFreeCertificateContext(ctx) };
         }
     }
@@ -3138,28 +3198,60 @@ fn platform_chains(
         z.push(0);
         oids.push(z);
     }
-    let mut ptrs: Vec<usize> = Vec::new();
+    let mut ptrs: Vec<*const u8> = Vec::new();
     for o in oids.iter() {
-        ptrs.push(crate::ptr::untraced(o.as_ptr()));
+        ptrs.push(o.as_ptr());
     }
-    // CERT_CHAIN_PARA (Go's 80 bytes): cbSize, RequestedUsage { dwType (8),
-    // Usage { cUsageIdentifier (16), rgpszUsageIdentifier (24) } }.
-    let mut para = zeroed(80);
-    wr32(&mut para, 0, 80);
-    if !any {
-        wr32(&mut para, 8, 1);
-        wr32(&mut para, 16, ptrs.len() as u32);
-        wrp(&mut para, 24, crate::ptr::untraced(ptrs.as_ptr()));
-    }
+    let requested_usage = if !any {
+        CertUsageMatch {
+            dw_type: 1,
+            usage: CertEnhkeyUsage {
+                c_usage_identifier: ptrs.len() as u32,
+                rgpsz_usage_identifier: ptrs.as_ptr(),
+            },
+        }
+    } else {
+        CertUsageMatch {
+            dw_type: 0,
+            usage: CertEnhkeyUsage {
+                c_usage_identifier: 0,
+                rgpsz_usage_identifier: crate::ptr::null(),
+            },
+        }
+    };
+    let para = CertChainPara {
+        cb_size: crate::mem::size_of::<CertChainPara>() as u32,
+        requested_usage,
+        requested_issuance_policy: CertUsageMatch {
+            dw_type: 0,
+            usage: CertEnhkeyUsage {
+                c_usage_identifier: 0,
+                rgpsz_usage_identifier: crate::ptr::null(),
+            },
+        },
+        dw_url_retrieval_timeout: 0,
+        f_check_revocation_freshness_time: 0,
+        dw_revocation_freshness_time: 0,
+        pft_cache_resync: crate::ptr::null(),
+    };
     // FILETIME: 100 ns since 1601.
-    let mut ft = zeroed(8);
-    let time_ptr = match opts.current_time {
+    let ft = match opts.current_time {
         Some(t) => {
             let v = ((t + 11644473600) as u64) * 10000000;
-            wrp(&mut ft, 0, v as usize);
-            ft.as_ptr()
+            FileTime {
+                dw_low_date_time: v as u32,
+                dw_high_date_time: (v >> 32) as u32,
+            }
         }
-        None => 0 as *const u8,
+        None => FileTime {
+            dw_low_date_time: 0,
+            dw_high_date_time: 0,
+        },
+    };
+    let time_ptr: *const FileTime = if opts.current_time.is_some() {
+        &ft as *const FileTime
+    } else {
+        crate::ptr::null()
     };
     let mut top = 0usize;
     // (CERT_CHAIN_RETURN_LOWER_QUALITY_CONTEXTS.)
@@ -3169,15 +3261,12 @@ fn platform_chains(
             store_ctx,
             time_ptr,
             store,
-            para.as_ptr(),
+            &para as *const CertChainPara,
             0x80,
             0,
             &mut top as *mut usize,
         )
     };
-    // (As in verify_chain_context: the buffers' addresses are integers in
-    // para.)
-    crate::hint::black_box((&oids, &ptrs, &para, &ft));
     if ok == 0 {
         return Err(Error::Platform(
             "CertGetCertificateChain failed".to_string(),

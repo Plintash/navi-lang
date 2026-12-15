@@ -65,42 +65,14 @@ pub(crate) struct LocData {
 }
 
 pub struct Gen {
-    /// The function being made's stack map (without its calls), its saved
-    /// registers' pointer masks by position, and the mask of every saved
-    /// register it uses.
-    pub(crate) cur_meta: Vec<u64>,
-    pub(crate) cur_masks: Vec<u16>,
-    /// By call tag: the index of its bitmap in cur_lives_tab (stack_meta).
-    pub(crate) cur_lives: Vec<u32>,
-    pub(crate) cur_lives_tab: Vec<Vec<u64>>,
-    /// The words of the call area at the frame's bottom (stack_meta).
-    pub(crate) cur_area: u64,
-    pub(crate) cur_all: u64,
-    /// How many words of its caller's outgoing area the function just made
-    /// takes its parameters in, and which of them hold pointers (all of them
-    /// past 64 words).
-    pub(crate) cur_argw: u64,
-    /// The entry register mask (docs/precisestops.md; frame::MAP_ENTRY).
-    pub(crate) cur_entry: u64,
-    /// The parameters' spill words (frame::MAP_ENTRY_SPILL).
-    pub(crate) cur_spill: u64,
-    /// The polls' tags and save area masks (frame::MAP_POLLS).
-    pub(crate) cur_polls: Vec<(i64, u64)>,
-    pub(crate) cur_argmask: u64,
-    /// The words of its result, in memory at RET (0: in registers), and
-    /// which of them hold pointers (all of them past 64 words).
-    pub(crate) cur_retw: u64,
-    pub(crate) cur_retmask: u64,
-    // The stack objects' table (frame::stack_meta; empty: none).
-    pub(crate) cur_objs: Vec<u64>,
     /// Ownership semantics: the function's frame size and its landing pads'
     /// offsets (FnGen::unw_pads), for its unwind record (frame::own_meta).
     pub(crate) cur_frame: i64,
     pub(crate) cur_unw_pads: Vec<i64>,
-    /// The functions placed with stack maps: (symbol, text offset, size,
-    /// map symbol), in text order.
+    /// The functions placed with unwind records: (text offset, size,
+    /// record offset), in text order.
     pub(crate) ftab: Vec<(u64, u64, u64)>,
-    /// The stack maps, one after another (ftab has each one's offset).
+    /// The unwind records, one after another (ftab has each one's offset).
     pub(crate) fmeta: Vec<u8>,
     /// Placeholder names (%S<k>, %L<k>), made once for each k.
     ph_s: Vec<String>,
@@ -109,9 +81,6 @@ pub struct Gen {
     file_no: HashMap<String, u32>,
     /// The function's locations by file number and position.
     pub(crate) floc_pos: HashMap<u64, usize>,
-    /// Runtime symbols every function refers to (shared by relocations).
-    pub(crate) sym_marking: String,
-    pub(crate) sym_rundefers: String,
     /// -d ssacheck: build and check every function's SSA form (2: also
     /// report the ones not built); -d ssadump: print the SSA form of the
     /// functions whose names contain it.
@@ -147,7 +116,6 @@ pub struct Gen {
     /// Symbol numbers of locations (by key) and strings, given by merge.
     pub(crate) loc_ids: HashMap<String, u32>,
     pub(crate) str_ids: HashMap<Vec<u8>, u32>,
-    pub(crate) closure: HashMap<String, String>,
     pub(crate) statics: HashMap<String, String>,
     pub(crate) errs: Vec<String>,
     /// The current function's line rows (code offset, file, position in
@@ -244,7 +212,6 @@ pub(crate) fn new_gen(
         file_mods: None,
         loc_ids: HashMap::new(),
         str_ids: HashMap::new(),
-        closure: HashMap::new(),
         statics: HashMap::new(),
         errs: Vec::new(),
         cur_lines: Vec::new(),
@@ -262,30 +229,14 @@ pub(crate) fn new_gen(
         fundef: Vec::new(),
         flibs: Vec::new(),
         main_ids: HashMap::new(),
-        cur_meta: Vec::new(),
         cur_frame: 0,
         cur_unw_pads: Vec::new(),
-        cur_masks: Vec::new(),
-        cur_lives: Vec::new(),
-        cur_lives_tab: Vec::new(),
-        cur_area: 0,
-        cur_all: 0,
-        cur_argw: 0,
-        cur_entry: 0,
-        cur_spill: 0,
-        cur_polls: Vec::new(),
-        cur_argmask: 0,
-        cur_retw: 0,
-        cur_retmask: 0,
-        cur_objs: Vec::new(),
         ftab: Vec::new(),
         fmeta: Vec::new(),
         ph_s: Vec::new(),
         ph_l: Vec::new(),
         file_no: HashMap::new(),
         floc_pos: HashMap::new(),
-        sym_marking: "_navi_gc_marking".to_string(),
-        sym_rundefers: "_navi_rundefers".to_string(),
         ssa_check: match crate::dflags::value("ssacheck") {
             Some(v) => {
                 if v == "2" {
@@ -686,18 +637,6 @@ impl Gen {
         l.size
     }
 
-    /// The symbol of a closure of grp (numbered by generate).
-    pub(crate) fn closure_sym(&mut self, grp: Mut<Group>, f: Mut<Func>) -> String {
-        let k = `${grp.sym}/${f.id}`.to_string();
-        match self.closure.get(&k) {
-            Some(s) => s.clone(),
-            None => {
-                self.errorf(`no symbol for closure ${k}`.to_string());
-                String::new()
-            }
-        }
-    }
-
     /// A worker's function lowered, to be placed by merge.
     pub(crate) fn gen_func(&mut self, grp: Mut<Group>, f: Mut<Func>, sym: String) -> Mut<FuncOut> {
         // (A function too long for a conditional branch to reach its
@@ -715,10 +654,6 @@ impl Gen {
 
     fn gen_func_once(&mut self, grp: Mut<Group>, f: Mut<Func>) {
         self.m.begin();
-        // (Into the G: ownership semantics has none; its std reads the
-        // thread's own, as Rust's.)
-        self.m
-            .save_c_errors(!self.p.own && !crate::mir::inline::func_in_runtime(f, true));
         self.cur_reg_off = 0;
         self.cur_lines = Vec::new();
         self.cur_file = f.file;
@@ -752,28 +687,13 @@ impl Gen {
             saved: Vec::new(),
             concs: HashMap::new(),
             frame: 0,
-            buf_top: 0,
             ssa_alloc: crate::ssa::regalloc::empty(),
             ssa_slots: 0,
-            ptr_slots: Vec::new(),
-            defer_slots: Vec::new(),
-            ssa_defer_recs: Vec::new(),
-            defer_shapes: Vec::new(),
-            ssa_masks: Vec::new(),
-            ssa_lives: Vec::new(),
-            ssa_areas: Vec::new(),
-            ssa_local_live: Vec::new(),
-            ssa_polls: Vec::new(),
             cur_unw: -1,
             cur_val_unw: -1,
             unw_of: std::collections::HashMap::new(),
             unw_pads: Vec::new(),
-            ssa_local_start: Vec::new(),
-            ssa_zero_locals: Vec::new(),
-            ssa_obj_locals: Vec::new(),
-            ssa_locals: Vec::new(),
             ssa_var0: false,
-            ssa_defers: false,
             ssa_sel0: Vec::new(),
             ssa_sel1: Vec::new(),
             ssa_func: None,
@@ -782,14 +702,8 @@ impl Gen {
             sig: crate::backend::abi::empty_sig(),
         });
         fg.gen();
-        // (Ownership semantics: no collector reads stacks; the unwinder
-        // reads the landing pads.)
-        if !self.p.own {
-            fg.stack_meta();
-        } else {
-            self.cur_frame = fg.frame;
-            self.cur_unw_pads = fg.unw_pads.clone();
-        }
+        self.cur_frame = fg.frame;
+        self.cur_unw_pads = fg.unw_pads.clone();
         if c_entry(f.def) {
             fg.gen_c_entry();
         }

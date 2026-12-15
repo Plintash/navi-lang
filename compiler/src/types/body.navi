@@ -230,7 +230,7 @@ impl FnCtx {
     /// Reports a call of Drop::drop (or an impl's): only the compiler runs
     /// destructors (Rust's E0040).
     pub fn no_destructor_call(&mut self, f: Mut<Def>, pos: Pos) {
-        if f.name != "drop" || !self.owner.krate.ownership {
+        if f.name != "drop" {
             return;
         }
         let p = match f.parent {
@@ -348,10 +348,9 @@ impl Collector {
             }
             Node::Item(Item::Static(n)) => {
                 if let Some(v) = n.value {
-                    // (Ownership semantics: what threads share is Sync, as
-                    // Rust's statics; a static mut is the program's care.)
-                    let sync = d.krate.ownership && !n.is_mut;
-                    self.check_static_body(d, v, sync);
+                    // What threads share is Sync, as Rust's statics; a static
+                    // mut is the program's care.
+                    self.check_static_body(d, v, !n.is_mut);
                 }
             }
             _ => {}

@@ -714,17 +714,15 @@ impl Collector {
             Some(x) => x,
             None => return g,
         };
-        if d.krate.ownership {
-            for lp in ag.lifetimes.iter() {
-                let ld = self.synth_def(
-                    resolve::DEF_LIFETIME_PARAM,
-                    lp.name.value.as_str(),
-                    d.krate,
-                    d.file,
-                    lp.name.pos,
-                );
-                g.lifetimes.push(ld);
-            }
+        for lp in ag.lifetimes.iter() {
+            let ld = self.synth_def(
+                resolve::DEF_LIFETIME_PARAM,
+                lp.name.value.as_str(),
+                d.krate,
+                d.file,
+                lp.name.pos,
+            );
+            g.lifetimes.push(ld);
         }
         for gp in ag.params.iter() {
             let pd = match self.info.res.def_of.get(&gp.id) {
@@ -742,7 +740,6 @@ impl Collector {
         }
         let mut e = new_env(d.file, d.krate, g);
         e.impl_note = "generic bounds";
-        let own = d.krate.ownership;
         if d.kind == resolve::DEF_TRAIT {
             e.trait_owner = Some(d);
             e.self_ty = Some(self.ctx().self_param(d));
@@ -763,7 +760,7 @@ impl Collector {
         }
         // (Bounds with regions: Self too.)
         let mut pe = e.with_regions(RM_ERROR);
-        if own && is_assoc(d) && d.parent.unwrap().kind == resolve::DEF_IMPL {
+        if is_assoc(d) && d.parent.unwrap().kind == resolve::DEF_IMPL {
             pe.self_ty = self.impl_rself_type(d.parent.unwrap());
         }
         let mut i = 0;
@@ -791,19 +788,16 @@ impl Collector {
             self.lower_bounds(pe, g, &ag.params[i].bounds, Vec::new(), pt, None);
             i += 1;
         }
-        // Ownership semantics: each type parameter is Sized unless it says
-        // ?Sized (as Rust's).
-        if own {
-            if let Some(sized) = self.info.lang_def("Sized") {
-                let mut k = 0;
-                while k < ag.params.len() && k < g.params.len() {
-                    let gp = ag.params[k];
-                    if gp.ty.is_none() && !relaxed(self, ag, gp) {
-                        let tr = trait_ref(sized, Some(g.params[k].ty), Vec::new());
-                        g.preds.push(new_pred(pe, tr));
-                    }
-                    k += 1;
+        // Each type parameter is Sized unless it says ?Sized (as Rust's).
+        if let Some(sized) = self.info.lang_def("Sized") {
+            let mut k = 0;
+            while k < ag.params.len() && k < g.params.len() {
+                let gp = ag.params[k];
+                if gp.ty.is_none() && !relaxed(self, ag, gp) {
+                    let tr = trait_ref(sized, Some(g.params[k].ty), Vec::new());
+                    g.preds.push(new_pred(tr));
                 }
+                k += 1;
             }
         }
         for wp in ag.wheres.iter() {
@@ -858,7 +852,7 @@ impl Collector {
                         _ => self_ty,
                     };
                     if let Some(tr) = self.lower_trait_ref(be, *path, Some(st)) {
-                        g.preds.push(new_pred(pe, tr));
+                        g.preds.push(new_pred(tr));
                     }
                 }
                 ast::Bound::Lifetime(l) => {
@@ -890,16 +884,13 @@ impl Collector {
     }
 
     /// The lowering of a declaration's type t as mode says (RM_*): the type
-    /// the checker uses, and with ownership semantics the one with regions.
+    /// the checker uses, and the one with regions.
     pub fn lower_decl(
         &mut self,
         e: Env,
         t: Ref<ast::Type>,
         mode: u8,
     ) -> (Ref<Type>, Option<Ref<Type>>) {
-        if !e.krate.ownership {
-            return (self.lower_type(e, t), None);
-        }
         let r = self.lower_type(e.with_regions(mode), t);
         (erased(r), Some(r))
     }
@@ -1397,9 +1388,7 @@ impl Collector {
                     continue;
                 }
                 ti.supers.push(erase_trait_ref(tr));
-                if d.krate.ownership {
-                    ti.rsupers.push(tr);
-                }
+                ti.rsupers.push(tr);
             }
         }
         for ch in self.children_of(d).iter() {
@@ -1438,11 +1427,8 @@ impl Collector {
         t
     }
 
-    /// An impl's self type with regions (ownership semantics).
+    /// An impl's self type with regions.
     pub fn impl_rself_type(&mut self, d: Mut<Def>) -> Option<Ref<Type>> {
-        if !d.krate.ownership {
-            return None;
-        }
         self.impl_self_type(d);
         self.impl_rself.get(&d.id).map(|t| *t)
     }
@@ -1584,17 +1570,14 @@ impl Collector {
         self.info.fns.insert(d.id, fs);
         let mut e = self.env_for(d);
         e.fn_def = Some(d);
-        let own = d.krate.ownership;
-        if own && is_assoc(d) && d.parent.unwrap().kind == resolve::DEF_IMPL {
+        if is_assoc(d) && d.parent.unwrap().kind == resolve::DEF_IMPL {
             e.self_ty = self.impl_rself_type(d.parent.unwrap());
         }
         // Parameters: a lifetime left out is a new parameter; the result's
-        // follow the elision rules (ownership semantics).
+        // follow the elision rules.
         let seen: Mut<Vec<(Ref<Type>, i32)>> = alloc_mut(Vec::new());
         let mut arg_env = e.with_regions(RM_FRESH);
-        if own {
-            arg_env.seen = Some(seen);
-        }
+        arg_env.seen = Some(seen);
         let mut self_region: Option<(Ref<Type>, i32)> = None;
         if let Some(sp) = n.self_param {
             if let Some(t) = sp.ty {
@@ -1633,23 +1616,21 @@ impl Collector {
             Some(r) => self.lower_type(ret_env, r),
             None => unit,
         };
-        if own {
-            let rsig = alloc(RegionSig {
-                self_ty: fs.self_ty,
-                params: fs.params.clone(),
-                ret: fs.ret,
-            });
-            fs.rsig = Some(rsig);
-            let est = match fs.self_ty {
-                Some(s) => Some(erased(s)),
-                None => None,
-            };
-            fs.self_ty = est;
-            let ep = erase_list(&fs.params);
-            fs.params = ep;
-            let er = erased(fs.ret);
-            fs.ret = er;
-        }
+        let rsig = alloc(RegionSig {
+            self_ty: fs.self_ty,
+            params: fs.params.clone(),
+            ret: fs.ret,
+        });
+        fs.rsig = Some(rsig);
+        let est = match fs.self_ty {
+            Some(s) => Some(erased(s)),
+            None => None,
+        };
+        fs.self_ty = est;
+        let ep = erase_list(&fs.params);
+        fs.params = ep;
+        let er = erased(fs.ret);
+        fs.ret = er;
         let in_trait =
             d.kind == resolve::DEF_ASSOC_FN && d.parent.unwrap().kind == resolve::DEF_TRAIT;
         if in_trait && fs.opaques.len() > 0 {
@@ -1731,7 +1712,7 @@ impl Collector {
             }
             let self_ty = self.ctx().proj_args(d, str_, own_args.clone());
             let mut rself_ty = self_ty;
-            if d.krate.ownership && g.lifetimes.len() > 0 {
+            if g.lifetimes.len() > 0 {
                 let mut rargs: Vec<Ref<Type>> = Vec::new();
                 for l in g.lifetimes.iter() {
                     rargs.push(self.ctx().region_param(*l));
@@ -1769,8 +1750,8 @@ impl Collector {
                     }
                 }
             }
-            // (Sized unless it says ?Sized, with ownership semantics.)
-            if d.krate.ownership && !maybe {
+            // Sized unless it says ?Sized.
+            if !maybe {
                 if let Some(sized) = self.info.lang_def("Sized") {
                     ai.bounds.push(trait_ref(sized, Some(self_ty), Vec::new()));
                 }
@@ -1784,7 +1765,7 @@ impl Collector {
         }
         if let Some(t) = n.ty {
             let mut ve = e;
-            if d.krate.ownership && parent.kind == resolve::DEF_IMPL {
+            if parent.kind == resolve::DEF_IMPL {
                 ve.self_ty = self.impl_rself_type(parent);
             }
             let (v, rv) = self.lower_decl(ve, t, RM_ERROR);

@@ -78,35 +78,6 @@ fn zeros(n: i64) -> Vec<u8> {
     v
 }
 
-/// The collector's map of the writable data (as Go's gcdata): the number
-/// of words from _navi_data_start to _navi_data_end, then a bit per word
-/// (bit k of byte j: word 8j + k) set if it holds a pointer, padded to 8
-/// bytes.
-pub fn gcdata_bits(nwords: u64, ptr_words: &Vec<u64>) -> Vec<u8> {
-    let mut t: Vec<u8> = Vec::new();
-    let mut b = 0;
-    while b < 8 {
-        t.push((nwords >> (8 * b) as u32) as u8);
-        b += 1;
-    }
-    let nb = ((nwords + 7) / 8) as usize;
-    let mut i = 0;
-    while i < nb {
-        t.push(0);
-        i += 1;
-    }
-    for w in ptr_words.iter() {
-        if *w < nwords {
-            let j = 8 + (*w / 8) as usize;
-            t[j] = t[j] | (1u8 << (*w % 8) as u32);
-        }
-    }
-    while t.len() % 8 != 0 {
-        t.push(0);
-    }
-    t
-}
-
 impl Gen {
     // A vtable of ownership semantics, as Rust's: [drop glue, size, align,
     // a code address per dyn method].
@@ -144,55 +115,29 @@ impl Gen {
 
     /// Writes strings, locations, vtables and statics.
     pub(crate) fn gen_data(&mut self) {
-        // Writable data: the stack top, then the statics (zero-initialized;
-        // the entry point runs their initializers, which write them in
-        // place). The collector scans from _navi_data_start to
-        // _navi_data_end, the words the statics' types say hold pointers
-        // (gcdata, in the stack map table).
-        let ds = self.o.define("_navi_data_start", obj::DATA, 8, false);
-        // (A crate compiled alone has statics only: the program's object
-        // has the runtime's words.)
+        // Writable data: the stack top, panic_abort flag, and the statics
+        // (zero-initialized; the entry point runs their initializers, which
+        // write them in place).
         if self.p.library.len() == 0 {
-            for sym in [
-                "_navi_stack_top",
-                "_navi_stack_lo",
-                "_navi_os_sp",
-                "_navi_argc",
-                "_navi_argv",
-                "_navi_saved_greg",
-                "_navi_gc_marking",
-                "_navi_tls_key",
-            ]
-            .iter()
-            {
-                self.o.define(*sym, obj::DATA, 8, false);
-                self.o.zeros(obj::DATA, 8);
-            }
-            // The G record in use before the scheduler starts (no stack limit).
-            self.o.define("_navi_g0boot", obj::DATA, 16, false);
-            self.o.zeros(obj::DATA, 512);
+            self.o.define("_navi_stack_top", obj::DATA, 8, false);
+            self.o.zeros(obj::DATA, 8);
             // ([profile] panic = "abort": std::panicking reads it.)
-            if self.p.own {
-                self.o.define("_navi_panic_abort", obj::DATA, 8, true);
-                let mut b: Vec<u8> = Vec::new();
-                b.push(if self.p.panic_abort { 1 } else { 0 });
-                let mut k = 1;
-                while k < 8 {
-                    b.push(0);
-                    k += 1;
-                }
-                self.o.append(obj::DATA, &b);
+            self.o.define("_navi_panic_abort", obj::DATA, 8, true);
+            let mut b: Vec<u8> = Vec::new();
+            b.push(if self.p.panic_abort { 1 } else { 0 });
+            let mut k = 1;
+            while k < 8 {
+                b.push(0);
+                k += 1;
             }
+            self.o.append(obj::DATA, &b);
         }
-        // The pointer words, by their index from _navi_data_start.
-        let mut ptr_words: Vec<u64> = Vec::new();
         let p = self.p;
         for st in p.statics.iter() {
             let l = self.lay_of(st.ty);
             let size = if l.size > 0 { l.size } else { 8 };
             let sym = st.sym.clone();
-            // Read-only data: in DATA_CONST, not scanned (StaticData::
-            // read_only).
+            // Read-only data: in DATA_CONST (StaticData::read_only).
             if let Some(sd) = st.data {
                 if sd.read_only {
                     let at = self.o.define(sym.as_str(), obj::DATA_CONST, 8, false);
@@ -201,27 +146,14 @@ impl Gen {
                 }
             }
             let at = self.o.define(sym.as_str(), obj::DATA, 8, false);
-            for p in l.ptrs.iter() {
-                ptr_words.push((at - ds + *p as u64) / 8);
-            }
             match st.data {
                 Some(sd) => {
                     self.static_value(obj::DATA, at, size, &sd.bytes, &sd.relocs);
-                    // The objects its initializer allocated, after it:
-                    // scanned by their types' pointer words.
                     let mut k = 0;
                     while k < sd.objs.len() {
                         let ob = sd.objs[k];
                         let os = `${sym}.a${k}`.to_string();
                         let oat = self.o.define(os.as_str(), obj::DATA, 8, false);
-                        let el = self.lay_of(ob.ty);
-                        let mut i = 0i64;
-                        while i < ob.count {
-                            for p in el.ptrs.iter() {
-                                ptr_words.push((oat - ds + (i * el.size + *p) as u64) / 8);
-                            }
-                            i += 1;
-                        }
                         let on = if ob.bytes.len() < 8 {
                             8
                         } else {
@@ -234,13 +166,10 @@ impl Gen {
                 None => self.o.zeros(obj::DATA, size),
             }
         }
-        let de = self.o.define("_navi_data_end", obj::DATA, 8, false);
-        self.o.zeros(obj::DATA, 8);
-        let gcdata = gcdata_bits((de - ds) / 8, &ptr_words);
-        // The stack maps by code address: [count, the text's start, where
-        // the maps start (from the table; the high half: where gcdata is,
-        // 0 for none), then for each function by address its offset in the
-        // text, size and map offset (u32 each)], gcdata, then the maps.
+        // The unwind table by code address: [count (u32), names offset (u32),
+        // the text's start (u64), maps offset from the table (u32), 0 (u32),
+        // then for each function by address its offset in the text, size and
+        // record offset (u32 each)], then the records.
         let off = self.o.define("_navi_ftab", obj::DATA_CONST, 8, false);
         let mut t: Vec<u8> = Vec::new();
         let n = self.ftab.len();
@@ -266,13 +195,10 @@ impl Gen {
         while t.len() % 8 != 0 {
             t.push(0);
         }
-        let goff = t.len() as u64;
-        t.extend_from_slice(gcdata.as_slice());
         let moff = t.len() as u64;
         let mut b2 = 0;
         while b2 < 4 {
             t[16 + b2] = (moff >> (8 * b2) as u32) as u8;
-            t[20 + b2] = (goff >> (8 * b2) as u32) as u8;
             b2 += 1;
         }
         self.o.append(obj::DATA_CONST, t.as_slice());
@@ -327,30 +253,11 @@ impl Gen {
             );
             li += 1;
         }
-        // Vtables: [code, ctx] per dyn method.
+        // Vtables: [drop glue, size, align, method code addresses...].
         let mut vts: Vec<Mut<Vtable>> = self.p.vtable_list.clone();
         vts.sort_by(|a, b| a.sym.cmp(&b.sym));
         for v in vts.iter() {
-            if self.p.own {
-                self.own_vtable(*v);
-                continue;
-            }
-            let off = self.o.define(v.sym.as_str(), obj::DATA_CONST, 8, false);
-            self.o
-                .zeros(obj::DATA_CONST, 16 * v.methods.len() as i64 + 8);
-            let mut i = 0;
-            while i < v.methods.len() {
-                self.target_words(off as u32 + (16 * i) as u32, v.methods[i]);
-                if i < v.keys.len() {
-                    self.o.reloc(
-                        obj::DATA_CONST,
-                        off as u32 + (16 * i) as u32,
-                        obj::DYN_SLOT,
-                        v.keys[i].as_str(),
-                    );
-                }
-                i += 1;
-            }
+            self.own_vtable(*v);
         }
         self.gen_descs();
         self.gen_asm();

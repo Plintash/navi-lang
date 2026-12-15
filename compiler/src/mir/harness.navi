@@ -134,43 +134,11 @@ struct Harness {
 }
 
 impl Harness {
-    fn local(&mut self, ty: Ref<Type>, boxed: bool) -> usize {
-        let l = self.f.add_local(ty, "", 0);
-        self.f.locals[l].m().boxed = boxed;
-        l
+    fn local(&mut self, ty: Ref<Type>) -> usize {
+        self.f.add_local(ty, "", 0)
     }
 
-    /// A &[elem] local holding ops (in a heap array, as templates do).
-    fn slice(&mut self, mut ctx: Mut<types::Ctx>, elem: Ref<Type>, ops: Vec<Operand>) -> Operand {
-        let n = ops.len() as i64;
-        let arr_ty = ctx.array(elem, n);
-        let cell_ty = ctx.reference(true, arr_ty);
-        let cell = self.local(cell_ty, true);
-        self.stmts.push(Stmt::Box {
-            local: cell,
-            ty: arr_ty,
-        });
-        self.stmts.push(Stmt::Assign {
-            place: local_place(cell).deref(),
-            rv: aggregate(AGG_ARRAY, arr_ty, 0, ops),
-        });
-        let st = ctx.slice(elem);
-        let slice_ty = ctx.reference(false, st);
-        let s = self.local(slice_ty, false);
-        self.stmts.push(Stmt::Assign {
-            place: local_place(s),
-            rv: Rvalue::Unsize {
-                x: copy(local_place(cell)),
-                len: n,
-                to: slice_ty,
-            },
-        });
-        copy(local_place(s))
-    }
-}
-
-impl Harness {
-    /// A &[elem] of ops, an array in the frame (ownership semantics).
+    /// A &[elem] of ops, an array in the frame.
     fn frame_slice(
         &mut self,
         mut ctx: Mut<types::Ctx>,
@@ -179,13 +147,13 @@ impl Harness {
     ) -> Operand {
         let n = ops.len() as i64;
         let arr_ty = ctx.array(elem, n);
-        let arr = self.local(arr_ty, false);
+        let arr = self.local(arr_ty);
         self.stmts.push(Stmt::Assign {
             place: local_place(arr),
             rv: aggregate(AGG_ARRAY, arr_ty, 0, ops),
         });
         let ref_ty = ctx.reference(false, arr_ty);
-        let r = self.local(ref_ty, false);
+        let r = self.local(ref_ty);
         self.stmts.push(Stmt::Assign {
             place: local_place(r),
             rv: Rvalue::Ref {
@@ -196,7 +164,7 @@ impl Harness {
         });
         let st = ctx.slice(elem);
         let slice_ty = ctx.reference(false, st);
-        let s = self.local(slice_ty, false);
+        let s = self.local(slice_ty);
         self.stmts.push(Stmt::Assign {
             place: local_place(s),
             rv: Rvalue::Unsize {
@@ -229,7 +197,7 @@ pub fn harness(mut p: Mut<Program>, fns: &Vec<Mut<Def>>, bench: bool) -> Mut<Fun
         stmts: Vec::new(),
     };
     let unit = ctx.unit;
-    h.local(unit, false);
+    h.local(unit);
     let str_ = ctx.str_;
     let ref_str = ctx.reference(false, str_);
     let plain_ty = ctx.func(Vec::new(), unit, "");
@@ -254,14 +222,14 @@ pub fn harness(mut p: Mut<Program>, fns: &Vec<Mut<Def>>, bench: bool) -> Mut<Fun
         }
     }
     let mut args = Vec::new();
-    args.push(h.slice(ctx, ref_str, names));
-    args.push(h.slice(ctx, plain_ty, plain));
+    args.push(h.frame_slice(ctx, ref_str, names));
+    args.push(h.frame_slice(ctx, plain_ty, plain));
     let runner = if bench {
-        args.push(h.slice(ctx, ref_str, bnames));
-        args.push(h.slice(ctx, with_b_ty, with_b));
+        args.push(h.frame_slice(ctx, ref_str, bnames));
+        args.push(h.frame_slice(ctx, with_b_ty, with_b));
         std_fn(p, &["rt", "testing", "run_benches"])
     } else {
-        args.push(h.slice(ctx, ref_str, panics));
+        args.push(h.frame_slice(ctx, ref_str, panics));
         std_fn(p, &["rt", "testing", "run_tests"])
     };
     let call = Term::Call {
@@ -293,7 +261,7 @@ pub fn own_test_entry(p: Mut<Program>, fns: &Vec<Mut<Def>>) -> Option<Mut<Func>>
         stmts: Vec::new(),
     };
     let i32_ = ctx.int(types::I32);
-    h.local(i32_, false);
+    h.local(i32_);
     let str_ = ctx.str_;
     let ref_str = ctx.reference(false, str_);
     let unit = ctx.unit;

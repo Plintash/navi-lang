@@ -43,14 +43,6 @@ impl FnGen {
         }
         crate::backend::ssagen::count(true);
         self.ssa_var0 = sf.is_var[0];
-        self.ssa_defers = false;
-        for b in sf.blocks.iter() {
-            for v in b.values.iter() {
-                if v.op == crate::ssa::OP_DEFER {
-                    self.ssa_defers = true;
-                }
-            }
-        }
         self.gen_ssa(sf);
         crate::ssa::recycle(sf);
         true
@@ -83,13 +75,11 @@ impl FnGen {
         let t3 = self.ssa_clock();
         self.ssa_frame(sf);
         self.ssa_stack_entry();
-        self.ssa_prologue(sf);
+        self.ssa_prologue();
         self.ssa_carry_plan(sf, &fused);
         self.ssa_blocks(sf, &fused);
         self.emit_stubs();
-        if self.g.p.own {
-            self.emit_pads();
-        }
+        self.emit_pads();
         add_phase_time(3, t3);
     }
 
@@ -155,56 +145,6 @@ impl FnGen {
         if !crate::dflags::on("noslotshare") {
             crate::ssa::stacklive::share_slots(sf, self.g.ssa_ra);
         }
-        let (cl, sl) = crate::ssa::stacklive::live_at_calls(sf, self.g.ssa_ra);
-        let mut ra = self.g.ssa_ra;
-        ra.call_live = cl;
-        ra.start_live = sl;
-        // The locals kept in the frame with pointer words, by the calls
-        // they are live at (a closure's environment is written on entry,
-        // a result kept in the frame read by the returns).
-        let f = self.f;
-        let first = self.first_arg();
-        let mut mem: Vec<bool> = Vec::new();
-        let mut size: Vec<i64> = Vec::new();
-        let mut entry: Vec<bool> = Vec::new();
-        let mut li = 0;
-        while li < f.locals.len() {
-            let param = li >= first && li <= f.nargs;
-            let t = self.ltypes[li];
-            let never = t.kind == types::K_NEVER;
-            let ptrs = !never && self.g.lay_of(t).ptrs.len() > 0;
-            // (A parameter passed in a register and kept in memory is this
-            // frame's, written at the entry: docs/argslots.md.)
-            let in_caller = self.param_in_caller(li);
-            mem.push(!in_caller && !sf.is_var[li] && ptrs);
-            size.push(if never { 0 } else { self.g.lay_of(t).size });
-            entry.push(self.ctx_env() && li == 1 || param && !in_caller);
-            li += 1;
-        }
-        // The defer records too, after the locals (docs/stalewords.md):
-        // written before their defer, which links them into the frame's
-        // defer list (their address goes there: stack objects, scanned
-        // while the list reaches them).
-        let mut recs: Vec<i64> = Vec::new();
-        for b in sf.blocks.iter() {
-            for v in b.values.iter() {
-                if v.op == crate::ssa::OP_DEFER {
-                    if let crate::ssa::Aux::Defer(dd) = &v.aux {
-                        recs.push(v.aux_int);
-                        mem.push(dd.ptrs.len() > 0);
-                        size.push(dd.size);
-                        entry.push(false);
-                    }
-                }
-            }
-        }
-        self.ssa_defer_recs = recs.clone();
-        let ll =
-            crate::ssa::stacklive::locals_at_calls(sf, &mem, &size, &entry, !sf.is_var[0], &recs);
-        self.ssa_local_live = ll.at;
-        self.ssa_local_start = ll.start;
-        self.ssa_zero_locals = ll.zero;
-        self.ssa_obj_locals = ll.objs;
         if let Some(w) = crate::dflags::value("radump") {
             if sf.name == w {
                 eprintln(crate::ssa::greedy::dump(sf, self.g.ssa_ra));
@@ -230,7 +170,7 @@ impl FnGen {
         let mut callee = reg_range(S0, ti.num_saved);
         // (Ownership semantics: no G register; callee-saved in C as the
         // others.)
-        if self.g.p.own && !ti.wasm {
+        if !ti.wasm {
             callee.push(GREG);
         }
         crate::ssa::regalloc::Config {

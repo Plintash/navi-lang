@@ -31,7 +31,11 @@
 //! );
 //! ```
 
-use crate::fmt::{self, Display, Formatter};
+use crate::{
+    borrow::Cow,
+    convert::From,
+    fmt::{self, Display, Formatter},
+};
 
 /// A set of ASCII bytes to percent-encode.
 ///
@@ -52,7 +56,7 @@ use crate::fmt::{self, Display, Formatter};
 /// assert(!ident.should_percent_encode(b'_'));
 /// assert(ident.should_percent_encode(b'.'));
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AsciiSet {
     lo: u64,
     hi: u64,
@@ -211,7 +215,7 @@ pub const NON_ALPHANUMERIC: AsciiSet = AsciiSet {
 /// assert_eq(percent_encode_byte(b' '), "%20");
 /// assert_eq(percent_encode_byte(0xFF), "%FF");
 /// ```
-pub fn percent_encode_byte(b: u8) -> &str {
+pub fn percent_encode_byte(b: u8) -> &'static str {
     let i = b as usize;
     &PCT_TABLE[3 * i..3 * i + 3]
 }
@@ -221,7 +225,8 @@ const PCT_TABLE: &str = "%00%01%02%03%04%05%06%07%08%09%0A%0B%0C%0D%0E%0F%10%11%
 /// The percent-encoding of a byte string, made by [`percent_encode`] and
 /// [`utf8_percent_encode`].
 ///
-/// It implements `Display` (use `to_string` for the whole encoding) and is
+/// It implements `Display` (use `to_string` for the whole encoding), converts
+/// to `Cow<'a, str>` without allocating when nothing needs encoding, and is
 /// an iterator over its pieces: runs of bytes left as they are, and `%XX`
 /// for each encoded byte.
 ///
@@ -233,9 +238,9 @@ const PCT_TABLE: &str = "%00%01%02%03%04%05%06%07%08%09%0A%0B%0C%0D%0E%0F%10%11%
 /// let pieces: Vec<&str> = utf8_percent_encode("ab cd", NON_ALPHANUMERIC).collect();
 /// assert_eq(pieces, Vec::from(["ab", "%20", "cd"]));
 /// ```
-#[derive(Clone)]
-pub struct PercentEncode {
-    bytes: &[u8],
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PercentEncode<'a> {
+    bytes: &'a [u8],
     set: AsciiSet,
 }
 
@@ -256,7 +261,7 @@ pub struct PercentEncode {
 ///     "%00%FF",
 /// );
 /// ```
-pub fn percent_encode(input: &[u8], set: AsciiSet) -> PercentEncode {
+pub fn percent_encode<'a>(input: &'a [u8], set: AsciiSet) -> PercentEncode<'a> {
     PercentEncode { bytes: input, set }
 }
 
@@ -277,14 +282,14 @@ pub fn percent_encode(input: &[u8], set: AsciiSet) -> PercentEncode {
 ///     "%C3%A9",
 /// );
 /// ```
-pub fn utf8_percent_encode(input: &str, set: AsciiSet) -> PercentEncode {
+pub fn utf8_percent_encode<'a>(input: &'a str, set: AsciiSet) -> PercentEncode<'a> {
     PercentEncode {
         bytes: input.as_bytes(),
         set,
     }
 }
 
-impl Display for PercentEncode {
+impl<'a> Display for PercentEncode<'a> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let mut s = String::new();
         encode_into(&mut s, self.bytes, self.set);
@@ -292,10 +297,30 @@ impl Display for PercentEncode {
     }
 }
 
-impl Iterator for PercentEncode {
-    type Item = &str;
+impl<'a> From<PercentEncode<'a>> for Cow<'a, str> {
+    fn from(mut iter: PercentEncode<'a>) -> Cow<'a, str> {
+        match iter.next() {
+            None => Cow::Borrowed(""),
+            Some(first) => match iter.next() {
+                None => Cow::Borrowed(first),
+                Some(second) => {
+                    let mut s = String::from(first);
+                    s.push_str(second);
+                    for piece in iter {
+                        s.push_str(piece);
+                    }
+                    Cow::Owned(s)
+                }
+            },
+        }
+    }
+}
+
+impl<'a> Iterator for PercentEncode<'a> {
+    type Item = &'a str;
+
     // The input in pieces: runs of bytes left as they are, and "%XX".
-    fn next(&mut self) -> Option<&str> {
+    fn next(&mut self) -> Option<&'a str> {
         if self.bytes.len() == 0 {
             return None;
         }
@@ -351,8 +376,9 @@ fn hexval(b: u8) -> Option<u8> {
 /// Each `%` followed by two hexadecimal digits (either case) is decoded as
 /// that byte; a `%` that is not stays as it is. It is an iterator over the
 /// decoded bytes; [`decode_utf8`](PercentDecode::decode_utf8),
-/// [`decode_utf8_lossy`](PercentDecode::decode_utf8_lossy) and
-/// [`to_vec`](PercentDecode::to_vec) collect them.
+/// [`decode_utf8_lossy`](PercentDecode::decode_utf8_lossy),
+/// [`if_any`](PercentDecode::if_any) and [`to_vec`](PercentDecode::to_vec)
+/// collect them.
 ///
 /// # Examples
 ///
@@ -362,9 +388,9 @@ fn hexval(b: u8) -> Option<u8> {
 /// let bytes: Vec<u8> = percent_decode(b"%41%zz").collect();
 /// assert_eq(bytes, Vec::from([b'A', b'%', b'z', b'z']));
 /// ```
-#[derive(Clone)]
-pub struct PercentDecode {
-    bytes: &[u8],
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PercentDecode<'a> {
+    bytes: &'a [u8],
 }
 
 /// Percent-decodes a byte string.
@@ -379,7 +405,7 @@ pub struct PercentDecode {
 ///     "foo bar?",
 /// );
 /// ```
-pub fn percent_decode(input: &[u8]) -> PercentDecode {
+pub fn percent_decode<'a>(input: &'a [u8]) -> PercentDecode<'a> {
     PercentDecode { bytes: input }
 }
 
@@ -396,14 +422,46 @@ pub fn percent_decode(input: &[u8]) -> PercentDecode {
 /// );
 /// assert_eq(percent_decode_str("100%").decode_utf8().unwrap(), "100%");
 /// ```
-pub fn percent_decode_str(input: &str) -> PercentDecode {
+pub fn percent_decode_str<'a>(input: &'a str) -> PercentDecode<'a> {
     PercentDecode {
         bytes: input.as_bytes(),
     }
 }
 
-impl PercentDecode {
-    /// Decodes the bytes and returns them as a `String`.
+impl<'a> PercentDecode<'a> {
+    /// If the input contains any valid `%XX` escape, decodes all bytes into
+    /// a `Vec<u8>`; otherwise returns `None`.
+    pub fn if_any(&self) -> Option<Vec<u8>> {
+        let b = self.bytes;
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let (Some(h), Some(l)) = (hexval(b[i + 1]), hexval(b[i + 2])) {
+                    let mut v = Vec::with_capacity(b.len());
+                    v.extend_from_slice(&b[0..i]);
+                    v.push(h * 16 + l);
+                    i += 3;
+                    while i < b.len() {
+                        if b[i] == b'%' && i + 2 < b.len() {
+                            if let (Some(h2), Some(l2)) = (hexval(b[i + 1]), hexval(b[i + 2])) {
+                                v.push(h2 * 16 + l2);
+                                i += 3;
+                                continue;
+                            }
+                        }
+                        v.push(b[i]);
+                        i += 1;
+                    }
+                    return Some(v);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Decodes the bytes and returns them as a `Cow<'a, str>` (borrowed when
+    /// no `%XX` escape needed decoding).
     ///
     /// # Errors
     ///
@@ -420,16 +478,21 @@ impl PercentDecode {
     /// );
     /// assert(percent_decode_str("%FF").decode_utf8().is_err());
     /// ```
-    pub fn decode_utf8(&self) -> Result<String, crate::str::Utf8Error> {
-        let v = self.to_vec();
-        match crate::str::from_utf8(v.as_slice()) {
-            Ok(_) => Ok(unsafe { String::from_utf8_unchecked(v) }),
-            Err(e) => Err(e),
+    pub fn decode_utf8(&self) -> Result<Cow<'a, str>, crate::str::Utf8Error> {
+        match self.if_any() {
+            Some(v) => match crate::str::from_utf8(v.as_slice()) {
+                Ok(_) => Ok(Cow::Owned(unsafe { String::from_utf8_unchecked(v) })),
+                Err(e) => Err(e),
+            },
+            None => match crate::str::from_utf8(self.bytes) {
+                Ok(s) => Ok(Cow::Borrowed(s)),
+                Err(e) => Err(e),
+            },
         }
     }
 
-    /// Decodes the bytes and returns them as a `String`, invalid UTF-8
-    /// sequences replaced by U+FFFD (`�`).
+    /// Decodes the bytes and returns them as a `Cow<'a, str>`, invalid UTF-8
+    /// sequences replaced by U+FFFD (``).
     ///
     /// # Examples
     ///
@@ -438,8 +501,11 @@ impl PercentDecode {
     ///
     /// assert_eq(percent_decode_str("%FFa").decode_utf8_lossy(), "\u{FFFD}a");
     /// ```
-    pub fn decode_utf8_lossy(&self) -> String {
-        String::from_utf8_lossy(self.to_vec().as_slice()).to_string()
+    pub fn decode_utf8_lossy(&self) -> Cow<'a, str> {
+        match self.if_any() {
+            Some(v) => Cow::Owned(String::from_utf8_lossy(v.as_slice()).into_owned()),
+            None => String::from_utf8_lossy(self.bytes),
+        }
     }
 
     /// Decodes the bytes into a `Vec<u8>`.
@@ -459,8 +525,18 @@ impl PercentDecode {
     }
 }
 
-impl Iterator for PercentDecode {
+impl<'a> From<PercentDecode<'a>> for Cow<'a, [u8]> {
+    fn from(iter: PercentDecode<'a>) -> Cow<'a, [u8]> {
+        match iter.if_any() {
+            Some(v) => Cow::Owned(v),
+            None => Cow::Borrowed(iter.bytes),
+        }
+    }
+}
+
+impl<'a> Iterator for PercentDecode<'a> {
     type Item = u8;
+
     fn next(&mut self) -> Option<u8> {
         if self.bytes.len() == 0 {
             return None;

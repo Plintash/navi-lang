@@ -44,12 +44,15 @@
 //! assert_eq(pt, b"attack at dawn");
 //! ```
 
+use super::{le32, le64};
 use crate::{
-    bytes::{le32, le64},
     crypto::{
         aead::{AeadInPlace, Error, InvalidLength, KeyInit},
         subtle::constant_time_eq,
     },
+    panic::assert,
+    result::Result::{self, Err, Ok},
+    vec::Vec,
 };
 
 fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
@@ -152,7 +155,8 @@ fn xor_wide(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) -> bool {
     }
     let full = buf.len() / 256;
     if full > 0 {
-        unsafe { chacha20_blocks(st.as_mut_ptr(), buf.as_mut_ptr(), buf.as_ptr(), full) };
+        let p = buf.as_mut_ptr();
+        unsafe { chacha20_blocks(st.as_mut_ptr(), p, p as *const u8, full) };
     }
     let at = full * 256;
     if at < buf.len() {
@@ -160,7 +164,8 @@ fn xor_wide(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) -> bool {
         let mut t: [u8; 256] = [0; 256];
         let n = buf.len() - at;
         t[..n].copy_from_slice(&buf[at..]);
-        unsafe { chacha20_blocks(st.as_mut_ptr(), t.as_mut_ptr(), t.as_ptr(), 1) };
+        let p = t.as_mut_ptr();
+        unsafe { chacha20_blocks(st.as_mut_ptr(), p, p as *const u8, 1) };
         buf[at..].copy_from_slice(&t[..n]);
     }
     true
@@ -187,21 +192,23 @@ fn xor_wide(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) -> bool {
     st[15] = le32(nonce, 8);
     let full = buf.len() / 64;
     if full > 0 {
-        unsafe { chacha20_blocks(st.as_mut_ptr(), buf.as_mut_ptr(), buf.as_ptr(), full) };
+        let p = buf.as_mut_ptr();
+        unsafe { chacha20_blocks(st.as_mut_ptr(), p, p as *const u8, full) };
     }
     let at = full * 64;
     if at < buf.len() {
         let mut t: [u8; 64] = [0; 64];
         let n = buf.len() - at;
         t[..n].copy_from_slice(&buf[at..]);
-        unsafe { chacha20_blocks(st.as_mut_ptr(), t.as_mut_ptr(), t.as_ptr(), 1) };
+        let p = t.as_mut_ptr();
+        unsafe { chacha20_blocks(st.as_mut_ptr(), p, p as *const u8, 1) };
         buf[at..].copy_from_slice(&t[..n]);
     }
     true
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn xor_wide(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) -> bool {
+fn xor_wide(_key: &[u8], _counter: u32, _nonce: &[u8], _buf: &mut [u8]) -> bool {
     false
 }
 
@@ -223,7 +230,7 @@ fn xor_wide(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) -> bool {
 /// assert_eq(&buf[..], b"hello");
 /// ```
 pub fn chacha20_xor(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) {
-    if xor_wide(key, counter, nonce, buf) {
+    if xor_wide(key, counter, nonce, &mut *buf) {
         return;
     }
     let mut ks: [u8; 64] = [0; 64];
@@ -357,13 +364,17 @@ impl Poly1305 {
         // + s mod 2^128.
         let (o0, c) = add64(h0, self.s[0], 0);
         let (o1, _) = add64(h1, self.s[1], c);
+        let words = [o0, o1];
         let mut out: Vec<u8> = Vec::with_capacity(16);
-        for w in [o0, o1].iter() {
+        let mut wi = 0;
+        while wi < 2 {
+            let w = words[wi];
             let mut k = 0;
             while k < 8 {
-                out.push((*w >> (8 * k)) as u8);
+                out.push((w >> (8 * k)) as u8);
                 k += 1;
             }
+            wi += 1;
         }
         out
     }
@@ -437,7 +448,14 @@ fn poly_asm(h: &mut [u64; 3], r: &[u64; 2], m: &[u8], at: usize, n: usize, hibit
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-fn poly_asm(h: &mut [u64; 3], r: &[u64; 2], m: &[u8], at: usize, n: usize, hibit: u64) -> bool {
+fn poly_asm(
+    _h: &mut [u64; 3],
+    _r: &[u64; 2],
+    _m: &[u8],
+    _at: usize,
+    _n: usize,
+    _hibit: u64,
+) -> bool {
     false
 }
 
@@ -515,8 +533,8 @@ impl AeadInPlace for ChaCha20Poly1305 {
         if nonce.len() != 12 {
             return Err(Error);
         }
-        chacha20_xor(self.key.as_slice(), 1, nonce, buffer);
-        Ok(self.tag(nonce, aad, buffer))
+        chacha20_xor(self.key.as_slice(), 1, nonce, &mut *buffer);
+        Ok(self.tag(nonce, aad, &*buffer))
     }
 
     fn decrypt_in_place_detached(
@@ -529,7 +547,7 @@ impl AeadInPlace for ChaCha20Poly1305 {
         if nonce.len() != 12 || tag.len() != 16 {
             return Err(Error);
         }
-        let want = self.tag(nonce, aad, buffer);
+        let want = self.tag(nonce, aad, &*buffer);
         if !constant_time_eq(want.as_slice(), tag) {
             return Err(Error);
         }

@@ -3,8 +3,8 @@
 
 use crate::{
     arena::Mut,
-    backend::{abi, fngen::*, frame::*, machine::*},
-    obj, types,
+    backend::{abi, fngen::*, machine::*},
+    types,
 };
 
 impl FnGen {
@@ -49,40 +49,13 @@ impl FnGen {
         } else {
             1
         };
-        // (Ownership semantics: no runtime to enter, on C's stack.)
-        let own = self.g.p.own;
-        let (enter, exit, tls_get, abort) = if own {
-            (String::new(), String::new(), String::new(), String::new())
-        } else {
-            let tls_name = if self.g.tgt.os == "windows" {
-                "TlsGetValue"
-            } else {
-                "pthread_getspecific"
-            };
-            (
-                self.g.p.runtime[&"cb_enter".to_string()].grp().sym.clone(),
-                self.g.p.runtime[&"cb_exit".to_string()].grp().sym.clone(),
-                self.g.extern_sym(tls_name),
-                self.g.extern_sym("abort"),
-            )
-        };
         let loc = self.g.loc_at("<C callback>", 0, 0);
         let cb = CCallback {
             sym: self.grp.sym.clone(),
             loc,
-            enter,
-            exit,
-            tls_get,
-            abort,
             args,
             ret,
             ret_f64: rt.f64,
-            // (std's fault handlers: #[signal_entry].)
-            signal: match f.def {
-                Some(d) => d.krate.is_std && crate::codegen::fn_has_attr(d, "signal_entry"),
-                None => false,
-            },
-            own,
         };
         let off = self.m.entry_point() as i64;
         self.g.cur_c_off = off;
@@ -129,15 +102,7 @@ impl FnGen {
             if f != BASE {
                 m.mov(BASE, f);
             }
-            m.call_c(
-                "",
-                BASE,
-                &d.cargs,
-                d.float_ret,
-                d.f64_ret,
-                d.sys,
-                d.ret_size,
-            );
+            m.call_c("", BASE, &d.cargs, d.float_ret, d.f64_ret, d.ret_size);
         } else {
             m.call_c(
                 sym.as_str(),
@@ -145,7 +110,6 @@ impl FnGen {
                 &d.cargs,
                 d.float_ret,
                 d.f64_ret,
-                d.sys,
                 d.ret_size,
             );
         }
@@ -226,45 +190,6 @@ impl FnGen {
                 if v.aux_int & 0x10 == 0 {
                     m.cmp(V1, BASE);
                     m.set_cond(V1, EQ);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // --- Defer ---------------------------------------------------------------
-
-    /// A defer (its record pushed) or the end of its block (the record run).
-    pub(crate) fn ssa_defer(&mut self, v: Mut<crate::ssa::Value>) {
-        let mut m = self.m;
-        let op = v.op;
-        match op {
-            crate::ssa::OP_POPDEFER => {
-                // The record is unlinked first (a deferred call that panics
-                // does not run again), then run alone.
-                m.load(8, CTX, FP, SLOT_DEFERS);
-                m.load(8, V1, CTX, 0);
-                m.store(8, V1, FP, SLOT_DEFERS);
-                m.mov_imm(V1, 0);
-                m.store(8, V1, CTX, 0);
-                m.call(&self.g.sym_rundefers);
-            }
-            crate::ssa::OP_DEFER => {
-                // The record (filled by the stores before) goes first in the
-                // list: [rec] = head, head = rec.
-                if let crate::ssa::Aux::Defer(dd) = &v.aux {
-                    if dd.virt {
-                        m.mark(obj::DYN_USE, &dd.dyn_key);
-                    }
-                }
-                let (b, o) = self.ssa_addr(v.args[0], 0, BASE);
-                m.load(8, V1, FP, SLOT_DEFERS);
-                m.store(8, V1, b, o);
-                if b == FP || o != 0 {
-                    m.addr_of(BASE, b, o);
-                    m.store(8, BASE, FP, SLOT_DEFERS);
-                } else {
-                    m.store(8, b, FP, SLOT_DEFERS);
                 }
             }
             _ => {}

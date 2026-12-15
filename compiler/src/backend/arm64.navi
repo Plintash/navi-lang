@@ -4,7 +4,7 @@
 
 use crate::{
     arena::{Mut, alloc_mut},
-    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RT_ABI, RtRoutines},
+    backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
     enc::arm64 as e,
     obj::{self, Reloc},
 };
@@ -687,7 +687,6 @@ impl Machine for Arm64 {
             ops_keep_flags: true,
             ovf_imm: true,
             ovf32: true,
-            loop_polls: true,
             c_int_regs: 8,
             c_float_regs: 8,
             c_shared_regs: false,
@@ -1199,24 +1198,10 @@ impl Machine for Arm64 {
         args: &Vec<CArg>,
         float_ret: bool,
         f64: bool,
-        sys: bool,
         ret: i64,
     ) {
         let _ = ret;
         let mut a = self.a;
-        // The arguments are read from base (the outgoing area): SP, or (sys)
-        // x17 keeping the G's SP while SP moves to the C stack.
-        let mut base = XSP;
-        if sys {
-            a.mov_sp(X17, XSP);
-            a.str(8, X17, 28, unsafe { RT_ABI.g_c_sp });
-            a.ldr(8, X16, 28, unsafe { RT_ABI.g_c_stack });
-            let same = a.new_label();
-            a.cbz(X16, same);
-            a.mov_sp(XSP, X16);
-            a.bind(same);
-            base = X17;
-        }
         let mut ints = 0u32;
         let mut floats = 0u32;
         let mut stack: Vec<usize> = Vec::new();
@@ -1227,14 +1212,14 @@ impl Machine for Arm64 {
                 stack.push(i);
             } else if args[i].float {
                 if floats < 8 {
-                    a.ldr(8, X16, base, (8 * i) as i64);
+                    a.ldr(8, X16, XSP, (8 * i) as i64);
                     a.fmov_to_f(floats, X16, args[i].f64);
                     floats += 1;
                 } else {
                     stack.push(i);
                 }
             } else if ints < 8 {
-                a.ldr(8, ints, base, (8 * i) as i64);
+                a.ldr(8, ints, XSP, (8 * i) as i64);
                 ints += 1;
             } else {
                 stack.push(i);
@@ -1244,10 +1229,6 @@ impl Machine for Arm64 {
         // The stack arguments, in order from SP, moved down from their
         // 8-byte slots once the register ones are loaded: 8 bytes each, or
         // (Apple, named arguments) their size at their alignment.
-        // On the C stack, room for them first.
-        if sys && stack.len() > 0 {
-            a.sub_imm(XSP, XSP, ((8 * stack.len() + 15) / 16 * 16) as i64);
-        }
         let mut off = 0i64;
         for k in stack.iter() {
             let sz = if self.apple && !args[*k].variadic {
@@ -1256,7 +1237,7 @@ impl Machine for Arm64 {
                 8
             };
             off = (off + sz - 1) / sz * sz;
-            a.ldr(8, X16, base, (8 * *k) as i64);
+            a.ldr(8, X16, XSP, (8 * *k) as i64);
             a.str(sz, X16, XSP, off);
             off += sz;
         }
@@ -1269,12 +1250,6 @@ impl Machine for Arm64 {
             a.fmov_from_f(X12, 0, f64);
         } else {
             a.mov(X12, X0);
-        }
-        if sys {
-            // Back on the G's stack (x28, the G register, is kept by C).
-            a.ldr(8, X16, 28, unsafe { RT_ABI.g_c_sp });
-            a.mov_sp(XSP, X16);
-            a.str(8, ZR, 28, unsafe { RT_ABI.g_c_sp });
         }
     }
 
@@ -1299,26 +1274,12 @@ impl Machine for Arm64 {
             a.ldst_v(8, k, XSP, (208 + 8 * k) as i64, true, true);
             k += 1;
         }
-        let bad = a.new_label();
-        if cb.own {
-            // (On C's stack: x19 keeps it.)
-            a.mov_sp(19, XSP);
-        } else {
-            self.c_callback_g(cb, bad);
-        }
-        let mut a = self.a;
+        // On C's stack: x19 keeps it.
+        a.mov_sp(19, XSP);
         let n = if cb.args.len() > 0 { cb.args.len() } else { 1 };
         let res = (8 * n) as i64;
         a.sub_imm(XSP, XSP, (res + 16 + 15) / 16 * 16);
-        // cb_enter(m), the function (arguments in words), cb_exit().
-        a.str(8, 20, XSP, 0);
-        a.add_imm(X8, XSP, res);
-        if !cb.signal && !cb.own {
-            a.adr_sym(X9, &cb.loc);
-            a.mov_imm(X0, 0);
-            a.bl(&cb.enter);
-        }
-        self.c_callback_rest(cb, res, bad);
+        self.c_callback_rest(cb, res);
     }
 
     fn copy_words(&mut self, dst: lm::Reg, src: lm::Reg, n: i64) {
@@ -1399,236 +1360,9 @@ impl Machine for Arm64 {
     fn fence(&mut self) {
         self.a.emit(e::dmb_ish());
     }
-
-    fn call_morestack(&mut self) {
-        let mut a = self.a;
-        a.stp_pre(XFP, LR, XSP, -16);
-        a.bl(&"_navi_morestack".to_string());
-        a.ldp_post(XFP, LR, XSP, 16);
-    }
-
-    fn call_poll(&mut self) {
-        self.a.bl(&"_navi_poll".to_string());
-    }
-
-    // The stub (morestack below) saves x0-x15, then x19-x28, then x16, x17.
-    fn ms_slot(&self, x: lm::Reg) -> i64 {
-        let p = r(x) as i64;
-        if p < 16 {
-            p
-        } else if p >= 19 && p <= 28 {
-            16 + p - 19
-        } else if p == 16 || p == 17 {
-            26 + p - 16
-        } else {
-            -1
-        }
-    }
-
-    // ldr x16, [x28]; cmp sp, x16; b.lo slow.
-    fn poll_check(&mut self, slow: LLabel) {
-        self.a.ldr(8, X16, 28, 0);
-        self.a
-            .emit(e::add_sub_ext(true, true, true, X16, e::UXTX, 0, XSP, ZR));
-        self.a.bcond(e::LO, slow);
-    }
 }
 
-// _navi_rundefers' frame below its record, and where it saves the two
-// callee-saved registers it keeps the records in (x19, x20: S0, S1).
-const RUNDEFERS_FRAME: i64 = 48;
-const RUNDEFERS_X19: i64 = -8;
-const RUNDEFERS_X20: i64 = -16;
-
 impl RtRoutines for Arm64 {
-    fn run_defers_frame(&self) -> Option<(i64, Vec<(u64, i64)>)> {
-        let mut saved: Vec<(u64, i64)> = Vec::new();
-        saved.push((0, RUNDEFERS_X19));
-        saved.push((1, RUNDEFERS_X20));
-        Some((RUNDEFERS_FRAME, saved))
-    }
-
-    // x0 = list head. Uses x19/x20 (saved) to survive the calls. The frame
-    // has the standard fixed slots, with an empty defer list at x29-32 so
-    // unwinding can walk through it. A collector scans it whole (no map):
-    // the slots it does not use start zeroed, as does each call's result
-    // area (the callee writes it as it returns), else they hold what an
-    // earlier frame left there (docs/stalewords.md).
-    fn run_defers(&mut self) {
-        let mut a = self.a;
-        a.stp_pre(XFP, LR, XSP, -16);
-        a.mov_sp(XFP, XSP);
-        a.sub_imm(XSP, XSP, RUNDEFERS_FRAME);
-        a.str(8, 19, XFP, RUNDEFERS_X19);
-        a.str(8, 20, XFP, RUNDEFERS_X20);
-        a.str(8, ZR, XFP, -24);
-        a.str(8, ZR, XFP, -32);
-        a.str(8, ZR, XFP, -40);
-        a.str(8, ZR, XFP, -48);
-        a.mov(19, X0);
-        let lp = a.new_label();
-        let done = a.new_label();
-        let copy_loop = a.new_label();
-        let copied = a.new_label();
-        a.bind(lp);
-        a.cbz(19, done);
-        a.ldr(8, X10, 19, 24);
-        a.ldr(8, X11, 19, 32);
-        a.add(X12, X10, X11);
-        a.add_imm(X12, X12, 15);
-        a.lsr_imm(X12, X12, 4);
-        a.lsl_imm(X12, X12, 4);
-        a.sub_ext(XSP, XSP, X12);
-        a.mov_sp(X17, XSP);
-        a.add_imm(X16, 19, 48);
-        a.lsr_imm(X13, X10, 3);
-        a.cbz(X13, copied);
-        a.bind(copy_loop);
-        a.ldr_post(X14, X16, 8);
-        a.str_post(X14, X17, 8);
-        a.subs_imm(X13, X13, 1);
-        a.bcond(e::NE, copy_loop);
-        a.bind(copied);
-        a.add_ext(X8, XSP, X10);
-        let zeroed = a.new_label();
-        let zero_loop = a.new_label();
-        a.mov(X17, X8);
-        a.lsr_imm(X13, X11, 3);
-        a.cbz(X13, zeroed);
-        a.bind(zero_loop);
-        a.str_post(ZR, X17, 8);
-        a.subs_imm(X13, X13, 1);
-        a.bcond(e::NE, zero_loop);
-        a.bind(zeroed);
-        a.ldr(8, X9, 19, 40);
-        a.ldr(8, X0, 19, 16);
-        a.ldr(8, X16, 19, 8);
-        a.ldr(8, 20, 19, 0);
-        a.blr(X16);
-        a.sub_imm(XSP, XFP, RUNDEFERS_FRAME);
-        a.mov(19, 20);
-        a.b(lp);
-        a.bind(done);
-        a.ldr(8, 19, XFP, RUNDEFERS_X19);
-        a.ldr(8, 20, XFP, RUNDEFERS_X20);
-        a.mov_sp(XSP, XFP);
-        a.ldp_post(XFP, LR, XSP, 16);
-        a.ret();
-    }
-
-    // Saves x0-x15 and x19-x28 (x16/x17 are scratch), zeroes [x28] (the
-    // G's stack limit, so morestack's own prologues pass) and calls sym.
-    fn morestack(&mut self, sym: &str, loc: &str) {
-        let mut a = self.a;
-        a.stp_pre(XFP, LR, XSP, -16);
-        a.mov_sp(XFP, XSP);
-        a.sub_imm(XSP, XSP, 256);
-        let mut k = 0u32;
-        while k < 16 {
-            a.stp(k, k + 1, XSP, (8 * k) as i64);
-            k += 2;
-        }
-        k = 0;
-        while k < 10 {
-            a.stp(19 + k, 20 + k, XSP, (8 * (16 + k)) as i64);
-            k += 2;
-        }
-        a.stp(X16, X17, XSP, 208);
-        // The G's fifth word counts the morestacks it is in: one entered
-        // from inside another (the collector poisoned the limit again)
-        // must not overwrite the outer one's SP and need.
-        let nested = a.new_label();
-        a.ldr(8, X16, 28, unsafe { RT_ABI.g_ms_depth });
-        a.add_imm(X17, X16, 1);
-        a.str(8, X17, 28, unsafe { RT_ABI.g_ms_depth });
-        a.cbnz(X16, nested);
-        a.mov_sp(X16, XSP);
-        a.str(8, X16, 28, unsafe { RT_ABI.g_entry_sp });
-        a.ldr(8, X16, XSP, 208); // the need (x16 = I1)
-        a.str(8, X16, 28, unsafe { RT_ABI.g_need });
-        a.bind(nested);
-        a.str(8, ZR, 28, 0);
-        a.add_imm(X8, XSP, 240); // result slot: how far the stack moved
-        a.adr_sym(X9, &loc.to_string());
-        a.mov_imm(X0, 0);
-        a.bl(&sym.to_string());
-        a.ldr(8, X17, 28, unsafe { RT_ABI.g_ms_depth });
-        a.sub_imm(X17, X17, 1);
-        a.str(8, X17, 28, unsafe { RT_ABI.g_ms_depth });
-        a.ldr(8, X16, XSP, 240);
-        a.add_ext(XSP, XSP, X16);
-        a.add(XFP, XFP, X16);
-        a.ldp(X16, X17, XSP, 208);
-        k = 0;
-        while k < 16 {
-            a.ldp(k, k + 1, XSP, (8 * k) as i64);
-            k += 2;
-        }
-        k = 0;
-        while k < 10 {
-            a.ldp(19 + k, 20 + k, XSP, (8 * (16 + k)) as i64);
-            k += 2;
-        }
-        a.mov_sp(XSP, XFP);
-        a.ldp_post(XFP, LR, XSP, 16);
-        a.ret();
-    }
-
-    // v2-v7 and v16-v31 (stp/ldp d), then LR, below the caller's SP; x29
-    // stays the loop's FP.
-    fn poll_stub(&mut self) {
-        let mut a = self.a;
-        a.sub_imm(XSP, XSP, 192);
-        let regs = [2u32, 4, 6, 16, 18, 20, 22, 24, 26, 28, 30];
-        let mut k = 0;
-        while k < 11 {
-            a.pair(
-                true,
-                e::PAIR_OFFSET,
-                false,
-                regs[k],
-                regs[k] + 1,
-                XSP,
-                (16 * k) as i64,
-            );
-            k += 1;
-        }
-        a.str(8, LR, XSP, 176);
-        a.mov_imm(X16, 0); // the need (a poll)
-        a.stp_pre(XFP, LR, XSP, -16);
-        a.bl(&"_navi_morestack".to_string());
-        a.ldp_post(XFP, LR, XSP, 16);
-        k = 0;
-        while k < 11 {
-            a.pair(
-                true,
-                e::PAIR_OFFSET,
-                true,
-                regs[k],
-                regs[k] + 1,
-                XSP,
-                (16 * k) as i64,
-            );
-            k += 1;
-        }
-        a.ldr(8, LR, XSP, 176);
-        a.add_imm(XSP, XSP, 192);
-        a.ret();
-    }
-
-    fn mstart(&mut self, sym: &str, loc: &str) {
-        let mut a = self.a;
-        a.stp_pre(XFP, LR, XSP, -16);
-        a.mov_sp(XFP, XSP);
-        a.sub_imm(XSP, XSP, 64);
-        a.mov(28, X0);
-        a.add_imm(X8, XSP, 0);
-        a.adr_sym(X9, &loc.to_string());
-        a.mov_imm(X0, 0);
-        a.bl(&sym.to_string());
-        a.brk(1);
-    }
-
     // x0 = buf: x19-x28, fp, lr and sp; returns 0.
     fn set_jmp(&mut self) {
         let mut a = self.a;
@@ -1663,194 +1397,11 @@ impl RtRoutines for Arm64 {
         a.mov(X0, X1);
         a.ret();
     }
-
-    // x0 = save, x1 = load (sp, fp, pc). The callee-saved registers that
-    // hold promoted locals (x19-x28) are pushed on the stack being left and
-    // popped from the one resumed (a new thread starts with 80 bytes
-    // reserved below its stack top for them).
-    // std::rt::scan_heap(p, hi, index, nidx, limit, offs) in x0-x5 (see
-    // amd64's). Uses only x0-x17 (no frame).
-    fn scan_heap(&mut self) {
-        let mut a = self.a;
-        let lp = a.new_label();
-        let one = a.new_label();
-        let have = a.new_label();
-        let done = a.new_label();
-        a.ubfm(6, 5, 0, 7); // offsetof start
-        a.ubfm(7, 5, 8, 15); // offsetof nelems
-        a.ubfm(8, 5, 16, 23); // offsetof div_mul
-        a.ubfm(9, 5, 24, 31); // offsetof bits
-        a.bind(lp);
-        a.add_imm(10, X0, 8);
-        a.cmp(10, 1);
-        a.bcond(e::HI, done);
-        a.ldr(8, 11, X0, 0); // w
-        a.mov(X0, 10);
-        a.lsr_imm(12, 11, 26); // its arena
-        a.cmp(12, 3);
-        a.bcond(e::HS, lp);
-        a.ldr_reg(12, 2, 12, true); // the arena's span table
-        a.cbz(12, lp);
-        a.ubfm(16, 11, 13, 25); // the page in the arena
-        a.ldr_reg(12, 12, 16, true); // the span
-        a.cbz(12, lp);
-        a.ldr(8, 16, 12, 0); // its seq (offset 0)
-        a.cmp(16, 4);
-        a.bcond(e::HS, lp);
-        a.ldr_reg(13, 12, 7, false); // n
-        a.ldr_reg(14, 12, 6, false); // start
-        a.cmp_imm(13, 1);
-        a.bcond(e::EQ, one);
-        a.sub(15, 11, 14);
-        a.ldr_reg(16, 12, 8, false);
-        a.mul(15, 15, 16);
-        a.lsr_imm(15, 15, 32); // the index
-        a.b(have);
-        a.bind(one);
-        a.mov(15, ZR);
-        a.bind(have);
-        a.cmp(15, 13);
-        a.bcond(e::HS, lp);
-        a.ldr_reg(16, 12, 9, false); // bits
-        a.ldrb_reg(17, 16, 15);
-        a.cbz(17, lp); // free
-        a.add(17, 16, 13);
-        a.ldrb_reg(17, 17, 15);
-        a.cbnz(17, lp); // marked
-        a.ret();
-        a.bind(done);
-        a.mov_imm(X0, 0);
-        a.ret();
-    }
-
-    fn scan_heap_bits(&mut self) {
-        let mut a = self.a;
-        let lp = a.new_label();
-        let one = a.new_label();
-        let have = a.new_label();
-        let done = a.new_label();
-        a.ubfm(6, 5, 0, 7); // offsetof start
-        a.ubfm(7, 5, 8, 15); // offsetof nelems
-        a.ubfm(8, 5, 16, 23); // offsetof div_mul
-        a.ubfm(9, 5, 24, 31); // offsetof bits
-        a.bind(lp);
-        a.cbz(1, done);
-        // To the next set bit: rbit, clz (its index), then past it.
-        a.emit(e::data1(true, e::RBIT, 1, 10));
-        a.emit(e::data1(true, e::CLZ, 10, 10));
-        a.data2(e::LSRV, 1, 1, 10);
-        a.lsl_imm(10, 10, 3);
-        a.add(X0, X0, 10);
-        a.ldr(8, 11, X0, 0); // w
-        a.add_imm(X0, X0, 8);
-        a.lsr_imm(1, 1, 1);
-        a.lsr_imm(12, 11, 26); // its arena
-        a.cmp(12, 3);
-        a.bcond(e::HS, lp);
-        a.ldr_reg(12, 2, 12, true); // the arena's span table
-        a.cbz(12, lp);
-        a.ubfm(16, 11, 13, 25); // the page in the arena
-        a.ldr_reg(12, 12, 16, true); // the span
-        a.cbz(12, lp);
-        a.ldr(8, 16, 12, 0); // its seq (offset 0)
-        a.cmp(16, 4);
-        a.bcond(e::HS, lp);
-        a.ldr_reg(13, 12, 7, false); // n
-        a.ldr_reg(14, 12, 6, false); // start
-        a.cmp_imm(13, 1);
-        a.bcond(e::EQ, one);
-        a.sub(15, 11, 14);
-        a.ldr_reg(16, 12, 8, false);
-        a.mul(15, 15, 16);
-        a.lsr_imm(15, 15, 32); // the index
-        a.b(have);
-        a.bind(one);
-        a.mov(15, ZR);
-        a.bind(have);
-        a.cmp(15, 13);
-        a.bcond(e::HS, lp);
-        a.ldr_reg(16, 12, 9, false); // bits
-        a.ldrb_reg(17, 16, 15);
-        a.cbz(17, lp); // free
-        a.add(17, 16, 13);
-        a.ldrb_reg(17, 17, 15);
-        a.cbnz(17, lp); // marked
-        a.ret();
-        a.bind(done);
-        a.mov_imm(X0, 0);
-        a.ret();
-    }
-
-    fn swap_context(&mut self) {
-        let mut a = self.a;
-        a.sub_imm(XSP, XSP, 80);
-        let mut k = 0;
-        while k < 5 {
-            a.stp(19 + 2 * k as u32, 20 + 2 * k as u32, XSP, (16 * k) as i64);
-            k += 1;
-        }
-        a.mov_sp(X16, XSP);
-        a.str(8, X16, X0, 0);
-        a.str(8, XFP, X0, 8);
-        a.str(8, LR, X0, 16);
-        a.ldr(8, X16, X1, 0);
-        a.mov_sp(XSP, X16);
-        a.ldr(8, XFP, X1, 8);
-        a.ldr(8, LR, X1, 16);
-        k = 0;
-        while k < 5 {
-            a.ldp(19 + 2 * k as u32, 20 + 2 * k as u32, XSP, (16 * k) as i64);
-            k += 1;
-        }
-        a.add_imm(XSP, XSP, 80);
-        a.ret();
-    }
 }
 
 impl Arm64 {
-    // c_callback's switch to the thread's M and its callback G (x28, the G
-    // register), whose stack the rest runs on; x19 keeps the C stack, x20
-    // the M (navi code keeps both).
-    fn c_callback_g(&mut self, cb: &lm::CCallback, bad: usize) {
-        let mut a = self.a;
-        a.ldr_sym(X0, &"_navi_tls_key".to_string());
-        a.bl(&cb.tls_get);
-        a.cbz(X0, bad);
-        a.ldr(
-            8,
-            28,
-            X0,
-            if cb.signal {
-                unsafe { RT_ABI.m_gsignal }
-            } else {
-                unsafe { RT_ABI.m_cb }
-            },
-        );
-        a.cbz(28, bad);
-        a.mov_sp(19, XSP);
-        a.mov(20, X0);
-        // Below C's frames: the callback G's system stack (G.c_stack: its
-        // C calls and systemstack run there, as Go's g0 on a C thread).
-        a.str(8, 19, 28, unsafe { RT_ABI.g_c_stack });
-        a.ldr(8, X16, 28, unsafe { RT_ABI.g_cb_stack });
-        if cb.signal {
-            // A fault's handler as the gsignal: on its stack already (a
-            // Unix handler on the signal stack), on below; else from its
-            // top. (sp is 16-aligned.)
-            let top = a.new_label();
-            a.ldr(8, X17, 28, 0);
-            a.cmp(19, X17);
-            a.bcond(e::LO, top);
-            a.cmp(19, X16);
-            a.bcond(e::HS, top);
-            a.sub_imm(X16, 19, 256);
-            a.bind(top);
-        }
-        a.mov_sp(XSP, X16);
-    }
-
     // c_callback from the arguments on: copied, the call, the result, back.
-    fn c_callback_rest(&mut self, cb: &lm::CCallback, res: i64, bad: usize) {
+    fn c_callback_rest(&mut self, cb: &lm::CCallback, res: i64) {
         let mut a = self.a;
         let mut k;
         let mut ii = 0;
@@ -1877,16 +1428,9 @@ impl Arm64 {
         a.adr_sym(X9, &cb.loc);
         a.mov_imm(X0, 0);
         a.bl(&cb.sym);
-        // The result to x0's slot (the stack may have moved: from sp).
         if cb.ret != 0 {
             a.ldr(8, X16, XSP, res);
             a.str(8, X16, 19, 144);
-        }
-        if !cb.signal && !cb.own {
-            a.add_imm(X8, XSP, res);
-            a.adr_sym(X9, &cb.loc);
-            a.mov_imm(X0, 0);
-            a.bl(&cb.exit);
         }
         a.mov_sp(XSP, 19);
         if cb.ret == 1 {
@@ -1908,11 +1452,5 @@ impl Arm64 {
         a.add_imm(XSP, XSP, 272);
         a.ldp_post(XFP, LR, XSP, 16);
         a.ret();
-        // A thread navi did not start (no M), or no callback G.
-        a.bind(bad);
-        if !cb.own {
-            a.bl(&cb.abort);
-        }
-        a.brk(0);
     }
 }

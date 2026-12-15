@@ -39,10 +39,6 @@ pub struct SourceFile {
     pub file: Ref<File>,
     pub attrs: Vec<Ref<Attr>>,
     pub items: Vec<Item>,
-    /// Where it first uses each kind of syntax only ownership semantics has
-    /// (a lifetime, async, a move closure, ...) and what: errors in a
-    /// program of the old semantics (docs/ownership.md, section 7).
-    pub own_syntax: Vec<(Pos, &'static str)>,
 }
 
 /// An identifier with its position.
@@ -683,10 +679,6 @@ pub enum ExprKind {
         result: Option<Ref<Type>>,
         body: Ref<Expr>,
     },
-    Select {
-        pos: Pos,
-        arms: Vec<Ref<SelectArm>>,
-    },
     /// async { ... } or async move { ... } (body a block).
     Async {
         pos: Pos,
@@ -760,7 +752,6 @@ impl Expr {
             ExprKind::Continue { pos, .. } => *pos,
             ExprKind::Return { pos, .. } => *pos,
             ExprKind::Closure { pos, .. } => *pos,
-            ExprKind::Select { pos, .. } => *pos,
             ExprKind::Async { pos, .. } => *pos,
             ExprKind::Await { x, .. } => x.pos(),
             ExprKind::Bad(p) => *p,
@@ -797,17 +788,6 @@ pub struct MatchArm {
     pub body: Ref<Expr>,
 }
 
-#[derive(Codec)]
-pub struct SelectArm {
-    pub pat: Option<Ref<Pat>>,
-    pub op: Option<Ref<Expr>>,
-    /// `if cond` (as a match arm's): the case takes part only when cond
-    /// holds (as tokio's select! preconditions; all are evaluated first).
-    pub guard: Option<Ref<Expr>>,
-    pub is_default: bool,
-    pub body: Ref<Expr>,
-}
-
 // --- Statements --------------------------------------------------------------
 
 #[derive(Codec)]
@@ -815,7 +795,6 @@ pub enum Stmt {
     Let(Ref<LetStmt>),
     Expr { x: Ref<Expr>, semi: bool },
     Item(Item),
-    Defer { pos: Pos, x: Ref<Expr> },
     Empty(Pos),
 }
 
@@ -834,7 +813,6 @@ impl Stmt {
             Stmt::Let(l) => l.pos,
             Stmt::Expr { x, .. } => x.pos(),
             Stmt::Item(it) => it.pos(),
-            Stmt::Defer { pos, .. } => *pos,
             Stmt::Empty(p) => *p,
         }
     }

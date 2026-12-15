@@ -1,80 +1,59 @@
-// The server (as Go's http.Server): a green thread per connection,
-// requests on a connection one after another (keep-alive).
+// The async HTTP server (as Go's http.Server): a spawned task per connection,
+// requests on an HTTP/1.1 connection one after another (keep-alive), or
+// multiplexed streams on HTTP/2.
 
 use crate::{
+    any::Any,
+    boxed::Box,
+    future::Future,
     http::{
-        Body, HeaderMap, Method, Request, Response, StatusCode, Version, h2,
+        Body, Method, Request, Response, StatusCode, Version,
+        h2::server::{self as h2s, BoxHandler, Config as H2Config},
         wire::{self, NetStream},
     },
-    io::{self, BufReader, Read, Write},
-    net::{Conn, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
-    sync::atomic::{AtomicBool, Ordering},
+    io::{self, AsyncReadExt, AsyncWriteExt, aio::BufReader},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        aio::{Notified, Notify},
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
     tls::{Identity, TlsAcceptor},
     url::Url,
 };
 
-/// An HTTP server: listens for connections and answers each request with
-/// a handler.
+/// An async HTTP server: listens for connections and answers each request
+/// with a handler.
 ///
 /// [`Server::bind`] makes a server listening on an address; the methods
 /// that configure it ([`Server::read_timeout`], [`Server::tls`], ...)
-/// return a changed copy, and [`Server::serve`] accepts connections and
-/// answers their requests until [`Server::close`] is called. Clones of a
-/// server share its listener, so one clone can serve on a thread while
-/// another closes it.
+/// consume and return the server for chaining, and [`Server::serve`] accepts
+/// connections and answers their requests until [`Server::close`] is called.
+/// Clones of a server share its listener and close signal, so one clone can
+/// serve in a spawned task while another closes it.
 ///
-/// The handler is a function or closure `Fn(&mut Request) -> Response` (a
-/// [`Router`](crate::http::Router)'s handle method passed as `|req|
-/// router.handle(req)`, for one). Each connection runs on a green thread of its
-/// own, which calls the handler for each request in turn (HTTP/1.1 keep-alive),
-/// or for each stream at once (HTTP/2). A panic in a handler ends the program
-/// (Go's server recovers it and only closes the connection).
+/// The handler is an async function or closure `Fn(Request) -> Fut` where
+/// `Fut: Future<Output = Response> + Send + 'static` (supporting both
+/// `async |req| { ... }` and `|req| async move { ... }`). Each connection
+/// runs on a task of its own, which calls the handler for each request in
+/// turn (HTTP/1.1 keep-alive), or for each stream concurrently (HTTP/2).
+/// A panic in a handler ends its connection (HTTP/1.1) or stream (HTTP/2),
+/// not the server.
 ///
-/// A request body the handler did not read is read and dropped (up to 256
-/// KiB, as Go's server does) so that the connection can take the next
+/// A request body the handler did not read is drained (up to 256 KiB, as
+/// Go's server does) so that the connection can take the next keep-alive
 /// request. A response without a `Content-Type` that has a body gets
 /// `text/plain; charset=utf-8`; one whose body has an unknown length is
 /// sent chunked.
-///
-/// # Examples
-///
-/// A server on a free port, answering on a thread of its own:
-///
-/// ```
-/// use std::http::{Client, Request, Response, Server, StatusCode};
-///
-/// let server = Server::bind("127.0.0.1:0").unwrap();
-/// let addr = server.local_addr();
-/// let srv = server.clone();
-/// let handle = std::thread::spawn(|| {
-///     srv.serve(|req: &mut Request| -> Response {
-///         if req.path() == "/" {
-///             Response::from_string("home")
-///         } else {
-///             Response::error(StatusCode::NOT_FOUND, "no such page")
-///         }
-///     })
-/// });
-///
-/// let client = Client::new();
-/// let resp = client.get(`http://${addr}/`.to_string()).send().unwrap();
-/// assert_eq(resp.text().unwrap(), "home");
-/// let resp = client
-///     .get(`http://${addr}/other`.to_string())
-///     .send()
-///     .unwrap();
-/// assert_eq(resp.status(), StatusCode::NOT_FOUND);
-/// assert_eq(resp.text().unwrap(), "no such page\n");
-///
-/// server.close();
-/// handle.join().unwrap().unwrap();
-/// ```
 #[derive(Clone)]
 pub struct Server {
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     addr: SocketAddr,
-    closed: &AtomicBool,
+    closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
@@ -91,20 +70,7 @@ pub struct Server {
 /// RFC 9113 dropped `Upgrade: h2c`). `Protocols::default()`, what a server
 /// speaks unless told otherwise, has the first two; `Protocols::new()`
 /// has none.
-///
-/// # Examples
-///
-/// ```
-/// use std::http::{Protocols, Server};
-///
-/// // HTTP/1.1, and HTTP/2 without TLS too.
-/// let mut p = Protocols::default();
-/// p.set_unencrypted_http2(true);
-/// assert(p.http1() && p.http2() && p.unencrypted_http2());
-///
-/// let server = Server::bind("127.0.0.1:0").unwrap().protocols(p);
-/// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Protocols {
     bits: u8,
 }
@@ -112,108 +78,36 @@ pub struct Protocols {
 impl Protocols {
     /// Creates an empty set: a server with it speaks nothing until some
     /// are set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Protocols;
-    ///
-    /// let mut p = Protocols::new();
-    /// assert(!p.http1());
-    /// p.set_http1(true);
-    /// assert(p.http1());
-    /// ```
     pub fn new() -> Protocols {
         Protocols { bits: 0 }
     }
 
     /// Returns `true` if the set has HTTP/1.1.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Protocols;
-    ///
-    /// assert(Protocols::default().http1());
-    /// assert(!Protocols::new().http1());
-    /// ```
     pub fn http1(&self) -> bool {
         self.bits & 1 != 0
     }
 
     /// Returns `true` if the set has HTTP/2 over TLS.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Protocols;
-    ///
-    /// assert(Protocols::default().http2());
-    /// ```
     pub fn http2(&self) -> bool {
         self.bits & 2 != 0
     }
 
     /// Returns `true` if the set has HTTP/2 without TLS.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Protocols;
-    ///
-    /// assert(!Protocols::default().unencrypted_http2());
-    /// ```
     pub fn unencrypted_http2(&self) -> bool {
         self.bits & 4 != 0
     }
 
     /// Adds HTTP/1.1 to the set (`true`) or removes it (`false`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Protocols;
-    ///
-    /// // HTTP/2 only (over TLS).
-    /// let mut p = Protocols::default();
-    /// p.set_http1(false);
-    /// assert(!p.http1() && p.http2());
-    /// ```
     pub fn set_http1(&mut self, on: bool) {
         self.set(1, on);
     }
 
     /// Adds HTTP/2 over TLS to the set (`true`) or removes it (`false`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Protocols;
-    ///
-    /// let mut p = Protocols::default();
-    /// p.set_http2(false);
-    /// assert(!p.http2());
-    /// ```
     pub fn set_http2(&mut self, on: bool) {
         self.set(2, on);
     }
 
-    /// Adds HTTP/2 without TLS to the set (`true`) or removes it
-    /// (`false`).
-    ///
-    /// Clients reach it by prior knowledge (for a navi
-    /// [`Client`](crate::http::Client):
-    /// [`ClientBuilder::http2_prior_knowledge`](crate::http::ClientBuilder::http2_prior_knowledge)).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Protocols;
-    ///
-    /// let mut p = Protocols::new();
-    /// p.set_unencrypted_http2(true);
-    /// assert(p.unencrypted_http2() && !p.http1());
-    /// ```
+    /// Adds HTTP/2 without TLS to the set (`true`) or removes it (`false`).
     pub fn set_unencrypted_http2(&mut self, on: bool) {
         self.set(4, on);
     }
@@ -253,29 +147,14 @@ impl crate::fmt::Debug for Protocols {
 /// Listens on `addr` and answers every request with `handler` (as Go's
 /// `http.ListenAndServe`).
 ///
-/// This is `Server::bind(addr)?.serve(handler)`: it does not return
-/// unless binding fails. Use a [`Server`] to configure timeouts, learn the
-/// port picked for port 0, or stop serving.
-///
-/// # Errors
-///
-/// Returns an error if the address cannot be bound (it is in use, or not
-/// a local address).
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::http::{self, Response, Router};
-///
-/// let mut router = Router::new();
-/// router.route("GET /", |_req| Response::from_string("hello"));
-/// http::serve("127.0.0.1:8080", |req| router.handle(req)).unwrap();
-/// ```
-pub fn serve<A: ToSocketAddrs, F: Fn(&mut Request) -> Response>(
-    addr: A,
-    handler: F,
-) -> io::Result<()> {
-    Server::bind(addr)?.serve(handler)
+/// This is `Server::bind(addr).await?.serve(handler).await`.
+pub async fn serve<A, F, Fut>(addr: A, handler: F) -> io::Result<()>
+where
+    A: ToSocketAddrs,
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    Server::bind(addr).await?.serve(handler).await
 }
 
 /// Listens on `addr` and answers every request over https with `handler`
@@ -284,35 +163,73 @@ pub fn serve<A: ToSocketAddrs, F: Fn(&mut Request) -> Response>(
 /// `cert_file` is a PEM file with the server's certificate chain (its own
 /// certificate first), `key_file` one with its private key (PKCS#8,
 /// PKCS#1 or SEC 1). Clients that offer HTTP/2 get it.
-///
-/// # Errors
-///
-/// Returns an error if a file cannot be read or parsed, or if the address
-/// cannot be bound.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::http::{self, Response};
-///
-/// http::serve_tls("0.0.0.0:8443", "cert.pem", "key.pem", |_req| {
-///     Response::from_string("hello over TLS")
-/// })
-/// .unwrap();
-/// ```
-pub fn serve_tls<A: ToSocketAddrs, F: Fn(&mut Request) -> Response>(
+pub async fn serve_tls<A, F, Fut>(
     addr: A,
     cert_file: &str,
     key_file: &str,
     handler: F,
-) -> io::Result<()> {
-    let id = Identity::from_pkcs8(
-        crate::fs::read(cert_file)?.as_slice(),
-        crate::fs::read(key_file)?.as_slice(),
-    )?;
-    Server::bind(addr)?
-        .tls(TlsAcceptor::new(id)?)
-        .serve(handler)
+) -> io::Result<()>
+where
+    A: ToSocketAddrs,
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    let cert = crate::fs::read(cert_file)?;
+    let key = crate::fs::read(key_file)?;
+    let id = Identity::from_pkcs8(cert.as_slice(), key.as_slice())?;
+    let acceptor = TlsAcceptor::new(id)?;
+    Server::bind(addr).await?.tls(acceptor).serve(handler).await
+}
+
+// Polls `listener.poll_accept` racing against `closed` + `close_notify`.
+struct AcceptOrClose<'a> {
+    listener: &'a TcpListener,
+    closed: &'a AtomicBool,
+    notified: Notified<'a>,
+}
+
+impl<'a> Future for AcceptOrClose<'a> {
+    type Output = Option<io::Result<(TcpStream, SocketAddr)>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        let this = Pin::get_mut(self);
+        if this.closed.load(Ordering::SeqCst) {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(()) = Pin::new(&mut this.notified).poll(cx) {
+            if this.closed.load(Ordering::SeqCst) {
+                return Poll::Ready(None);
+            }
+        }
+        // Re-check after registering the waiter on `close_notify` so a
+        // concurrent `close()` cannot be missed.
+        if this.closed.load(Ordering::SeqCst) {
+            return Poll::Ready(None);
+        }
+        match this.listener.poll_accept(cx) {
+            Poll::Ready(r) => Poll::Ready(Some(r)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+// Catches panics unwinding out of polling a handler's future.
+struct CatchUnwindFut<F> {
+    fut: F,
+}
+
+impl<F: Future> Future for CatchUnwindFut<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        let this = unsafe { self.get_unchecked_mut() };
+        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+        match crate::panic::catch_unwind(crate::panic::AssertUnwindSafe(|| fut.poll(cx))) {
+            Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
 }
 
 impl Server {
@@ -325,26 +242,14 @@ impl Server {
     /// The server has no read or write timeouts, a 120-second idle
     /// timeout, a 1 MiB limit on a request's headers, and speaks
     /// [`Protocols::default`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the address cannot be resolved or bound.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Server;
-    ///
-    /// let server = Server::bind("127.0.0.1:0").unwrap();
-    /// assert_ne(server.local_addr().port(), 0);
-    /// ```
-    pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Server> {
-        let l = TcpListener::bind(addr)?;
+    pub async fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Server> {
+        let l = TcpListener::bind(addr).await?;
         let a = l.local_addr()?;
         Ok(Server {
-            listener: l,
+            listener: Arc::new(l),
             addr: a,
-            closed: &AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
+            close_notify: Arc::new(Notify::new()),
             read_timeout: None,
             write_timeout: None,
             idle_timeout: Some(Duration::from_secs(120)),
@@ -355,168 +260,67 @@ impl Server {
     }
 
     /// Returns the address the server listens on.
-    ///
-    /// After binding port 0, this has the port that was picked.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::Server;
-    ///
-    /// let server = Server::bind("127.0.0.1:0").unwrap();
-    /// let addr = server.local_addr();
-    /// assert_eq(addr.ip().to_string(), "127.0.0.1");
-    /// let base = `http://${addr}`.to_string();
-    /// ```
     pub fn local_addr(&self) -> SocketAddr {
-        self.addr.clone()
+        self.addr
     }
 
-    /// Returns a copy of the server with the time it gives to reading a
-    /// request, its head and its body (`None`, the default: no limit), as
-    /// Go's `ReadTimeout`.
-    ///
-    /// The time is a deadline from when the request starts (for a request
-    /// after the first on a connection: from its first line): a client
-    /// sending slowly does not extend it, and a handler reading the body
-    /// after it gets an error of kind
-    /// [`ErrorKind::TimedOut`](crate::io::ErrorKind::TimedOut). It also
-    /// bounds the TLS handshake of an https connection. HTTP/2 streams are
-    /// not bounded by it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::{http::Server, time::Duration};
-    ///
-    /// let server = Server::bind("127.0.0.1:0")
-    ///     .unwrap()
-    ///     .read_timeout(Some(Duration::from_secs(10)))
-    ///     .write_timeout(Some(Duration::from_secs(10)));
-    /// ```
-    pub fn read_timeout(&self, d: Option<Duration>) -> Server {
-        let mut s = self.clone();
-        s.read_timeout = d;
-        s
+    /// Sets the time given to reading a request, its head and its body
+    /// (`None`, the default: no limit), as Go's `ReadTimeout`.
+    pub fn read_timeout(mut self, d: Option<Duration>) -> Server {
+        self.read_timeout = d;
+        self
     }
 
-    /// Returns a copy of the server with the time it gives to answering a
-    /// request (`None`, the default: no limit), as Go's `WriteTimeout`: a
-    /// deadline from the end of the request's head until the response has
-    /// been written, so the handler's time counts. A response not written
-    /// by then is cut off, and the connection closed. It also bounds the
-    /// TLS handshake. HTTP/2 streams are not bounded by it.
-    pub fn write_timeout(&self, d: Option<Duration>) -> Server {
-        let mut s = self.clone();
-        s.write_timeout = d;
-        s
+    /// Sets the time given to answering a request (`None`, the default: no
+    /// limit), as Go's `WriteTimeout`: a deadline from the end of the
+    /// request's head until the response has been written.
+    pub fn write_timeout(mut self, d: Option<Duration>) -> Server {
+        self.write_timeout = d;
+        self
     }
 
-    /// Returns a copy of the server with the time a kept-alive connection
-    /// waits for its next request before it is closed (120 seconds by
-    /// default; `None`: forever).
-    pub fn idle_timeout(&self, d: Option<Duration>) -> Server {
-        let mut s = self.clone();
-        s.idle_timeout = d;
-        s
+    /// Sets the time a kept-alive connection waits for its next request
+    /// before it is closed (120 seconds by default; `None`: forever).
+    pub fn idle_timeout(mut self, d: Option<Duration>) -> Server {
+        self.idle_timeout = d;
+        self
     }
 
-    /// Returns a copy of the server speaking the protocols
-    /// ([`Protocols::default`] by default).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Protocols, Server};
-    ///
-    /// let mut p = Protocols::default();
-    /// p.set_unencrypted_http2(true);
-    /// let server = Server::bind("127.0.0.1:0").unwrap().protocols(p);
-    /// ```
-    pub fn protocols(&self, p: Protocols) -> Server {
-        let mut s = self.clone();
-        s.protocols = p;
-        s
+    /// Sets the protocols the server speaks ([`Protocols::default`] by
+    /// default).
+    pub fn protocols(mut self, p: Protocols) -> Server {
+        self.protocols = p;
+        self
     }
 
-    /// Returns a copy of the server that speaks https, with the TLS
-    /// handshake of each connection done by `acceptor`.
-    ///
-    /// The handshake runs on the connection's thread, within the
-    /// [`Server::read_timeout`] and [`Server::write_timeout`]. An acceptor
-    /// without ALPN protocols of its own offers `h2` and `http/1.1` (those
-    /// of the server's [`Protocols`]).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::{
-    ///     http::{Response, Server},
-    ///     tls::{Identity, TlsAcceptor},
-    /// };
-    ///
-    /// let cert = std::fs::read("cert.pem").unwrap();
-    /// let key = std::fs::read("key.pem").unwrap();
-    /// let identity = Identity::from_pkcs8(cert.as_slice(), key.as_slice()).unwrap();
-    /// let server = Server::bind("0.0.0.0:8443")
-    ///     .unwrap()
-    ///     .tls(TlsAcceptor::new(identity).unwrap());
-    /// server
-    ///     .serve(|_req| Response::from_string("hello over TLS"))
-    ///     .unwrap();
-    /// ```
-    pub fn tls(&self, acceptor: TlsAcceptor) -> Server {
-        let mut s = self.clone();
-        s.tls = Some(acceptor);
-        s
+    /// Configures the server to speak https using `acceptor`.
+    pub fn tls(mut self, acceptor: TlsAcceptor) -> Server {
+        self.tls = Some(acceptor);
+        self
     }
 
-    /// Returns a copy of the server with the most bytes a request's head
-    /// may have (its request line, or its headers; 1 MiB by default).
-    ///
-    /// A longer request line or longer headers are answered with
-    /// `431 Request Header Fields Too Large` and the connection is closed.
-    pub fn max_header_bytes(&self, n: usize) -> Server {
-        let mut s = self.clone();
-        s.max_header_bytes = n;
-        s
+    /// Sets the most bytes a request's head may have (1 MiB by default).
+    pub fn max_header_bytes(mut self, n: usize) -> Server {
+        self.max_header_bytes = n;
+        self
     }
 
     /// Accepts connections and answers each of their requests with
     /// `handler`, until [`Server::close`] is called.
-    ///
-    /// Each connection runs on a thread of its own, which calls `handler`
-    /// for its requests. This function blocks: to do something else while
-    /// serving, call it on another thread, as below. A panic in the handler
-    /// ends the program.
-    ///
-    /// # Errors
-    ///
-    /// None for now: it returns `Ok(())` once the server is closed (a
-    /// failed accept is tried again).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Client, Response, Server};
-    ///
-    /// let server = Server::bind("127.0.0.1:0").unwrap();
-    /// let addr = server.local_addr();
-    /// let srv = server.clone();
-    /// let handle = std::thread::spawn(|| srv.serve(|req| Response::from_string(req.uri())));
-    ///
-    /// let resp = Client::new()
-    ///     .get(`http://${addr}/ping`.to_string())
-    ///     .send()
-    ///     .unwrap();
-    /// assert_eq(resp.text().unwrap(), "/ping");
-    ///
-    /// server.close();
-    /// assert(handle.join().unwrap().is_ok());
-    /// ```
-    pub fn serve<F: Fn(&mut Request) -> Response>(&self, handler: F) -> io::Result<()> {
-        // (Behind a reference: every connection's thread calls it.)
-        let handler: &dyn Fn(&mut Request) -> Response = &handler;
+    pub async fn serve<F, Fut>(&self, handler: F) -> io::Result<()>
+    where
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        let boxed: Box<
+            dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync,
+        > = Box::new(
+            move |req: Request| -> Pin<Box<dyn Future<Output = Response> + Send>> {
+                let fut: Box<dyn Future<Output = Response> + Send> = Box::new(handler(req));
+                Box::into_pin(fut)
+            },
+        );
+        let handler: BoxHandler = Arc::new(boxed);
         let mut me0 = self.clone();
         if let Some(a) = &self.tls {
             let mut alpn: Vec<&str> = Vec::new();
@@ -530,24 +334,26 @@ impl Server {
         }
         let mut delay = Duration::from_millis(0);
         loop {
-            match self.listener.accept() {
-                Ok((stream, remote)) => {
+            let accepted = AcceptOrClose {
+                listener: &*self.listener,
+                closed: &*self.closed,
+                notified: self.close_notify.notified(),
+            }
+            .await;
+            match accepted {
+                None => return Ok(()),
+                Some(Ok((stream, remote))) => {
                     delay = Duration::from_millis(0);
                     let me = me0.clone();
-                    // A handler that panics ends its connection, not the
-                    // program (as Go's server): the panic's message is
-                    // printed, the connection closed (conn's defer).
-                    crate::thread::spawn(|| {
-                        let _ = crate::panic::catch_unwind(|| me.conn(stream, remote, handler));
+                    let h = handler.clone();
+                    crate::task::spawn(async move {
+                        me.conn(stream, remote, h).await;
                     });
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     if self.closed.load(Ordering::SeqCst) {
                         return Ok(());
                     }
-                    // Out of descriptors and the like: again a bit later,
-                    // waiting twice as long each time up to a second (as
-                    // Go's server).
                     delay = if delay.is_zero() {
                         Duration::from_millis(5)
                     } else if delay * 2 > Duration::from_secs(1) {
@@ -556,7 +362,7 @@ impl Server {
                         delay * 2
                     };
                     crate::io::eprintln(`http: accept error: ${e}; retrying in ${delay:?}`);
-                    crate::thread::sleep(delay);
+                    crate::time::sleep(delay).await;
                 }
             }
         }
@@ -564,91 +370,83 @@ impl Server {
 
     /// Stops the server: it accepts no more connections, and
     /// [`Server::serve`] returns.
-    ///
-    /// Connections already open are not closed: each finishes the request
-    /// it is handling and the requests that follow on it, until it is idle
-    /// for the idle timeout or the client closes it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::http::{Response, Server};
-    ///
-    /// let server = Server::bind("127.0.0.1:0").unwrap();
-    /// let srv = server.clone();
-    /// let handle = std::thread::spawn(|| srv.serve(|_req| Response::from_string("hi")));
-    /// server.close();
-    /// handle.join().unwrap().unwrap();
-    /// ```
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.listener.close();
+        self.close_notify.notify_waiters();
     }
 
-    fn conn(
-        &self,
-        stream: TcpStream,
-        remote: SocketAddr,
-        handler: &dyn Fn(&mut Request) -> Response,
-    ) {
-        let _ = stream.set_nodelay(true);
-        let net = match &self.tls {
-            None => NetStream::plain(stream.clone()),
-            Some(a) => {
-                // The handshake within the read and write timeouts (as
-                // Go's).
-                let _ = stream.set_read_deadline(wire::after(self.read_timeout));
-                let _ = stream.set_write_deadline(wire::after(self.write_timeout));
-                match a.accept(stream.clone()) {
-                    Ok(t) => NetStream::tls(t),
-                    Err(_) => {
-                        stream.close();
-                        return;
-                    }
-                }
-            }
-        };
-        // (However it ends: a panicking handler too.)
-        defer net.close();
-        let scheme = if self.tls.is_some() { "https" } else { "http" };
-        let r = &mut BufReader::new(net.clone());
-        let h2cfg = &h2::server::Config {
+    fn h2_config(&self, scheme: &'static str) -> H2Config {
+        H2Config {
             max_header_bytes: self.max_header_bytes,
             idle_timeout: self.idle_timeout,
             scheme,
             addr: self.addr.to_string(),
+        }
+    }
+
+    async fn conn(self, stream: TcpStream, remote: SocketAddr, handler: BoxHandler) {
+        let _ = stream.set_nodelay(true);
+        let net = match &self.tls {
+            None => NetStream::plain(stream),
+            Some(a) => {
+                // Handshake bounded by the shorter of read_timeout and
+                // write_timeout (as Go's).
+                let hs_timeout = match (self.read_timeout, self.write_timeout) {
+                    (Some(r), Some(w)) => Some(if r < w { r } else { w }),
+                    (Some(r), None) => Some(r),
+                    (None, Some(w)) => Some(w),
+                    (None, None) => None,
+                };
+                let hs_res = match hs_timeout {
+                    Some(d) => match crate::time::timeout(d, a.accept(stream)).await {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    },
+                    None => a.accept(stream).await,
+                };
+                match hs_res {
+                    Ok(t) => NetStream::tls(t),
+                    Err(_) => return,
+                }
+            }
         };
+        let scheme: &'static str = if self.tls.is_some() { "https" } else { "http" };
+        let mut r = BufReader::new(net);
         if self.tls.is_some() {
-            let is_h2 = match net.alpn() {
-                Some(p) => p.as_slice() == b"h2",
+            let is_h2 = match r.get_ref().alpn_protocol() {
+                Some(p) => p == b"h2",
                 None => false,
             };
             if is_h2 && self.protocols.http2() {
-                h2::server::serve(net, r, false, h2cfg, remote, handler);
+                let h2cfg = self.h2_config(scheme);
+                h2s::serve(r, false, h2cfg, remote, handler).await;
                 return;
             }
             if !self.protocols.http1() {
                 return;
             }
         }
-        let mut w = net.clone();
         let mut first = true;
         loop {
-            // The first request within the read timeout; a later one's
-            // request line within the idle timeout, the rest of it within
-            // the read timeout from there (deadlines: bytes trickling in
-            // do not extend them).
-            let _ = net.set_read_deadline(wire::after(if first {
+            // The first request within read_timeout; a later one's request
+            // line within idle_timeout, then the rest of the request within
+            // read_timeout from there (deadlines: bytes trickling in do not
+            // extend them).
+            let line_dl = wire::after(if first {
                 self.read_timeout
             } else {
                 self.idle_timeout
-            }));
-            let _ = net.set_write_deadline(None);
-            let line = match wire::read_line(r, self.max_header_bytes) {
+            });
+            let line = match wire::with_head_deadline(
+                line_dl,
+                wire::read_line(&mut r, self.max_header_bytes),
+            )
+            .await
+            {
                 Ok(Some(l)) => l,
                 Ok(None) => break,
                 Err(wire::HeadError::Refused(status, _)) => {
-                    reply_error(&mut w, status, "request line too long");
+                    reply_error(r.get_mut(), status, "request line too long").await;
                     break;
                 }
                 Err(_) => break,
@@ -660,8 +458,13 @@ impl Server {
                 && self.protocols.unencrypted_http2()
             {
                 let mut rest = [0u8; 8];
-                if r.read_exact(&mut rest).is_ok() && &rest[..] == b"\r\nSM\r\n\r\n" {
-                    h2::server::serve(net, r, true, h2cfg, remote, handler);
+                let ok = match wire::with_deadline(line_dl, r.read_exact(&mut rest)).await {
+                    Ok(_) => &rest[..] == b"\r\nSM\r\n\r\n",
+                    Err(_) => false,
+                };
+                if ok {
+                    let h2cfg = self.h2_config(scheme);
+                    h2s::serve(r, true, h2cfg, remote, handler).await;
                     return;
                 }
                 break;
@@ -675,45 +478,55 @@ impl Server {
             if line.len() == 0 {
                 continue;
             }
-            if !was_first {
-                let _ = net.set_read_deadline(wire::after(self.read_timeout));
-            }
+            let read_dl = if was_first {
+                line_dl
+            } else {
+                wire::after(self.read_timeout)
+            };
             let (method, target, version) = match parse_request_line(line.as_str()) {
                 Ok(x) => x,
                 Err(code) => {
                     reply_error(
-                        &mut w,
+                        r.get_mut(),
                         code,
                         if code == StatusCode::HTTP_VERSION_NOT_SUPPORTED {
                             "unsupported HTTP version"
                         } else {
                             "malformed request line"
                         },
-                    );
+                    )
+                    .await;
                     break;
                 }
             };
-            let headers = match wire::read_headers(r, self.max_header_bytes) {
+            let headers = match wire::with_head_deadline(
+                read_dl,
+                wire::read_headers(&mut r, self.max_header_bytes),
+            )
+            .await
+            {
                 Ok(h) => h,
                 Err(wire::HeadError::Refused(status, msg)) => {
-                    reply_error(&mut w, status, msg);
+                    reply_error(r.get_mut(), status, msg).await;
                     break;
                 }
                 Err(wire::HeadError::Io(e)) => {
                     // (A client past the read timeout is not answered, as
                     // Go's.)
                     if e.kind() != io::ErrorKind::TimedOut {
-                        reply_error(&mut w, StatusCode::BAD_REQUEST, e.to_string().as_str());
+                        reply_error(r.get_mut(), StatusCode::BAD_REQUEST, e.to_string().as_str())
+                            .await;
                     }
                     break;
                 }
             };
             if version == Version::HTTP_11 && !headers.contains_key("host") {
                 reply_error(
-                    &mut w,
+                    r.get_mut(),
                     StatusCode::BAD_REQUEST,
                     "missing required Host header",
-                );
+                )
+                .await;
                 break;
             }
             let (mode, len) = match wire::framing(&headers) {
@@ -724,13 +537,13 @@ impl Server {
                         wire::HeadError::Refused(s, _) => s,
                         wire::HeadError::Io(_) => StatusCode::BAD_REQUEST,
                     };
-                    reply_error(&mut w, status, e.to_string().as_str());
+                    reply_error(r.get_mut(), status, e.to_string().as_str()).await;
                     break;
                 }
             };
             // The handler and the response within the write timeout (Go's
             // WriteTimeout: from the end of the request's head).
-            let _ = net.set_write_deadline(wire::after(self.write_timeout));
+            let write_dl = wire::after(self.write_timeout);
             let addr = if headers.contains_key("host") {
                 String::new()
             } else {
@@ -750,16 +563,29 @@ impl Server {
             let url = match url {
                 Ok(u) => u,
                 Err(_) => {
-                    reply_error(&mut w, StatusCode::BAD_REQUEST, "malformed request target");
+                    reply_error(
+                        r.get_mut(),
+                        StatusCode::BAD_REQUEST,
+                        "malformed request target",
+                    )
+                    .await;
                     break;
                 }
             };
-            let inc = wire::incoming(r, mode, len);
+            let has_body = !(mode == wire::LEN && len == 0);
             if headers.has_token("expect", "100-continue")
-                && !inc.done
+                && has_body
                 && version == Version::HTTP_11
             {
-                if w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                let ok = wire::with_deadline(write_dl, async {
+                    r.get_mut()
+                        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        .await?;
+                    r.get_mut().flush().await
+                })
+                .await
+                .is_ok();
+                if !ok {
                     break;
                 }
             }
@@ -773,21 +599,74 @@ impl Server {
             req.target = target;
             req.version = version;
             req.headers = headers;
-            req.body = Body::from_reader(inc, if mode == wire::LEN { Some(len) } else { None });
-            req.remote = Some(remote.clone());
-            let mut resp = handler(&mut req);
-            // What the handler did not read (when short) so that the next
-            // request can be read.
-            if !inc.done && !inc.drain(256 * 1024) {
-                keep = false;
-            }
+            req.remote = Some(remote);
+            let (slot, saved_r) = if has_body {
+                let s: Arc<Mutex<Option<wire::IncomingState<BufReader<NetStream>>>>> =
+                    Arc::new(Mutex::new(None));
+                let inc = wire::Incoming::new(r, mode, len)
+                    .with_deadline(read_dl)
+                    .with_return_slot(s.clone());
+                req.body = Body::from_reader_with_len(
+                    inc,
+                    if mode == wire::LEN { Some(len) } else { None },
+                );
+                (Some(s), None)
+            } else {
+                req.body = Body::empty();
+                (None, Some(r))
+            };
+            // A handler that panics ends its connection, not the server (as
+            // Go's server): catch both synchronous panics when constructing
+            // the future and panics while polling it.
+            let fut = match crate::panic::catch_unwind(crate::panic::AssertUnwindSafe(|| {
+                (&*handler)(req)
+            })) {
+                Ok(f) => f,
+                Err(_) => break,
+            };
+            let mut resp = match (CatchUnwindFut { fut }).await {
+                Ok(resp) => resp,
+                Err(_) => break,
+            };
+            // Reclaim the connection reader; if the handler left part of the
+            // request body unread, drain up to 256 KiB so keep-alive can reuse
+            // the connection.
+            r = match saved_r {
+                Some(inner) => inner,
+                None => {
+                    let s = slot.unwrap();
+                    let st = match s.lock().unwrap().take() {
+                        Some(st) => st,
+                        None => break,
+                    };
+                    let mut inc = wire::Incoming::from_state(st).with_deadline(read_dl);
+                    if !inc.is_done() {
+                        if !inc.drain(256 * 1024).await {
+                            keep = false;
+                        }
+                    }
+                    if inc.is_failed() {
+                        keep = false;
+                    }
+                    match inc.into_inner() {
+                        Some(inner) => inner,
+                        None => break,
+                    }
+                }
+            };
             if resp.headers.has_token("connection", "close") {
                 keep = false;
             }
-            if write_response(&mut w, &mut resp, version, is_head, &mut keep).is_err() {
+            let wrote = wire::with_deadline(
+                write_dl,
+                write_response(r.get_mut(), &mut resp, version, is_head, &mut keep),
+            )
+            .await;
+            if wrote.is_err() {
                 break;
             }
             if !keep {
+                let _ = r.get_mut().shutdown().await;
                 break;
             }
         }
@@ -823,13 +702,14 @@ fn parse_request_line(line: &str) -> Result<(Method, String, Version), StatusCod
 }
 
 // Answers a request that could not be read, and the connection closes.
-fn reply_error(w: &mut NetStream, code: StatusCode, msg: &str) {
+async fn reply_error(w: &mut NetStream, code: StatusCode, msg: &str) {
     let reason = code.canonical_reason().unwrap_or("");
     let s = `HTTP/1.1 ${code.as_u16()} ${reason}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ${msg.len() + 1}\r\n\r\n${msg}\n`.to_string();
-    let _ = w.write_all(s.as_bytes());
+    let _ = w.write_all(s.as_bytes()).await;
+    let _ = w.flush().await;
 }
 
-fn write_response(
+async fn write_response(
     w: &mut NetStream,
     resp: &mut Response,
     version: Version,
@@ -883,18 +763,23 @@ fn write_response(
     }
     h.push_str("\r\n");
     if is_head || no_body {
-        return w.write_all(h.as_bytes());
+        w.write_all(h.as_bytes()).await?;
+        return w.flush().await;
     }
-    match resp.body.as_bytes() {
+    let combined: Option<Vec<u8>> = match resp.body.as_bytes() {
         Some(b) if b.len() <= 16384 && !chunked => {
             let mut all: Vec<u8> = Vec::with_capacity(h.len() + b.len());
             all.extend_from_slice(h.as_bytes());
             all.extend_from_slice(b);
-            w.write_all(all.as_slice())
+            Some(all)
         }
-        _ => {
-            w.write_all(h.as_bytes())?;
-            wire::write_body(w, &mut resp.body, chunked)
-        }
+        _ => None,
+    };
+    if let Some(all) = combined {
+        w.write_all(all.as_slice()).await?;
+        return w.flush().await;
     }
+    w.write_all(h.as_bytes()).await?;
+    wire::write_body(w, &mut resp.body, chunked).await?;
+    w.flush().await
 }

@@ -46,7 +46,7 @@ pub fn char_len(b: &[u8], i: usize) -> usize {
     }
 }
 
-fn is_word(prog: &Prog, b: &[u8], c: u32, ascii: bool) -> bool {
+fn is_word(prog: &Prog, c: u32, ascii: bool) -> bool {
     if c < 0x80 {
         return (c >= 0x30 && c <= 0x39)
             || (c >= 0x41 && c <= 0x5A)
@@ -64,11 +64,11 @@ fn word_before(prog: &Prog, b: &[u8], at: usize, ascii: bool) -> bool {
     while j > 0 && b[j] & 0xC0 == 0x80 {
         j -= 1;
     }
-    is_word(prog, b, decode(b, j).0, ascii)
+    is_word(prog, decode(b, j).0, ascii)
 }
 
 fn word_after(prog: &Prog, b: &[u8], at: usize, ascii: bool) -> bool {
-    at < b.len() && is_word(prog, b, decode(b, at).0, ascii)
+    at < b.len() && is_word(prog, decode(b, at).0, ascii)
 }
 
 /// Whether the assertion holds at b[at] (looking at the whole haystack).
@@ -160,6 +160,7 @@ impl Threads {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Frame {
     Explore(usize),
     Restore(usize, usize),
@@ -245,9 +246,7 @@ impl PikeVM {
     }
 
     fn swap(&mut self) {
-        let t = self.clist;
-        self.clist = self.nlist;
-        self.nlist = t;
+        crate::mem::swap(&mut self.clist, &mut self.nlist);
         self.nlist.n = 0;
     }
 
@@ -294,13 +293,9 @@ impl PikeVM {
                     self.scratch[k] = NONE;
                     k += 1;
                 }
-                let t = self.clist;
-                self.clist = self.nlist;
-                self.nlist = t;
+                crate::mem::swap(&mut self.clist, &mut self.nlist);
                 self.add(prog, b, prog.start, at);
-                let t = self.clist;
-                self.clist = self.nlist;
-                self.nlist = t;
+                crate::mem::swap(&mut self.clist, &mut self.nlist);
             }
             let (c, w) = if at < end {
                 decode(b, at)
@@ -376,13 +371,9 @@ impl PikeVM {
                 }
             }
             if !prog.anchored || at == 0 {
-                let t = self.clist;
-                self.clist = self.nlist;
-                self.nlist = t;
+                crate::mem::swap(&mut self.clist, &mut self.nlist);
                 self.add(prog, b, prog.start, at);
-                let t = self.clist;
-                self.clist = self.nlist;
-                self.nlist = t;
+                crate::mem::swap(&mut self.clist, &mut self.nlist);
             }
             let (c, w) = if at < end {
                 decode(b, at)
@@ -431,6 +422,7 @@ pub struct Backtrack {
     visited: Vec<u64>,
 }
 
+#[derive(Clone, Copy)]
 enum Frame2 {
     Explore(usize, usize),
     Restore(usize, usize),

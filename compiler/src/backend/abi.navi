@@ -87,8 +87,7 @@ pub fn class(fg: &mut FnGen, t: Ref<Type>) -> Class {
             }
         }
         types::K_CLOSURE => {
-            // (Ownership semantics: a closure value is its environment.)
-            if fg.g.p.own && !t.is_self {
+            if !t.is_self {
                 let e = fg.conc(t);
                 if e.kind != types::K_CLOSURE {
                     return class(fg, e);
@@ -96,14 +95,7 @@ pub fn class(fg: &mut FnGen, t: Ref<Type>) -> Class {
             }
             class(fg, t.el())
         }
-        types::K_FN => {
-            if t.abi == "C" || fg.g.p.own {
-                of(C_ONE, ssa::T_I64, ssa::T_VOID)
-            } else {
-                // The code and the context.
-                of(C_TWO, ssa::T_I64, ssa::T_PTR)
-            }
-        }
+        types::K_FN => of(C_ONE, ssa::T_I64, ssa::T_VOID),
         _ => {
             if fg.size(t) == 0 {
                 of(C_NONE, ssa::T_VOID, ssa::T_VOID)
@@ -233,7 +225,7 @@ pub fn sig(fg: &mut FnGen) -> Sig {
         ts.push(fg.ltypes[l]);
         l += 1;
     }
-    let params = params(fg, &ts, !fg.ctx_env(), false);
+    let params = params(fg, &ts, true, false);
     let ret_words = ret_words(fg, fg.ltypes[0]);
     Sig { params, ret_words }
 }
@@ -315,17 +307,10 @@ pub struct CallDesc {
     /// (C leaves the rest of the register undefined).
     pub cargs: Vec<CArg>,
     pub c_def: Option<Mut<Def>>,
-    pub sys: bool,
     pub float_ret: bool,
     pub f64_ret: bool,
     pub ret_size: i64,
     pub ext: i64,
-    /// The words of the outgoing area holding pointers while the call runs
-    /// (byte offsets from SP: its arguments there, as their types say; C
-    /// arguments all of them): the call's stack map has them live there
-    /// (docs/stackmaps.md). Not the result's: the callee writes it as it
-    /// returns (docs/stalewords.md).
-    pub out_ptrs: Vec<i64>,
 }
 
 fn new_desc(kind: u8) -> CallDesc {
@@ -341,12 +326,10 @@ fn new_desc(kind: u8) -> CallDesc {
         dyn_key: String::new(),
         cargs: Vec::new(),
         c_def: None,
-        sys: false,
         float_ret: false,
         f64_ret: false,
         ret_size: 0,
         ext: 0,
-        out_ptrs: Vec::new(),
     }
 }
 
@@ -409,38 +392,22 @@ pub fn call(
         if p.class.kind == C_MEM {
             let k = if args[i].is_place() { S_COPY } else { S_ZERO };
             d.slots.push(slot(k, p.off, p.size));
-            if k == S_COPY {
-                let l = fg.g.lay_of(ts[i]);
-                for q in l.ptrs.iter() {
-                    d.out_ptrs.push(p.off + *q);
-                }
-            }
         } else if p.reg >= 0 {
             let mut w = 0;
             while w < words {
                 let mut s = slot(S_REG, 0, 8);
                 s.reg = fg.g.ti.arg_regs[(p.reg + w) as usize];
                 d.slots.push(s);
-                // (Its word in the outgoing area stays reserved, the
-                // callee's to say: it stores the parameter there only
-                // before morestack, docs/argslots.md; not in the call's
-                // map, where it holds what an earlier call left.)
                 w += 1;
             }
         } else if words > 0 {
             d.slots
                 .push(slot(S_STACK, p.off, if words == 1 { p.size } else { 8 }));
-            if p.class.t0 == ssa::T_PTR {
-                d.out_ptrs.push(p.off);
-            }
             if words == 2 {
                 if i == 0 && kind == K_VIRTUAL {
                     d.slots.push(slot(S_VTABLE, 0, 8));
                 } else {
                     d.slots.push(slot(S_STACK, p.off + 8, 8));
-                    if p.class.t1 == ssa::T_PTR {
-                        d.out_ptrs.push(p.off + 8);
-                    }
                 }
             }
         }
@@ -493,14 +460,12 @@ pub fn c_call(
     match site {
         Some(tg) => {
             d.c_def = Some(tg.def);
-            // (Ownership semantics: on the OS thread's stack already.)
-            d.sys = !tg.def.nonblocking && !fg.g.p.own;
             let decl = crate::types::collect::fn_decl(tg.def);
             if decl.variadic {
                 nfixed = decl.params.len() as i64;
             }
         }
-        None => d.sys = !fg.g.p.own,
+        None => {}
     }
     if fn_op.is_place() {
         let ft = fg.operand_type(fn_op);
@@ -513,12 +478,6 @@ pub fn c_call(
         let var = nfixed >= 0 && i as i64 >= nfixed;
         d.cargs.push(c_arg(fg, t, var));
         let c = class(fg, t);
-        // (A pointer argument is live while the call runs, a blocking one
-        // too, the G's stack scanned meanwhile: as Go's cgo keeps the
-        // arguments it passes; an integer is no reference.)
-        if c.t0 == ssa::T_PTR {
-            d.out_ptrs.push((8 * i) as i64);
-        }
         d.args.push(c);
         d.slots.push(slot(S_CWORD, (8 * i) as i64, 8));
         i += 1;
@@ -548,125 +507,9 @@ pub fn c_routine(fg: &mut FnGen, sym: String, args: &Vec<Operand>, ret: i64) -> 
         let t = fg.operand_type(&args[i]);
         d.cargs.push(int_arg());
         let c = class(fg, t);
-        if c.t0 == ssa::T_PTR {
-            d.out_ptrs.push((8 * i) as i64);
-        }
         d.args.push(c);
         d.slots.push(slot(S_CWORD, (8 * i) as i64, 8));
         i += 1;
     }
     alloc(d)
-}
-
-// --- Defer records
-// -------------------------------------------------------------
-
-/// A defer's record (docs/defer.md): [next, code, context, argument bytes,
-/// result bytes, location, arguments...] in a frame slot.
-pub struct DeferDesc {
-    /// A trait method through dyn: its code and context from the vtable
-    /// (the method's slot; dyn_key: its dyn use), only the receiver's data
-    /// pointer its first argument.
-    pub virt: bool,
-    pub method: i64,
-    pub dyn_key: String,
-    /// The arguments' bytes (each rounded to 8) and the result's (at least
-    /// 16, rounded to 8), the record's size.
-    pub arg_size: i64,
-    pub ret_size: i64,
-    pub size: i64,
-    /// Each argument's offset in the record.
-    pub offs: Vec<i64>,
-    /// The record's words that may point: the next record, the context,
-    /// the arguments' pointers (for the stack map).
-    pub ptrs: Vec<i64>,
-}
-
-/// The record of a defer of fn_op(args); None for a callee that cannot be
-/// deferred (reported).
-pub fn defer_record(
-    fg: &mut FnGen,
-    fn_op: &Operand,
-    args: &Vec<Operand>,
-) -> Option<Ref<DeferDesc>> {
-    let mut virt = false;
-    let mut method = 0i64;
-    let mut dyn_key = String::new();
-    let mut ret_ty: Option<Ref<Type>> = None;
-    if !fn_op.is_place() && fn_op.constant().kind == mir::C_FN {
-        let t = fg.g.p.site_target(fg.inst, fn_op.constant());
-        match t.kind {
-            codegen::T_VIRTUAL => {
-                virt = true;
-                method = t.method as i64;
-                dyn_key = codegen::dyn_key(t.def);
-                let sig = fg.g.fn_sig_of(t.def);
-                ret_ty = Some(fg.conc(sig.ret));
-            }
-            codegen::T_INST => {
-                let i = t.inst.unwrap();
-                // (A separately compiled crate's function has no body
-                // here: its signature's.)
-                let rt = if i.func.locals.len() > 0 {
-                    i.func.locals[0].ty
-                } else {
-                    fg.g.fn_sig_of(t.def).ret
-                };
-                ret_ty = Some(fg.g.concrete(i, rt));
-            }
-            _ => {
-                fg.g.errorf(`${fg.f.name}: cannot defer intrinsic ${t.intrinsic}`.to_string());
-                return None;
-            }
-        }
-    } else {
-        let mut ft = fg.operand_type(fn_op);
-        if ft.kind == types::K_CLOSURE {
-            ft = ft.el();
-        }
-        if ft.kind == types::K_FN {
-            ret_ty = ft.ret;
-        }
-    }
-    let mut offs: Vec<i64> = Vec::new();
-    let mut ptrs: Vec<i64> = Vec::new();
-    ptrs.push(0);
-    ptrs.push(16);
-    let mut off = 48i64;
-    let mut i = 0;
-    while i < args.len() {
-        offs.push(off);
-        if i == 0 && virt {
-            ptrs.push(off);
-            off += 8;
-            i += 1;
-            continue;
-        }
-        let at = fg.operand_type(&args[i]);
-        if at.kind != types::K_NEVER {
-            let l = fg.g.lay_of(at);
-            for p in l.ptrs.iter() {
-                ptrs.push(off + *p);
-            }
-        }
-        off += round8(fg.size(at));
-        i += 1;
-    }
-    let mut ret_size = 16i64;
-    if let Some(rt) = ret_ty {
-        let rs = fg.size(rt);
-        if rs > ret_size {
-            ret_size = rs;
-        }
-    }
-    Some(alloc(DeferDesc {
-        virt,
-        method,
-        dyn_key,
-        arg_size: off - 48,
-        ret_size: round8(ret_size),
-        size: off,
-        offs,
-        ptrs,
-    }))
 }

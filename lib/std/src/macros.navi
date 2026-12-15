@@ -1,5 +1,6 @@
-//! The API of derive macros: what a `#[derive_macro]` function sees of the
-//! type it derives for, and the code it returns.
+//! The API of derive and attribute macros: what a `#[derive_macro]` or
+//! `#[attr_macro]` function sees of the item it expands on, and the code it
+//! returns.
 //!
 //! A derive macro is a function of a library crate, marked
 //! `#[derive_macro(Name)]` (or `#[derive_macro(Name, attrs = [ns])]` to
@@ -21,10 +22,10 @@
 //! ```
 //!
 //! The compiler builds the macro's crate into a small program for the host
-//! ([`serve`] is its main), sends it the `TypeInfo` of every type that
-//! derives one of its macros, and parses the `Code` it returns as items in
-//! the type's module. Positions in a `TypeInfo` are byte offsets in the
-//! type's file: code made from its parts (identifiers, types, fields)
+//! ([`serve_all`] is its main), sends it the `TypeInfo` or `Item` of every
+//! item that invokes one of its macros, and parses the `Code` it returns as
+//! items in the item's module. Positions in a `TypeInfo` are byte offsets in
+//! the type's file: code made from its parts (identifiers, types, fields)
 //! keeps them, so errors in it point at the user's code; the rest of the
 //! code is at the `#[derive(...)]` attribute. See `docs/derive.md` for the
 //! whole design.
@@ -55,7 +56,24 @@
 //! );
 //! ```
 
-use crate::collections::HashMap;
+use crate::{
+    boxed::Box,
+    clone::Clone,
+    cmp::{Eq, PartialEq},
+    fmt::{self, Debug, Display, Formatter},
+    io::{Read, Write, stdout},
+    iter::Iterator,
+    marker::{Copy, Sized},
+    ops::FnMut,
+    option::Option::{self, None, Some},
+    result::Result::{self, Err, Ok},
+    string::{String, ToString},
+    vec::Vec,
+};
+
+/// The address of T's TypeInfo (for [`TypeInfo::of`]): a string's `(ptr, len)`.
+#[intrinsic]
+fn type_info<T>() -> *const u8;
 
 /// The position of code that has none of its own: it is reported at the
 /// `#[derive(...)]` attribute.
@@ -86,7 +104,7 @@ pub const NO_POS: i32 = -1;
 /// assert(!c.is_empty());
 /// assert(Code::new().is_empty());
 /// ```
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Code {
     text: String,
     spans: Vec<Span>,
@@ -94,7 +112,7 @@ pub struct Code {
 
 /// A part of a [`Code`]'s text that comes from a position in the user's
 /// file: bytes `start..end` of the text come from position `pos`.
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     /// The start of the part, a byte offset in the code's text.
     pub start: u32,
@@ -148,7 +166,7 @@ impl Code {
 
     /// Returns `true` if the code has no text but whitespace.
     pub fn is_empty(&self) -> bool {
-        self.text.trim().len() == 0
+        self.text.as_str().trim().len() == 0
     }
 
     /// Returns the code's text, as generated (not formatted).
@@ -158,8 +176,8 @@ impl Code {
 
     /// Returns the parts of the text that come from positions in the user's
     /// file.
-    pub fn spans(&self) -> &Vec<Span> {
-        &self.spans
+    pub fn spans(&self) -> &[Span] {
+        self.spans.as_slice()
     }
 
     /// Appends `other`, with a space between unless the code reads as well
@@ -177,28 +195,31 @@ impl Code {
     /// assert_eq(c.text(), "fn f() {} fn g() {}");
     /// ```
     pub fn push(&mut self, other: &Code) {
-        let a = self.text.as_bytes();
         let b = other.text.as_bytes();
         if b.len() == 0 {
             return;
         }
         // Whitespace on both sides: one is enough.
         let mut skip = 0usize;
-        if a.len() > 0 && is_space(a[a.len() - 1]) {
-            while skip < b.len() && is_space(b[skip]) {
-                skip += 1;
+        let need_space = {
+            let a = self.text.as_bytes();
+            if a.len() > 0 && is_space(a[a.len() - 1]) {
+                while skip < b.len() && is_space(b[skip]) {
+                    skip += 1;
+                }
             }
-        }
-        if skip == b.len() {
-            return;
-        }
-        // (::a::b after a keyword: impl ::m::T, not impl::m::T.)
-        let root = skip + 1 < b.len() && b[skip] == b':' && b[skip + 1] == b':';
-        if a.len() > 0 && (spaced(a, b[skip]) || (root && ends_with_keyword(a))) {
+            if skip == b.len() {
+                return;
+            }
+            // (::a::b after a keyword: impl ::m::T, not impl::m::T.)
+            let root = skip + 1 < b.len() && b[skip] == b':' && b[skip + 1] == b':';
+            a.len() > 0 && (spaced(a, b[skip]) || (root && ends_with_keyword(a)))
+        };
+        if need_space {
             self.text.push(' ');
         }
         let base = self.text.len() as u32;
-        self.text.push_str(&other.text[skip..]);
+        self.text.push_str(&other.text.as_str()[skip..]);
         for s in other.spans.iter() {
             if s.end as usize <= skip {
                 continue;
@@ -234,7 +255,7 @@ impl Code {
                 pos: p,
             });
             for s in c.spans.iter() {
-                spans.push(s.clone());
+                spans.push(*s);
             }
             c.spans = spans;
         }
@@ -242,14 +263,14 @@ impl Code {
     }
 }
 
-impl crate::fmt::Display for Code {
-    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+impl Display for Code {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.write_str(self.text.as_str())
     }
 }
 
-impl crate::fmt::Debug for Code {
-    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+impl Debug for Code {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.write_fmt(`Code(${self.text:?})`)
     }
 }
@@ -372,23 +393,35 @@ impl ToCode for Code {
 /// A string literal (escaped).
 impl ToCode for str {
     fn to_code(&self) -> Code {
-        Code::from_text(string_literal(self).as_str())
+        Code {
+            text: string_literal(self),
+            spans: Vec::new(),
+        }
     }
 }
 
 impl ToCode for String {
     fn to_code(&self) -> Code {
-        Code::from_text(string_literal(self.as_str()).as_str())
+        Code {
+            text: string_literal(self.as_str()),
+            spans: Vec::new(),
+        }
     }
 }
 
-impl<T: ToCode> ToCode for &T {
+impl<'a, T: ToCode + ?Sized> ToCode for &'a T {
     fn to_code(&self) -> Code {
         (**self).to_code()
     }
 }
 
-impl<T: ToCode> ToCode for &mut T {
+impl<'a, T: ToCode + ?Sized> ToCode for &'a mut T {
+    fn to_code(&self) -> Code {
+        (**self).to_code()
+    }
+}
+
+impl<T: ToCode + ?Sized> ToCode for Box<T> {
     fn to_code(&self) -> Code {
         (**self).to_code()
     }
@@ -429,43 +462,100 @@ impl ToCode for bool {
 
 impl ToCode for char {
     fn to_code(&self) -> Code {
-        Code::from_text(`${self:?}`.to_string().as_str())
+        Code {
+            text: `${self:?}`.to_string(),
+            spans: Vec::new(),
+        }
+    }
+}
+
+impl ToCode for i8 {
+    fn to_code(&self) -> Code {
+        Code {
+            text: `${self}i8`.to_string(),
+            spans: Vec::new(),
+        }
+    }
+}
+
+impl ToCode for i16 {
+    fn to_code(&self) -> Code {
+        Code {
+            text: `${self}i16`.to_string(),
+            spans: Vec::new(),
+        }
     }
 }
 
 impl ToCode for i32 {
     fn to_code(&self) -> Code {
-        Code::from_text(`${self}i32`.to_string().as_str())
+        Code {
+            text: `${self}i32`.to_string(),
+            spans: Vec::new(),
+        }
     }
 }
 
 impl ToCode for i64 {
     fn to_code(&self) -> Code {
-        Code::from_text(`${self}i64`.to_string().as_str())
+        Code {
+            text: `${self}i64`.to_string(),
+            spans: Vec::new(),
+        }
+    }
+}
+
+impl ToCode for u8 {
+    fn to_code(&self) -> Code {
+        Code {
+            text: `${self}u8`.to_string(),
+            spans: Vec::new(),
+        }
+    }
+}
+
+impl ToCode for u16 {
+    fn to_code(&self) -> Code {
+        Code {
+            text: `${self}u16`.to_string(),
+            spans: Vec::new(),
+        }
     }
 }
 
 impl ToCode for u32 {
     fn to_code(&self) -> Code {
-        Code::from_text(`${self}u32`.to_string().as_str())
+        Code {
+            text: `${self}u32`.to_string(),
+            spans: Vec::new(),
+        }
     }
 }
 
 impl ToCode for u64 {
     fn to_code(&self) -> Code {
-        Code::from_text(`${self}u64`.to_string().as_str())
+        Code {
+            text: `${self}u64`.to_string(),
+            spans: Vec::new(),
+        }
     }
 }
 
 impl ToCode for usize {
     fn to_code(&self) -> Code {
-        Code::from_text(`${self}usize`.to_string().as_str())
+        Code {
+            text: `${self}usize`.to_string(),
+            spans: Vec::new(),
+        }
     }
 }
 
 impl ToCode for isize {
     fn to_code(&self) -> Code {
-        Code::from_text(`${self}isize`.to_string().as_str())
+        Code {
+            text: `${self}isize`.to_string(),
+            spans: Vec::new(),
+        }
     }
 }
 
@@ -517,7 +607,7 @@ pub trait Spanned {
 /// assert_eq(f.as_str(), "len");
 /// assert_eq(quote`self.${f}()`.text(), "self.len()");
 /// ```
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ident {
     name: String,
     pos: i32,
@@ -558,8 +648,8 @@ impl ToCode for Ident {
     }
 }
 
-impl crate::fmt::Display for Ident {
-    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+impl Display for Ident {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.write_str(self.name.as_str())
     }
 }
@@ -576,7 +666,8 @@ impl crate::fmt::Display for Ident {
 ///     raw: [u8; 4],
 /// }
 ///
-/// let fields = TypeInfo::of::<S>().fields();
+/// let info = TypeInfo::of::<S>();
+/// let fields = info.fields();
 /// let t = fields[0].ty();
 /// assert_eq(t.text(), "Vec<Option<String>>");
 /// assert_eq(t.last_name(), Some("Vec"));
@@ -599,15 +690,15 @@ pub struct TypeRef {
 /// The parts of a [`TypeRef`].
 #[derive(Clone, Debug)]
 pub enum TypeKind {
-    /// a::b::C<X, Y>: each segment's name and generic arguments.
+    /// `a::b::C<X, Y>`: each segment's name and generic arguments.
     Path(Vec<Segment>),
-    /// &T or &mut T (true).
-    Ref(bool, &TypeRef),
+    /// `&T` or `&mut T` (`true`).
+    Ref(bool, Box<TypeRef>),
     /// `[T; N]`: the element and the length as written.
-    Array(&TypeRef, String),
+    Array(Box<TypeRef>, String),
     /// `[T]`
-    Slice(&TypeRef),
-    /// (A, B)
+    Slice(Box<TypeRef>),
+    /// `(A, B)`
     Tuple(Vec<TypeRef>),
     /// Anything else (fn, dyn, raw pointers, !, impl Trait).
     Other,
@@ -648,18 +739,18 @@ impl TypeRef {
         }
     }
 
-    /// Returns the generic arguments of a path type's last segment (none
-    /// for another type).
-    pub fn args(&self) -> Vec<TypeRef> {
+    /// Returns the generic arguments of a path type's last segment (empty
+    /// slice for another type).
+    pub fn args(&self) -> &[TypeRef] {
         match &self.kind {
             TypeKind::Path(segs) => {
                 if segs.len() > 0 {
-                    segs[segs.len() - 1].args.clone()
+                    segs[segs.len() - 1].args.as_slice()
                 } else {
-                    Vec::new()
+                    &[]
                 }
             }
-            _ => Vec::new(),
+            _ => &[],
         }
     }
 
@@ -733,6 +824,17 @@ impl Spanned for AttrArg {
     }
 }
 
+impl Spanned for AttrValue {
+    fn pos(&self) -> i32 {
+        match self {
+            AttrValue::Str(_, p) => *p,
+            AttrValue::Int(_, p) => *p,
+            AttrValue::Bool(_, p) => *p,
+            AttrValue::Other(_, p) => *p,
+        }
+    }
+}
+
 /// A field of a struct or of an enum's variant.
 ///
 /// # Examples
@@ -742,7 +844,8 @@ impl Spanned for AttrArg {
 ///
 /// struct Pair(pub i32, String);
 ///
-/// let fields = TypeInfo::of::<Pair>().fields();
+/// let info = TypeInfo::of::<Pair>();
+/// let fields = info.fields();
 /// assert(fields[0].name().is_none());
 /// assert_eq(fields[1].ident().as_str(), "1");
 /// assert_eq(fields[1].index(), 1);
@@ -790,19 +893,24 @@ impl Field {
     }
 
     /// Returns the field's attributes.
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
     }
 
     /// Returns `true` if the field has an attribute named `name`.
     pub fn has_attr(&self, name: &str) -> bool {
-        has(&self.attrs, name)
+        has(self.attrs.as_slice(), name)
     }
 
-    /// The /// comment above it, lines joined by newlines (None for none
-    /// or where the compiler has no source: TypeInfo::of).
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
+    }
+
+    /// The `///` comment above it, lines joined by newlines (`None` for none
+    /// or where the compiler has no source: `TypeInfo::of`).
     pub fn doc(&self) -> Option<String> {
-        doc_of(&self.attrs)
+        doc_of(self.attrs.as_slice())
     }
 
     /// Parses the field's `#[ns(...)]` attributes as `T` (see
@@ -813,7 +921,7 @@ impl Field {
     /// Fails, at the field, if an argument is unknown or of the wrong type,
     /// or a required one is missing.
     pub fn parse_attrs<T: FromAttrs>(&self, ns: &str) -> Result<T, Error> {
-        parse_attrs::<T>(&self.attrs, ns, self.pos)
+        parse_attrs::<T>(self.attrs.as_slice(), ns, self.pos)
     }
 }
 
@@ -824,7 +932,7 @@ impl Spanned for Field {
 }
 
 /// The kind of a struct or variant.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Named fields: `S { a: A }`.
     Named,
@@ -888,24 +996,29 @@ impl Variant {
     }
 
     /// Returns the variant's fields.
-    pub fn fields(&self) -> &Vec<Field> {
-        &self.fields
+    pub fn fields(&self) -> &[Field] {
+        self.fields.as_slice()
     }
 
     /// Returns the variant's attributes.
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
     }
 
     /// Returns `true` if the variant has an attribute named `name`.
     pub fn has_attr(&self, name: &str) -> bool {
-        has(&self.attrs, name)
+        has(self.attrs.as_slice(), name)
     }
 
-    /// The /// comment above it, lines joined by newlines (None for none
-    /// or where the compiler has no source: TypeInfo::of).
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
+    }
+
+    /// The `///` comment above it, lines joined by newlines (`None` for none
+    /// or where the compiler has no source: `TypeInfo::of`).
     pub fn doc(&self) -> Option<String> {
-        doc_of(&self.attrs)
+        doc_of(self.attrs.as_slice())
     }
 
     /// Parses the variant's `#[ns(...)]` attributes as `T` (see
@@ -916,27 +1029,27 @@ impl Variant {
     /// Fails, at the variant, if an argument is unknown or of the wrong
     /// type, or a required one is missing.
     pub fn parse_attrs<T: FromAttrs>(&self, ns: &str) -> Result<T, Error> {
-        parse_attrs::<T>(&self.attrs, ns, self.name.pos)
+        parse_attrs::<T>(self.attrs.as_slice(), ns, self.name.pos)
     }
 
-    /// The explicit discriminant as written ("" if none).
+    /// The explicit discriminant as written (`""` if none).
     pub fn discriminant(&self) -> &str {
         self.discr.as_str()
     }
 
-    /// The variant's position in the declaration (0 for a struct).
+    /// The variant's position in the declaration (`0` for a struct).
     pub fn index(&self) -> usize {
         self.index
     }
 
-    /// Type or Type::Variant, as patterns and constructors write it.
+    /// `Type` or `Type::Variant`, as patterns and constructors write it.
     pub fn path(&self) -> Code {
         Code::spanned(self.path.as_str(), self.name.pos)
     }
 
-    /// A binding for each field, as each and each_variant bind them: an
-    /// enum's variant's fields are bound by a pattern (__binding_0, ...),
-    /// a struct's are read as self.x.
+    /// A binding for each field, as `each` and `each_variant` bind them: an
+    /// enum's variant's fields are bound by a pattern (`__binding_0`, ...),
+    /// a struct's are read as `self.x`.
     pub fn bindings(&self) -> Vec<Binding> {
         if self.of_struct {
             return self.fields_of("self");
@@ -986,7 +1099,7 @@ impl Variant {
                 None => parts.push(Code::from_text(b.name.as_str())),
             }
         }
-        self.shape_of(&parts)
+        self.shape_of(parts.as_slice())
     }
 
     /// The constructor with one expression per field (in field order).
@@ -1010,7 +1123,7 @@ impl Variant {
             }
             i += 1;
         }
-        self.shape_of(&parts)
+        self.shape_of(parts.as_slice())
     }
 
     // path { a, b } / path(a, b) / path
@@ -1072,28 +1185,174 @@ impl ToCode for Binding {
     }
 }
 
-/// A type or const parameter.
+/// A lifetime, type, or const parameter.
 #[derive(Clone, Debug)]
 pub struct GenericParam {
-    /// The parameter's name.
+    /// The parameter's name (lifetimes include the leading quote: `'a`).
     pub name: Ident,
-    /// const N: usize
+    /// `const N: usize`
     pub is_const: bool,
-    /// The bounds as written ("" if none): T: Clone + Debug.
+    /// The bounds as written (`""` if none): `T: Clone + Debug` or `'a: 'b`.
     pub bounds: String,
     /// A const parameter's type.
     pub ty: String,
 }
 
-/// The type's generic parameters and where clause.
+/// An item's generic parameters and where clause.
 #[derive(Clone, Debug)]
 pub struct Generics {
     /// The lifetime parameters, in order (names include the leading quote: `'a`).
     pub lifetimes: Vec<GenericParam>,
     /// The type and const parameters, in order.
     pub params: Vec<GenericParam>,
-    /// The where clause's predicates as written ("" if none).
+    /// The where clause's predicates as written (`""` if none).
     pub where_clause: String,
+}
+
+impl Generics {
+    /// Returns `true` if there are no lifetime, type, or const parameters.
+    pub fn is_empty(&self) -> bool {
+        self.lifetimes.len() == 0 && self.params.len() == 0
+    }
+
+    /// Returns `<'a, T, N>` (the parameter names for a type instantiation),
+    /// or empty code if there are no generic parameters.
+    pub fn type_generics(&self) -> Code {
+        let mut c = Code::new();
+        if self.is_empty() {
+            return c;
+        }
+        let mut ps: Vec<Code> = Vec::new();
+        for l in self.lifetimes.iter() {
+            ps.push(l.name.to_code());
+        }
+        for p in self.params.iter() {
+            ps.push(p.name.to_code());
+        }
+        c.push_str("<");
+        c.push(&comma_list(ps.as_slice()));
+        c.push_str(">");
+        c
+    }
+
+    /// Returns `<'a, T, const N: usize>` (the parameters without bounds, for a
+    /// helper type's declaration), or empty code if none.
+    pub fn params_code(&self) -> Code {
+        let mut c = Code::new();
+        if self.is_empty() {
+            return c;
+        }
+        let mut ps: Vec<Code> = Vec::new();
+        for l in self.lifetimes.iter() {
+            ps.push(l.name.to_code());
+        }
+        for p in self.params.iter() {
+            let mut x = Code::new();
+            if p.is_const {
+                x.push_str("const");
+                x.push(&p.name.to_code());
+                x.push_str(":");
+                x.push_str(p.ty.as_str());
+            } else {
+                x.push(&p.name.to_code());
+            }
+            ps.push(x);
+        }
+        c.push_str("<");
+        c.push(&comma_list(ps.as_slice()));
+        c.push_str(">");
+        c
+    }
+
+    /// Returns `<'a: 'b, T: Clone + bound, const N: usize>` for an `impl`
+    /// header (with `bound` added to every type parameter when non-empty), or
+    /// empty code if there are no generic parameters.
+    pub fn impl_generics(&self, bound: &Code) -> Code {
+        self.impl_generics_inner(None, false, bound)
+    }
+
+    /// Like [`impl_generics`](Generics::impl_generics), prepending an extra
+    /// lifetime parameter `lt` (such as `"'de"`). When `outlives` is `true`
+    /// and this type has lifetime parameters `'a, 'b, ...`, `lt` is bounded
+    /// as `'de: 'a + 'b` (as `serde::Deserialize<'de>` requires).
+    pub fn impl_generics_with_lifetime(&self, lt: &str, outlives: bool, bound: &Code) -> Code {
+        self.impl_generics_inner(Some(lt), outlives, bound)
+    }
+
+    fn impl_generics_inner(&self, extra_lt: Option<&str>, outlives: bool, bound: &Code) -> Code {
+        let mut c = Code::new();
+        if extra_lt.is_none() && self.is_empty() {
+            return c;
+        }
+        let mut ps: Vec<Code> = Vec::new();
+        if let Some(lt) = extra_lt {
+            let mut x = Code::from_text(lt);
+            if outlives && self.lifetimes.len() > 0 {
+                x.push_str(":");
+                let mut i = 0;
+                while i < self.lifetimes.len() {
+                    if i > 0 {
+                        x.push_str("+");
+                    }
+                    x.push(&self.lifetimes[i].name.to_code());
+                    i += 1;
+                }
+            }
+            ps.push(x);
+        }
+        for l in self.lifetimes.iter() {
+            let mut x = l.name.to_code();
+            if l.bounds.len() > 0 {
+                x.push_str(":");
+                x.push_str(l.bounds.as_str());
+            }
+            ps.push(x);
+        }
+        for p in self.params.iter() {
+            let mut x = Code::new();
+            if p.is_const {
+                x.push_str("const");
+                x.push(&p.name.to_code());
+                x.push_str(":");
+                x.push_str(p.ty.as_str());
+            } else {
+                x.push(&p.name.to_code());
+                let mut bs: Vec<Code> = Vec::new();
+                if p.bounds.len() > 0 {
+                    bs.push(Code::from_text(p.bounds.as_str()));
+                }
+                if !bound.is_empty() {
+                    bs.push(bound.clone());
+                }
+                if bs.len() > 0 {
+                    x.push_str(":");
+                    let mut i = 0;
+                    while i < bs.len() {
+                        if i > 0 {
+                            x.push_str("+");
+                        }
+                        x.push(&bs[i]);
+                        i += 1;
+                    }
+                }
+            }
+            ps.push(x);
+        }
+        c.push_str("<");
+        c.push(&comma_list(ps.as_slice()));
+        c.push_str(">");
+        c
+    }
+
+    /// Returns `where ...` if there is a where clause, else empty code.
+    pub fn where_code(&self) -> Code {
+        let mut c = Code::new();
+        if self.where_clause.len() > 0 {
+            c.push_str("where");
+            c.push_str(self.where_clause.as_str());
+        }
+        c
+    }
 }
 
 /// The struct or enum a derive macro derives for, as written.
@@ -1137,24 +1396,24 @@ pub struct TypeInfo {
 }
 
 impl TypeInfo {
-    /// Makes the helpers that take self (and other) apart do it through
-    /// references, `match self` with bindings that are references, rather
+    /// Makes the helpers that take `self` (and `other`) apart do it through
+    /// references (`match self` with bindings that are references) rather
     /// than `match *self` (the compiler's derives for types of ownership
     /// semantics, where taking a value apart by value moves it:
-    /// docs/ownership.md).
+    /// `docs/ownership.md`).
     pub fn set_by_ref(&mut self, on: bool) {
         self.by_ref = on;
     }
 
-    /// The TypeInfo of T (a struct or enum), made by the compiler: for
+    /// The `TypeInfo` of `T` (a struct or enum), made by the compiler: for
     /// testing a macro in an ordinary `#[test]`.
     pub fn of<T>() -> TypeInfo {
-        let p = crate::intrinsics::type_info::<T>() as *const usize;
-        let s = unsafe { crate::rt::str_from_raw(*p as *const u8, *p.add(1)) };
+        let p = type_info::<T>() as *const usize;
+        let s = unsafe { crate::intrinsics::str_from_raw(*p as *const u8, *p.add(1)) };
         TypeInfo::decode(s)
     }
 
-    /// The TypeInfo the compiler encoded (for its built-in derives, which
+    /// The `TypeInfo` the compiler encoded (for its built-in derives, which
     /// run in the compiler).
     pub fn decode(s: &str) -> TypeInfo {
         let mut d = Dec {
@@ -1169,7 +1428,7 @@ impl TypeInfo {
         self.name.clone()
     }
 
-    /// The module the type is in, from its crate's root (a::b, or "").
+    /// The module the type is in, from its crate's root (`a::b`, or `""`).
     pub fn module(&self) -> &str {
         self.module.as_str()
     }
@@ -1181,19 +1440,24 @@ impl TypeInfo {
     }
 
     /// Returns the type's attributes (the derive itself is not among them).
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
     }
 
     /// Returns `true` if the type has an attribute named `name`.
     pub fn has_attr(&self, name: &str) -> bool {
-        has(&self.attrs, name)
+        has(self.attrs.as_slice(), name)
     }
 
-    /// The /// comment above it, lines joined by newlines (None for none
-    /// or where the compiler has no source: TypeInfo::of).
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
+    }
+
+    /// The `///` comment above it, lines joined by newlines (`None` for none
+    /// or where the compiler has no source: `TypeInfo::of`).
     pub fn doc(&self) -> Option<String> {
-        doc_of(&self.attrs)
+        doc_of(self.attrs.as_slice())
     }
 
     /// Parses the type's `#[ns(...)]` attributes as `T` (see [`FromAttrs`]).
@@ -1203,7 +1467,7 @@ impl TypeInfo {
     /// Fails, at the type, if an argument is unknown or of the wrong type,
     /// or a required one is missing.
     pub fn parse_attrs<T: FromAttrs>(&self, ns: &str) -> Result<T, Error> {
-        parse_attrs::<T>(&self.attrs, ns, self.name.pos)
+        parse_attrs::<T>(self.attrs.as_slice(), ns, self.name.pos)
     }
 
     /// Returns the type's generic parameters and where clause.
@@ -1217,67 +1481,34 @@ impl TypeInfo {
     }
 
     /// An enum's variants, or the struct as one variant.
-    pub fn variants(&self) -> &Vec<Variant> {
-        &self.variants
+    pub fn variants(&self) -> &[Variant] {
+        self.variants.as_slice()
     }
 
     /// A struct's fields (an enum has none).
-    pub fn fields(&self) -> Vec<Field> {
-        if self.is_enum {
-            return Vec::new();
+    pub fn fields(&self) -> &[Field] {
+        if self.is_enum || self.variants.len() == 0 {
+            return &[];
         }
-        self.variants[0].fields.clone()
+        self.variants[0].fields.as_slice()
     }
 
-    /// The type with its parameters: Name<'a, T, N>.
+    /// The type with its parameters: `Name<'a, T, N>`.
     pub fn self_type(&self) -> Code {
         let mut c = self.name.to_code();
-        if self.generics.lifetimes.len() > 0 || self.generics.params.len() > 0 {
-            let mut ps: Vec<Code> = Vec::new();
-            for l in self.generics.lifetimes.iter() {
-                ps.push(l.name.to_code());
-            }
-            for p in self.generics.params.iter() {
-                ps.push(p.name.to_code());
-            }
-            c.push_str("<");
-            c.push(&comma_list(&ps));
-            c.push_str(">");
-        }
+        let g = self.generics.type_generics();
+        c.push(&g);
         c
     }
 
-    /// <'a, T, const N: usize>: the parameters without their bounds (a helper
+    /// `<'a, T, const N: usize>`: the parameters without their bounds (a helper
     /// type's declaration), empty if none.
     pub fn params(&self) -> Code {
-        let mut c = Code::new();
-        if self.generics.lifetimes.len() == 0 && self.generics.params.len() == 0 {
-            return c;
-        }
-        let mut ps: Vec<Code> = Vec::new();
-        for l in self.generics.lifetimes.iter() {
-            ps.push(l.name.to_code());
-        }
-        for p in self.generics.params.iter() {
-            let mut x = Code::new();
-            if p.is_const {
-                x.push_str("const");
-                x.push(&p.name.to_code());
-                x.push_str(":");
-                x.push_str(p.ty.as_str());
-            } else {
-                x.push(&p.name.to_code());
-            }
-            ps.push(x);
-        }
-        c.push_str("<");
-        c.push(&comma_list(&ps));
-        c.push_str(">");
-        c
+        self.generics.params_code()
     }
 
-    /// The variant of x (an expression of type Self) as an isize: its
-    /// position in the declaration (0 for a struct).
+    /// The variant of `x` (an expression of type `Self`) as an `isize`: its
+    /// position in the declaration (`0` for a struct).
     pub fn variant_index(&self, x: Code) -> Code {
         if !self.is_enum {
             return Code::from_text("0isize");
@@ -1323,7 +1554,8 @@ impl TypeInfo {
         self.impl_with(trait_path, bound, items)
     }
 
-    /// impl_for with the bound for each type parameter given ("" for none).
+    /// `impl_for` with the bound for each type parameter given (`Code::new()`
+    /// for none).
     pub fn impl_for_with(&self, trait_path: &str, bound: Code, items: Code) -> Code {
         self.impl_with(trait_path, bound, items)
     }
@@ -1332,61 +1564,60 @@ impl TypeInfo {
         self.impl_for_type(trait_path, bound, self.self_type(), items)
     }
 
-    /// impl_for_with for another type with the same parameters (a helper
-    /// type of the derive's: self_ty is it with them).
+    /// `impl_for_with` for another type with the same parameters (a helper
+    /// type of the derive's: `self_ty` is it with them).
     pub fn impl_for_type(&self, trait_path: &str, bound: Code, self_ty: Code, items: Code) -> Code {
+        self.impl_for_type_inner(None, false, trait_path, bound, self_ty, items)
+    }
+
+    /// Like [`impl_for_with`](TypeInfo::impl_for_with), prepending an extra
+    /// lifetime parameter `lt` (e.g. `"'de"`). When `outlives` is `true`, `lt`
+    /// is bounded to outlive all of the type's own lifetime parameters
+    /// (`'de: 'a + 'b`).
+    pub fn impl_for_with_lifetime(
+        &self,
+        lt: &str,
+        outlives: bool,
+        trait_path: &str,
+        bound: Code,
+        items: Code,
+    ) -> Code {
+        self.impl_for_type_with_lifetime(lt, outlives, trait_path, bound, self.self_type(), items)
+    }
+
+    /// Like [`impl_for_type`](TypeInfo::impl_for_type), prepending an extra
+    /// lifetime parameter `lt` (e.g. `"'de"`).
+    pub fn impl_for_type_with_lifetime(
+        &self,
+        lt: &str,
+        outlives: bool,
+        trait_path: &str,
+        bound: Code,
+        self_ty: Code,
+        items: Code,
+    ) -> Code {
+        self.impl_for_type_inner(Some(lt), outlives, trait_path, bound, self_ty, items)
+    }
+
+    fn impl_for_type_inner(
+        &self,
+        extra_lt: Option<&str>,
+        outlives: bool,
+        trait_path: &str,
+        bound: Code,
+        self_ty: Code,
+        items: Code,
+    ) -> Code {
         let mut c = Code::from_text("impl");
-        if self.generics.lifetimes.len() > 0 || self.generics.params.len() > 0 {
-            let mut ps: Vec<Code> = Vec::new();
-            for l in self.generics.lifetimes.iter() {
-                let mut x = l.name.to_code();
-                if l.bounds.len() > 0 {
-                    x.push_str(":");
-                    x.push_str(l.bounds.as_str());
-                }
-                ps.push(x);
-            }
-            for p in self.generics.params.iter() {
-                let mut x = Code::new();
-                if p.is_const {
-                    x.push_str("const");
-                    x.push(&p.name.to_code());
-                    x.push_str(":");
-                    x.push_str(p.ty.as_str());
-                } else {
-                    x.push(&p.name.to_code());
-                    let mut bs = Vec::new();
-                    if p.bounds.len() > 0 {
-                        bs.push(Code::from_text(p.bounds.as_str()));
-                    }
-                    if !bound.is_empty() {
-                        bs.push(bound.clone());
-                    }
-                    if bs.len() > 0 {
-                        x.push_str(":");
-                        let mut i = 0;
-                        while i < bs.len() {
-                            if i > 0 {
-                                x.push_str("+");
-                            }
-                            x.push(&bs[i]);
-                            i += 1;
-                        }
-                    }
-                }
-                ps.push(x);
-            }
-            c.push_str("<");
-            c.push(&comma_list(&ps));
-            c.push_str(">");
-        }
+        let hdr = self
+            .generics
+            .impl_generics_inner(extra_lt, outlives, &bound);
+        c.push(&hdr);
         c.push_str(trait_path);
         c.push_str("for");
         c.push(&self_ty);
-        if self.generics.where_clause.len() > 0 {
-            c.push_str("where");
-            c.push_str(self.generics.where_clause.as_str());
-        }
+        let wh = self.generics.where_code();
+        c.push(&wh);
         c.push_str("{");
         c.push(&items);
         c.push_str("}");
@@ -1432,8 +1663,8 @@ impl TypeInfo {
         self.match_self(arms)
     }
 
-    /// match *self { each variant's pattern => { f(variant) } }: the
-    /// variant's bindings() are bound.
+    /// `match *self { each variant's pattern => { f(variant) } }`: the
+    /// variant's `bindings()` are bound.
     pub fn each_variant<F: FnMut(&Variant) -> Result<Code, Error>>(
         &self,
         mut f: F,
@@ -1455,8 +1686,8 @@ impl TypeInfo {
         Ok(self.match_self(arms))
     }
 
-    /// match *self { each variant's pattern => the same variant built from
-    /// f(binding) for each field } (as Clone).
+    /// `match *self { each variant's pattern => the same variant built from
+    /// f(binding) for each field }` (as `Clone`).
     pub fn each_construct<F: FnMut(&Binding) -> Code>(&self, mut f: F) -> Code {
         let mut arms = Code::new();
         for v in self.variants.iter() {
@@ -1468,15 +1699,15 @@ impl TypeInfo {
             }
             arms.push(&v.pattern());
             arms.push_str("=>");
-            arms.push(&v.construct(&vals));
+            arms.push(&v.construct(vals.as_slice()));
             arms.push_str(",");
         }
         self.match_self(arms)
     }
 
-    /// Both self and other (an expression of type &Self) taken apart: for
-    /// the same variant f(self's binding, other's binding) for each field;
-    /// differ when the variants differ (as PartialEq).
+    /// Both `self` and `other` (an expression of type `&Self`) taken apart: for
+    /// the same variant `f(self's binding, other's binding)` for each field;
+    /// `differ` when the variants differ (as `PartialEq`).
     pub fn each_pair<F: FnMut(&Binding, &Binding) -> Code>(
         &self,
         other: Code,
@@ -1486,7 +1717,7 @@ impl TypeInfo {
         if !self.is_enum {
             let v = &self.variants[0];
             let a = v.fields_of("self");
-            let b = v.fields_of(`(${other.text})`.to_string().as_str());
+            let b = v.fields_of(`(${other.text.as_str()})`.to_string().as_str());
             let mut body = Code::from_text("{");
             let mut i = 0;
             while i < a.len() {
@@ -1559,13 +1790,17 @@ fn comma_list(parts: &[Code]) -> Code {
     c
 }
 
-fn has(attrs: &[Attr], name: &str) -> bool {
+fn find_attr_in<'a>(attrs: &'a [Attr], name: &str) -> Option<&'a Attr> {
     for a in attrs.iter() {
         if a.name == name {
-            return true;
+            return Some(a);
         }
     }
-    false
+    None
+}
+
+fn has(attrs: &[Attr], name: &str) -> bool {
+    find_attr_in(attrs, name).is_some()
 }
 
 // The text of #[doc(text = "...")], which the compiler gives for ///
@@ -1586,7 +1821,7 @@ fn doc_of(attrs: &[Attr]) -> Option<String> {
 
 // --- Errors ----------------------------------------------------------------
 
-/// An error of a derive macro, at a position in the user's code.
+/// An error of a derive or attribute macro, at a position in the user's code.
 ///
 /// The compiler reports it as a compile error there.
 ///
@@ -1602,7 +1837,7 @@ fn doc_of(attrs: &[Attr]) -> Option<String> {
 /// assert_eq(e.to_string(), "Unit structs are not supported");
 /// assert_eq(Error::new("oops").pos, -1);
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     /// Where the error is, a byte offset in the type's file, or [`NO_POS`]
     /// (the `#[derive(...)]` attribute).
@@ -1629,11 +1864,13 @@ impl Error {
     }
 }
 
-impl crate::fmt::Display for Error {
-    fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.write_str(self.msg.as_str())
     }
 }
+
+impl crate::error::Error for Error {}
 
 // --- Attributes --------------------------------------------------------------
 
@@ -1649,36 +1886,22 @@ impl crate::fmt::Display for Error {
 /// # Examples
 ///
 /// ```
-/// use std::{
-///     derive::{FromAttrs, TypeInfo},
-///     serde::Serialize,
-/// };
+/// use std::macros::{FromAttrs, TypeInfo};
 ///
 /// #[derive(FromAttrs)]
 /// struct Opts {
 ///     rename: Option<String>,
 ///     skip: bool,
 /// }
-///
-/// #[derive(Serialize)]
-/// struct S {
-///     #[serde(rename = "b", skip)]
-///     a: i32,
-/// }
-///
-/// let f = &TypeInfo::of::<S>().fields()[0];
-/// let o: Opts = f.parse_attrs::<Opts>("serde").unwrap();
-/// assert_eq(o.rename, Some("b".to_string()));
-/// assert(o.skip);
 /// ```
-pub trait FromAttrs {
+pub trait FromAttrs: Sized {
     /// Makes the value from the arguments, taking each key it knows.
     fn from_attrs(args: &mut AttrArgs) -> Result<Self, Error>;
 }
 
-/// #[derive(FromAttrs)] (as darling's FromMeta derive): a struct with
+/// `#[derive(FromAttrs)]` (as darling's `FromMeta` derive): a struct with
 /// named fields made from an attribute's arguments, each field from the key
-/// of its name by its type's FromAttrValue.
+/// of its name by its type's [`FromAttrValue`].
 #[derive_macro(FromAttrs)]
 pub fn from_attrs_derive(t: &TypeInfo) -> Result<Code, Error> {
     if t.is_enum() || t.variants()[0].kind() != Kind::Named {
@@ -1695,10 +1918,13 @@ pub fn from_attrs_derive(t: &TypeInfo) -> Result<Code, Error> {
         inits.push(quote`${name}: __args.get::<${ty}>(${key})?,`);
     }
     let tn = t.name();
-    Ok(t.impl_for("::std::macros::FromAttrs", quote`fn from_attrs(__args: &mut ::std::macros::AttrArgs) -> Result<Self, ::std::macros::Error> { Ok(${tn} { ${inits} }) }`))
+    Ok(t.impl_for(
+        "::std::macros::FromAttrs",
+        quote`fn from_attrs(__args: &mut ::std::macros::AttrArgs) -> ::std::result::Result<Self, ::std::macros::Error> { ::std::result::Result::Ok(${tn} { ${inits} }) }`,
+    ))
 }
 
-/// The arguments of all of an item's #[ns(...)] attributes, taken key by
+/// The arguments of all of an item's `#[ns(...)]` attributes, taken key by
 /// key.
 pub struct AttrArgs {
     ns: String,
@@ -1707,7 +1933,7 @@ pub struct AttrArgs {
     pos: i32,
 }
 
-/// The #[ns(...)] attributes in attrs parsed as T (pos: where a missing
+/// The `#[ns(...)]` attributes in `attrs` parsed as `T` (`pos`: where a missing
 /// key is reported).
 pub fn parse_attrs<T: FromAttrs>(attrs: &[Attr], ns: &str, pos: i32) -> Result<T, Error> {
     let mut args = Vec::new();
@@ -1759,8 +1985,8 @@ impl AttrArgs {
         Ok(found)
     }
 
-    /// The value of key as T (FromAttrValue): key = value, key alone
-    /// (from_word) or no key (from_missing), else an error.
+    /// The value of `key` as `T` ([`FromAttrValue`]): `key = value`, `key`
+    /// alone (`from_word`) or no key (`from_missing`), else an error.
     pub fn get<T: FromAttrValue>(&mut self, key: &str) -> Result<T, Error> {
         match self.take(key)? {
             None => match T::from_missing() {
@@ -1798,7 +2024,7 @@ impl AttrArgs {
         let mut i = 0;
         while i < self.args.len() {
             if !self.used[i] {
-                let k = self.args[i].key.name.clone();
+                let k = self.args[i].key.name.as_str();
                 return Err(Error::at(
                     &self.args[i],
                     `unknown argument ${k} in #[${self.ns}]`
@@ -1812,24 +2038,25 @@ impl AttrArgs {
     }
 }
 
-/// An attribute value a FromAttrs field can have (as darling's FromMeta):
-/// from key = value, from the key alone, or when the key is not given.
-pub trait FromAttrValue {
+/// An attribute value a [`FromAttrs`] field can have (as darling's `FromMeta`):
+/// from `key = value`, from the key alone, or when the key is not given.
+pub trait FromAttrValue: Sized {
     /// `#[ns(key = value)]`: the value, or `None` if it has the wrong type.
     fn from_value(v: &AttrValue) -> Option<Self>;
-    /// #[ns(key)]: none but for a flag (bool: true).
+
+    /// `#[ns(key)]`: none but for a flag (`bool`: `true`).
     fn from_word() -> Option<Self> {
         None
     }
 
-    /// No key: none (it is required) but for Option (None) and bool
-    /// (false).
+    /// No key: none (it is required) but for `Option` (`None`) and `bool`
+    /// (`false`).
     fn from_missing() -> Option<Self> {
         None
     }
 
     /// What the value must be, for errors.
-    fn expected() -> &str;
+    fn expected() -> &'static str;
 }
 
 impl<T: FromAttrValue> FromAttrValue for Option<T> {
@@ -1851,7 +2078,7 @@ impl<T: FromAttrValue> FromAttrValue for Option<T> {
         Some(None)
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         T::expected()
     }
 }
@@ -1864,7 +2091,7 @@ impl FromAttrValue for String {
         }
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "a string"
     }
 }
@@ -1885,7 +2112,7 @@ impl FromAttrValue for bool {
         Some(false)
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "true or false"
     }
 }
@@ -1898,7 +2125,7 @@ impl FromAttrValue for i64 {
         }
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "an integer"
     }
 }
@@ -1917,7 +2144,7 @@ impl FromAttrValue for i32 {
         }
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "an integer (i32)"
     }
 }
@@ -1936,12 +2163,13 @@ impl FromAttrValue for usize {
         }
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "a non-negative integer"
     }
 }
 
-/// A path or other literal, as written (#[x(with = path::to::f)]).
+/// A path or other literal, as written (`#[x(with = path::to::f)]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Raw(pub String);
 
 impl FromAttrValue for Raw {
@@ -1953,7 +2181,7 @@ impl FromAttrValue for Raw {
         }
     }
 
-    fn expected() -> &str {
+    fn expected() -> &'static str {
         "a path"
     }
 }
@@ -1963,7 +2191,7 @@ impl FromAttrValue for Raw {
 impl Attr {
     /// Returns the `i`th argument (in `#[route(GET, "/a")]`, `GET` is the
     /// first), or an error at the attribute if it has fewer.
-    pub fn arg(&self, i: usize) -> Result<&AttrArg, Error> {
+    pub fn arg<'a>(&'a self, i: usize) -> Result<&'a AttrArg, Error> {
         if i < self.args.len() {
             Ok(&self.args[i])
         } else {
@@ -1991,7 +2219,7 @@ impl AttrArg {
             Some(AttrValue::Bool(b, _)) => s.push_str(` = ${b}`.to_string().as_str()),
             Some(AttrValue::Other(t, _)) => {
                 // (key(...), a::b: the rest as written; key = x: after =.)
-                if !t.starts_with("(") && !t.starts_with("::") {
+                if !t.as_str().starts_with("(") && !t.as_str().starts_with("::") {
                     s.push_str(" = ");
                 }
                 s.push_str(t.as_str());
@@ -2061,7 +2289,7 @@ impl Spanned for Item {
 }
 
 /// How a method takes `self`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Receiver {
     /// No `self`: a free or associated function.
     None,
@@ -2110,13 +2338,18 @@ impl Param {
     }
 
     /// Returns its attributes.
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
     }
 
     /// Returns `true` if it has an attribute named `name`.
     pub fn has_attr(&self, name: &str) -> bool {
         has(self.attrs.as_slice(), name)
+    }
+
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
     }
 
     /// Parses its `#[ns(...)]` attributes into `T` (see [`FromAttrs`]).
@@ -2161,26 +2394,31 @@ impl FnInfo {
         self.name.clone()
     }
 
-    /// Returns the path of its module from the crate's root ("" for the
+    /// Returns the path of its module from the crate's root (`""` for the
     /// root).
     pub fn module(&self) -> &str {
         self.module.as_str()
     }
 
-    /// Returns its visibility as written ("" if private, `pub`,
+    /// Returns its visibility as written (`""` if private, `pub`,
     /// `pub(crate)`...).
     pub fn vis(&self) -> &str {
         self.vis.as_str()
     }
 
     /// Returns its attributes (its `///` comments as `#[doc(text = "...")]`).
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
     }
 
     /// Returns `true` if it has an attribute named `name`.
     pub fn has_attr(&self, name: &str) -> bool {
         has(self.attrs.as_slice(), name)
+    }
+
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
     }
 
     /// Returns its documentation (`///` comments), if any.
@@ -2200,12 +2438,12 @@ impl FnInfo {
 
     /// Returns how it takes `self`.
     pub fn receiver(&self) -> Receiver {
-        self.receiver.clone()
+        self.receiver
     }
 
     /// Returns its parameters (not `self`).
-    pub fn params(&self) -> &Vec<Param> {
-        &self.params
+    pub fn params(&self) -> &[Param] {
+        self.params.as_slice()
     }
 
     /// Returns its result type as written (`None` if it has none: `()`).
@@ -2273,8 +2511,18 @@ impl ImplInfo {
     }
 
     /// Returns the block's attributes.
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
+    }
+
+    /// Returns `true` if it has an attribute named `name`.
+    pub fn has_attr(&self, name: &str) -> bool {
+        has(self.attrs.as_slice(), name)
+    }
+
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
     }
 
     /// Returns its generic parameters and where clause.
@@ -2283,8 +2531,8 @@ impl ImplInfo {
     }
 
     /// Returns its functions.
-    pub fn items(&self) -> &Vec<FnInfo> {
-        &self.items
+    pub fn items(&self) -> &[FnInfo] {
+        self.items.as_slice()
     }
 }
 
@@ -2318,14 +2566,24 @@ impl ExternType {
         self.name.clone()
     }
 
-    /// Returns its visibility as written ("" if private).
+    /// Returns its visibility as written (`""` if private).
     pub fn vis(&self) -> &str {
         self.vis.as_str()
     }
 
     /// Returns its attributes.
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
+    }
+
+    /// Returns `true` if it has an attribute named `name`.
+    pub fn has_attr(&self, name: &str) -> bool {
+        has(self.attrs.as_slice(), name)
+    }
+
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
     }
 }
 
@@ -2342,18 +2600,28 @@ impl ExternInfo {
     }
 
     /// Returns the block's attributes.
-    pub fn attrs(&self) -> &Vec<Attr> {
-        &self.attrs
+    pub fn attrs(&self) -> &[Attr] {
+        self.attrs.as_slice()
+    }
+
+    /// Returns `true` if it has an attribute named `name`.
+    pub fn has_attr(&self, name: &str) -> bool {
+        has(self.attrs.as_slice(), name)
+    }
+
+    /// Returns the first attribute named `name`, if any.
+    pub fn find_attr<'a>(&'a self, name: &str) -> Option<&'a Attr> {
+        find_attr_in(self.attrs.as_slice(), name)
     }
 
     /// Returns the functions it declares.
-    pub fn items(&self) -> &Vec<FnInfo> {
-        &self.items
+    pub fn items(&self) -> &[FnInfo] {
+        self.items.as_slice()
     }
 
     /// Returns the types it declares (`type Name;`, `extern "js"`).
-    pub fn types(&self) -> &Vec<ExternType> {
-        &self.types
+    pub fn types(&self) -> &[ExternType] {
+        self.types.as_slice()
     }
 }
 
@@ -2365,24 +2633,78 @@ impl Spanned for ExternInfo {
 
 // --- The macro program -------------------------------------------------------
 
-/// The main of a derive macro program (the compiler makes it): reads the
-/// requests (a macro's name and a TypeInfo each) from the file its argument
-/// names and writes each one's code or error to standard output.
-pub fn serve<F: FnMut(&str, &TypeInfo) -> Result<Code, Error>>(mut f: F) {
+// Synchronous stdin reader for macro host programs (std::io::Stdin is async).
+struct StdinReader;
+
+impl Read for StdinReader {
+    fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+        crate::sys::read(crate::sys::stdio_fd(0), buf)
+    }
+}
+
+// Reads requests from the file named in argv[1] (as the compiler passes) or
+// from standard input when invoked with no file argument.
+fn read_requests(kind: &str) -> String {
     let args: Vec<String> = crate::env::args().collect();
-    if args.len() != 2 {
+    if args.len() == 2 {
+        match crate::fs::read_to_string(args[1].as_str()) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::io::eprintln(`${kind}: ${e}`);
+                crate::process::exit(2);
+            }
+        }
+    } else if args.len() == 1 {
+        let mut s = String::new();
+        let mut r = StdinReader;
+        match r.read_to_string(&mut s) {
+            Ok(_) => s,
+            Err(e) => {
+                crate::io::eprintln(`${kind}: ${e}`);
+                crate::process::exit(2);
+            }
+        }
+    } else {
         crate::io::eprintln(
-            "usage: a derive macro program takes a file of requests (navi runs it)",
+            "usage: a macro program takes a file of requests or reads stdin (navi runs it)",
         );
         crate::process::exit(2);
     }
-    let input = match crate::fs::read_to_string(args[1].as_str()) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::io::eprintln(`derive macro: ${e}`);
-            crate::process::exit(2);
+}
+
+fn write_response(s: &str) {
+    let mut out = stdout();
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
+}
+
+fn encode_result(out: &mut Enc, r: Result<Code, Error>) {
+    match r {
+        Ok(c) => {
+            out.s.push('o');
+            out.str(c.text.as_str());
+            out.s.push('[');
+            for s in c.spans.iter() {
+                out.int(s.start as i64);
+                out.int(s.end as i64);
+                out.int(s.pos as i64);
+            }
+            out.s.push(']');
         }
-    };
+        Err(e) => {
+            out.s.push('e');
+            out.int(e.pos as i64);
+            out.str(e.msg.as_str());
+        }
+    }
+}
+
+/// The main of a derive macro program (the compiler makes it): reads the
+/// requests (a macro's name and a `TypeInfo` each) from the file its argument
+/// names (or from standard input if none is given) and writes each one's code
+/// or error to standard output.
+pub fn serve<F: FnMut(&str, &TypeInfo) -> Result<Code, Error>>(mut f: F) {
+    let input = read_requests("derive macro");
     let mut d = Dec {
         b: input.as_bytes(),
         i: 0,
@@ -2394,34 +2716,14 @@ pub fn serve<F: FnMut(&str, &TypeInfo) -> Result<Code, Error>>(mut f: F) {
         let name = d.str();
         let t = d.type_info();
         d.close();
-        match f(name.as_str(), &t) {
-            Ok(c) => {
-                out.s.push('o');
-                out.str(c.text.as_str());
-                out.s.push('[');
-                for s in c.spans.iter() {
-                    out.int(s.start as i64);
-                    out.int(s.end as i64);
-                    out.int(s.pos as i64);
-                }
-                out.s.push(']');
-            }
-            Err(e) => {
-                out.s.push('e');
-                out.int(e.pos as i64);
-                out.str(e.msg.as_str());
-            }
-        }
+        encode_result(&mut out, f(name.as_str(), &t));
     }
-    crate::io::print(out.s);
-    // (Out now: a navi from before the standard output was buffered does not
-    // write it out when main returns.)
-    let _ = crate::io::Write::flush(&mut crate::io::stdout());
+    write_response(out.s.as_str());
 }
 
 /// The main of a macro program of derive and attribute macros (the
 /// compiler makes it): as [`serve`], with each request a derive's (`d`, a
-/// name and a TypeInfo) or an attribute macro's (`a`, a name, the attribute
+/// name and a `TypeInfo`) or an attribute macro's (`a`, a name, the attribute
 /// and the item).
 pub fn serve_all<
     D: FnMut(&str, &TypeInfo) -> Result<Code, Error>,
@@ -2430,18 +2732,7 @@ pub fn serve_all<
     mut derive: D,
     mut attr: A,
 ) {
-    let args: Vec<String> = crate::env::args().collect();
-    if args.len() != 2 {
-        crate::io::eprintln("usage: a macro program takes a file of requests (navi runs it)");
-        crate::process::exit(2);
-    }
-    let input = match crate::fs::read_to_string(args[1].as_str()) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::io::eprintln(`macro: ${e}`);
-            crate::process::exit(2);
-        }
-    };
+    let input = read_requests("macro");
     let mut d = Dec {
         b: input.as_bytes(),
         i: 0,
@@ -2465,32 +2756,14 @@ pub fn serve_all<
             derive(name.as_str(), &t)
         };
         d.close();
-        match r {
-            Ok(c) => {
-                out.s.push('o');
-                out.str(c.text.as_str());
-                out.s.push('[');
-                for s in c.spans.iter() {
-                    out.int(s.start as i64);
-                    out.int(s.end as i64);
-                    out.int(s.pos as i64);
-                }
-                out.s.push(']');
-            }
-            Err(e) => {
-                out.s.push('e');
-                out.int(e.pos as i64);
-                out.str(e.msg.as_str());
-            }
-        }
+        encode_result(&mut out, r);
     }
-    crate::io::print(out.s);
-    let _ = crate::io::Write::flush(&mut crate::io::stdout());
+    write_response(out.s.as_str());
 }
 
 // The encoding between the compiler and a macro program (and of
 // TypeInfo::of): a string is <length>:<bytes>, an integer i<decimal>; and
-// a list [ ... ]. compiler/src/derive/info.navi writes TypeInfos.
+// a list [ ... ]. compiler/src/macros/info.navi writes TypeInfos.
 struct Enc {
     s: String,
 }
@@ -2506,12 +2779,12 @@ impl Enc {
     }
 }
 
-struct Dec {
-    b: &[u8],
+struct Dec<'a> {
+    b: &'a [u8],
     i: usize,
 }
 
-impl Dec {
+impl<'a> Dec<'a> {
     fn fail(&self) -> ! {
         crate::panic::panic(`derive: bad input at byte ${self.i}`)
     }
@@ -2556,7 +2829,7 @@ impl Dec {
         if self.i + n > self.b.len() {
             self.fail();
         }
-        let s = String::from_utf8_lossy(&self.b[self.i..self.i + n]);
+        let s = String::from_utf8_lossy(&self.b[self.i..self.i + n]).into_owned();
         self.i += n;
         s
     }
@@ -2599,7 +2872,9 @@ impl Dec {
         let mut variants = Vec::new();
         self.open();
         while !self.at_close() {
-            variants.push(self.variant(variants.len()));
+            let idx = variants.len();
+            let v = self.variant(idx);
+            variants.push(v);
         }
         self.close();
         if !is_enum {
@@ -2742,13 +3017,14 @@ impl Dec {
             let pattrs = self.attrs();
             let ty = self.type_ref();
             self.close();
+            let idx = params.len();
             params.push(Param {
                 name: if pname.len() > 0 {
                     Some(Ident { name: pname, pos })
                 } else {
                     None
                 },
-                index: params.len(),
+                index: idx,
                 ty,
                 attrs: pattrs,
                 pos,
@@ -2809,9 +3085,10 @@ impl Dec {
             } else {
                 None
             };
+            let idx = fields.len();
             fields.push(Field {
                 name: n,
-                index: fields.len(),
+                index: idx,
                 ty,
                 attrs: fattrs,
                 vis,
@@ -2851,7 +3128,7 @@ impl Dec {
                 let value = match tag.as_str() {
                     "" => None,
                     "s" => Some(AttrValue::Str(text, vpos)),
-                    "i" => match text.parse::<i64>() {
+                    "i" => match text.as_str().parse::<i64>() {
                         Ok(n) => Some(AttrValue::Int(n, vpos)),
                         Err(_) => Some(AttrValue::Other(text, vpos)),
                     },
@@ -2891,14 +3168,14 @@ impl Dec {
             }
             1 => {
                 let m = self.int() != 0;
-                TypeKind::Ref(m, &self.type_ref())
+                TypeKind::Ref(m, Box::new(self.type_ref()))
             }
             2 => {
                 let e = self.type_ref();
                 let n = self.str();
-                TypeKind::Array(&e, n)
+                TypeKind::Array(Box::new(e), n)
             }
-            3 => TypeKind::Slice(&self.type_ref()),
+            3 => TypeKind::Slice(Box::new(self.type_ref())),
             4 => {
                 let mut ts = Vec::new();
                 self.open();
@@ -2913,5 +3190,3 @@ impl Dec {
         TypeRef { text, pos, kind }
     }
 }
-
-impl crate::error::Error for Error {}

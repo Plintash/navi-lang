@@ -15,15 +15,15 @@ pub enum Hir {
     Class(CharSet),
     Look(Look),
     /// A capture group and its index.
-    Capture(&Hir, usize),
+    Capture(Box<Hir>, usize),
     Concat(Vec<Hir>),
     Alt(Vec<Hir>),
     /// sub, min, max (INF: unbounded), greedy.
-    Repeat(&Hir, u32, u32, bool),
+    Repeat(Box<Hir>, u32, u32, bool),
 }
 
 /// Zero-width assertions; the bool is true for ASCII-only word chars.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
     Start,
     End,
@@ -37,7 +37,7 @@ pub enum Look {
     WordEndHalf(bool),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Flags {
     pub i: bool,
     pub m: bool,
@@ -53,8 +53,8 @@ pub struct Parsed {
     pub names: Vec<Option<String>>,
 }
 
-fn bx(h: Hir) -> &Hir {
-    &h
+fn bx(h: Hir) -> Box<Hir> {
+    Box::new(h)
 }
 
 enum Esc {
@@ -63,8 +63,8 @@ enum Esc {
     Look(Look),
 }
 
-struct Parser {
-    pattern: &str,
+struct Parser<'a> {
+    pattern: &'a str,
     p: Vec<char>,
     pos: usize,
     flags: Flags,
@@ -81,7 +81,7 @@ pub fn parse(pattern: &str, flags: &Flags, nest_limit: u32, octal: bool) -> Resu
         pattern,
         p: pattern.chars().collect(),
         pos: 0,
-        flags: flags.clone(),
+        flags: *flags,
         names,
         depth: 0,
         nest_limit,
@@ -101,7 +101,7 @@ fn is_space(c: char) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{B}' || c == '\u{C}'
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     // A syntax error over the chars start..end, shown under the pattern.
     fn err<T>(&self, msg: &str, start: usize, end: usize) -> Result<T, Error> {
         let mut line_start = 0;
@@ -231,7 +231,11 @@ impl Parser {
             };
             let h = self.parse_repeats(atom, start)?;
             match h {
-                Hir::Concat(xs) => items.extend_from_slice(xs.as_slice()),
+                Hir::Concat(xs) => {
+                    for x in xs {
+                        items.push(x);
+                    }
+                }
                 Hir::Empty => {}
                 _ => items.push(h),
             }
@@ -304,7 +308,7 @@ impl Parser {
         }
     }
 
-    fn parse_repeats(&mut self, atom: Hir, start: usize) -> Result<Hir, Error> {
+    fn parse_repeats(&mut self, atom: Hir, _start: usize) -> Result<Hir, Error> {
         let mut h = atom;
         let mut nested = 0u32;
         loop {
@@ -427,7 +431,7 @@ impl Parser {
         self.enter(open)?;
         let index = self.names.len();
         self.names.push(name);
-        let saved = self.flags.clone();
+        let saved = self.flags;
         let sub = self.parse_alt()?;
         self.flags = saved;
         if !self.eat(')') {
@@ -438,7 +442,7 @@ impl Parser {
     }
 
     // A group name up to '>'; the name is checked like the regex crate does.
-    fn parse_name(&mut self, open: usize) -> Result<String, Error> {
+    fn parse_name(&mut self, _open: usize) -> Result<String, Error> {
         let start = self.pos;
         let mut name = String::new();
         loop {
@@ -475,7 +479,7 @@ impl Parser {
 
     // (?flags) or (?flags:...), after "(?".
     fn parse_flags(&mut self, open: usize) -> Result<Option<Hir>, Error> {
-        let mut f = self.flags.clone();
+        let mut f = self.flags;
         let mut negate = false;
         let mut seen = String::new();
         let mut since_negate = 0;
@@ -498,7 +502,7 @@ impl Parser {
                         return Ok(None);
                     }
                     self.enter(open)?;
-                    let saved = self.flags.clone();
+                    let saved = self.flags;
                     self.flags = f;
                     let sub = self.parse_alt()?;
                     self.flags = saved;

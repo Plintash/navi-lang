@@ -37,15 +37,21 @@
 
 use super::{Digest, subtle::constant_time_eq};
 use crate::{
-    fmt::{self, Debug, Display, Formatter},
+    clone::Clone,
+    convert::AsRef,
+    error::Error,
+    fmt::{self, Display, Formatter},
     io,
+    marker::Sized,
+    result::Result::{self, Err, Ok},
+    vec::Vec,
 };
 
 /// The error returned when a key is not accepted.
 ///
 /// HMAC takes keys of any length and never returns it; the type exists for
 /// the crate's signatures.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidLength;
 
 impl Display for InvalidLength {
@@ -54,8 +60,10 @@ impl Display for InvalidLength {
     }
 }
 
+impl Error for InvalidLength {}
+
 /// The error returned when a tag does not match.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacError;
 
 impl Display for MacError {
@@ -63,6 +71,8 @@ impl Display for MacError {
         f.write_str("MAC tag mismatch")
     }
 }
+
+impl Error for MacError {}
 
 /// A message authentication code (RustCrypto's `Mac`).
 ///
@@ -86,7 +96,7 @@ impl Display for MacError {
 ///     "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9",
 /// );
 /// ```
-pub trait Mac {
+pub trait Mac: Sized {
     /// Creates a MAC keyed with `key`.
     ///
     /// # Errors
@@ -241,11 +251,13 @@ impl<D: Digest> Mac for Hmac<D> {
         }
         let mut outer = D::new();
         outer.update_bytes(pad.as_slice());
+        let inner_start = inner.clone();
+        let outer_start = outer.clone();
         Ok(Hmac {
             inner,
             outer,
-            inner_start: inner,
-            outer_start: outer,
+            inner_start,
+            outer_start,
         })
     }
 
@@ -268,8 +280,8 @@ impl<D: Digest> Mac for Hmac<D> {
     }
 
     fn reset(&mut self) {
-        self.inner = self.inner_start;
-        self.outer = self.outer_start;
+        self.inner = self.inner_start.clone();
+        self.outer = self.outer_start.clone();
     }
 
     fn output_size() -> usize {
@@ -287,5 +299,3 @@ impl<D: Digest> io::Write for Hmac<D> {
         Ok(())
     }
 }
-
-impl crate::error::Error for MacError {}

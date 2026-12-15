@@ -14,17 +14,12 @@ use crate::{
 
 /// Out-of-line code emitted after the function body.
 pub(crate) enum Stub {
-    /// The stack check's slow path (then the check again).
-    Overflow(Label, Label, i64),
-    /// A loop's check's slow path (then back to the loop), its call's tag
-    /// (its own map entry: docs/precisestops.md).
-    Poll(Label, Label, i64),
     /// A panic with a message at a position.
     Panic {
         label: Label,
         msg: String,
         pos: Pos,
-        /// Ownership semantics: the landing pad (-1: none).
+        /// The landing pad (-1: none).
         unw: i64,
     },
 }
@@ -49,38 +44,12 @@ pub struct FnGen {
     pub(crate) saved: Vec<(Reg, i64)>,
     /// conc's results, by type id.
     pub(crate) concs: HashMap<u32, Ref<Type>>,
-    /// The frame's size, and where (from FP) the saved registers end: below
-    /// are the buffers and the outgoing area (any word may be a pointer).
+    /// The frame's size.
     pub(crate) frame: i64,
-    pub(crate) buf_top: i64,
-    /// The SSA backend's state: whether it made this function, its
-    /// allocation, where the spill slots start, the pointer slots, the
-    /// calls' masks, whether the result is a variable and whether the
-    /// function defers calls.
+    /// The SSA backend's state: its allocation, where the spill slots start,
+    /// and whether the result is a variable.
     pub(crate) ssa_alloc: Mut<crate::ssa::regalloc::Alloc>,
     pub(crate) ssa_slots: i64,
-    pub(crate) ptr_slots: Vec<i64>,
-    /// Each defer's record in the frame: (its number, offset from FP).
-    pub(crate) defer_slots: Vec<(u32, i64)>,
-    /// The defer records' numbers in the order stacklive numbers them
-    /// after the MIR locals (docs/stalewords.md): record j is "local"
-    /// locals.len() + j there.
-    pub(crate) ssa_defer_recs: Vec<i64>,
-    /// By defer_slots' entry: the record's size and pointer words.
-    pub(crate) defer_shapes: Vec<(i64, Vec<i64>)>,
-    pub(crate) ssa_masks: Vec<u16>,
-    /// By call tag: the spill slots live across the call (ssa_masks' order).
-    pub(crate) ssa_lives: Vec<Vec<u64>>,
-    /// By call tag: the words of the call area live during the call (from
-    /// SP; [-1]: all of the area, taken conservatively).
-    pub(crate) ssa_areas: Vec<Vec<i64>>,
-    /// By value id: the memory locals live across the call (a bit per MIR
-    /// local; crate::ssa::stacklive), and by local whether the prologue
-    /// zeroes it; by call tag, the first.
-    pub(crate) ssa_local_live: Vec<Vec<u64>>,
-    /// The polls' call tags and which words of the morestack stub's save
-    /// area hold pointers there.
-    pub(crate) ssa_polls: Vec<(i64, u64)>,
     /// Ownership semantics (D4): the landing pad (an index into the MIR
     /// function's unwinds) of the MIR block whose terminator is being
     /// built (-1: none), of each call and panic value made, and where each
@@ -90,14 +59,7 @@ pub struct FnGen {
     pub(crate) cur_val_unw: i64,
     pub(crate) unw_of: std::collections::HashMap<u32, i64>,
     pub(crate) unw_pads: Vec<i64>,
-    /// By block: the memory locals live at its start (a loop's poll).
-    pub(crate) ssa_local_start: Vec<Vec<u64>>,
-    pub(crate) ssa_zero_locals: Vec<bool>,
-    // The memory locals that are stack objects (stacklive::LocalsLive).
-    pub(crate) ssa_obj_locals: Vec<bool>,
-    pub(crate) ssa_locals: Vec<Vec<u64>>,
     pub(crate) ssa_var0: bool,
-    pub(crate) ssa_defers: bool,
     /// The carry plan (ssa_carry_plan), by value id: an AddC/SubB's
     /// selects (-1: none), whether its carry comes in the flags and
     /// whether its carry out is read as a value.
@@ -126,8 +88,8 @@ impl FnGen {
                 c = self.conc(h);
             }
         }
-        // (Ownership semantics: a closure value is its environment.)
-        if c.kind == types::K_CLOSURE && !c.is_self && self.g.p.own {
+        // A closure value is its environment.
+        if c.kind == types::K_CLOSURE && !c.is_self {
             if let Some(e) = self.g.p.info.closure_env(c) {
                 c = self.conc(e);
             }
@@ -140,16 +102,9 @@ impl FnGen {
         self.g.size_of(Some(t))
     }
 
-    /// The first local passed on the stack (closures receive the
-    /// environment in CTX).
+    /// The first local passed as an argument (local 1; local 0 is the result).
     pub fn first_arg(&self) -> usize {
-        if self.ctx_env() { 2 } else { 1 }
-    }
-
-    /// Whether the function is a closure taking its environment in CTX
-    /// (with ownership semantics a closure's is its first parameter).
-    pub fn ctx_env(&self) -> bool {
-        self.f.closure && !self.g.p.own
+        1
     }
 
     /// Local l's parameter as passed, if it is one.

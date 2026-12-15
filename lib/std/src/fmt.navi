@@ -1,461 +1,140 @@
-//! Utilities for formatting and printing strings: the traits behind
-//! template strings and `#[derive(Debug)]`.
-//!
-//! navi has no `format!` macro: a template string `` `...${x}...` `` is
-//! the formatting syntax (Rust's `format_args!`). Its type is always
-//! [`Arguments`], a lazy value that formats when it is written; call
-//! `.to_string()` on it for a [`String`] (Rust's `format!`). Printing
-//! functions such as `println` take any `impl Display`, so a template
-//! string is written directly to the output.
-//!
-//! ```
-//! let name = "navi";
-//! let n = 3;
-//! let s = `hello ${name}, ${n} times`.to_string();
-//! assert_eq(s, "hello navi, 3 times");
-//! ```
-//!
-//! # Format specs
-//!
-//! After the outermost single `:` inside `${...}` comes a format spec, as
-//! in Rust: `[[fill]align][+][#][0][width][.precision][type]`. The compiler
-//! checks it and turns it into direct calls on a [`Formatter`]; nothing is
-//! parsed at run time. Width and precision are literal numbers (there is no
-//! `width$` or `.*`).
-//!
-//! | spec | meaning |
-//! |---|---|
-//! | `<` `^` `>` | align left, center, right within `width` (an optional fill character comes first) |
-//! | `+` | always print the sign of a number |
-//! | `#` | alternate form: `0x`/`0o`/`0b` prefixes, pretty-printed [`Debug`] |
-//! | `0` | pad a number with zeros after its sign |
-//! | `.N` | digits after the point for floats, maximum length for strings |
-//!
-//! The type at the end of the spec selects the trait used:
-//!
-//! | spec | trait |
-//! |---|---|
-//! | nothing | [`Display`] |
-//! | `?` | [`Debug`] |
-//! | `x` / `X` | [`LowerHex`] / [`UpperHex`] |
-//! | `o` | [`Octal`] |
-//! | `b` | [`Binary`] |
-//! | `e` / `E` | [`LowerExp`] / [`UpperExp`] |
-//!
-//! ```
-//! let pi = 3.14159;
-//! let n = 42;
-//! assert_eq(`${pi:.2}`.to_string(), "3.14");
-//! assert_eq(`[${n:>5}]`.to_string(), "[   42]");
-//! assert_eq(`[${n:<5}]`.to_string(), "[42   ]");
-//! assert_eq(`[${n:*^6}]`.to_string(), "[**42**]");
-//! assert_eq(`${n:05}`.to_string(), "00042");
-//! assert_eq(`${n:+}`.to_string(), "+42");
-//! assert_eq(`${n:x} ${n:X} ${n:#x}`.to_string(), "2a 2A 0x2a");
-//! assert_eq(`${n:o} ${n:#b}`.to_string(), "52 0b101010");
-//! assert_eq(`${"abc":?}`.to_string(), "\"abc\"");
-//! ```
-//!
-//! # Implementing the traits
-//!
-//! Implement [`Display`] (by hand) and [`Debug`] (usually with
-//! `#[derive(Debug)]`) for your types to use them in template strings;
-//! every [`Display`] type gets `to_string()`.
-//!
-//! ```
-//! use std::fmt;
-//!
-//! #[derive(Debug)]
-//! struct Point {
-//!     x: i32,
-//!     y: i32,
-//! }
-//!
-//! impl fmt::Display for Point {
-//!     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-//!         f.write_fmt(`(${self.x}, ${self.y})`)
-//!     }
-//! }
-//!
-//! let p = Point { x: 1, y: 2 };
-//! assert_eq(`${p}`.to_string(), "(1, 2)");
-//! assert_eq(`${p:?}`.to_string(), "Point { x: 1, y: 2 }");
-//! assert_eq(p.to_string(), "(1, 2)");
-//! ```
+//! Formatting, as Rust's std::fmt: the formatting traits, the Formatter
+//! they write to (an output and the format's options) and Arguments, what
+//! a template string is (Rust's format_args!). The impls for primitive
+//! types are the compiler's (types/builtin.navi), calling fmt::rt.
 
-use crate::string::String;
+use crate::option::Option::{self, None, Some};
 
-pub mod rt;
-
-/// The type returned by formatter methods.
-///
-/// It is a [`Result`](crate::result::Result) whose error, [`Error`],
-/// carries no information: formatting either succeeded or failed (usually
-/// because the underlying writer failed). Use `?` to pass the error on.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// #[derive(Debug)]
-/// struct Triangle {
-///     a: f32,
-///     b: f32,
-///     c: f32,
-/// }
-///
-/// impl fmt::Display for Triangle {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         f.write_fmt(`(${self.a}, ${self.b}, ${self.c})`)
-///     }
-/// }
-///
-/// let pythagorean_triple = Triangle {
-///     a: 3.0,
-///     b: 4.0,
-///     c: 5.0,
-/// };
-/// assert_eq(`${pythagorean_triple}`.to_string(), "(3, 4, 5)");
-/// ```
+/// The result of formatting.
 pub type Result = crate::result::Result<(), Error>;
 
-/// The error type returned by formatting traits.
-///
-/// This type does not say what went wrong: formatting functions return it
-/// only to report that writing to the output failed. A formatting trait
-/// implementation should return it only when its writer does (pass it on
-/// with `?`); formatting into a [`String`] never fails.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt::{self, Write};
-///
-/// // A writer that refuses everything.
-/// struct Broken;
-///
-/// impl fmt::Write for Broken {
-///     fn write_str(&mut self, s: &str) -> fmt::Result {
-///         Err(fmt::Error)
-///     }
-/// }
-///
-/// let mut w = Broken;
-/// let r = w.write_fmt(`${1}`);
-/// assert_eq(r, Err(fmt::Error));
-/// assert_eq(
-///     fmt::Error.to_string(),
-///     "an error occurred when formatting an argument",
-/// );
-/// ```
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+/// Formatting failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Error;
 
-/// The alignment requested by a format spec (`<`, `^` or `>`), as returned
-/// by [`Formatter::align`].
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt::{self, Alignment};
-///
-/// struct Foo;
-///
-/// impl fmt::Display for Foo {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         let s = match f.align() {
-///             Some(Alignment::Left) => "left",
-///             Some(Alignment::Right) => "right",
-///             Some(Alignment::Center) => "center",
-///             None => "none",
-///         };
-///         f.write_str(s)
-///     }
-/// }
-///
-/// assert_eq(`${Foo:<}`.to_string(), "left");
-/// assert_eq(`${Foo:>}`.to_string(), "right");
-/// assert_eq(`${Foo:^}`.to_string(), "center");
-/// assert_eq(`${Foo}`.to_string(), "none");
-/// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Alignment {
-    /// Output aligned to the left (`<`).
-    Left,
-    /// Output aligned to the right (`>`).
-    Right,
-    /// Output centered (`^`).
-    Center,
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str("an error occurred when formatting an argument")
+    }
 }
 
-/// A trait for writing or formatting into Unicode-accepting buffers or
-/// streams.
-///
-/// This trait accepts only UTF-8 text and does not flush. [`String`]
-/// implements it; for byte-oriented output use [`crate::io::Write`]
-/// instead.
-///
-/// Only [`write_str`](Self::write_str) must be implemented; the other
-/// methods are written on top of it.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt::{self, Write};
-///
-/// // Counts the characters written to it.
-/// struct Counter {
-///     chars: usize,
-/// }
-///
-/// impl fmt::Write for Counter {
-///     fn write_str(&mut self, s: &str) -> fmt::Result {
-///         self.chars += s.chars().count();
-///         Ok(())
-///     }
-/// }
-///
-/// let mut c = Counter { chars: 0 };
-/// c.write_str("héllo").unwrap();
-/// c.write_fmt(`, ${12}!`).unwrap();
-/// assert_eq(c.chars, 10);
-/// ```
+/// Where formatted text goes.
 pub trait Write {
-    /// Writes a string slice into this writer, returning whether the write
-    /// succeeded.
-    ///
-    /// This method can only succeed if the entire string slice was
-    /// successfully written; it does not return until all data has been
-    /// written or an error occurs.
-    ///
-    /// # Errors
-    ///
-    /// This function returns an [`Error`] on failure.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt::Write;
-    ///
-    /// let mut buf = String::new();
-    /// buf.write_str("hola").unwrap();
-    /// assert_eq(buf, "hola");
-    /// ```
+    /// Writes s.
     fn write_str(&mut self, s: &str) -> Result;
-    /// Writes a `char` into this writer, returning whether the write
-    /// succeeded.
-    ///
-    /// A single `char` may be encoded as more than one byte.
-    ///
-    /// # Errors
-    ///
-    /// This function returns an [`Error`] on failure.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt::Write;
-    ///
-    /// let mut buf = String::new();
-    /// buf.write_char('a').unwrap();
-    /// buf.write_char('ß').unwrap();
-    /// assert_eq(buf, "aß");
-    /// ```
+
+    /// Writes c.
     fn write_char(&mut self, c: char) -> Result {
-        let mut s = String::new();
-        s.push(c);
-        self.write_str(s.as_str())
+        let mut buf = [0u8; 4];
+        let n = rt::utf8(c, &mut buf);
+        self.write_str(unsafe { crate::intrinsics::str_from_raw(buf.as_ptr(), n) })
     }
 
-    /// Writes a template string into this writer, returning whether the
-    /// write succeeded (Rust's `write!` macro calls this method).
-    ///
-    /// # Errors
-    ///
-    /// This function returns an [`Error`] on failure.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt::Write;
-    ///
-    /// let mut buf = String::new();
-    /// let n = 7;
-    /// buf.write_fmt(`n = ${n}`).unwrap();
-    /// buf.write_fmt(`, n * 2 = ${n * 2}`).unwrap();
-    /// assert_eq(buf, "n = 7, n * 2 = 14");
-    /// ```
+    /// Writes args formatted.
     fn write_fmt(&mut self, args: Arguments) -> Result {
         write(self, args)
     }
 }
 
-/// The format spec of one `${...}` in a template string.
-///
-/// This is part of what template strings compile to (with [`Piece`]), not
-/// an API to use directly: the compiler builds it from the text after `:`.
-/// A [`Formatter`] exposes the same information through its methods.
-#[derive(Clone)]
+/// A value's alignment in its width.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Alignment {
+    Left,
+    Right,
+    Center,
+}
+
+/// A template string hole's format (the compiler makes these: not an API to
+/// use directly).
+#[doc(hidden)]
+#[derive(Clone, Copy)]
 pub struct Spec {
-    /// The fill character for padding (`' '` when not given).
     pub fill: char,
-    /// The alignment: 0 none, 1 left, 2 right, 3 center.
-    pub align: u8, // 0 unknown, 1 left, 2 right, 3 center
-    /// The minimum width, if [`has_width`](Self::has_width).
+    /// 0 none, 1 left, 2 right, 3 center.
+    pub align: u8,
     pub width: usize,
-    /// Whether a width was given.
     pub has_width: bool,
-    /// The precision, if [`has_precision`](Self::has_precision).
     pub precision: usize,
-    /// Whether a precision was given.
     pub has_precision: bool,
-    /// Whether the `#` flag was given.
     pub alternate: bool,
-    /// Whether the `+` flag was given.
     pub sign_plus: bool,
-    /// Whether the `0` flag was given.
     pub zero: bool,
 }
 
-/// A piece of a template string: literal text, or a value with its spec.
-///
-/// An [`Arguments`] is a list of pieces built by the compiler; this is not
-/// an API to use directly.
-pub enum Piece {
-    /// Literal text, written as is.
-    Lit(&str),
-    /// An interpolated value: the function formats it (calling the trait
-    /// its spec selects) and the [`Spec`] configures the [`Formatter`].
-    Arg(fn(&mut Formatter) -> Result, Spec),
+/// A piece of a template string: literal text, or a value with its format.
+/// (The compiler makes these.)
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum Piece<'a> {
+    Lit(&'static str),
+    Arg(rt::Argument<'a>, Spec),
 }
 
-/// A template string evaluated lazily: the interpolated values are captured
-/// when it is created and formatted when it is written.
-///
-/// Every template string `` `...` `` has this type (it is Rust's
-/// `format_args!`). The expressions inside `${...}` are evaluated when the
-/// template string is evaluated and their values copied in, but they are
-/// formatted only when the `Arguments` is written: printed, passed to
-/// [`Formatter::write_fmt`] or [`Write::write_fmt`], or turned into a
-/// [`String`] with `to_string()` (Rust's `format!`). Since collections are
-/// shared handles, a change to one after the template string is created
-/// shows in the output; call `.to_string()` right away to keep the text of
-/// the moment.
-///
-/// Cloning an `Arguments` shares the captured values.
-///
-/// # Examples
-///
-/// ```
-/// let mut v = Vec::from([1]);
-/// let a = `v = ${v:?}`; // captures the handle v, not its contents
-/// let before = a.to_string();
-/// v.push(2);
-/// assert_eq(before, "v = [1]");
-/// assert_eq(a.to_string(), "v = [1, 2]");
-/// ```
-pub struct Arguments {
-    pieces: &[Piece],
+/// A template string: its literal pieces and the values in its holes,
+/// borrowed, formatted when it is written (Rust's format_args!).
+#[derive(Clone, Copy)]
+pub struct Arguments<'a> {
+    pieces: &'a [Piece<'a>],
 }
 
-// (Rust's is Copy: a clone shares the captured pieces.)
-impl Clone for Arguments {
-    fn clone(&self) -> Arguments {
-        Arguments {
-            pieces: self.pieces,
-        }
+/// The String of args (Rust's format!: `format(`...`)`, or
+/// `.to_string()` on a template string).
+pub fn format(args: Arguments) -> crate::string::String {
+    let mut s = crate::string::String::new();
+    if let crate::result::Result::Err(e) = write(&mut s, args) {
+        panic(
+            `a formatting trait implementation returned an error when the underlying stream did not: ${e:?}`,
+        );
     }
-}
-
-/// Writes formatted arguments to an output.
-///
-/// This is what [`Write::write_fmt`] does: it takes a writer and the
-/// [`Arguments`] of a template string.
-///
-/// # Errors
-///
-/// Returns an [`Error`] when the writer or a formatting trait
-/// implementation fails.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// let mut output = String::new();
-/// fmt::write(&mut output, `Hello ${"world"}!`).unwrap();
-/// assert_eq(output, "Hello world!");
-/// ```
-pub fn write(out: &mut dyn Write, args: Arguments) -> Result {
-    for p in args.pieces {
-        match p {
-            Piece::Lit(s) => {
-                out.write_str(s)?;
-            }
-            Piece::Arg(f, spec) => {
-                let mut fmt = Formatter::new(out, spec);
-                (*f)(&mut fmt)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Formats arguments into a [`String`].
-///
-/// This is what `.to_string()` on a template string does (Rust's
-/// `format!`).
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// let s = fmt::format(`Hello, ${"world"}!`);
-/// assert_eq(s, "Hello, world!");
-/// ```
-pub fn format(args: Arguments) -> String {
-    let mut s = String::new();
-    rt::check(write(&mut s, args));
     s
 }
 
-/// Configuration for formatting, and the output to write to.
-///
-/// A `Formatter` is passed to the `fmt` method of every formatting trait
-/// ([`Display`], [`Debug`], ...). It carries the options of the format spec
-/// (`${x:>8.2}`: [`width`](Self::width), [`precision`](Self::precision),
-/// [`fill`](Self::fill), [`align`](Self::align), the `#` and `+` flags) and
-/// writes to the underlying output.
-///
-/// Implementations usually write with [`write_fmt`](Self::write_fmt) and a
-/// template string, apply the options with [`pad`](Self::pad) and
-/// [`pad_integral`](Self::pad_integral), or build [`Debug`] output with
-/// [`debug_struct`](Self::debug_struct) and the other builders.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Name(String);
-///
-/// impl fmt::Display for Name {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         // Honors width, alignment, fill and precision.
-///         f.pad(&self.0)
-///     }
-/// }
-///
-/// let n = Name("navi".to_string());
-/// assert_eq(`[${n}]`.to_string(), "[navi]");
-/// assert_eq(`[${n:>6}]`.to_string(), "[  navi]");
-/// assert_eq(`[${n:*^8}]`.to_string(), "[**navi**]");
-/// assert_eq(`[${n:.2}]`.to_string(), "[na]");
-/// ```
-pub struct Formatter {
-    out: &mut dyn Write,
+/// Writes args to out.
+pub fn write(out: &mut dyn Write, args: Arguments) -> Result {
+    let mut i = 0;
+    while i < args.pieces.len() {
+        match args.pieces[i] {
+            Piece::Lit(s) => {
+                if s.len() > 0 {
+                    out.write_str(s)?;
+                }
+            }
+            Piece::Arg(a, spec) => {
+                let mut fm = Formatter::new(out, &spec);
+                (a.formatter)(a.value, &mut fm)?;
+            }
+        }
+        i += 1;
+    }
+    crate::result::Result::Ok(())
+}
+
+impl<'a> Arguments<'a> {
+    /// The text, if it has no values (a template string without holes).
+    pub fn as_str(&self) -> Option<&'static str> {
+        match self.pieces {
+            [] => Some(""),
+            [Piece::Lit(s)] => Some(*s),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Display for Arguments<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        write(f.out, *self)
+    }
+}
+
+impl<'a> Debug for Arguments<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        write(f.out, *self)
+    }
+}
+
+/// An output and the format's options a value is formatted with.
+pub struct Formatter<'a> {
+    out: &'a mut dyn Write,
     width: Option<usize>,
     precision: Option<usize>,
     fill: char,
@@ -465,15 +144,8 @@ pub struct Formatter {
     zero: bool,
 }
 
-impl Formatter {
-    #[inline]
-    fn new(out: &mut dyn Write, spec: &Spec) -> Formatter {
-        let align = match spec.align {
-            1 => Some(Alignment::Left),
-            2 => Some(Alignment::Right),
-            3 => Some(Alignment::Center),
-            _ => None,
-        };
+impl<'a> Formatter<'a> {
+    fn new(out: &'a mut dyn Write, spec: &Spec) -> Formatter<'a> {
         Formatter {
             out,
             width: if spec.has_width {
@@ -487,355 +159,107 @@ impl Formatter {
                 None
             },
             fill: spec.fill,
-            align,
+            align: match spec.align {
+                1 => Some(Alignment::Left),
+                2 => Some(Alignment::Right),
+                3 => Some(Alignment::Center),
+                _ => None,
+            },
             alternate: spec.alternate,
             sign_plus: spec.sign_plus,
             zero: spec.zero,
         }
     }
 
-    /// A formatter writing to out with the flags of other (used for
-    /// nested values in pretty debug output).
-    fn wrap(out: &mut dyn Write, other: &Formatter) -> Formatter {
+    /// A Formatter of out with no options (std's printing).
+    pub(crate) fn plain(out: &'a mut dyn Write) -> Formatter<'a> {
         Formatter {
             out,
             width: None,
             precision: None,
             fill: ' ',
             align: None,
-            alternate: other.alternate,
+            alternate: false,
             sign_plus: false,
             zero: false,
         }
     }
 
-    /// Writes a template string to the output (Rust's `write!(f, ...)`).
-    ///
-    /// The values in the template string are formatted with their own
-    /// specs; this formatter's options (width, fill, ...) do not apply to
-    /// them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] when the output or a nested formatting fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32);
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.write_fmt(`Foo(${self.0:03})`)
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(7)}`.to_string(), "Foo(007)");
-    /// ```
-    pub fn write_fmt(&mut self, args: Arguments) -> Result {
-        write(self.out, args)
-    }
-
-    /// Writes a string slice to the output, ignoring the format options.
-    ///
-    /// Use [`pad`](Self::pad) to apply width, alignment and precision.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] when the output fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo;
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.write_str("Foo")
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo}`.to_string(), "Foo");
-    /// assert_eq(`${Foo:>6}`.to_string(), "Foo");
-    /// ```
-    pub fn write_str(&mut self, s: &str) -> Result {
-        self.out.write_str(s)
-    }
-
-    /// Returns the minimum width requested, if any (`${x:8}` gives
-    /// `Some(8)`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32);
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         match f.width() {
-    ///             Some(w) => f.write_fmt(`Foo(${self.0}) in ${w}`),
-    ///             None => f.write_fmt(`Foo(${self.0})`),
-    ///         }
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(23):10}`.to_string(), "Foo(23) in 10");
-    /// assert_eq(`${Foo(23)}`.to_string(), "Foo(23)");
-    /// ```
+    /// The minimum width asked for.
     pub fn width(&self) -> Option<usize> {
         self.width
     }
 
-    /// Returns the precision requested, if any (`${x:.3}` gives
-    /// `Some(3)`).
-    ///
-    /// For floats it is the number of digits after the point; for strings,
-    /// the maximum number of characters.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(f64);
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         match f.precision() {
-    ///             Some(2) => f.write_fmt(`Foo(${self.0:.2})`),
-    ///             _ => f.write_fmt(`Foo(${self.0})`),
-    ///         }
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(23.2):.2}`.to_string(), "Foo(23.20)");
-    /// assert_eq(`${Foo(23.2)}`.to_string(), "Foo(23.2)");
-    /// ```
+    /// The precision asked for.
     pub fn precision(&self) -> Option<usize> {
         self.precision
     }
 
-    /// Returns the character used to pad to the width (`' '` unless the
-    /// spec gives one, as `*` in `${x:*>8}`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo;
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         let c = f.fill();
-    ///         f.write_fmt(`${c}${c}${c}`)
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo:*>}`.to_string(), "***");
-    /// assert_eq(`[${Foo}]`.to_string(), "[   ]");
-    /// ```
+    /// The fill character (' ' if none was given).
     pub fn fill(&self) -> char {
         self.fill
     }
 
-    /// Returns the alignment requested, if any.
-    ///
-    /// See [`Alignment`] for an example.
+    /// The alignment asked for.
     pub fn align(&self) -> Option<Alignment> {
-        self.align.clone()
+        self.align
     }
 
-    /// Returns whether the `#` flag was given (`${x:#?}`, `${x:#x}`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32);
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         if f.alternate() {
-    ///             f.write_fmt(`Foo(${self.0})`)
-    ///         } else {
-    ///             f.write_fmt(`${self.0}`)
-    ///         }
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(23):#}`.to_string(), "Foo(23)");
-    /// assert_eq(`${Foo(23)}`.to_string(), "23");
-    /// ```
+    /// Whether the # flag was given.
     pub fn alternate(&self) -> bool {
         self.alternate
     }
 
-    /// Returns whether the `+` flag was given (`${x:+}`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32);
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         if f.sign_plus() && self.0 >= 0 {
-    ///             f.write_fmt(`Foo(+${self.0})`)
-    ///         } else {
-    ///             f.write_fmt(`Foo(${self.0})`)
-    ///         }
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(23):+}`.to_string(), "Foo(+23)");
-    /// assert_eq(`${Foo(23)}`.to_string(), "Foo(23)");
-    /// ```
+    /// Whether the + flag was given.
     pub fn sign_plus(&self) -> bool {
         self.sign_plus
     }
 
-    fn write_fill(&mut self, n: usize) -> Result {
-        let mut i = 0;
-        while i < n {
-            self.out.write_char(self.fill)?;
-            i += 1;
-        }
-        Ok(())
+    /// Whether the 0 flag was given.
+    pub fn sign_aware_zero_pad(&self) -> bool {
+        self.zero
     }
 
-    // Writes s padded to the width; default_align applies without an
-    // explicit alignment.
-    fn padded(&mut self, s: &str, default_align: u8) -> Result {
-        let width = match self.width {
-            Some(w) => w,
-            None => 0,
-        };
-        // A str has at least len / 4 chars.
-        if s.len() >= width * 4 {
-            return self.out.write_str(s);
-        }
-        let len = s.chars().count();
-        if len >= width {
-            return self.out.write_str(s);
-        }
-        let pad = width - len;
-        let align = match self.align {
-            Some(Alignment::Left) => 1,
-            Some(Alignment::Right) => 2,
-            Some(Alignment::Center) => 3,
-            None => default_align,
-        };
-        let (before, after) = match align {
-            1 => (0, pad),
-            3 => (pad / 2, pad - pad / 2),
-            _ => (pad, 0),
-        };
-        self.write_fill(before)?;
-        self.out.write_str(s)?;
-        self.write_fill(after)
+    /// Writes s, ignoring the options.
+    pub fn write_str(&mut self, s: &str) -> Result {
+        self.out.write_str(s)
     }
 
-    /// Writes `s`, applying the precision (truncation to that many
-    /// characters), then the width, fill and alignment (left by default).
-    ///
-    /// This is how [`Display`] for `str` honors the format options; use it
-    /// in implementations that write a string.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] when the output fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo;
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.pad("Foo")
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo:<4}|`.to_string(), "Foo |");
-    /// assert_eq(`${Foo:0>4}`.to_string(), "0Foo");
-    /// assert_eq(`${Foo:.1}`.to_string(), "F");
-    /// ```
+    /// Writes args, ignoring the options.
+    pub fn write_fmt(&mut self, args: Arguments) -> Result {
+        write(self.out, args)
+    }
+
+    /// Writes s as the width, alignment (left by default) and precision
+    /// (at most that many chars) say.
     pub fn pad(&mut self, s: &str) -> Result {
-        match self.precision {
-            Some(p) => {
-                let mut t = String::new();
-                for c in s.chars().take(p) {
-                    t.push(c);
-                }
-                self.padded(t.as_str(), 1)
-            }
-            None => self.padded(s, 1),
-        }
+        let t = match self.precision {
+            Some(p) => rt::prefix_chars(s, p),
+            None => s,
+        };
+        self.padded(t, "", "", Alignment::Left)
     }
 
-    /// Writes a number given its digits: adds the sign, the prefix (with
-    /// #), and zero or fill padding.
-    ///
-    /// `is_nonnegative` tells whether the number is positive or zero (a `-`
-    /// is written otherwise, a `+` with the `+` flag); `prefix` is written
-    /// only with the `#` flag (as `0x`); `digits` must not contain the sign.
-    /// The padding is on the left by default; with the `0` flag, zeros go
-    /// between the sign and prefix and the digits.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] when the output fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32);
-    ///
-    /// impl fmt::Display for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         let digits = self.0.abs().to_string();
-    ///         f.pad_integral(self.0 >= 0, "Foo ", &digits)
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(-1)}`.to_string(), "-1");
-    /// assert_eq(`${Foo(1)}`.to_string(), "1");
-    /// assert_eq(`${Foo(1):+}`.to_string(), "+1");
-    /// assert_eq(`${Foo(-1):#}`.to_string(), "-Foo 1");
-    /// assert_eq(`${Foo(-1):>5}`.to_string(), "   -1");
-    /// assert_eq(`${Foo(-1):05}`.to_string(), "-0001");
-    /// ```
+    /// Writes an integer's digits with its sign (- if not nonnegative, + if
+    /// asked), prefix (with #) and padding (zeros after the sign with 0,
+    /// right aligned by default).
     pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, digits: &str) -> Result {
-        let mut head = String::new();
-        if !is_nonnegative {
-            head.push('-');
+        let sign = if !is_nonnegative {
+            "-"
         } else if self.sign_plus {
-            head.push('+');
-        }
-        if self.alternate {
-            head.push_str(prefix);
-        }
+            "+"
+        } else {
+            ""
+        };
+        let pre = if self.alternate { prefix } else { "" };
+        let len = sign.len() + pre.len() + digits.len();
         let width = match self.width {
             Some(w) => w,
             None => 0,
         };
-        let len = head.len() + digits.len();
         if self.zero && len < width {
-            self.out.write_str(head.as_str())?;
+            self.write_some(sign)?;
+            self.write_some(pre)?;
             let mut i = 0;
             while i < width - len {
                 self.out.write_char('0')?;
@@ -843,44 +267,61 @@ impl Formatter {
             }
             return self.out.write_str(digits);
         }
-        head.push_str(digits);
-        self.padded(head.as_str(), 2)
+        self.padded(sign, pre, digits, Alignment::Right)
     }
 
-    /// Creates a [`DebugStruct`] builder, to write the [`Debug`] output of
-    /// a struct with named fields (`Name { a: 1, b: 2 }`).
-    ///
-    /// This is what `#[derive(Debug)]` does for such structs.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo {
-    ///     bar: i32,
-    ///     baz: String,
-    /// }
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_struct("Foo")
-    ///             .field("bar", &self.bar)
-    ///             .field("baz", &self.baz)
-    ///             .finish()
-    ///     }
-    /// }
-    ///
-    /// let foo = Foo {
-    ///     bar: 10,
-    ///     baz: "Hello World".to_string(),
-    /// };
-    /// assert_eq(
-    ///     `${foo:?}`.to_string(),
-    ///     "Foo { bar: 10, baz: \"Hello World\" }",
-    /// );
-    /// ```
-    pub fn debug_struct(&mut self, name: &str) -> DebugStruct {
+    // Writes s unless it is empty (as Rust's: a writer sees no empty
+    // writes).
+    fn write_some(&mut self, s: &str) -> Result {
+        if s.len() == 0 {
+            return Ok(());
+        }
+        self.out.write_str(s)
+    }
+
+    // Writes a, b and c padded to the width as the alignment (default def)
+    // says.
+    fn padded(&mut self, a: &str, b: &str, c: &str, def: Alignment) -> Result {
+        let width = match self.width {
+            Some(w) => w,
+            None => 0,
+        };
+        let n = rt::count_chars(a) + rt::count_chars(b) + rt::count_chars(c);
+        if n >= width {
+            self.write_some(a)?;
+            self.write_some(b)?;
+            return self.write_some(c);
+        }
+        let pad = width - n;
+        let align = match self.align {
+            Some(x) => x,
+            None => def,
+        };
+        let (before, after) = match align {
+            Alignment::Left => (0, pad),
+            Alignment::Right => (pad, 0),
+            Alignment::Center => (pad / 2, pad - pad / 2),
+        };
+        let fill = self.fill;
+        let mut i = 0;
+        while i < before {
+            self.out.write_char(fill)?;
+            i += 1;
+        }
+        self.write_some(a)?;
+        self.write_some(b)?;
+        self.write_some(c)?;
+        i = 0;
+        while i < after {
+            self.out.write_char(fill)?;
+            i += 1;
+        }
+        crate::result::Result::Ok(())
+    }
+
+    /// Debug of a struct: `Name { a: 1, b: 2 }` (field by field, then
+    /// finish); with `#`, a field per line.
+    pub fn debug_struct<'b>(&'b mut self, name: &str) -> DebugStruct<'b, 'a> {
         let result = self.write_str(name);
         DebugStruct {
             fmt: self,
@@ -889,607 +330,371 @@ impl Formatter {
         }
     }
 
-    /// Creates a [`DebugTuple`] builder, to write the [`Debug`] output of a
-    /// tuple struct (`Name(1, 2)`).
-    ///
-    /// This is what `#[derive(Debug)]` does for tuple structs and enum
-    /// variants with fields. With an empty name it writes a tuple, `(1, 2)`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32, String);
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_tuple("Foo").field(&self.0).field(&self.1).finish()
-    ///     }
-    /// }
-    ///
-    /// let foo = Foo(10, "Hello".to_string());
-    /// assert_eq(`${foo:?}`.to_string(), "Foo(10, \"Hello\")");
-    /// ```
-    pub fn debug_tuple(&mut self, name: &str) -> DebugTuple {
+    /// Debug of a tuple struct or variant: `Name(1, 2)`.
+    pub fn debug_tuple<'b>(&'b mut self, name: &str) -> DebugTuple<'b, 'a> {
         let result = self.write_str(name);
         DebugTuple {
             fmt: self,
             result,
             fields: 0,
-            empty_name: name.is_empty(),
+            empty_name: name.len() == 0,
         }
     }
 
-    /// Creates a [`DebugList`] builder, to write the [`Debug`] output of a
-    /// list (`[1, 2]`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(Vec<i32>);
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         let mut list = f.debug_list();
-    ///         for x in self.0.iter() {
-    ///             list.entry(x);
-    ///         }
-    ///         list.finish()
-    ///     }
-    /// }
-    ///
-    /// let foo = Foo(Vec::from([10, 11]));
-    /// assert_eq(`${foo:?}`.to_string(), "[10, 11]");
-    /// ```
-    pub fn debug_list(&mut self) -> DebugList {
+    /// Debug of a list: `[1, 2]`.
+    pub fn debug_list<'b>(&'b mut self) -> DebugList<'b, 'a> {
         let result = self.write_str("[");
         DebugList {
-            fmt: self,
-            result,
-            has_fields: false,
+            inner: DebugInner {
+                fmt: self,
+                result,
+                has_fields: false,
+            },
         }
     }
 
-    /// Creates a [`DebugSet`] builder, to write the [`Debug`] output of a
-    /// set (`{1, 2}`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(Vec<i32>);
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         let mut set = f.debug_set();
-    ///         for x in self.0.iter() {
-    ///             set.entry(x);
-    ///         }
-    ///         set.finish()
-    ///     }
-    /// }
-    ///
-    /// let foo = Foo(Vec::from([10, 11]));
-    /// assert_eq(`${foo:?}`.to_string(), "{10, 11}");
-    /// ```
-    pub fn debug_set(&mut self) -> DebugSet {
+    /// Debug of a set: `{1, 2}`.
+    pub fn debug_set<'b>(&'b mut self) -> DebugSet<'b, 'a> {
         let result = self.write_str("{");
         DebugSet {
-            fmt: self,
-            result,
-            has_fields: false,
+            inner: DebugInner {
+                fmt: self,
+                result,
+                has_fields: false,
+            },
         }
     }
 
-    /// Creates a [`DebugMap`] builder, to write the [`Debug`] output of a
-    /// map (`{"A": 10, "B": 11}`).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(Vec<(String, i32)>);
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         let mut map = f.debug_map();
-    ///         for (k, v) in self.0.iter() {
-    ///             map.entry(k, v);
-    ///         }
-    ///         map.finish()
-    ///     }
-    /// }
-    ///
-    /// let foo = Foo(Vec::from([("A".to_string(), 10), ("B".to_string(), 11)]));
-    /// assert_eq(`${foo:?}`.to_string(), "{\"A\": 10, \"B\": 11}");
-    /// ```
-    pub fn debug_map(&mut self) -> DebugMap {
+    /// Debug of a map: `{"a": 1, "b": 2}`.
+    pub fn debug_map<'b>(&'b mut self) -> DebugMap<'b, 'a> {
         let result = self.write_str("{");
         DebugMap {
             fmt: self,
             result,
             has_fields: false,
+            has_key: false,
         }
     }
 }
 
-/// Indents everything written through it (for {:#?}).
-struct PadAdapter {
-    inner: &mut dyn Write,
-    on_newline: bool,
+// Indents what is written through it by four spaces a line (for {:#?}).
+struct PadAdapter<'p, 'o> {
+    buf: &'p mut (dyn Write + 'o),
+    on_newline: &'p mut bool,
 }
 
-impl Write for PadAdapter {
+impl<'p, 'o> Write for PadAdapter<'p, 'o> {
     fn write_str(&mut self, s: &str) -> Result {
-        for c in s.chars() {
-            if self.on_newline {
-                self.inner.write_str("    ")?;
+        let b = s.as_bytes();
+        let mut start = 0;
+        while start < b.len() {
+            let mut end = start;
+            while end < b.len() && b[end] != b'\n' {
+                end += 1;
             }
-            self.on_newline = c == '\n';
-            self.inner.write_char(c)?;
+            if end < b.len() {
+                end += 1;
+            }
+            if *self.on_newline {
+                self.buf.write_str("    ")?;
+            }
+            *self.on_newline = b[end - 1] == b'\n';
+            self.buf.write_str(&s[start..end])?;
+            start = end;
         }
-        Ok(())
+        crate::result::Result::Ok(())
     }
 }
 
-/// Writes one entry of a pretty-printed composite: indented, then ",\n".
-fn pretty_entry(fmt: &mut Formatter, prefix: &str, value: &dyn Debug) -> Result {
+// Writes key's Debug and ": " (a map's), prefix, value's Debug and ",\n",
+// indented: an entry of a pretty-printed composite.
+fn pretty_entry(
+    fmt: &mut Formatter,
+    key: Option<&dyn Debug>,
+    prefix: &str,
+    value: &dyn Debug,
+) -> Result {
+    let mut on_newline = true;
     let mut pad = PadAdapter {
-        inner: fmt.out,
-        on_newline: true,
+        buf: &mut *fmt.out,
+        on_newline: &mut on_newline,
     };
-    let mut f2 = Formatter::wrap(&mut pad, fmt);
+    let mut f2 = Formatter {
+        out: &mut pad,
+        width: fmt.width,
+        precision: fmt.precision,
+        fill: fmt.fill,
+        align: fmt.align,
+        alternate: fmt.alternate,
+        sign_plus: fmt.sign_plus,
+        zero: fmt.zero,
+    };
+    if let Some(k) = key {
+        k.fmt(&mut f2)?;
+        f2.write_str(": ")?;
+    }
     f2.write_str(prefix)?;
     value.fmt(&mut f2)?;
     f2.write_str(",\n")
 }
 
-/// A helper to write the [`Debug`] output of a struct with named fields.
-///
-/// Made by [`Formatter::debug_struct`]: add the fields with
-/// [`field`](Self::field), then call [`finish`](Self::finish). It handles
-/// the pretty-printed form (`${x:#?}`), one field per line.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Foo {
-///     bar: i32,
-///     baz: String,
-/// }
-///
-/// impl fmt::Debug for Foo {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         f.debug_struct("Foo")
-///             .field("bar", &self.bar)
-///             .field("baz", &self.baz)
-///             .finish()
-///     }
-/// }
-///
-/// let foo = Foo {
-///     bar: 10,
-///     baz: "Hello World".to_string(),
-/// };
-/// assert_eq(
-///     `${foo:?}`.to_string(),
-///     "Foo { bar: 10, baz: \"Hello World\" }",
-/// );
-/// assert_eq(
-///     `${foo:#?}`.to_string(),
-///     "Foo {\n    bar: 10,\n    baz: \"Hello World\",\n}",
-/// );
-/// ```
-pub struct DebugStruct {
-    fmt: &mut Formatter,
+/// Formatter::debug_struct's builder.
+pub struct DebugStruct<'b, 'a> {
+    fmt: &'b mut Formatter<'a>,
     result: Result,
     has_fields: bool,
 }
 
-impl DebugStruct {
-    /// Adds a field named `name` with the [`Debug`] output of `value`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Bar {
-    ///     bar: i32,
-    ///     another: String,
-    /// }
-    ///
-    /// impl fmt::Debug for Bar {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_struct("Bar")
-    ///             .field("bar", &self.bar)
-    ///             .field("other", &self.another)
-    ///             .field("sum", &(self.bar + 1))
-    ///             .finish()
-    ///     }
-    /// }
-    ///
-    /// let bar = Bar {
-    ///     bar: 10,
-    ///     another: "Hello".to_string(),
-    /// };
-    /// assert_eq(
-    ///     `${bar:?}`.to_string(),
-    ///     "Bar { bar: 10, other: \"Hello\", sum: 11 }",
-    /// );
-    /// ```
-    pub fn field(&mut self, name: &str, value: &dyn Debug) -> &mut DebugStruct {
+impl<'b, 'a> DebugStruct<'b, 'a> {
+    /// Adds a field.
+    pub fn field(&mut self, name: &str, value: &dyn Debug) -> &mut DebugStruct<'b, 'a> {
         if self.result.is_ok() {
-            self.result = if self.fmt.alternate {
-                let open = if self.has_fields {
-                    Ok(())
-                } else {
-                    self.fmt.write_str(" {\n")
-                };
-                match open {
-                    Ok(_) => {
-                        let mut prefix = String::from(name);
-                        prefix.push_str(": ");
-                        pretty_entry(self.fmt, prefix.as_str(), value)
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                let sep = if self.has_fields { ", " } else { " { " };
-                match self.fmt.write_str(sep) {
-                    Ok(_) => match self.fmt.write_str(name) {
-                        Ok(_) => match self.fmt.write_str(": ") {
-                            Ok(_) => value.fmt(self.fmt),
-                            Err(e) => Err(e),
-                        },
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                }
-            };
+            self.result = self.write_field(name, value);
         }
         self.has_fields = true;
         self
     }
 
-    /// Finishes the output (writes the closing `}`) and returns any error
-    /// met while writing.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Unit;
-    ///
-    /// impl fmt::Debug for Unit {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         // No fields: only the name is written.
-    ///         f.debug_struct("Unit").finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Unit:?}`.to_string(), "Unit");
-    /// ```
+    fn write_field(&mut self, name: &str, value: &dyn Debug) -> Result {
+        if self.fmt.alternate {
+            if !self.has_fields {
+                self.fmt.write_str(" {\n")?;
+            }
+            pretty_entry(self.fmt, None, `${name}: `.to_string().as_str(), value)
+        } else {
+            self.fmt
+                .write_str(if self.has_fields { ", " } else { " { " })?;
+            self.fmt.write_str(name)?;
+            self.fmt.write_str(": ")?;
+            value.fmt(self.fmt)
+        }
+    }
+
+    /// Ends the struct with `..` (fields not shown).
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.result.is_ok() {
+            self.result = if !self.has_fields {
+                self.fmt.write_str(" { .. }")
+            } else if self.fmt.alternate {
+                let mut on_newline = true;
+                let mut pad = PadAdapter {
+                    buf: &mut *self.fmt.out,
+                    on_newline: &mut on_newline,
+                };
+                match pad.write_str("..\n") {
+                    crate::result::Result::Ok(()) => self.fmt.write_str("}"),
+                    e => e,
+                }
+            } else {
+                self.fmt.write_str(", .. }")
+            };
+        }
+        self.result.clone()
+    }
+
+    /// Ends the struct.
     pub fn finish(&mut self) -> Result {
         if self.result.is_ok() && self.has_fields {
-            self.result = if self.fmt.alternate {
-                self.fmt.write_str("}")
-            } else {
-                self.fmt.write_str(" }")
-            };
+            self.result = self
+                .fmt
+                .write_str(if self.fmt.alternate { "}" } else { " }" });
         }
         self.result.clone()
     }
 }
 
-/// A helper to write the [`Debug`] output of a tuple struct.
-///
-/// Made by [`Formatter::debug_tuple`]: add the fields with
-/// [`field`](Self::field), then call [`finish`](Self::finish). It handles
-/// the pretty-printed form (`${x:#?}`), one field per line.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Foo(i32, String);
-///
-/// impl fmt::Debug for Foo {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         f.debug_tuple("Foo").field(&self.0).field(&self.1).finish()
-///     }
-/// }
-///
-/// let foo = Foo(10, "Hello World".to_string());
-/// assert_eq(`${foo:?}`.to_string(), "Foo(10, \"Hello World\")");
-/// assert_eq(
-///     `${foo:#?}`.to_string(),
-///     "Foo(\n    10,\n    \"Hello World\",\n)",
-/// );
-/// ```
-pub struct DebugTuple {
-    fmt: &mut Formatter,
+/// Formatter::debug_tuple's builder.
+pub struct DebugTuple<'b, 'a> {
+    fmt: &'b mut Formatter<'a>,
     result: Result,
     fields: usize,
     empty_name: bool,
 }
 
-impl DebugTuple {
-    /// Adds a field with the [`Debug`] output of `value`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Pair(i32, f64);
-    ///
-    /// impl fmt::Debug for Pair {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_tuple("Pair").field(&self.0).field(&self.1).finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Pair(1, 2.5):?}`.to_string(), "Pair(1, 2.5)");
-    /// ```
-    pub fn field(&mut self, value: &dyn Debug) -> &mut DebugTuple {
+impl<'b, 'a> DebugTuple<'b, 'a> {
+    /// Adds a field.
+    pub fn field(&mut self, value: &dyn Debug) -> &mut DebugTuple<'b, 'a> {
         if self.result.is_ok() {
-            self.result = if self.fmt.alternate {
-                let open = if self.fields > 0 {
-                    Ok(())
-                } else {
-                    self.fmt.write_str("(\n")
-                };
-                match open {
-                    Ok(_) => pretty_entry(self.fmt, "", value),
-                    Err(e) => Err(e),
-                }
-            } else {
-                let sep = if self.fields > 0 { ", " } else { "(" };
-                match self.fmt.write_str(sep) {
-                    Ok(_) => value.fmt(self.fmt),
-                    Err(e) => Err(e),
-                }
-            };
+            self.result = self.write_field(value);
         }
         self.fields += 1;
         self
     }
 
-    /// Finishes the output (writes the closing `)`) and returns any error
-    /// met while writing.
-    ///
-    /// A tuple with an empty name and one field is written as `(x,)`, as
-    /// Rust writes a one-element tuple.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct One(i32);
-    ///
-    /// impl fmt::Debug for One {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_tuple("").field(&self.0).finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${One(5):?}`.to_string(), "(5,)");
-    /// ```
-    pub fn finish(&mut self) -> Result {
-        if self.result.is_ok() && self.fields > 0 {
-            if self.fields == 1 && self.empty_name && !self.fmt.alternate {
-                self.result = self.fmt.write_str(",");
+    fn write_field(&mut self, value: &dyn Debug) -> Result {
+        if self.fmt.alternate {
+            if self.fields == 0 {
+                self.fmt.write_str("(\n")?;
             }
-            if self.result.is_ok() {
-                self.result = self.fmt.write_str(")");
+            pretty_entry(self.fmt, None, "", value)
+        } else {
+            self.fmt
+                .write_str(if self.fields == 0 { "(" } else { ", " })?;
+            value.fmt(self.fmt)
+        }
+    }
+
+    /// Ends the tuple (a one-element unnamed tuple with a comma, as Rust's).
+    pub fn finish(&mut self) -> Result {
+        if self.result.is_ok() {
+            if self.fields == 0 {
+                if self.empty_name {
+                    self.result = self.fmt.write_str("()");
+                }
+            } else {
+                if self.fields == 1 && self.empty_name && !self.fmt.alternate {
+                    self.result = self.fmt.write_str(",");
+                }
+                if self.result.is_ok() {
+                    self.result = self.fmt.write_str(")");
+                }
             }
         }
         self.result.clone()
     }
 }
 
-/// A helper to write the [`Debug`] output of a list.
-///
-/// Made by [`Formatter::debug_list`]: add the entries with
-/// [`entry`](Self::entry), then call [`finish`](Self::finish). It handles
-/// the pretty-printed form (`${x:#?}`), one entry per line.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Foo(Vec<i32>);
-///
-/// impl fmt::Debug for Foo {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         let mut list = f.debug_list();
-///         for x in self.0.iter() {
-///             list.entry(x);
-///         }
-///         list.finish()
-///     }
-/// }
-///
-/// let foo = Foo(Vec::from([10, 11]));
-/// assert_eq(`${foo:?}`.to_string(), "[10, 11]");
-/// assert_eq(`${foo:#?}`.to_string(), "[\n    10,\n    11,\n]");
-/// ```
-pub struct DebugList {
-    fmt: &mut Formatter,
+// What a list and a set write: entries, separated or one a line.
+struct DebugInner<'b, 'a> {
+    fmt: &'b mut Formatter<'a>,
     result: Result,
     has_fields: bool,
 }
 
-impl DebugList {
-    /// Adds an entry with the [`Debug`] output of `value`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32, String);
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_list().entry(&self.0).entry(&self.1).finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(10, "a".to_string()):?}`.to_string(), "[10, \"a\"]");
-    /// ```
-    pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugList {
+impl<'b, 'a> DebugInner<'b, 'a> {
+    fn entry(&mut self, value: &dyn Debug) {
         if self.result.is_ok() {
-            self.result = if self.fmt.alternate {
-                let open = if self.has_fields {
-                    Ok(())
-                } else {
-                    self.fmt.write_str("\n")
-                };
-                match open {
-                    Ok(_) => pretty_entry(self.fmt, "", value),
-                    Err(e) => Err(e),
-                }
-            } else {
-                let sep = if self.has_fields {
-                    self.fmt.write_str(", ")
-                } else {
-                    Ok(())
-                };
-                match sep {
-                    Ok(_) => value.fmt(self.fmt),
-                    Err(e) => Err(e),
-                }
-            };
+            self.result = self.write_entry(value);
         }
         self.has_fields = true;
-        self
     }
 
-    /// Finishes the output (writes the closing `]`) and returns any error
-    /// met while writing.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Empty;
-    ///
-    /// impl fmt::Debug for Empty {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_list().finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Empty:?}`.to_string(), "[]");
-    /// ```
-    pub fn finish(&mut self) -> Result {
+    fn write_entry(&mut self, value: &dyn Debug) -> Result {
+        if self.fmt.alternate {
+            if !self.has_fields {
+                self.fmt.write_str("\n")?;
+            }
+            pretty_entry(self.fmt, None, "", value)
+        } else {
+            if self.has_fields {
+                self.fmt.write_str(", ")?;
+            }
+            value.fmt(self.fmt)
+        }
+    }
+
+    fn finish(&mut self, close: &str) -> Result {
         if self.result.is_ok() {
-            self.result = self.fmt.write_str("]");
+            self.result = self.fmt.write_str(close);
         }
         self.result.clone()
     }
 }
 
-/// A helper to write the [`Debug`] output of a set.
-///
-/// Made by [`Formatter::debug_set`]: add the entries with
-/// [`entry`](Self::entry), then call [`finish`](Self::finish). Unlike
-/// Rust's, it writes the entries on one line in the pretty-printed form
-/// (`${x:#?}`) too.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Foo(Vec<i32>);
-///
-/// impl fmt::Debug for Foo {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         let mut set = f.debug_set();
-///         for x in self.0.iter() {
-///             set.entry(x);
-///         }
-///         set.finish()
-///     }
-/// }
-///
-/// let foo = Foo(Vec::from([10, 11]));
-/// assert_eq(`${foo:?}`.to_string(), "{10, 11}");
-/// assert_eq(`${foo:#?}`.to_string(), "{10, 11}");
-/// ```
-pub struct DebugSet {
-    fmt: &mut Formatter,
-    result: Result,
-    has_fields: bool,
+/// Formatter::debug_list's builder.
+pub struct DebugList<'b, 'a> {
+    inner: DebugInner<'b, 'a>,
 }
 
-impl DebugSet {
-    /// Adds an entry with the [`Debug`] output of `value`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo(i32, String);
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_set().entry(&self.0).entry(&self.1).finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo(10, "a".to_string()):?}`.to_string(), "{10, \"a\"}");
-    /// ```
-    pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugSet {
+impl<'b, 'a> DebugList<'b, 'a> {
+    /// Adds an entry.
+    pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugList<'b, 'a> {
+        self.inner.entry(value);
+        self
+    }
+
+    /// Adds the entries of an iterator.
+    pub fn entries<D: Debug, I: crate::iter::IntoIterator<Item = D>>(
+        &mut self,
+        entries: I,
+    ) -> &mut DebugList<'b, 'a> {
+        for e in entries {
+            self.inner.entry(&e);
+        }
+        self
+    }
+
+    /// Ends the list.
+    pub fn finish(&mut self) -> Result {
+        self.inner.finish("]")
+    }
+}
+
+/// Formatter::debug_set's builder.
+pub struct DebugSet<'b, 'a> {
+    inner: DebugInner<'b, 'a>,
+}
+
+impl<'b, 'a> DebugSet<'b, 'a> {
+    /// Adds an entry.
+    pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugSet<'b, 'a> {
+        self.inner.entry(value);
+        self
+    }
+
+    /// Adds the entries of an iterator.
+    pub fn entries<D: Debug, I: crate::iter::IntoIterator<Item = D>>(
+        &mut self,
+        entries: I,
+    ) -> &mut DebugSet<'b, 'a> {
+        for e in entries {
+            self.inner.entry(&e);
+        }
+        self
+    }
+
+    /// Ends the set.
+    pub fn finish(&mut self) -> Result {
+        self.inner.finish("}")
+    }
+}
+
+/// Formatter::debug_map's builder.
+pub struct DebugMap<'b, 'a> {
+    fmt: &'b mut Formatter<'a>,
+    result: Result,
+    has_fields: bool,
+    has_key: bool,
+}
+
+impl<'b, 'a> DebugMap<'b, 'a> {
+    /// Adds an entry.
+    pub fn entry(&mut self, key: &dyn Debug, value: &dyn Debug) -> &mut DebugMap<'b, 'a> {
         if self.result.is_ok() {
-            let sep = if self.has_fields {
-                self.fmt.write_str(", ")
-            } else {
-                Ok(())
-            };
-            self.result = match sep {
-                Ok(_) => value.fmt(self.fmt),
-                Err(e) => Err(e),
-            };
+            self.result = self.write_entry(key, value);
         }
         self.has_fields = true;
         self
     }
 
-    /// Finishes the output (writes the closing `}`) and returns any error
-    /// met while writing.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Empty;
-    ///
-    /// impl fmt::Debug for Empty {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_set().finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Empty:?}`.to_string(), "{}");
-    /// ```
+    fn write_entry(&mut self, key: &dyn Debug, value: &dyn Debug) -> Result {
+        if self.fmt.alternate {
+            if !self.has_fields {
+                self.fmt.write_str("\n")?;
+            }
+            pretty_entry(self.fmt, Some(key), "", value)
+        } else {
+            if self.has_fields {
+                self.fmt.write_str(", ")?;
+            }
+            key.fmt(self.fmt)?;
+            self.fmt.write_str(": ")?;
+            value.fmt(self.fmt)
+        }
+    }
+
+    /// Adds the (key, value) entries of an iterator.
+    pub fn entries<K: Debug, V: Debug, I: crate::iter::IntoIterator<Item = (K, V)>>(
+        &mut self,
+        entries: I,
+    ) -> &mut DebugMap<'b, 'a> {
+        for (k, v) in entries {
+            self.entry(&k, &v);
+        }
+        self
+    }
+
+    /// Ends the map.
     pub fn finish(&mut self) -> Result {
         if self.result.is_ok() {
             self.result = self.fmt.write_str("}");
@@ -1498,412 +703,388 @@ impl DebugSet {
     }
 }
 
-/// A helper to write the [`Debug`] output of a map.
-///
-/// Made by [`Formatter::debug_map`]: add the entries with
-/// [`entry`](Self::entry), then call [`finish`](Self::finish). Unlike
-/// Rust's, it writes the entries on one line in the pretty-printed form
-/// (`${x:#?}`) too, and has no separate `key` and `value` methods.
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Foo(Vec<(String, i32)>);
-///
-/// impl fmt::Debug for Foo {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         let mut map = f.debug_map();
-///         for (k, v) in self.0.iter() {
-///             map.entry(k, v);
-///         }
-///         map.finish()
-///     }
-/// }
-///
-/// let foo = Foo(Vec::from([("A".to_string(), 10), ("B".to_string(), 11)]));
-/// assert_eq(`${foo:?}`.to_string(), "{\"A\": 10, \"B\": 11}");
-/// ```
-pub struct DebugMap {
-    fmt: &mut Formatter,
-    result: Result,
-    has_fields: bool,
-}
-
-impl DebugMap {
-    /// Adds an entry: the [`Debug`] output of `key`, `: `, and that of
-    /// `value`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Foo;
-    ///
-    /// impl fmt::Debug for Foo {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_map()
-    ///             .entry(&"whole", &1)
-    ///             .entry(&"half", &0.5)
-    ///             .finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Foo:?}`.to_string(), "{\"whole\": 1, \"half\": 0.5}");
-    /// ```
-    pub fn entry(&mut self, key: &dyn Debug, value: &dyn Debug) -> &mut DebugMap {
-        if self.result.is_ok() {
-            let sep = if self.has_fields {
-                self.fmt.write_str(", ")
-            } else {
-                Ok(())
-            };
-            self.result = match sep {
-                Ok(_) => match key.fmt(self.fmt) {
-                    Ok(_) => match self.fmt.write_str(": ") {
-                        Ok(_) => value.fmt(self.fmt),
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
-        }
-        self.has_fields = true;
-        self
-    }
-
-    /// Finishes the output (writes the closing `}`) and returns any error
-    /// met while writing.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Empty;
-    ///
-    /// impl fmt::Debug for Empty {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_map().finish()
-    ///     }
-    /// }
-    ///
-    /// assert_eq(`${Empty:?}`.to_string(), "{}");
-    /// ```
-    pub fn finish(&mut self) -> Result {
-        if self.result.is_ok() {
-            self.result = self.fmt.write_str("}");
-        }
-        self.result.clone()
-    }
-}
-
-/// Format trait for an empty format, `${x}`.
-///
-/// `Display` is for user-facing output: there is no derive for it, it is
-/// written by hand. Implementing it also gives the type a `to_string()`
-/// method (through [`ToString`](crate::string::ToString)).
-///
-/// Numbers, `bool`, `char`, `str` and [`String`] implement it; floats with
-/// no fractional part print without a `.0` (`1.0` prints as `1`).
-///
-/// # Examples
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Point {
-///     x: i32,
-///     y: i32,
-/// }
-///
-/// impl fmt::Display for Point {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         f.write_fmt(`(${self.x}, ${self.y})`)
-///     }
-/// }
-///
-/// let origin = Point { x: 0, y: 0 };
-/// assert_eq(
-///     `The origin is: ${origin}`.to_string(),
-///     "The origin is: (0, 0)",
-/// );
-/// assert_eq(origin.to_string(), "(0, 0)");
-/// ```
+/// Formatting for the user: `${x}`.
 pub trait Display {
-    /// Formats the value using the given formatter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] only when the formatter's output fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Position {
-    ///     longitude: f32,
-    ///     latitude: f32,
-    /// }
-    ///
-    /// impl fmt::Display for Position {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.write_fmt(`(${self.longitude}, ${self.latitude})`)
-    ///     }
-    /// }
-    ///
-    /// let p = Position {
-    ///     longitude: 1.987,
-    ///     latitude: 2.983,
-    /// };
-    /// assert_eq(`${p}`.to_string(), "(1.987, 2.983)");
-    /// ```
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `?` formatting, `${x:?}`: output for programmers, when debugging.
-///
-/// `Debug` is usually derived with `#[derive(Debug)]`: a struct prints as
-/// `Name { field: value, .. }`, a tuple struct as `Name(value, ..)`, an
-/// enum as its variant. The `#` flag (`${x:#?}`) pretty-prints over several
-/// lines, indented. To implement it by hand, use the builders
-/// [`Formatter::debug_struct`], [`debug_tuple`](Formatter::debug_tuple),
-/// [`debug_list`](Formatter::debug_list),
-/// [`debug_set`](Formatter::debug_set) and
-/// [`debug_map`](Formatter::debug_map).
-///
-/// Numbers, `bool`, `char`, `str` (quoted and escaped), tuples, arrays,
-/// slices and the std types implement it.
-///
-/// # Examples
-///
-/// Deriving an implementation:
-///
-/// ```
-/// #[derive(Debug)]
-/// struct Point {
-///     x: i32,
-///     y: i32,
-/// }
-///
-/// let origin = Point { x: 0, y: 0 };
-/// assert_eq(
-///     `The origin is: ${origin:?}`.to_string(),
-///     "The origin is: Point { x: 0, y: 0 }",
-/// );
-/// assert_eq(
-///     `${origin:#?}`.to_string(),
-///     "Point {\n    x: 0,\n    y: 0,\n}",
-/// );
-/// ```
-///
-/// Implementing it by hand:
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Point {
-///     x: i32,
-///     y: i32,
-/// }
-///
-/// impl fmt::Debug for Point {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         f.debug_struct("Point")
-///             .field("x", &self.x)
-///             .field("y", &self.y)
-///             .finish()
-///     }
-/// }
-///
-/// let origin = Point { x: 0, y: 0 };
-/// assert_eq(`${origin:?}`.to_string(), "Point { x: 0, y: 0 }");
-/// ```
+/// Formatting for the programmer: `${x:?}`.
 pub trait Debug {
-    /// Formats the value using the given formatter.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] only when the formatter's output fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::fmt;
-    ///
-    /// struct Position {
-    ///     longitude: f32,
-    ///     latitude: f32,
-    /// }
-    ///
-    /// impl fmt::Debug for Position {
-    ///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    ///         f.debug_tuple("")
-    ///             .field(&self.longitude)
-    ///             .field(&self.latitude)
-    ///             .finish()
-    ///     }
-    /// }
-    ///
-    /// let p = Position {
-    ///     longitude: 1.987,
-    ///     latitude: 2.983,
-    /// };
-    /// assert_eq(`${p:?}`.to_string(), "(1.987, 2.983)");
-    /// ```
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `x` formatting, `${x:x}`: lowercase hexadecimal.
-///
-/// Integers implement it; negative signed integers are formatted as their
-/// two's complement. The `#` flag adds a `0x` prefix.
-///
-/// # Examples
-///
-/// ```
-/// let x = 42;
-/// assert_eq(`${x:x}`.to_string(), "2a");
-/// assert_eq(`${x:#x}`.to_string(), "0x2a");
-/// assert_eq(`${-16i32:x}`.to_string(), "fffffff0");
-/// ```
-///
-/// Implementing it for a type, delegating to the integer's implementation
-/// so that the format options apply:
-///
-/// ```
-/// use std::fmt;
-///
-/// struct Length(i32);
-///
-/// impl fmt::LowerHex for Length {
-///     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-///         fmt::LowerHex::fmt(&self.0, f)
-///     }
-/// }
-///
-/// let l = Length(9);
-/// assert_eq(`${l:x}`.to_string(), "9");
-/// assert_eq(`${l:#06x}`.to_string(), "0x0009");
-/// ```
+/// `${x:x}`.
 pub trait LowerHex {
-    /// Formats the value using the given formatter.
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `X` formatting, `${x:X}`: uppercase hexadecimal.
-///
-/// Integers implement it; negative signed integers are formatted as their
-/// two's complement. The `#` flag adds a `0x` prefix.
-///
-/// # Examples
-///
-/// ```
-/// let x = 255;
-/// assert_eq(`${x:X}`.to_string(), "FF");
-/// assert_eq(`${x:#X}`.to_string(), "0xFF");
-/// ```
+/// `${x:X}`.
 pub trait UpperHex {
-    /// Formats the value using the given formatter.
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `o` formatting, `${x:o}`: octal.
-///
-/// Integers implement it; negative signed integers are formatted as their
-/// two's complement. The `#` flag adds a `0o` prefix.
-///
-/// # Examples
-///
-/// ```
-/// let x = 42;
-/// assert_eq(`${x:o}`.to_string(), "52");
-/// assert_eq(`${x:#o}`.to_string(), "0o52");
-/// ```
+/// `${x:o}`.
 pub trait Octal {
-    /// Formats the value using the given formatter.
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `b` formatting, `${x:b}`: binary.
-///
-/// Integers implement it; negative signed integers are formatted as their
-/// two's complement. The `#` flag adds a `0b` prefix.
-///
-/// # Examples
-///
-/// ```
-/// let x = 42;
-/// assert_eq(`${x:b}`.to_string(), "101010");
-/// assert_eq(`${x:#b}`.to_string(), "0b101010");
-/// assert_eq(`${5u8:08b}`.to_string(), "00000101");
-/// ```
+/// `${x:b}`.
 pub trait Binary {
-    /// Formats the value using the given formatter.
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `e` formatting, `${x:e}`: scientific notation with a lowercase `e`.
-///
-/// Floats implement it.
-///
-/// # Examples
-///
-/// ```
-/// let x = 42.0;
-/// assert_eq(`${x:e}`.to_string(), "4.2e1");
-/// assert_eq(`${1234.5:.2e}`.to_string(), "1.23e3");
-/// ```
+/// `${x:e}`.
 pub trait LowerExp {
-    /// Formats the value using the given formatter.
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `E` formatting, `${x:E}`: scientific notation with an uppercase `E`.
-///
-/// Floats implement it.
-///
-/// # Examples
-///
-/// ```
-/// let x = 42.0;
-/// assert_eq(`${x:E}`.to_string(), "4.2E1");
-/// ```
+/// `${x:E}`.
 pub trait UpperExp {
-    /// Formats the value using the given formatter.
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-impl Display for Arguments {
-    fn fmt(&self, f: &mut Formatter) -> Result {
-        write(
-            f.out,
-            Arguments {
-                pieces: self.pieces,
-            },
+/// What the compiler's impls for primitive types and template strings
+/// call (mir/shims.navi, mir/closure.navi).
+#[doc(hidden)]
+pub mod rt {
+    use super::{Debug, Display, Formatter, Result};
+    use crate::marker::PhantomData;
+
+    /// A template string hole's value, borrowed for 'a (as Rust's
+    /// fmt::rt::Argument: the lifetime is the new_* functions' signatures'),
+    /// and the function that formats it as the hole's trait says.
+    #[derive(Clone, Copy)]
+    pub struct Argument<'a> {
+        pub(crate) value: *const u8,
+        pub(crate) formatter: fn(*const u8, &mut Formatter) -> Result,
+        _marker: PhantomData<&'a ()>,
+    }
+
+    pub fn new_display<'a, T: Display>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_display::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_display<T: Display>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_debug<'a, T: Debug>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_debug::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_debug<T: Debug>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_lower_hex<'a, T: super::LowerHex>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_lower_hex::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_lower_hex<T: super::LowerHex>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_upper_hex<'a, T: super::UpperHex>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_upper_hex::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_upper_hex<T: super::UpperHex>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_octal<'a, T: super::Octal>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_octal::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_octal<T: super::Octal>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_binary<'a, T: super::Binary>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_binary::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_binary<T: super::Binary>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_lower_exp<'a, T: super::LowerExp>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_lower_exp::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_lower_exp<T: super::LowerExp>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_upper_exp<'a, T: super::UpperExp>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_upper_exp::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_upper_exp<T: super::UpperExp>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    // The first n chars of s.
+    pub(crate) fn prefix_chars(s: &str, n: usize) -> &str {
+        let b = s.as_bytes();
+        let mut i = 0;
+        let mut k = 0;
+        while i < b.len() {
+            if b[i] & 0xC0 != 0x80 {
+                if k == n {
+                    break;
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        unsafe { crate::intrinsics::str_from_raw(s.as_ptr(), i) }
+    }
+
+    // The number of chars in s.
+    pub(crate) fn count_chars(s: &str) -> usize {
+        let b = s.as_bytes();
+        let mut i = 0;
+        let mut k = 0;
+        while i < b.len() {
+            if b[i] & 0xC0 != 0x80 {
+                k += 1;
+            }
+            i += 1;
+        }
+        k
+    }
+
+    // v in base radix (its digits at buf's end), then padded.
+    fn digits(
+        f: &mut Formatter,
+        nonneg: bool,
+        prefix: &str,
+        v: u64,
+        radix: u64,
+        upper: bool,
+    ) -> Result {
+        let mut buf = [0u8; 64];
+        let mut i = 64;
+        let mut x = v;
+        loop {
+            i -= 1;
+            let d = (x % radix) as u8;
+            buf[i] = if d < 10 {
+                b'0' + d
+            } else if upper {
+                b'A' + d - 10
+            } else {
+                b'a' + d - 10
+            };
+            x = x / radix;
+            if x == 0 {
+                break;
+            }
+        }
+        let s = unsafe { crate::intrinsics::str_from_raw(buf.as_ptr().add(i), 64 - i) };
+        f.pad_integral(nonneg, prefix, s)
+    }
+
+    pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result {
+        digits(f, true, "", v, 10, false)
+    }
+
+    pub fn fmt_i64(v: i64, f: &mut Formatter) -> Result {
+        if v >= 0 {
+            return digits(f, true, "", v as u64, 10, false);
+        }
+        // -(v + 1) + 1 avoids overflow for i64::MIN.
+        digits(f, false, "", (-(v + 1)) as u64 + 1, 10, false)
+    }
+
+    pub fn fmt_radix(v: u64, radix: u64, upper: bool, prefix: &str, f: &mut Formatter) -> Result {
+        digits(f, true, prefix, v, radix, upper)
+    }
+
+    pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result {
+        f.pad_integral(true, "", crate::rt::int128::digits(v, 10, false).as_str())
+    }
+
+    pub fn fmt_i128(v: i128, f: &mut Formatter) -> Result {
+        f.pad_integral(
+            !crate::rt::int128::is_neg(v),
+            "",
+            crate::rt::int128::digits_i(v).as_str(),
         )
     }
-}
 
-impl Debug for Arguments {
-    fn fmt(&self, f: &mut Formatter) -> Result {
-        write(
-            f.out,
-            Arguments {
-                pieces: self.pieces,
-            },
+    pub fn fmt_radix128(
+        v: u128,
+        radix: u64,
+        upper: bool,
+        prefix: &str,
+        f: &mut Formatter,
+    ) -> Result {
+        f.pad_integral(
+            true,
+            prefix,
+            crate::rt::int128::digits(v, radix, upper).as_str(),
         )
     }
-}
 
-impl Display for Error {
-    fn fmt(&self, f: &mut Formatter) -> Result {
-        f.pad("an error occurred when formatting an argument")
+    /// A float (as f64) in style 0 Display, 1 Debug, 2 LowerExp, 3
+    /// UpperExp (+16: an f32's shortest digits).
+    pub fn fmt_float(v: f64, style: u8, f: &mut Formatter) -> Result {
+        let (prec, has_prec) = match f.precision() {
+            Some(p) => (p, true),
+            None => (0, false),
+        };
+        // The shortest digits (at most 17) of a value written without an
+        // exponent from 1e-7 to 1e21, or with one: a small buffer to clear.
+        let a = if v < 0.0 { -v } else { v };
+        if !has_prec && (style & 15 >= 2 || a == 0.0 || a >= 1e-7 && a < 1e21 || a != a) {
+            let mut buf = [0u8; 64];
+            let n = crate::rt::fmt_float(v, 0, false, style, buf.as_mut_ptr());
+            return pad_float(f, unsafe {
+                crate::intrinsics::str_from_raw(buf.as_ptr(), n)
+            });
+        }
+        let mut buf = [0u8; 1100];
+        let n = crate::rt::fmt_float(v, prec, has_prec, style, buf.as_mut_ptr());
+        pad_float(f, unsafe {
+            crate::intrinsics::str_from_raw(buf.as_ptr(), n)
+        })
+    }
+
+    fn pad_float(f: &mut Formatter, s: &str) -> Result {
+        if s.len() > 0 && s.as_bytes()[0] == b'-' {
+            f.pad_integral(false, "", &s[1..])
+        } else {
+            f.pad_integral(true, "", s)
+        }
+    }
+
+    pub fn fmt_bool(v: bool, f: &mut Formatter) -> Result {
+        f.pad(if v { "true" } else { "false" })
+    }
+
+    // c in UTF-8 (its length in buf).
+    pub(crate) fn utf8(c: char, buf: &mut [u8; 4]) -> usize {
+        let c = c as u32;
+        if c < 0x80 {
+            buf[0] = c as u8;
+            1
+        } else if c < 0x800 {
+            buf[0] = (0xC0 | (c >> 6)) as u8;
+            buf[1] = (0x80 | (c & 0x3F)) as u8;
+            2
+        } else if c < 0x10000 {
+            buf[0] = (0xE0 | (c >> 12)) as u8;
+            buf[1] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+            buf[2] = (0x80 | (c & 0x3F)) as u8;
+            3
+        } else {
+            buf[0] = (0xF0 | (c >> 18)) as u8;
+            buf[1] = (0x80 | ((c >> 12) & 0x3F)) as u8;
+            buf[2] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+            buf[3] = (0x80 | (c & 0x3F)) as u8;
+            4
+        }
+    }
+
+    pub fn fmt_char(c: char, f: &mut Formatter) -> Result {
+        let mut buf = [0u8; 4];
+        let n = utf8(c, &mut buf);
+        f.pad(unsafe { crate::intrinsics::str_from_raw(buf.as_ptr(), n) })
+    }
+
+    // c escaped as Debug writes it, quote being the one around it.
+    fn escape(c: char, quote: char, f: &mut Formatter) -> Result {
+        if c == '\n' {
+            f.write_str("\\n")
+        } else if c == '\r' {
+            f.write_str("\\r")
+        } else if c == '\t' {
+            f.write_str("\\t")
+        } else if c == '\\' {
+            f.write_str("\\\\")
+        } else if c == '\0' {
+            f.write_str("\\0")
+        } else if c == quote {
+            f.write_str("\\")?;
+            f.out.write_char(c)
+        } else {
+            f.out.write_char(c)
+        }
+    }
+
+    pub fn debug_char(c: char, f: &mut Formatter) -> Result {
+        f.write_str("'")?;
+        escape(c, '\'', f)?;
+        f.write_str("'")
+    }
+
+    pub fn debug_str(v: &str, f: &mut Formatter) -> Result {
+        f.write_str("\"")?;
+        let b = v.as_bytes();
+        let mut i = 0;
+        let mut start = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\n' || c == b'\r' || c == b'\t' || c == b'\\' || c == 0 || c == b'"' {
+                f.write_str(unsafe {
+                    crate::intrinsics::str_from_raw(b.as_ptr().add(start), i - start)
+                })?;
+                escape(c as char, '"', f)?;
+                start = i + 1;
+            }
+            i += 1;
+        }
+        f.write_str(unsafe {
+            crate::intrinsics::str_from_raw(b.as_ptr().add(start), b.len() - start)
+        })?;
+        f.write_str("\"")
+    }
+
+    pub fn debug_slice<T: Debug>(s: &[T], f: &mut Formatter) -> Result {
+        let mut l = f.debug_list();
+        let mut i = 0;
+        while i < s.len() {
+            l.entry(&s[i]);
+            i += 1;
+        }
+        l.finish()
+    }
+
+    pub fn debug_unit(f: &mut Formatter) -> Result {
+        f.write_str("()")
     }
 }
-
-impl crate::error::Error for Error {}

@@ -6,10 +6,7 @@ use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def, Node},
     syntax::{
-        ast::{
-            self, Expr, ExprKind, FieldInit, LitKind, MatchArm, SelectArm, Stmt, StructKind,
-            TemplatePart,
-        },
+        ast::{self, Expr, ExprKind, FieldInit, LitKind, MatchArm, Stmt, StructKind, TemplatePart},
         source::Pos,
         token::{self, kind_name},
     },
@@ -423,7 +420,6 @@ impl FnCtx {
                 *body,
                 h,
             ),
-            ExprKind::Select { pos, arms } => self.select_expr(*pos, arms, hint),
             ExprKind::Async { pos, body, .. } => self.async_block(x.id, *pos, *body, h),
             ExprKind::Await { x: inner, pos } => self.await_expr(*inner, *pos),
             ExprKind::Bad(_) => self.ctx().err,
@@ -865,22 +861,9 @@ impl FnCtx {
             true
         } else if f.kind == K_REF && t.kind == K_PTR {
             self.inf.try_unify(f.el(), t.el()) && (f.is_mut || !t.is_mut)
-        } else if f.kind == K_PTR && is_int_t(t) {
-            // In std a pointer becomes an integer only through
-            // std::ptr::untraced (an intrinsic), which says the address is
-            // no object's (C memory, the stack, a static, a number): an
-            // integer is no root, the collector and stack moves see pointers
-            // only (docs/rtframes.md). Arithmetic on an object's address
-            // stays a pointer (byte_add). (Not with ownership semantics:
-            // no collector.)
-            if self.owner.krate.is_std && !self.owner.krate.ownership {
-                self.errorf(
-                    ty.pos(),
-                    "in std a pointer becomes an integer only through std::ptr::untraced (an address that is no object's) or stays a pointer (byte_add): an integer keeps nothing alive (docs/rtframes.md)".to_string(),
-                );
-            }
-            true
-        } else if f.kind == K_PTR && t.kind == K_PTR || is_int_t(f) && t.kind == K_PTR {
+        } else if f.kind == K_PTR && (is_int_t(t) || t.kind == K_PTR)
+            || is_int_t(f) && t.kind == K_PTR
+        {
             true
         } else if f.kind == K_ADT && is_int_t(t) {
             let ai = self.c.adt(f.d());
@@ -1002,9 +985,9 @@ impl FnCtx {
             }
             if let Some(sig) = self.callable_sig(ft) {
                 ft = sig;
-            } else if self.owner.krate.ownership {
-                // (Ownership semantics: what Deref reaches, Box<dyn Fn(..)>,
-                // as Rust's impl Fn for Box<F>.)
+            } else {
+                // What Deref reaches, Box<dyn Fn(..)>, as Rust's impl Fn for
+                // Box<F>.
                 let steps = self.autoderef(ft, false);
                 let mut i = 1;
                 while i < steps.len() {
@@ -1029,24 +1012,18 @@ impl FnCtx {
         }
         let ret = ft.ret.unwrap();
         // The arguments' expected types if the expected result says them
-        // (ownership semantics, as rustc: only a hint; the result coerces
-        // to what is expected after, Box::new(x) to Box<dyn Trait>).
+        // (as rustc: only a hint; the result coerces to what is expected
+        // after, Box::new(x) to Box<dyn Trait>).
         let mut expect: Vec<Ref<Type>> = Vec::new();
         if let Some(ht) = hint {
             if self.inf.shallow(ret).kind != K_NEVER {
-                if self.owner.krate.ownership {
-                    let n = self.inf.snapshot();
-                    if self.inf.try_unify(ret, ht) {
-                        for e in ft.elems.iter() {
-                            expect.push(self.inf.resolve(*e));
-                        }
+                let n = self.inf.snapshot();
+                if self.inf.try_unify(ret, ht) {
+                    for e in ft.elems.iter() {
+                        expect.push(self.inf.resolve(*e));
                     }
-                    self.inf.rollback(n);
-                } else {
-                    // Let the expected result guide inference of generic
-                    // parameters.
-                    self.inf.try_unify(ret, ht);
                 }
+                self.inf.rollback(n);
             }
         }
         if args.len() != ft.elems.len() && !(args.len() > ft.elems.len() && self.c_variadic(fun)) {
@@ -1071,9 +1048,7 @@ impl FnCtx {
                 self.check(args[i], ft.elems[i]);
             } else {
                 let at = self.infer(args[i], None);
-                if self.owner.krate.ownership {
-                    self.check_variadic_arg(args[i], at);
-                }
+                self.check_variadic_arg(args[i], at);
             }
             i += 1;
         }
@@ -1825,10 +1800,6 @@ impl FnCtx {
         body: Ref<Expr>,
         h: Option<Ref<Type>>,
     ) -> Ref<Type> {
-        if !self.owner.krate.ownership {
-            self.errorf(at, "async needs ownership semantics".to_string());
-            return self.ctx().err;
-        }
         // (The Output the expected type says: impl Future<Output = T>, an
         // async fn's.)
         let ret = match h {
@@ -2098,7 +2069,7 @@ impl FnCtx {
             None => (0, 0),
         };
         let key = (line as i32) * 4096 + col as i32;
-        let once = owner.krate.ownership && self.moves_captures(id, body);
+        let once = self.moves_captures(id, body);
         if is_async {
             let kind: IntKind = if once {
                 5
@@ -2758,64 +2729,6 @@ impl FnCtx {
         None
     }
 
-    fn select_expr(
-        &mut self,
-        pos: Pos,
-        arms: &Vec<Ref<SelectArm>>,
-        hint: Option<Ref<Type>>,
-    ) -> Ref<Type> {
-        let mut result: Option<Ref<Type>> = None;
-        if let Some(ht) = hint {
-            if self.inf.shallow(ht).kind != K_INFER {
-                result = Some(ht);
-            }
-        }
-        let mut defaults = 0;
-        for arm in arms.iter() {
-            if arm.is_default {
-                defaults += 1;
-            } else {
-                let op = arm.op.unwrap();
-                let t = self.infer(op, None);
-                if let ExprKind::MethodCall { name, .. } = &op.kind {
-                    if name.value != "recv" && name.value != "send" {
-                        self.errorf(
-                            name.pos,
-                            "select cases must call recv() or send() on a channel".to_string(),
-                        );
-                    }
-                }
-                if let Some(p) = arm.pat {
-                    self.check_pat(p, t, false);
-                }
-                if let Some(g) = arm.guard {
-                    let b = self.ctx().bool_;
-                    self.check(g, b);
-                }
-            }
-            let t = self.infer(arm.body, result);
-            match result {
-                None => {
-                    if self.inf.shallow(t).kind != K_NEVER {
-                        result = Some(t);
-                    }
-                }
-                Some(r) => {
-                    if !self.coerce(Some(arm.body), t, r) {
-                        self.mismatch(arm.body.pos(), r, t);
-                    }
-                }
-            }
-        }
-        if defaults > 1 {
-            self.errorf(pos, "select can have at most one default case".to_string());
-        }
-        match result {
-            Some(r) => r,
-            None => self.ctx().never,
-        }
-    }
-
     // --- Blocks and statements -----------------------------------------------
 
     /// Type-checks the block expression x (without recording its type).
@@ -2884,10 +2797,6 @@ impl FnCtx {
                     if self.inf.shallow(t).kind == K_NEVER {
                         diverges = true;
                     }
-                }
-                Stmt::Defer { pos, x: e } => {
-                    self.cur_pos = *pos;
-                    self.infer(*e, None);
                 }
                 _ => {}
             }
@@ -2963,10 +2872,9 @@ impl FnCtx {
             self.errorf(x.pos(), "invalid left-hand side of assignment".to_string());
             return;
         }
-        // (Ownership semantics: a local, or a part of one, that is not mut
-        // may still be initialized once; the move checker decides, as
-        // rustc's borrow checker does.)
-        if self.owner.krate.ownership && self.local_part(x) {
+        // A local, or a part of one, that is not mut may still be initialized
+        // once; the move checker decides, as rustc's borrow checker does.
+        if self.local_part(x) {
             return;
         }
         let (ok, why) = self.is_mut_place(x);

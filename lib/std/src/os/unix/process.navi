@@ -3,7 +3,10 @@
 //! [`ExitStatusExt`] reads a raw wait status: the signal that ended a process
 //! and whether it dumped core.
 
-use crate::process::ExitStatus;
+use crate::{
+    option::Option::{self, None, Some},
+    process::ExitStatus,
+};
 
 /// Unix-specific extensions to [`ExitStatus`].
 ///
@@ -16,7 +19,13 @@ use crate::process::ExitStatus;
 /// use std::{os::unix::process::ExitStatusExt, process::Command};
 ///
 /// fn main() -> std::io::Result<()> {
-///     let status = Command::new("sh").arg("-c").arg("kill -9 $$").status()?;
+///     let status = std::task::block_on(async {
+///         Command::new("sh")
+///             .arg("-c")
+///             .arg("kill -9 $$")
+///             .status()
+///             .await
+///     })?;
 ///     assert_eq(status.signal(), Some(9));
 ///     assert_eq(status.code(), None);
 ///     Ok(())
@@ -95,7 +104,7 @@ impl ExitStatusExt for ExitStatus {
     }
 
     fn core_dumped(&self) -> bool {
-        self.signal().is_some() && self.raw & 0x80 != 0
+        ExitStatusExt::signal(self).is_some() && self.raw & 0x80 != 0
     }
 
     fn into_raw(self) -> i32 {

@@ -206,18 +206,6 @@ impl Facts {
                         }
                     }
                     Stmt::SetDiscr { place, .. } => self.write(place, bi, si as i64),
-                    Stmt::Box { local, .. } => self.writes[*local].push(Write {
-                        fields: Vec::new(),
-                        deeper: false,
-                        block: bi,
-                        stmt: -2,
-                    }),
-                    Stmt::PushDefer { fn_op, args } => {
-                        self.use_op(fn_op);
-                        for o in args.iter() {
-                            self.use_op(o);
-                        }
-                    }
                     _ => {}
                 }
                 si += 1;
@@ -406,21 +394,12 @@ impl visit::Visitor for EnvUses {
             self.ok = false;
         }
     }
-
-    fn boxed(&mut self, l: usize) {
-        if l == 1 {
-            self.ok = false;
-        }
-    }
 }
 
 fn env_fields_only(cf: Mut<Func>) -> bool {
     let mut v = EnvUses { ok: true };
     for b in cf.blocks.iter() {
         for s in b.stmts.iter() {
-            if let Stmt::PushDefer { .. } = s {
-                return false;
-            }
             visit::walk_stmt(&mut v, s);
         }
         visit::walk_term(&mut v, &b.term);
@@ -470,7 +449,6 @@ pub fn known_calls<F: FnMut(Mut<Func>) -> bool>(f: Mut<Func>, mut ok: F) -> Vec<
             match s {
                 Stmt::Assign { place, .. } => counts[place.local] += 1,
                 Stmt::SetDiscr { place, .. } => counts[place.local] += 1,
-                Stmt::Box { local, .. } => counts[*local] += 1,
                 _ => {}
             }
         }

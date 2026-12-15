@@ -475,38 +475,6 @@ impl Dumper {
                 self.expr(*body);
                 self.w(")");
             }
-            ExprKind::Select { arms, .. } => {
-                self.w("(select");
-                for a in arms.iter() {
-                    self.w(" ");
-                    if a.is_default {
-                        self.list1("default", a.body);
-                    } else if let Some(p) = a.pat {
-                        self.w("(recv ");
-                        self.pat(p);
-                        self.w(" ");
-                        self.opt_expr(a.op);
-                        if let Some(g) = a.guard {
-                            self.w(" if ");
-                            self.expr(g);
-                        }
-                        self.w(" ");
-                        self.expr(a.body);
-                        self.w(")");
-                    } else {
-                        self.w("(case ");
-                        self.opt_expr(a.op);
-                        if let Some(g) = a.guard {
-                            self.w(" if ");
-                            self.expr(g);
-                        }
-                        self.w(" ");
-                        self.expr(a.body);
-                        self.w(")");
-                    }
-                }
-                self.w(")");
-            }
             ExprKind::Async { is_move, body, .. } => {
                 self.list1(if *is_move { "async-move" } else { "async" }, *body)
             }
@@ -541,7 +509,6 @@ impl Dumper {
                 }
             }
             Stmt::Item(it) => self.item(it),
-            Stmt::Defer { x, .. } => self.list1("defer", *x),
             Stmt::Empty(_) => self.w(";"),
         }
     }
