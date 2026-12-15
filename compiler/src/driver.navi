@@ -4,13 +4,14 @@
 use std::path::Path;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     diag::{Error, Sink},
     resolve::{self, Config, CrateSpec},
     types, util,
 };
 
 /// The targets: os-arch.
-fn target_by_id(i: i64) -> &str {
+fn target_by_id(i: i64) -> &'static str {
     match i {
         0 => "macos-arm64",
         1 => "macos-x64",
@@ -135,28 +136,28 @@ pub fn host_config() -> Config {
 }
 
 #[cfg(target_os = "macos")]
-fn host_os() -> &str {
+fn host_os() -> &'static str {
     "macos"
 }
 #[cfg(target_os = "linux")]
-fn host_os() -> &str {
+fn host_os() -> &'static str {
     "linux"
 }
 #[cfg(target_os = "windows")]
-fn host_os() -> &str {
+fn host_os() -> &'static str {
     "windows"
 }
 #[cfg(target_arch = "aarch64")]
-fn host_arch() -> &str {
+fn host_arch() -> &'static str {
     "aarch64"
 }
 #[cfg(target_arch = "x86_64")]
-fn host_arch() -> &str {
+fn host_arch() -> &'static str {
     "x86_64"
 }
 
 /// The std crate, read from $NAVI_STD (default: see default_std).
-pub fn std_crate() -> &CrateSpec {
+pub fn std_crate() -> Ref<CrateSpec> {
     let dir = match std::env::var("NAVI_STD") {
         Ok(d) => d,
         Err(_) => default_std(),
@@ -165,14 +166,14 @@ pub fn std_crate() -> &CrateSpec {
         eprintln(`navi: the standard library is not at ${dir} (set NAVI_STD)`);
         std::process::exit(2);
     }
-    &CrateSpec {
+    alloc(CrateSpec {
         name: "std".to_string(),
         display: "std".to_string(),
         fs_root: dir,
         root: "src/lib.navi".to_string(),
         deps: Vec::new(),
         dir: String::new(),
-    }
+    })
 }
 
 /// Where std is without NAVI_STD: lib/std next to the directory holding
@@ -201,7 +202,7 @@ pub fn exe_path() -> Option<String> {
     Some(util::without_verbatim(c.to_str()?))
 }
 /// The suffix of the host's executables.
-pub fn host_exe_suffix() -> &str {
+pub fn host_exe_suffix() -> &'static str {
     if host_os() == "windows" { ".exe" } else { "" }
 }
 
@@ -222,7 +223,7 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
         }
     };
     let exe = args[1].as_str();
-    let mut specs: Vec<&CrateSpec> = Vec::new();
+    let mut specs: Vec<Ref<CrateSpec>> = Vec::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() != 5 {
@@ -234,14 +235,14 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
                 deps.push(d.to_string());
             }
         }
-        specs.push(&CrateSpec {
+        specs.push(alloc(CrateSpec {
             name: f[0].to_string(),
             display: f[0].to_string(),
             fs_root: f[1].to_string(),
             root: f[2].to_string(),
             dir: f[3].to_string(),
             deps,
-        });
+        }));
     }
     if specs.len() == 0 {
         return 2;
@@ -262,7 +263,7 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
     let (info, errs) = check_specs(host_config(), &specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings);
+        eprintln(warnings.as_str());
     }
     if failed || owned_stop(info) {
         return 1;
@@ -274,7 +275,7 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
             return 1;
         }
     };
-    if let Err(e) = native(info, main_entry(main), exe, false) {
+    if let Err(e) = native(info, &main_entry(main), exe, false) {
         eprintln(e);
         return 1;
     }
@@ -292,7 +293,7 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
 /// packages; -d goes on the command line), the keys of it and of its
 /// dependencies (the others, each after its own), and the crates. Fields
 /// are separated by tabs (escaped in them, as newlines and backslashes).
-pub(crate) fn crate_specs_text(specs: &Vec<&CrateSpec>, key: &str) -> String {
+pub(crate) fn crate_specs_text(specs: &Vec<Ref<CrateSpec>>, key: &str) -> String {
     let target = if BIONIC {
         "android-arm64".to_string()
     } else {
@@ -389,7 +390,7 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
     let mut display_root = String::new();
     let mut display_dirs: Vec<(String, String)> = Vec::new();
     let mut dep_keys: Vec<(String, String)> = Vec::new();
-    let mut specs: Vec<&CrateSpec> = Vec::new();
+    let mut specs: Vec<Ref<CrateSpec>> = Vec::new();
     for line in text.lines() {
         let f: Vec<String> = line.split('\t').map(|x| unesc(x)).collect();
         match f[0].as_str() {
@@ -425,14 +426,14 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
                         deps.push(d.to_string());
                     }
                 }
-                specs.push(&CrateSpec {
+                specs.push(alloc(CrateSpec {
                     name: f[1].clone(),
                     display: f[6].clone(),
                     fs_root: f[2].clone(),
                     root: f[3].clone(),
                     dir: f[4].clone(),
                     deps,
-                });
+                }));
             }
             _ => {
                 eprintln(`navi compile-crate: ${args[0]}: bad line: ${line}`);
@@ -492,8 +493,7 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
         done.insert(c.name.clone(), true);
     }
     phase("dependencies' summaries");
-    let crates = info.res.crates;
-    let top = crates[crates.len() - 1];
+    let top = info.res.crates[info.res.crates.len() - 1];
     if let Err(e) = compile_alone(info, top, &done, &sums, &effs, Some(key)) {
         eprintln(e);
         return 1;
@@ -511,7 +511,7 @@ fn crate_name(s: &str) -> String {
 
 /// The crate at path: a single .navi file, or the crate a directory is in
 /// (see project::find).
-pub fn load_crate(path0: &str) -> Result<&mut CrateSpec, String> {
+pub fn load_crate(path0: &str) -> Result<Ref<CrateSpec>, String> {
     let ps = util::arg_path(path0);
     let path = ps.as_str();
     let p = Path::new(path);
@@ -525,14 +525,14 @@ pub fn load_crate(path0: &str) -> Result<&mut CrateSpec, String> {
         let base = util::path_base(path);
         let name = crate_name(&base[0..base.len() - 5]);
         let dir = util::path_dir(path);
-        return Ok(&mut CrateSpec {
+        return Ok(alloc(CrateSpec {
             display: name.clone(),
             name,
             fs_root: dir.clone(),
             root: base,
             deps: Vec::new(),
             dir,
-        });
+        }));
     }
     let pr = crate::project::find(path)?;
     if pr.selected.len() != 1 {
@@ -541,14 +541,14 @@ pub fn load_crate(path0: &str) -> Result<&mut CrateSpec, String> {
     let m = pr.selected[0];
     let t = m.default_target();
     note_package(t.krate.as_str(), m);
-    Ok(&mut CrateSpec {
+    Ok(alloc(CrateSpec {
         name: t.krate.clone(),
         display: t.name.replace("-", "_"),
         fs_root: m.dir.clone(),
         root: t.root.clone(),
         deps: Vec::new(),
         dir: m.dir.clone(),
-    })
+    }))
 }
 
 /// A crate's package, as std::build gives it (navi.toml's [package]).
@@ -572,7 +572,7 @@ static mut BUILD_VARS: Vec<(String, String)> = Vec::new();
 
 /// Notes crate name's package (package m: its name, and its information
 /// with what it inherits from its workspace).
-pub fn note_package(name: &str, m: &crate::project::Member) {
+pub fn note_package(name: &str, m: Ref<crate::project::Member>) {
     PACKAGES.insert(
         name.to_string(),
         Package {
@@ -590,8 +590,8 @@ pub fn note_package(name: &str, m: &crate::project::Member) {
 /// Notes crate to's package as crate from's (a crate of the same package
 /// compiled again: deps::Loaded::test_program).
 pub fn copy_package(from: &str, to: &str) {
-    if let Some(p) = PACKAGES.get(&from.to_string()) {
-        let q = p.clone();
+    let found = PACKAGES.get(&from.to_string()).cloned();
+    if let Some(q) = found {
         PACKAGES.insert(to.to_string(), q);
     }
 }
@@ -676,10 +676,7 @@ pub fn phase(name: &str) {
     if TIMINGS && PHASE_START != 0 {
         let ms = (t - PHASE_START) / 1000000;
         let cpu = (c - PHASE_CPU) / 1000000;
-        let gs = std::gc::stats();
-        eprintln(
-            `  ${name}: ${ms} ms (cpu ${cpu} ms, gc ${gs.collections}, live ${gs.live_bytes >> 20} MiB)`,
-        );
+        eprintln(`  ${name}: ${ms} ms (cpu ${cpu} ms)`);
     }
     PHASE_START = t;
     PHASE_CPU = c;
@@ -709,8 +706,8 @@ static START: std::time::Instant = std::time::Instant::now();
 /// Runs the front end over the given crates.
 pub fn check_specs(
     cfg: Config,
-    specs: &Vec<&CrateSpec>,
-) -> (&mut types::collect::Info, Vec<Error>) {
+    specs: &Vec<Ref<CrateSpec>>,
+) -> (Mut<types::collect::Info>, Vec<Error>) {
     phase("start");
     // (The keys, the crates the cache has not compiled, then those read
     // from their export data.)
@@ -727,11 +724,11 @@ pub fn check_specs(
 /// of those read from source is stored.
 pub fn check_specs_for_editor(
     cfg: Config,
-    specs: &Vec<&CrateSpec>,
-) -> (&mut types::collect::Info, Vec<Error>) {
+    specs: &Vec<Ref<CrateSpec>>,
+) -> (Mut<types::collect::Info>, Vec<Error>) {
     split_prepare(specs, true);
     let (info, errs) = check_prepared(cfg, specs);
-    for c in info.res.crates.iter() {
+    for c in info.res.r().crates.iter() {
         if c.preloaded {
             continue;
         }
@@ -744,10 +741,13 @@ pub fn check_specs_for_editor(
     (info, errs)
 }
 
-fn check_prepared(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut types::collect::Info, Vec<Error>) {
+fn check_prepared(
+    cfg: Config,
+    specs: &Vec<Ref<CrateSpec>>,
+) -> (Mut<types::collect::Info>, Vec<Error>) {
     let (res, rerrs) = resolve::resolve(cfg, specs);
     phase("parse+resolve");
-    let sink = Sink::new();
+    let mut sink = Sink::new();
     for e in rerrs.iter() {
         sink.add(e.clone());
     }
@@ -768,7 +768,7 @@ fn check_prepared(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut types::collect:
 /// Whether the program has ownership semantics and the target is one code
 /// generation does not take it for yet (js-wasm32: docs/codegen-own.md):
 /// said if so.
-pub fn owned_stop(info: &types::collect::Info) -> bool {
+pub fn owned_stop(info: Mut<types::collect::Info>) -> bool {
     if !crate::mir::own::is_owned(info) || !target_wasm() {
         return false;
     }
@@ -786,13 +786,13 @@ static mut SPLIT_KEYS: std::collections::HashMap<String, String> = std::collecti
 // object and export data are in the cache (an editor needs the export data
 // only) is to be read from its export data (crate::navih) instead of its
 // source. (Not with -d checkstd, which checks every body.)
-fn split_prepare(specs: &Vec<&CrateSpec>, editor: bool) {
+fn split_prepare(specs: &Vec<Ref<CrateSpec>>, editor: bool) {
     let order = split_keys(specs);
     preload(&order, editor);
 }
 
 // split_prepare after split_keys (the crates it returned).
-fn preload(order: &Vec<&CrateSpec>, editor: bool) {
+fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool) {
     if crate::dflags::on("checkstd") {
         return;
     }
@@ -817,14 +817,14 @@ fn preload(order: &Vec<&CrateSpec>, editor: bool) {
 
 /// The cache keys of the crates specs' last depends on (SPLIT_KEYS: none
 /// without a build cache), and those crates, each after its dependencies.
-pub(crate) fn split_keys(specs: &Vec<&CrateSpec>) -> Vec<&CrateSpec> {
+pub(crate) fn split_keys(specs: &Vec<Ref<CrateSpec>>) -> Vec<Ref<CrateSpec>> {
     SPLIT_KEYS = std::collections::HashMap::new();
     crate::navih::clear();
-    let mut out: Vec<&CrateSpec> = Vec::new();
+    let mut out: Vec<Ref<CrateSpec>> = Vec::new();
     if specs.len() == 0 {
         return out;
     }
-    let mut by_name: std::collections::HashMap<String, &CrateSpec> =
+    let mut by_name: std::collections::HashMap<String, Ref<CrateSpec>> =
         std::collections::HashMap::new();
     for s in specs.iter() {
         by_name.insert(s.name.clone(), *s);
@@ -852,7 +852,7 @@ pub(crate) fn split_keys(specs: &Vec<&CrateSpec>) -> Vec<&CrateSpec> {
 
 // Crate c's cache key, its dependencies' keys already in SPLIT_KEYS (none
 // without a build cache).
-pub(crate) fn crate_key(c: &CrateSpec, target: &str) -> Option<String> {
+pub(crate) fn crate_key(c: Ref<CrateSpec>, target: &str) -> Option<String> {
     let mut dep_keys: Vec<String> = Vec::new();
     for d in spec_deps(c).iter() {
         match SPLIT_KEYS.get(d) {
@@ -897,7 +897,7 @@ pub(crate) fn deps_first<F: FnMut(&str) -> Vec<String>>(top: &str, mut deps: F) 
         seen.insert(c.clone(), true);
         stack.push((c.clone(), true));
         let mut ds = deps(c.as_str());
-        ds.sort_by(|a, b| b.cmp(a));
+        ds.sort_by(rev_cmp);
         for d in ds.iter() {
             if !seen.contains_key(d) {
                 stack.push((d.clone(), false));
@@ -907,8 +907,12 @@ pub(crate) fn deps_first<F: FnMut(&str) -> Vec<String>>(top: &str, mut deps: F) 
     out
 }
 
+fn rev_cmp(a: &String, b: &String) -> std::cmp::Ordering {
+    b.cmp(a)
+}
+
 // The crates a crate depends on, by name (std for every other).
-pub(crate) fn spec_deps(c: &CrateSpec) -> Vec<String> {
+pub(crate) fn spec_deps(c: Ref<CrateSpec>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if c.name != "std" {
         out.push("std".to_string());
@@ -945,7 +949,7 @@ pub fn diagnostics(errs: &Vec<Error>) -> (String, bool) {
 /// Reports the errors the type checker found after its phase, in std
 /// bodies checked lazily while MIR was built (not among early, the ones
 /// reported then); whether there are any. (They went unreported.)
-fn late_errors(info: &types::collect::Info, early: &Vec<Error>) -> bool {
+fn late_errors(info: Mut<types::collect::Info>, early: &Vec<Error>) -> bool {
     let all = info.c.unwrap().errs.sorted();
     if all.len() == early.len() {
         return false;
@@ -973,8 +977,8 @@ pub fn report(errs: &Vec<Error>) -> bool {
 }
 
 /// The main function of the crate named name.
-pub fn find_main(info: &types::collect::Info, name: &str) -> Option<&mut resolve::Def> {
-    for c in info.res.crates.iter() {
+pub fn find_main(info: Mut<types::collect::Info>, name: &str) -> Option<Mut<resolve::Def>> {
+    for c in info.res.r().crates.iter() {
         if c.name != name {
             continue;
         }
@@ -992,16 +996,16 @@ pub fn find_main(info: &types::collect::Info, name: &str) -> Option<&mut resolve
 /// What an executable runs: main, the harness of navi test / bench, or
 /// (lib) a js-wasm32 library's std::js::lib_main.
 pub struct Entry {
-    pub main: Option<&mut resolve::Def>,
-    pub tests: Vec<&mut resolve::Def>,
+    pub main: Option<Mut<resolve::Def>>,
+    pub tests: Vec<Mut<resolve::Def>>,
     pub bench: bool,
     pub lib: bool,
     /// [profile] panic = "abort" (ownership semantics).
     pub panic_abort: bool,
 }
 
-pub fn main_entry(main: &mut resolve::Def) -> &Entry {
-    &Entry {
+pub fn main_entry(main: Mut<resolve::Def>) -> Entry {
+    Entry {
         main: Some(main),
         tests: Vec::new(),
         bench: false,
@@ -1013,18 +1017,18 @@ pub fn main_entry(main: &mut resolve::Def) -> &Entry {
 /// Compiles a checked program into the object model for the target
 /// (code_split).
 pub fn code(
-    info: &mut types::collect::Info,
+    info: Mut<types::collect::Info>,
     entry: &Entry,
     dwarf: bool,
-) -> Result<&mut crate::obj::Object, String> {
+) -> Result<Mut<crate::obj::Object>, String> {
     code_split(info, entry, dwarf)
 }
 
 // The plan's code for the target as an object.
 fn backend(
-    plan: &mut crate::codegen::Plan,
+    plan: Mut<crate::codegen::Plan>,
     dwarf: bool,
-) -> Result<&mut crate::obj::Object, String> {
+) -> Result<Mut<crate::obj::Object>, String> {
     let os = target_os();
     let arm = target_arch() == "arm64";
     let wasm = target_wasm();
@@ -1047,19 +1051,24 @@ fn backend(
         return crate::backend::lower::generate(
             plan,
             crate::backend::wasm::new_machine(),
-            || -> &mut dyn crate::backend::machine::Machine { crate::backend::wasm::new_machine() },
+            || -> Mut<std::boxed::Box<dyn crate::backend::machine::Machine>> {
+                crate::backend::machine::into_machine(crate::backend::wasm::new_machine())
+            },
             tgt,
             dwarf,
         );
     }
     if arm {
         // -d llsc tests linux-arm64's atomics on macOS.
-        if os == "macos" && !crate::dflags::on("llsc") && !crate::dflags::on("lsedyn") {
+        let apple = os == "macos";
+        if apple && !crate::dflags::on("llsc") && !crate::dflags::on("lsedyn") {
             crate::backend::lower::generate(
                 plan,
-                crate::backend::arm64::new_machine(true, os == "macos"),
-                || -> &mut dyn crate::backend::machine::Machine {
-                    crate::backend::arm64::new_machine(true, os == "macos")
+                crate::backend::arm64::new_machine(true, apple),
+                || -> Mut<std::boxed::Box<dyn crate::backend::machine::Machine>> {
+                    crate::backend::machine::into_machine(crate::backend::arm64::new_machine(
+                        true, apple,
+                    ))
                 },
                 tgt,
                 dwarf,
@@ -1067,9 +1076,11 @@ fn backend(
         } else {
             crate::backend::lower::generate(
                 plan,
-                crate::backend::arm64::new_machine(false, os == "macos"),
-                || -> &mut dyn crate::backend::machine::Machine {
-                    crate::backend::arm64::new_machine(false, os == "macos")
+                crate::backend::arm64::new_machine(false, apple),
+                || -> Mut<std::boxed::Box<dyn crate::backend::machine::Machine>> {
+                    crate::backend::machine::into_machine(crate::backend::arm64::new_machine(
+                        false, apple,
+                    ))
                 },
                 tgt,
                 dwarf,
@@ -1079,8 +1090,8 @@ fn backend(
         crate::backend::lower::generate(
             plan,
             crate::backend::amd64::new_machine(true),
-            || -> &mut dyn crate::backend::machine::Machine {
-                crate::backend::amd64::new_machine(true)
+            || -> Mut<std::boxed::Box<dyn crate::backend::machine::Machine>> {
+                crate::backend::machine::into_machine(crate::backend::amd64::new_machine(true))
             },
             tgt,
             dwarf,
@@ -1089,8 +1100,8 @@ fn backend(
         crate::backend::lower::generate(
             plan,
             crate::backend::amd64::new_machine(false),
-            || -> &mut dyn crate::backend::machine::Machine {
-                crate::backend::amd64::new_machine(false)
+            || -> Mut<std::boxed::Box<dyn crate::backend::machine::Machine>> {
+                crate::backend::machine::into_machine(crate::backend::amd64::new_machine(false))
             },
             tgt,
             dwarf,
@@ -1099,7 +1110,7 @@ fn backend(
 }
 
 // The errors in std bodies checked on first use (while building MIR).
-fn lazy_errors(info: &mut types::collect::Info) -> Result<(), String> {
+fn lazy_errors(info: Mut<types::collect::Info>) -> Result<(), String> {
     if let Some(c) = info.c {
         let mut lines: Vec<String> = Vec::new();
         for e in c.errs.sorted().iter() {
@@ -1118,9 +1129,9 @@ fn lazy_errors(info: &mut types::collect::Info) -> Result<(), String> {
 /// functions with bodies (outside traits) and its statics.
 /// The program's #[link_section] statics (docs/macros.md): each section's
 /// name and contents, the statics' literals in the order of their paths.
-fn link_sections(info: &mut types::collect::Info) -> Vec<(String, Vec<u8>)> {
+fn link_sections(info: Mut<types::collect::Info>) -> Vec<(String, Vec<u8>)> {
     let mut parts: Vec<(String, String, Vec<u8>)> = Vec::new();
-    for d in info.res.defs.iter() {
+    for d in info.res.r().defs.iter() {
         if d.kind != resolve::DEF_STATIC {
             continue;
         }
@@ -1128,7 +1139,7 @@ fn link_sections(info: &mut types::collect::Info) -> Vec<(String, Vec<u8>)> {
             resolve::Node::Item(crate::syntax::ast::Item::Static(st)) => *st,
             _ => continue,
         };
-        for a in st.base.attrs.iter() {
+        for a in st.r().base.attrs.iter() {
             if crate::syntax::print::path(a.path) != "link_section" {
                 continue;
             }
@@ -1164,13 +1175,13 @@ fn link_sections(info: &mut types::collect::Info) -> Vec<(String, Vec<u8>)> {
 
 /// Whether d is a static #[register] made (resolve::expand's
 /// expand_register): kept whatever uses it.
-pub fn is_registration(d: &resolve::Def) -> bool {
+pub fn is_registration(d: Mut<resolve::Def>) -> bool {
     d.kind == resolve::DEF_STATIC && d.name.starts_with("__NAVI_REGISTER_")
 }
 
-pub fn crate_roots(info: &mut types::collect::Info, name: &str) -> Vec<&mut resolve::Def> {
-    let mut out: Vec<&mut resolve::Def> = Vec::new();
-    for d in info.res.defs.iter() {
+pub fn crate_roots(mut info: Mut<types::collect::Info>, name: &str) -> Vec<Mut<resolve::Def>> {
+    let mut out: Vec<Mut<resolve::Def>> = Vec::new();
+    for d in info.res.r().defs.iter() {
         if d.krate.name != name {
             continue;
         }
@@ -1217,24 +1228,24 @@ pub fn crate_roots(info: &mut types::collect::Info, name: &str) -> Vec<&mut reso
 // when a build (of any program) compiled the same crate the same way, on
 // the same dependencies (crate::libcache).
 fn code_split(
-    info: &mut types::collect::Info,
+    info: Mut<types::collect::Info>,
     entry: &Entry,
     dwarf: bool,
-) -> Result<&mut crate::obj::Object, String> {
+) -> Result<Mut<crate::obj::Object>, String> {
     let mut done: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut sums: std::collections::HashMap<String, crate::mir::escape::Summary> =
         std::collections::HashMap::new();
     // (How their functions may block: crate::mir::effects.)
     let mut effs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut libs: Vec<&mut crate::obj::Object> = Vec::new();
+    let mut libs: Vec<Mut<crate::obj::Object>> = Vec::new();
     let order = split_order(info);
     for c in order.iter() {
         let key = SPLIT_KEYS.get(&c.name).map(|k| k.clone());
-        let cached = match key {
+        let cached = match &key {
             Some(k) => crate::libcache::load(k.as_str()),
             None => None,
         };
-        let (o, s, ef) = match cached {
+        let (mut o, s, ef) = match cached {
             Some(x) => x,
             None => {
                 if c.preloaded {
@@ -1259,7 +1270,7 @@ fn code_split(
         libs.push(o);
         phase(c.name.as_str());
     }
-    let mut roots: Vec<&mut resolve::Def> = Vec::new();
+    let mut roots: Vec<Mut<resolve::Def>> = Vec::new();
     match entry.main {
         Some(m) => roots.push(m),
         None => {
@@ -1271,14 +1282,14 @@ fn code_split(
     // The registrations (#[register], docs/macros.md) of the crates built
     // here, which nothing names: those of the crates compiled alone are in
     // their objects (merge keeps them).
-    let mut registered: Vec<&mut resolve::Def> = Vec::new();
-    for d in info.res.defs.iter() {
+    let mut registered: Vec<Mut<resolve::Def>> = Vec::new();
+    for d in info.res.r().defs.iter() {
         if is_registration(*d) && !done.contains_key(&d.krate.name) {
             registered.push(*d);
             roots.push(*d);
         }
     }
-    let ext = &mut crate::mir::build::Ext {
+    let ext = alloc_mut(crate::mir::build::Ext {
         crates: done,
         summaries: sums,
         effects: effs,
@@ -1287,8 +1298,8 @@ fn code_split(
         } else {
             Vec::new()
         },
-    };
-    let prog = crate::mir::build::build_program(info, Some(roots), Some(ext), false);
+    });
+    let mut prog = crate::mir::build::build_program(info, Some(roots), Some(ext), false);
     lazy_errors(info)?;
     let mf = match entry.main {
         // (Ownership semantics: rt::lang_start::<T>(main).)
@@ -1307,7 +1318,7 @@ fn code_split(
         }
     };
     phase("mir");
-    let plan = crate::codegen::build_plan(prog, entry.main, mf, &registered);
+    let mut plan = crate::codegen::build_plan(prog, entry.main, mf, &registered);
     plan.panic_abort = entry.panic_abort;
     for c in order.iter() {
         plan.ext_inits.push(c.name.clone());
@@ -1315,7 +1326,7 @@ fn code_split(
     phase("plan");
     let o = backend(plan, dwarf)?;
     phase("codegen");
-    let mut parts: Vec<&mut crate::obj::Object> = Vec::new();
+    let mut parts: Vec<Mut<crate::obj::Object>> = Vec::new();
     parts.push(o);
     for l in libs.iter() {
         parts.push(*l);
@@ -1327,40 +1338,39 @@ fn code_split(
 // and how their functions may block known), and stores it in the cache
 // under key.
 fn compile_alone(
-    info: &mut types::collect::Info,
-    c: &mut resolve::Crate,
+    info: Mut<types::collect::Info>,
+    c: Mut<resolve::Crate>,
     done: &std::collections::HashMap<String, bool>,
     sums: &std::collections::HashMap<String, crate::mir::escape::Summary>,
     effs: &std::collections::HashMap<String, String>,
     key: Option<String>,
 ) -> Result<
     (
-        &mut crate::obj::Object,
+        Mut<crate::obj::Object>,
         std::collections::HashMap<String, crate::mir::escape::Summary>,
         std::collections::HashMap<String, String>,
     ),
     String,
 > {
     let roots = crate_roots(info, c.name.as_str());
-    let ext = &mut crate::mir::build::Ext {
-        crates: done.clone(),
-        summaries: sums.clone(),
-        effects: effs.clone(),
-        tests: Vec::new(),
+    let ext = if done.len() > 0 {
+        Some(alloc_mut(crate::mir::build::Ext {
+            crates: done.clone(),
+            summaries: sums.clone(),
+            effects: effs.clone(),
+            tests: Vec::new(),
+        }))
+    } else {
+        None
     };
-    let lib = crate::mir::build::build_program(
-        info,
-        Some(roots.clone()),
-        if done.len() > 0 { Some(ext) } else { None },
-        true,
-    );
+    let lib = crate::mir::build::build_program(info, Some(roots.clone()), ext, true);
     lazy_errors(info)?;
-    let s = lib.summaries;
-    let ef = lib.effects;
+    let s = lib.summaries.clone();
+    let ef = lib.effects.clone();
     let plan = crate::codegen::build_library_plan(lib, c.name.as_str(), &roots);
     let o = backend(plan, true)?;
     if let Some(k) = key {
-        crate::libcache::store(k.as_str(), o, &s, &ef);
+        crate::libcache::store(k.as_str(), o.r(), &s, &ef);
         crate::navih::store(k.as_str(), &c.sources);
     }
     Ok((o, s, ef))
@@ -1368,14 +1378,14 @@ fn compile_alone(
 
 // The crates compiled alone (every one but the program's, the last
 // loaded), each after its dependencies.
-fn split_order(info: &mut types::collect::Info) -> Vec<&mut resolve::Crate> {
-    let all = info.res.crates;
-    let mut out: Vec<&mut resolve::Crate> = Vec::new();
+fn split_order(info: Mut<types::collect::Info>) -> Vec<Mut<resolve::Crate>> {
+    let all = &info.res.r().crates;
+    let mut out: Vec<Mut<resolve::Crate>> = Vec::new();
     if all.len() == 0 {
         return out;
     }
     let top = all[all.len() - 1];
-    let mut by_name: std::collections::HashMap<String, &mut resolve::Crate> =
+    let mut by_name: std::collections::HashMap<String, Mut<resolve::Crate>> =
         std::collections::HashMap::new();
     for c in all.iter() {
         by_name.insert(c.name.clone(), *c);
@@ -1383,7 +1393,7 @@ fn split_order(info: &mut types::collect::Info) -> Vec<&mut resolve::Crate> {
     let order = deps_first(top.name.as_str(), |n: &str| -> Vec<String> {
         let mut ds: Vec<String> = Vec::new();
         if let Some(c) = by_name.get(&n.to_string()) {
-            for (_, d) in c.deps.iter() {
+            for (_, d) in c.r().deps.iter() {
                 ds.push(d.name.clone());
             }
         }
@@ -1397,7 +1407,7 @@ fn split_order(info: &mut types::collect::Info) -> Vec<&mut resolve::Crate> {
 
 /// Compiles a checked program into an object file for the target.
 pub fn object(
-    info: &mut types::collect::Info,
+    info: Mut<types::collect::Info>,
     entry: &Entry,
     dwarf: bool,
 ) -> Result<Vec<u8>, String> {
@@ -1410,19 +1420,19 @@ pub fn object(
     let o = code(info, entry, dwarf)?;
     let os = target_os();
     if os == "macos" {
-        return crate::macho::write(o);
+        return crate::macho::write(o.r());
     }
     if os == "linux" {
-        return crate::elf::write(o);
+        return crate::elf::write(o.r());
     }
-    crate::coff::write(o)
+    crate::coff::write(o.r())
 }
 
 /// Compiles a checked program into the executable out with navi's own
 /// linker (--linker cc, and targets it does not handle, use the system
 /// linker instead).
 pub fn native(
-    info: &mut types::collect::Info,
+    info: Mut<types::collect::Info>,
     entry: &Entry,
     out: &str,
     dwarf: bool,
@@ -1432,7 +1442,7 @@ pub fn native(
     let sections = link_sections(info);
     if target_wasm() {
         let o = code(info, entry, dwarf)?;
-        let mut module = crate::link::wasm::link(o)?;
+        let mut module = crate::link::wasm::link(o.r())?;
         // A library's JS and TypeScript (#[wasm_export]'s sections) go to
         // files of their own.
         let mut js: Vec<u8> = Vec::new();
@@ -1463,11 +1473,11 @@ pub fn native(
     if !use_cc {
         let o = code(info, entry, dwarf)?;
         let exe = if os == "macos" {
-            crate::link::macho::link(o, util::path_base(out).as_str())?
+            crate::link::macho::link(o.r(), util::path_base(out).as_str())?
         } else if os == "linux" {
-            crate::link::elf::link(o)?
+            crate::link::elf::link(o.r())?
         } else {
-            crate::link::pe::link(o)?
+            crate::link::pe::link(o.r())?
         };
         if let Err(e) = write_new(out, exe.as_slice()) {
             return Err(`${e}`.to_string());
@@ -1479,11 +1489,11 @@ pub fn native(
     let o = code(info, entry, dwarf)?;
     let libs = o.libraries();
     let data = if os == "macos" {
-        crate::macho::write(o)?
+        crate::macho::write(o.r())?
     } else if os == "linux" {
-        crate::elf::write(o)?
+        crate::elf::write(o.r())?
     } else {
-        crate::coff::write(o)?
+        crate::coff::write(o.r())?
     };
     let obj_path = if os == "windows" {
         `${out}.navi.obj`.to_string()
@@ -1522,7 +1532,7 @@ pub fn native(
             cmd.arg(flag.as_str());
         }
     }
-    let st = cmd.status();
+    let st = std::task::block_on(async { cmd.status().await });
     let _ = std::fs::remove_file(obj_path.as_str());
     phase("link");
     match st {
@@ -1543,6 +1553,7 @@ const RELEASE_GONE: &str = "navi: there is no --release: navi has one build mode
 /// What a command builds: a target of a package of the project a directory
 /// is in, its library or one of its programs (docs/packages.md), or one
 /// .navi file alone; with the crates of its program.
+#[derive(Clone)]
 pub(crate) struct Unit {
     /// The crate's name.
     pub(crate) name: String,
@@ -1554,20 +1565,20 @@ pub(crate) struct Unit {
     /// The root file relative to the package's directory (src/lib.navi,
     /// src/bin/x.navi).
     pub(crate) root_rel: String,
-    pub(crate) specs: Vec<&CrateSpec>,
+    pub(crate) specs: Vec<Ref<CrateSpec>>,
     /// The crates of its unit tests: specs, with the package's
     /// dev-dependencies when loaded for tests (deps::Loaded::test_program).
-    pub(crate) test_specs: Vec<&CrateSpec>,
+    pub(crate) test_specs: Vec<Ref<CrateSpec>>,
     /// What the package's tests/ files and doctests build on: the crates
     /// they use (its library, else its dependencies; its dev-dependencies)
     /// and their dependencies as "alias=crate".
-    pub(crate) tests_specs: Vec<&CrateSpec>,
+    pub(crate) tests_specs: Vec<Ref<CrateSpec>>,
     pub(crate) tests_deps: Vec<String>,
     /// A program (src/main.navi, src/bin's, or a file).
     pub(crate) bin: bool,
     /// Where outputs go: the project's target/ (a file's: .).
     pub(crate) out_dir: String,
-    pub(crate) member: Option<&crate::project::Member>,
+    pub(crate) member: Option<Ref<crate::project::Member>>,
     /// The crate's directory relative to the project's root ("" at it).
     pub(crate) rel: String,
 }
@@ -1575,7 +1586,7 @@ pub(crate) struct Unit {
 // The units path (a .navi file or a directory), -p package name and --bin
 // program name ("": every target) select; for tests (dev), with the
 // packages' dev-dependencies (docs/packages.md: nothing else loads them).
-pub(crate) fn units(path0: &str, package: &str) -> Result<Vec<&Unit>, String> {
+pub(crate) fn units(path0: &str, package: &str) -> Result<Vec<Ref<Unit>>, String> {
     units_bin(path0, package, "", false)
 }
 
@@ -1584,13 +1595,13 @@ pub(crate) fn units_bin(
     package: &str,
     bin: &str,
     dev: bool,
-) -> Result<Vec<&Unit>, String> {
+) -> Result<Vec<Ref<Unit>>, String> {
     let ps = util::arg_path(path0);
     let path = ps.as_str();
     if !Path::new(path).exists() {
         return Err(`${path}: no such file or directory`.to_string());
     }
-    let mut out: Vec<&Unit> = Vec::new();
+    let mut out: Vec<Ref<Unit>> = Vec::new();
     if !Path::new(path).is_dir() {
         if package.len() > 0 {
             return Err("-p names a crate of a project, not a file".to_string());
@@ -1599,10 +1610,10 @@ pub(crate) fn units_bin(
             return Err("--bin names a program of a package, not a file".to_string());
         }
         let spec = load_crate(path)?;
-        let mut specs: Vec<&CrateSpec> = Vec::new();
+        let mut specs: Vec<Ref<CrateSpec>> = Vec::new();
         specs.push(std_crate());
         specs.push(spec);
-        out.push(&Unit {
+        out.push(alloc(Unit {
             name: spec.name.clone(),
             target: spec.name.clone(),
             root: path.to_string(),
@@ -1615,11 +1626,11 @@ pub(crate) fn units_bin(
             out_dir: ".".to_string(),
             member: None,
             rel: String::new(),
-        });
+        }));
         return Ok(out);
     }
     let p = crate::project::find(path)?;
-    let mut sel: Vec<&crate::project::Member> = Vec::new();
+    let mut sel: Vec<Ref<crate::project::Member>> = Vec::new();
     if package.len() > 0 {
         match p.member(package) {
             Some(m) => sel.push(m),
@@ -1634,7 +1645,7 @@ pub(crate) fn units_bin(
         sel = p.selected.clone();
     }
     if bin.len() > 0 {
-        let mut with: Vec<&crate::project::Member> = Vec::new();
+        let mut with: Vec<Ref<crate::project::Member>> = Vec::new();
         for m in sel.iter() {
             if m.bin(bin).is_some() {
                 with.push(*m);
@@ -1672,7 +1683,7 @@ pub(crate) fn units_bin(
             }
             util::set_display_dirs(p.root.as_str(), &dirs);
             let test_specs = l.test_program(t.krate.as_str(), m.dir.as_str());
-            out.push(&Unit {
+            out.push(alloc(Unit {
                 name: t.krate.clone(),
                 target: t.name.clone(),
                 root: util::path_join(m.dir.as_str(), t.root.as_str()),
@@ -1685,7 +1696,7 @@ pub(crate) fn units_bin(
                 out_dir: util::path_join(p.root.as_str(), "target"),
                 member: Some(*m),
                 rel: relative(p.root.as_str(), m.dir.as_str()),
-            });
+            }));
         }
     }
     Ok(out)
@@ -1695,9 +1706,9 @@ pub(crate) fn units_bin(
 // tests_deps): its library (else the dependencies its programs have) and
 // its dev-dependencies.
 fn tests_base(
-    l: &crate::deps::Loaded,
-    m: &crate::project::Member,
-) -> (Vec<&CrateSpec>, Vec<String>) {
+    l: Ref<crate::deps::Loaded>,
+    m: Ref<crate::project::Member>,
+) -> (Vec<Ref<CrateSpec>>, Vec<String>) {
     let mut deps: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for s in l.specs.iter() {
@@ -1804,7 +1815,7 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
     if let Err(c) = set_jobs("build", a.jobs) {
         return c;
     }
-    let f = &mut BuildFlags {
+    let f = BuildFlags {
         out: a.o.clone().unwrap_or(String::new()),
         package: a.common.p.clone().unwrap_or(String::new()),
         strip: a.s,
@@ -1833,7 +1844,7 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
     // (js-wasm32 builds libraries: docs/wasm-bindgen.md; a package's
     // programs are left out, one with no library is an error.)
     let wasm = target_wasm();
-    let skipped = |u: &Unit| -> bool {
+    let skipped = |u: Ref<Unit>| -> bool {
         wasm && u.bin
             && match u.member {
                 Some(m) => m.has_lib(),
@@ -1842,7 +1853,7 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
     };
     let bins = us
         .iter()
-        .filter(|u| !skipped(*u) && (u.bin != wasm || u.member.is_none()))
+        .filter(|u| !skipped(**u) && (u.bin != wasm || u.member.is_none()))
         .count();
     if f.out.len() > 0 && bins != 1 {
         eprintln(
@@ -1875,10 +1886,10 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
             if u.bin && u.member.is_some() {
                 Err(`${u.root}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]`.to_string())
             } else {
-                build_wasm_lib(*u, f).map(|_| ())
+                build_wasm_lib(*u, &f).map(|_| ())
             }
         } else if u.bin {
-            build_unit(*u, f).map(|_| ())
+            build_unit(*u, &f).map(|_| ())
         } else {
             check_unit(*u)
         };
@@ -1898,11 +1909,11 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
 // own, jobs at a time, their messages in order.
 fn build_parallel(
     path: &str,
-    us: &Vec<&Unit>,
+    us: &Vec<Ref<Unit>>,
     todo: &Vec<usize>,
     a: &crate::cli::BuildArgs,
 ) -> i32 {
-    let mut jobs: Vec<&crate::graph::Job> = Vec::new();
+    let mut jobs: Vec<Ref<crate::graph::Job>> = Vec::new();
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let read = crate::cache::READ.clone();
     for k in todo.iter() {
@@ -2036,11 +2047,11 @@ pub fn expand_command(a: &crate::cli::ExpandArgs) -> i32 {
 }
 
 // Type-checks a library unit; its warnings printed.
-fn check_unit(u: &Unit) -> Result<(), String> {
+fn check_unit(u: Ref<Unit>) -> Result<(), String> {
     let (_, errs) = check_specs(host_config(), &u.specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings);
+        eprintln(warnings.as_str());
     }
     if failed {
         return Err(String::new());
@@ -2050,7 +2061,7 @@ fn check_unit(u: &Unit) -> Result<(), String> {
 
 // Builds a program unit (from the build cache if it has it); its output
 // file. An error already printed is "".
-fn build_unit(u: &Unit, f: &BuildFlags) -> Result<String, String> {
+fn build_unit(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     let mut out = f.out.clone();
     if out.len() == 0 {
         let win = target_os() == "windows";
@@ -2070,7 +2081,7 @@ fn build_unit(u: &Unit, f: &BuildFlags) -> Result<String, String> {
     // The output's name is in a Mach-O executable (its code signature's
     // identifier).
     let key = crate::cache::key(`${if f.obj_only { "obj" } else { "exe" }} strip=${f.strip} target=${target_name()} name=${util::path_base(out.as_str())}`.to_string().as_str(), u.root.as_str());
-    if let Some(k) = key {
+    if let Some(k) = &key {
         if !f.force && crate::cache::lookup(k.as_str(), out.as_str()) {
             if !f.obj_only {
                 chmod_x(out.as_str());
@@ -2082,7 +2093,7 @@ fn build_unit(u: &Unit, f: &BuildFlags) -> Result<String, String> {
     let (info, errs) = check_specs(host_config(), &u.specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings);
+        eprintln(warnings.as_str());
     }
     if failed || owned_stop(info) {
         return Err(String::new());
@@ -2091,7 +2102,7 @@ fn build_unit(u: &Unit, f: &BuildFlags) -> Result<String, String> {
         Some(m) => m,
         None => return Err(`${u.root}: no main function`.to_string()),
     };
-    let entry = &Entry {
+    let entry = Entry {
         panic_abort: match u.member {
             Some(m) => m.manifest.panic_abort,
             None => false,
@@ -2102,12 +2113,12 @@ fn build_unit(u: &Unit, f: &BuildFlags) -> Result<String, String> {
         lib: false,
     };
     if f.obj_only {
-        let data = object(info, entry, !f.strip)?;
+        let data = object(info, &entry, !f.strip)?;
         if let Err(e) = std::fs::write(out.as_str(), data.as_slice()) {
             return Err(`${out}: ${e}`.to_string());
         }
     } else {
-        native(info, entry, out.as_str(), !f.strip)?;
+        native(info, &entry, out.as_str(), !f.strip)?;
     }
     if late_errors(info, &errs) {
         return Err(String::new());
@@ -2133,7 +2144,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
         eprintln("navi run: js-wasm32 programs run in a page: build the module with navi build");
         return 2;
     }
-    let f = &mut BuildFlags {
+    let f = BuildFlags {
         out: String::new(),
         package: a.common.p.clone().unwrap_or(String::new()),
         strip: a.s,
@@ -2150,7 +2161,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
             return 1;
         }
     };
-    let bins: Vec<&Unit> = us.iter().filter(|u| u.bin).map(|u| *u).collect();
+    let bins: Vec<Ref<Unit>> = us.iter().filter(|u| u.bin).map(|u| *u).collect();
     if bins.len() != 1 {
         let names: Vec<String> = bins.iter().map(|u| u.target.clone()).collect();
         // (Programs of one package: --bin chooses; of several: -p too.)
@@ -2172,18 +2183,19 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
         );
         return 1;
     }
-    let mut u = *bins[0];
+    let mut u_val = bins[0].r().clone();
     // A single file builds in a temporary directory (as go run).
-    let file_only = u.member.is_none();
+    let file_only = u_val.member.is_none();
     let tmp = util::path_join(
         std::env::temp_dir().to_str().unwrap(),
         `navi-run-${std::process::id()}`.to_string().as_str(),
     );
     if file_only {
         let _ = std::fs::create_dir_all(tmp.as_str());
-        u.out_dir = tmp.clone();
+        u_val.out_dir = tmp.clone();
     }
-    let out = match build_unit(&u, f) {
+    let u = alloc(u_val);
+    let out = match build_unit(u, &f) {
         Ok(o) => o,
         Err(e) => {
             if e.len() > 0 {
@@ -2196,7 +2208,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
     for a in prog_args.iter() {
         cmd.arg(a.as_str());
     }
-    let st = cmd.status();
+    let st = std::task::block_on(async { cmd.status().await });
     if file_only {
         let _ = std::fs::remove_dir_all(tmp.as_str());
     }
@@ -2360,7 +2372,7 @@ export default function __navi_init(input) {
         .to_string()
         .as_str(),
     );
-    m.push_str(String::from_utf8_lossy(js).as_str());
+    m.push_str(String::from_utf8_lossy(js).as_ref());
     let mut d = `// Generated by navi build (docs/wasm-bindgen.md): the exports of ${base}.
 
 /** Loads and starts the module (by default ${base} next to the JS), once. */
@@ -2372,7 +2384,7 @@ export default function init(
     if dts.len() > 0 {
         d.push('\n');
     }
-    d.push_str(String::from_utf8_lossy(dts).as_str());
+    d.push_str(String::from_utf8_lossy(dts).as_ref());
     let js_out = `${stem}.js`.to_string();
     if let Err(e) = std::fs::write(js_out.as_str(), m.as_bytes()) {
         return Err(`${js_out}: ${e}`.to_string());
@@ -2387,7 +2399,7 @@ export default function init(
 /// navi build of a library for js-wasm32 (docs/wasm-bindgen.md): a module
 /// whose entry point is std::js::lib_main, with its JS and TypeScript
 /// (<name>.wasm, .js and .d.ts in the output directory, or at -o).
-fn build_wasm_lib(u: &Unit, f: &BuildFlags) -> Result<String, String> {
+fn build_wasm_lib(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     let mut out = f.out.clone();
     if out.len() == 0 {
         if let Err(e) = std::fs::create_dir_all(u.out_dir.as_str()) {
@@ -2424,7 +2436,7 @@ fn build_wasm_lib(u: &Unit, f: &BuildFlags) -> Result<String, String> {
     let (info, errs) = check_specs(host_config(), &u.specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings);
+        eprintln(warnings.as_str());
     }
     if failed || owned_stop(info) {
         return Err(String::new());
@@ -2432,7 +2444,7 @@ fn build_wasm_lib(u: &Unit, f: &BuildFlags) -> Result<String, String> {
     if find_main(info, u.name.as_str()).is_some() {
         return Err(`${u.root}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]`.to_string());
     }
-    let entry = &Entry {
+    let entry = Entry {
         main: None,
         tests: Vec::new(),
         bench: false,
@@ -2440,7 +2452,7 @@ fn build_wasm_lib(u: &Unit, f: &BuildFlags) -> Result<String, String> {
         panic_abort: false,
     };
     WASM_LIB = true;
-    let r = native(info, entry, out.as_str(), !f.strip);
+    let r = native(info, &entry, out.as_str(), !f.strip);
     WASM_LIB = false;
     r?;
     if late_errors(info, &errs) {
@@ -2469,10 +2481,13 @@ fn chmod_x(path: &str) {
     if host_os() == "windows" {
         return;
     }
-    let _ = std::process::Command::new("chmod")
-        .arg("755")
-        .arg(path)
-        .status();
+    let _ = std::task::block_on(async {
+        std::process::Command::new("chmod")
+            .arg("755")
+            .arg(path)
+            .status()
+            .await
+    });
 }
 
 /// navi test|bench [-p name] [--no-run] [-j N] [--timeout d] [dir or file ...]
@@ -2694,105 +2709,68 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
             return 1;
         }
     };
-    let dir = util::path_join(
-        std::env::temp_dir().to_str().unwrap(),
-        `navi-${sub}-${std::process::id()}`.to_string().as_str(),
-    );
-    if let Err(e) = std::fs::create_dir_all(dir.as_str()) {
-        eprintln(`${dir}: ${e}`);
-        return 1;
-    }
-    let (work_tx, work_rx) = std::sync::mpmc::channel::<usize>();
-    for i in 0..runs.len() {
-        let _ = work_tx.send(i);
-    }
-    work_tx.close();
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runs_arc = std::sync::Arc::new(runs.clone());
     // (Each one's exit code and how it ended: "exit N", or the signal.)
     let (done_tx, done_rx) =
-        std::sync::mpmc::channel::<(usize, i32, String, String, String, f64)>();
+        std::sync::mpsc::channel::<(usize, i32, String, String, String, f64)>();
+    // (--timeout bounds the test programs; navi itself, building them, is
+    // killed after twice that and a minute: a hung build must not hang
+    // every path.)
+    let limit = if TIMEOUT_NS > 0 {
+        2 * TIMEOUT_NS + 60000000000
+    } else {
+        0
+    };
+    let dflag_args = crate::dflags::args();
     let n = if jobs < runs.len() { jobs } else { runs.len() };
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
     for _ in 0..n {
-        std::thread::spawn(|| {
-            for i in work_rx.iter() {
-                let out = util::path_join(dir.as_str(), `${i}.out`.to_string().as_str());
-                let err = util::path_join(dir.as_str(), `${i}.err`.to_string().as_str());
+        let me_t = me.clone();
+        let sub_t = sub.to_string();
+        let next_t = next.clone();
+        let runs_t = runs_arc.clone();
+        let done_tx_t = done_tx.clone();
+        let dflags_t = dflag_args.clone();
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let i = next_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= runs_t.len() {
+                    break;
+                }
                 let start = std::time::Instant::now();
-                let mut how = String::new();
-                let code = match std::fs::File::create(out.as_str()) {
-                    Ok(f) => {
-                        let fe = if apart {
-                            match std::fs::File::create(err.as_str()) {
-                                Ok(e) => e,
-                                Err(_) => f,
-                            }
+                let mut cmd = std::process::Command::new(me_t.as_str());
+                cmd.arg(sub_t.as_str()).arg(runs_t[i].0.as_str());
+                // (The -d switches main took out.)
+                for a in dflags_t.iter() {
+                    cmd.arg(a.as_str());
+                }
+                for a in runs_t[i].1.iter() {
+                    cmd.arg(a.as_str());
+                }
+                let (code, text, etext, how) = match run_child_output(&mut cmd, limit, apart) {
+                    Ok((s, killed, text, etext)) => {
+                        let how = if killed {
+                            `killed after ${limit / 1000000000}s`.to_string()
                         } else {
-                            f
+                            `${s}`.to_string()
                         };
-                        let mut cmd = std::process::Command::new(me.as_str());
-                        cmd.arg(sub).arg(runs[i].0.as_str());
-                        // (The -d switches main took out.)
-                        for a in crate::dflags::args().iter() {
-                            cmd.arg(a.as_str());
-                        }
-                        for a in runs[i].1.iter() {
-                            cmd.arg(a.as_str());
-                        }
-                        cmd.stdin(std::process::Stdio::null());
-                        cmd.stdout(f);
-                        cmd.stderr(fe);
-                        // (--timeout bounds the test programs; navi itself,
-                        // building them, is killed after twice that and a
-                        // minute: a hung build must not hang every path.)
-                        let limit = if TIMEOUT_NS > 0 {
-                            2 * TIMEOUT_NS + 60000000000
-                        } else {
-                            0
+                        let c = match s.code() {
+                            Some(c) if !killed => c,
+                            _ => 1,
                         };
-                        let c = match run_child(&mut cmd, limit) {
-                            Ok((s, killed)) => {
-                                how = if killed {
-                                    `killed after ${limit / 1000000000}s`.to_string()
-                                } else {
-                                    `${s}`.to_string()
-                                };
-                                match s.code() {
-                                    Some(c) if !killed => c,
-                                    _ => 1,
-                                }
-                            }
-                            Err(e) => {
-                                eprintln(`${me}: ${e}`);
-                                1
-                            }
-                        };
-                        let mut f2 = f;
-                        f2.close();
-                        if apart {
-                            let mut e2 = fe;
-                            e2.close();
-                        }
-                        c
+                        (c, text, etext, how)
                     }
                     Err(e) => {
-                        eprintln(`${out}: ${e}`);
-                        1
+                        eprintln(`${me_t}: ${e}`);
+                        (1, String::new(), String::new(), String::new())
                     }
                 };
-                let text = match std::fs::read_to_string(out.as_str()) {
-                    Ok(t) => t,
-                    Err(_) => String::new(),
-                };
-                let etext = if apart {
-                    std::fs::read_to_string(err.as_str()).unwrap_or(String::new())
-                } else {
-                    String::new()
-                };
-                let _ = std::fs::remove_file(out.as_str());
-                let _ = std::fs::remove_file(err.as_str());
-                let _ = done_tx.send((i, code, text, etext, how, start.elapsed().as_secs_f64()));
+                let _ = done_tx_t.send((i, code, text, etext, how, start.elapsed().as_secs_f64()));
             }
-        });
+        }));
     }
+    drop(done_tx);
     let mut results: Vec<Option<(i32, String, String, String, f64)>> = Vec::new();
     for _ in 0..runs.len() {
         results.push(None);
@@ -2817,7 +2795,9 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
             shown += 1;
         }
     }
-    let _ = std::fs::remove_dir(dir.as_str());
+    for h in handles {
+        let _ = h.join();
+    }
     code
 }
 
@@ -2831,7 +2811,7 @@ static mut TEST_BIN: String = String::new();
 // Whether us[i] is the last unit of its package (a package's units come
 // together, its library first: units_bin): its tests/ files and doctests
 // come after.
-fn last_of_package(us: &Vec<&Unit>, i: usize) -> bool {
+fn last_of_package(us: &Vec<Ref<Unit>>, i: usize) -> bool {
     let m = match us[i].member {
         Some(m) => m,
         None => return false,
@@ -2846,8 +2826,8 @@ fn last_of_package(us: &Vec<&Unit>, i: usize) -> bool {
 }
 
 // The units of the package of us[i].
-fn package_units(us: &Vec<&Unit>, i: usize) -> Vec<&Unit> {
-    let mut out: Vec<&Unit> = Vec::new();
+fn package_units(us: &Vec<Ref<Unit>>, i: usize) -> Vec<Ref<Unit>> {
+    let mut out: Vec<Ref<Unit>> = Vec::new();
     if let Some(m) = us[i].member {
         for u in us.iter() {
             if let Some(n) = u.member {
@@ -2941,14 +2921,14 @@ fn test_path(
                     continue;
                 }
                 next_unit(&read);
-                let f = &BuildFlags {
+                let f = BuildFlags {
                     out: String::new(),
                     package: String::new(),
                     strip: false,
                     obj_only: false,
                     force: false,
                 };
-                match build_unit(*pu, f) {
+                match build_unit(*pu, &f) {
                     Ok(out) => env.push((`NAVI_BIN_EXE_${pu.target}`.to_string(), out)),
                     Err(e) => {
                         if e.len() > 0 {
@@ -2975,14 +2955,14 @@ fn test_path(
                 let tests_dir = util::path_join(m.dir.as_str(), "tests");
                 // (An integration test's package is the crate's.)
                 note_package(name.as_str(), m);
-                specs.push(&CrateSpec {
+                specs.push(alloc(CrateSpec {
                     name: name.clone(),
                     display: name.clone(),
                     fs_root: tests_dir.clone(),
                     root: stem.clone(),
                     deps,
                     dir: tests_dir,
-                });
+                }));
                 let c = run_harness(
                     specs,
                     name.as_str(),
@@ -3020,7 +3000,7 @@ fn mine(k: i64) -> bool {
 }
 
 // How many test programs the units have (as test_path numbers them).
-fn test_parts(us: &Vec<&Unit>) -> i64 {
+fn test_parts(us: &Vec<Ref<Unit>>) -> i64 {
     let mut n: i64 = 0;
     for (i, u) in us.iter().enumerate() {
         if !DOC_ONLY {
@@ -3044,8 +3024,8 @@ fn test_parts(us: &Vec<&Unit>) -> i64 {
 // shown in order as test_path's would be. First, once: the programs
 // integration tests run (NAVI_BIN_EXE_name) and the crates the programs
 // depend on (the crate tested, as a library, too).
-fn test_parts_parallel(path: &str, us: &Vec<&Unit>, n: i64, pass: &Vec<String>) -> i32 {
-    let mut jobs: Vec<&crate::graph::Job> = Vec::new();
+fn test_parts_parallel(path: &str, us: &Vec<Ref<Unit>>, n: i64, pass: &Vec<String>) -> i32 {
+    let mut jobs: Vec<Ref<crate::graph::Job>> = Vec::new();
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let read = crate::cache::READ.clone();
     for u in us.iter() {
@@ -3059,14 +3039,14 @@ fn test_parts_parallel(path: &str, us: &Vec<&Unit>, n: i64, pass: &Vec<String>) 
         if let Some(m) = u.member {
             if u.tests_deps.len() > 0 {
                 let mut ts = u.tests_specs.clone();
-                ts.push(&CrateSpec {
+                ts.push(alloc(CrateSpec {
                     name: "navi_test_parts".to_string(),
                     display: "navi_test_parts".to_string(),
                     fs_root: m.dir.clone(),
                     root: String::new(),
                     deps: u.tests_deps.clone(),
                     dir: m.dir.clone(),
-                });
+                }));
                 split_keys(&ts);
                 crate::graph::plan(&ts, &mut jobs, &mut seen);
             }
@@ -3077,7 +3057,7 @@ fn test_parts_parallel(path: &str, us: &Vec<&Unit>, n: i64, pass: &Vec<String>) 
         next_unit(&read);
         if let Some(m) = u.member {
             if u.bin && !DOC_ONLY && TEST_BIN.len() == 0 && test_files(m.dir.as_str()).len() > 0 {
-                let f = &BuildFlags {
+                let f = BuildFlags {
                     out: String::new(),
                     package: String::new(),
                     strip: false,
@@ -3085,7 +3065,7 @@ fn test_parts_parallel(path: &str, us: &Vec<&Unit>, n: i64, pass: &Vec<String>) 
                     force: false,
                 };
                 // (Its errors are reported by the programs that need it.)
-                let _ = build_unit(*u, f);
+                let _ = build_unit(*u, &f);
             }
         }
     }
@@ -3118,8 +3098,8 @@ fn test_parts_parallel(path: &str, us: &Vec<&Unit>, n: i64, pass: &Vec<String>) 
 // in target/doctest/<name>, run as its tests are; each compile_fail block
 // built alone, which must fail.
 fn run_doctests(
-    u: &Unit,
-    m: &crate::project::Member,
+    u: Ref<Unit>,
+    m: Ref<crate::project::Member>,
     filter: &str,
     env: &Vec<(String, String)>,
     no_run: bool,
@@ -3217,23 +3197,23 @@ fn run_doctests(
 // The crates of u's doctest program name (in fs_root): the library's, then
 // the program's.
 fn doctest_specs(
-    u: &Unit,
-    m: &crate::project::Member,
+    u: Ref<Unit>,
+    m: Ref<crate::project::Member>,
     name: &str,
     fs_root: &str,
-) -> Vec<&CrateSpec> {
+) -> Vec<Ref<CrateSpec>> {
     // (Its library, its dependencies and dev-dependencies: tests_base.)
     let mut specs = u.tests_specs.clone();
     let deps = u.tests_deps.clone();
     note_package(name, m);
-    specs.push(&CrateSpec {
+    specs.push(alloc(CrateSpec {
         name: name.to_string(),
         display: name.to_string(),
         fs_root: fs_root.to_string(),
         root: "src/main.navi".to_string(),
         deps,
         dir: fs_root.to_string(),
-    });
+    }));
     specs
 }
 
@@ -3263,7 +3243,7 @@ fn test_files(dir: &str) -> Vec<String> {
     if let Ok(rd) = std::fs::read_dir(t.as_str()) {
         for e in rd {
             if let Ok(e) = e {
-                let n = e.file_name();
+                let n = e.file_name().to_string_lossy().into_owned();
                 if n.ends_with(".navi") {
                     out.push(util::path_join(t.as_str(), n.as_str()));
                 }
@@ -3279,7 +3259,7 @@ fn test_files(dir: &str) -> Vec<String> {
 // as Cargo's), printed for a project's crates. no_run: only built, its
 // path printed ("Executable label (path)").
 fn run_harness(
-    specs: Vec<&CrateSpec>,
+    specs: Vec<Ref<CrateSpec>>,
     name: &str,
     label: &str,
     filter: &str,
@@ -3393,49 +3373,54 @@ fn run_harness(
     code
 }
 
+// Waits for child to end, killing it after limit nanoseconds (0: none);
+// its status and whether it was killed.
+async fn wait_with_limit(
+    child: &mut std::process::Child,
+    limit: u64,
+) -> std::io::Result<(std::process::ExitStatus, bool)> {
+    if limit > 0 {
+        match std::time::timeout(std::time::Duration::from_nanos(limit), child.wait()).await {
+            Ok(st) => Ok((st?, false)),
+            Err(_) => {
+                let _ = child.kill().await;
+                let st = child.wait().await?;
+                Ok((st, true))
+            }
+        }
+    } else {
+        let st = child.wait().await?;
+        Ok((st, false))
+    }
+}
+
 // Runs cmd to its end, killing it after TIMEOUT_NS (as go test's --timeout);
 // its exit code.
 fn run_timed(cmd: &mut std::process::Command, label: &str) -> i32 {
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln(`${label}: ${e}`);
-            return 1;
-        }
-    };
-    let mut done = false;
-    let mut timed_out = false;
     // (Later than the program's own report.)
     let ns = if TIMEOUT_NS > 0 {
         TIMEOUT_NS + 30000000000
     } else {
         0
     };
-    if ns > 0 {
-        let victim = child;
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_nanos(ns));
-            if !done {
-                timed_out = true;
-                let mut c = victim;
-                let _ = c.kill();
+    let res: std::io::Result<(std::process::ExitStatus, bool)> = std::task::block_on(async {
+        let mut child = cmd.spawn()?;
+        wait_with_limit(&mut child, ns).await
+    });
+    match res {
+        Ok((s, timed_out)) => {
+            if timed_out {
+                eprintln(`${label}: timed out after ${TIMEOUT_TEXT}`);
+                return 1;
             }
-        });
-    }
-    let st = child.wait();
-    done = true;
-    if timed_out {
-        eprintln(`${label}: timed out after ${TIMEOUT_TEXT}`);
-        return 1;
-    }
-    match st {
-        Ok(s) => match s.code() {
-            Some(c) => c,
-            None => {
-                eprintln(`${label}: the test program ended by ${s}`);
-                1
+            match s.code() {
+                Some(c) => c,
+                None => {
+                    eprintln(`${label}: the test program ended by ${s}`);
+                    1
+                }
             }
-        },
+        }
         Err(e) => {
             eprintln(`${label}: ${e}`);
             1
@@ -3443,35 +3428,78 @@ fn run_timed(cmd: &mut std::process::Command, label: &str) -> i32 {
     }
 }
 
-// Runs cmd to its end, killing it after limit nanoseconds (0: none); its
-// status and whether it was killed.
-fn run_child(
+// Runs cmd with piped stdout/stderr to its end, killing it after limit
+// nanoseconds (0: none); its status, whether it was killed, and its output
+// (with apart, stderr separate; else merged into stdout in arrival order).
+fn run_child_output(
     cmd: &mut std::process::Command,
     limit: u64,
-) -> std::io::Result<(std::process::ExitStatus, bool)> {
-    let mut child = cmd.spawn()?;
-    let mut done = false;
-    let mut killed = false;
-    if limit > 0 {
-        let victim = child;
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_nanos(limit));
-            if !done {
-                killed = true;
-                let mut c = victim;
-                let _ = c.kill();
+    apart: bool,
+) -> std::io::Result<(std::process::ExitStatus, bool, String, String)> {
+    use std::io::AsyncReadExt;
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    std::task::block_on(async {
+        let mut child = cmd.spawn()?;
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let err_buf = if apart {
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()))
+        } else {
+            out_buf.clone()
+        };
+        let ob = out_buf.clone();
+        let out_task = std::task::spawn(async move {
+            if let Some(p) = &mut out_pipe {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match p.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => ob.lock().unwrap().extend_from_slice(&tmp[..n]),
+                    }
+                }
             }
         });
-    }
-    let st = child.wait()?;
-    done = true;
-    Ok((st, killed))
+        let eb = err_buf.clone();
+        let err_task = std::task::spawn(async move {
+            if let Some(p) = &mut err_pipe {
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match p.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => eb.lock().unwrap().extend_from_slice(&tmp[..n]),
+                    }
+                }
+            }
+        });
+        let (st, killed) = wait_with_limit(&mut child, limit).await?;
+        if killed {
+            out_task.abort();
+            err_task.abort();
+        } else {
+            let _ = out_task.await;
+            let _ = err_task.await;
+        }
+        let text = {
+            let g = out_buf.lock().unwrap();
+            String::from_utf8_lossy(g.as_slice()).into_owned()
+        };
+        let etext = if apart {
+            let g = err_buf.lock().unwrap();
+            String::from_utf8_lossy(g.as_slice()).into_owned()
+        } else {
+            String::new()
+        };
+        Ok((st, killed, text, etext))
+    })
 }
 
 // Checks specs with cfg(test) and builds the harness of crate name's
 // #[test] (or #[bench]) functions into exe, cached under key; 0 if built.
 fn build_harness(
-    specs: Vec<&CrateSpec>,
+    specs: Vec<Ref<CrateSpec>>,
     name: &str,
     bench: bool,
     exe: &str,
@@ -3482,7 +3510,7 @@ fn build_harness(
     let (info, errs) = check_specs(cfg, &specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings);
+        eprintln(warnings.as_str());
     }
     if failed {
         return 1;
@@ -3492,8 +3520,8 @@ fn build_harness(
         return 1;
     }
     let attr = if bench { "bench" } else { "test" };
-    let mut fns: Vec<&mut resolve::Def> = Vec::new();
-    for d in info.res.defs.iter() {
+    let mut fns: Vec<Mut<resolve::Def>> = Vec::new();
+    for d in info.res.r().defs.iter() {
         if d.krate.name != name || d.kind != resolve::DEF_FN {
             continue;
         }
@@ -3506,14 +3534,14 @@ fn build_harness(
             fns.push(*d);
         }
     }
-    let entry = &Entry {
+    let entry = Entry {
         main: None,
         tests: fns,
         bench,
         lib: false,
         panic_abort: false,
     };
-    if let Err(e) = native(info, entry, exe, true) {
+    if let Err(e) = native(info, &entry, exe, true) {
         eprintln(e);
         return 1;
     }

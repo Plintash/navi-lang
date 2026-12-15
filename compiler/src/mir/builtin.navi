@@ -3,9 +3,13 @@
 //! comparison, x.clone() a copy. Inlined generic code (Range::next) is full
 //! of them; no one else can implement these traits for primitives.
 
-use crate::{mir::*, types};
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    mir::*,
+    types,
+};
 
-fn primitive(t: &types::Type) -> bool {
+fn primitive(t: Ref<types::Type>) -> bool {
     let k = t.kind;
     (k == types::K_INT && crate::layout::int_size(t.int) <= 8)
         || k == types::K_BOOL
@@ -14,7 +18,7 @@ fn primitive(t: &types::Type) -> bool {
 }
 
 // Whether t is std's cmp::Ordering.
-fn is_ordering(t: &types::Type) -> bool {
+fn is_ordering(t: Ref<types::Type>) -> bool {
     if t.kind != types::K_ADT {
         return false;
     }
@@ -23,12 +27,12 @@ fn is_ordering(t: &types::Type) -> bool {
 }
 
 // A new temporary of type t; its index.
-fn new_temp(f: &mut Func, t: &types::Type) -> usize {
+fn new_temp(mut f: Mut<Func>, t: Ref<types::Type>) -> usize {
     f.add_local(t, "", 0)
 }
 
 // A switch on bool local l: to f if false, else t.
-fn bool_switch(l: usize, bool_: &types::Type, f: usize, t: usize) -> Term {
+fn bool_switch(l: usize, bool_: Ref<types::Type>, f: usize, t: usize) -> Term {
     let mut vals = Vec::new();
     vals.push(0i64);
     let mut targets = Vec::new();
@@ -52,7 +56,7 @@ fn deref_op(x: &Operand) -> Option<Operand> {
 
 // The primitive type and value of operand x of type t: x itself, or what
 // it points to if t is a shared reference to a primitive.
-fn prim_operand(t: &types::Type, x: &Operand) -> Option<(&types::Type, Operand)> {
+fn prim_operand(t: Ref<types::Type>, x: &Operand) -> Option<(Ref<types::Type>, Operand)> {
     if primitive(t) {
         return Some((t, x.clone()));
     }
@@ -67,13 +71,13 @@ fn prim_operand(t: &types::Type, x: &Operand) -> Option<(&types::Type, Operand)>
 
 /// Rewrites f's calls of builtin comparisons, arithmetic and clones on
 /// primitives; whether it changed f.
-pub fn lower_builtin_calls(ctx: &types::Ctx, f: &mut Func) -> bool {
+pub fn lower_builtin_calls(ctx: Mut<types::Ctx>, mut f: Mut<Func>) -> bool {
     let mut changed = false;
     let mut bi = 0;
     while bi < f.blocks.len() {
         let b = f.blocks[bi];
         bi += 1;
-        let (fn_op, args, dest, target, pos) = match &b.term {
+        let (fn_op, args, dest, target, pos) = match &b.r().term {
             Term::Call {
                 fn_op,
                 args,
@@ -139,11 +143,11 @@ pub fn lower_builtin_calls(ctx: &types::Ctx, f: &mut Func) -> bool {
                     checked: false,
                 },
             });
-            f.blocks[bi - 1] = &mut Block {
+            f.blocks[bi - 1] = alloc_mut(Block {
                 stmts,
                 term: Term::Goto(target as usize),
                 depth: b.depth,
-            };
+            });
             changed = true;
             continue;
         }
@@ -192,7 +196,7 @@ pub fn lower_builtin_calls(ctx: &types::Ctx, f: &mut Func) -> bool {
                 let mut rest = Vec::new();
                 rest.push(bin);
                 let next = f.add_block(rest, Term::Goto(target as usize), b.depth);
-                f.blocks[bi - 1] = &mut Block {
+                f.blocks[bi - 1] = alloc_mut(Block {
                     stmts,
                     term: Term::Assert {
                         cond: copy(local_place(nz)),
@@ -202,14 +206,14 @@ pub fn lower_builtin_calls(ctx: &types::Ctx, f: &mut Func) -> bool {
                         bounds: None,
                     },
                     depth: b.depth,
-                };
+                });
             } else {
                 stmts.push(bin);
-                f.blocks[bi - 1] = &mut Block {
+                f.blocks[bi - 1] = alloc_mut(Block {
                     stmts,
                     term: Term::Goto(target as usize),
                     depth: b.depth,
-                };
+                });
             }
             changed = true;
             continue;
@@ -252,11 +256,11 @@ pub fn lower_builtin_calls(ctx: &types::Ctx, f: &mut Func) -> bool {
                     checked: false,
                 },
             });
-            f.blocks[bi - 1] = &mut Block {
+            f.blocks[bi - 1] = alloc_mut(Block {
                 stmts,
                 term: bool_switch(lt, ctx.bool_, rest, less),
                 depth: b.depth,
-            };
+            });
             let mut rs = Vec::new();
             rs.push(Stmt::Assign {
                 place: local_place(gt),
@@ -337,11 +341,11 @@ pub fn lower_builtin_calls(ctx: &types::Ctx, f: &mut Func) -> bool {
             place: dest.clone(),
             rv,
         });
-        f.blocks[bi - 1] = &mut Block {
+        f.blocks[bi - 1] = alloc_mut(Block {
             stmts,
             term: Term::Goto(target as usize),
             depth: b.depth,
-        };
+        });
         changed = true;
     }
     changed

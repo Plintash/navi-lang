@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     doc::{
         markdown,
         model::{Model, Page, docs_at, hidden, module_docs},
@@ -23,13 +24,13 @@ struct Count {
 }
 
 struct Cov {
-    by_file: HashMap<String, &mut Count>,
+    by_file: HashMap<String, Count>,
     missing: Vec<(String, u32, String)>,
     root: String,
 }
 
 impl Cov {
-    fn note(&mut self, file: Option<&File>, pos: Pos, what: String, docs: &str) {
+    fn note(&mut self, file: Option<Ref<File>>, pos: Pos, what: String, docs: &str) {
         let f = match file {
             Some(f) => f,
             None => return,
@@ -48,14 +49,14 @@ impl Cov {
         if !self.by_file.contains_key(&name) {
             self.by_file.insert(
                 name.clone(),
-                &mut Count {
+                Count {
                     total: 0,
                     documented: 0,
                     examples: 0,
                 },
             );
         }
-        let c = *self.by_file.get(&name).unwrap();
+        let c = self.by_file.get_mut(&name).unwrap();
         c.total += 1;
         if docs.trim().len() > 0 {
             c.documented += 1;
@@ -69,14 +70,14 @@ impl Cov {
 }
 
 /// The table (and with missing, the list) for crate krate.
-pub fn report(m: &Model, krate: &str, missing: bool) -> String {
+pub fn report(m: Ref<Model>, krate: &str, missing: bool) -> String {
     let mut root = String::new();
     for c in m.crates.iter() {
         if c.name == krate {
             root = c.fs_root.clone();
         }
     }
-    let cov = &mut Cov {
+    let mut cov = Cov {
         by_file: HashMap::new(),
         missing: Vec::new(),
         root,
@@ -86,7 +87,7 @@ pub fn report(m: &Model, krate: &str, missing: bool) -> String {
             continue;
         }
         // (A page reached twice, by re-exports, counts once: at its file.)
-        page(m, cov, p);
+        page(m, &mut cov, *p);
     }
     let mut files: Vec<String> = cov
         .by_file
@@ -101,7 +102,7 @@ pub fn report(m: &Model, krate: &str, missing: bool) -> String {
     out.push_str(line);
     let (mut t, mut d, mut e) = (0, 0, 0);
     for f in files.iter() {
-        let c = *cov.by_file.get(f).unwrap();
+        let c = cov.by_file.get(f).unwrap();
         out.push_str(row(f.as_str(), c.documented, c.total, c.examples).as_str());
         t += c.total;
         d += c.documented;
@@ -141,7 +142,7 @@ fn pct(n: usize, total: usize) -> String {
     }
 }
 
-fn page(m: &Model, cov: &mut Cov, p: &Page) {
+fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
     if p.kind == "primitive" {
         // std's inherent impls on it (str, i32, ...).
         if let Some(rs) = m.prim_impls.get(&p.name) {
@@ -176,7 +177,7 @@ fn page(m: &Model, cov: &mut Cov, p: &Page) {
                 None => None,
             },
         };
-        let pos = match &p.item {
+        let pos = match p.item {
             Some(it) => it.pos(),
             None => 0,
         };
@@ -188,7 +189,7 @@ fn page(m: &Model, cov: &mut Cov, p: &Page) {
         );
         return;
     }
-    let (it, d) = match (&p.item, p.def) {
+    let (it, d) = match (p.item, p.def) {
         (Some(it), Some(d)) => (it, d),
         _ => return,
     };
@@ -279,7 +280,7 @@ fn page(m: &Model, cov: &mut Cov, p: &Page) {
 }
 
 // Whether p is d's own page (not one inlined elsewhere).
-fn same_def_page(m: &Model, d: &Def, p: &Page) -> bool {
+fn same_def_page(m: Ref<Model>, d: Mut<Def>, p: Mut<Page>) -> bool {
     match m.loc.get(&d.id) {
         Some(q) => q.url() == p.url(),
         None => true,

@@ -21,19 +21,19 @@ struct R {
     rex8: bool,
 }
 
-const GP64: [&str; 16] = [
+const GP64: [&'static str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
 ];
-const GP32: [&str; 16] = [
+const GP32: [&'static str; 16] = [
     "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d",
     "r13d", "r14d", "r15d",
 ];
-const GP16: [&str; 16] = [
+const GP16: [&'static str; 16] = [
     "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w",
     "r14w", "r15w",
 ];
-const GP8: [&str; 16] = [
+const GP8: [&'static str; 16] = [
     "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b",
     "r13b", "r14b", "r15b",
 ];
@@ -340,7 +340,7 @@ impl Asm {
 }
 
 pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
-    let a = &mut Asm {
+    let mut a = Asm {
         labels: HashMap::new(),
         func: String::new(),
         sizing: true,
@@ -368,7 +368,7 @@ pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
             a.labels.insert(k, pc);
             continue;
         }
-        match stmt_bytes(a, s, pc) {
+        match stmt_bytes(&mut a, s, pc) {
             Ok(b) => pc += b.len() as i64,
             Err(m) => errs.push(Error {
                 line: s.line,
@@ -395,7 +395,7 @@ pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
             i += 1;
             continue;
         }
-        match stmt_bytes(a, s, offs[i]) {
+        match stmt_bytes(&mut a, s, offs[i]) {
             Ok(b) => code.push(b),
             Err(m) => {
                 errs.push(Error {
@@ -538,7 +538,7 @@ fn sse_shift(a: &mut Asm, op: u8, digit: u32, ops: &Vec<Opnd>) -> Result<Enc, St
 }
 
 // What an instruction group's function says of an instruction not in it.
-const UNKNOWN: &str = "unknown instruction";
+const UNKNOWN: &'static str = "unknown instruction";
 
 // The instruction, by its group.
 fn inst(a: &mut Asm, op: &str, ops: &Vec<Opnd>, pc: i64) -> Result<Enc, String> {

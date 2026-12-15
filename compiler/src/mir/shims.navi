@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     layout::{self, Computer},
     mir::{
         build::*,
@@ -40,7 +41,7 @@ pub fn uses_shim(trait_name: &str, method: &str) -> bool {
     }
 }
 
-fn ptr_key(t: Option<&Type>) -> String {
+fn ptr_key(t: Option<Ref<Type>>) -> String {
     match t {
         Some(x) => `${x.id}`.to_string(),
         None => "0".to_string(),
@@ -48,11 +49,16 @@ fn ptr_key(t: Option<&Type>) -> String {
 }
 
 /// The key of a shim in Program.shims.
-pub fn shim_key(trait_name: &str, method: &Def, self_ty: &Type, targs: &Vec<&Type>) -> String {
+pub fn shim_key(
+    trait_name: &str,
+    method: Mut<Def>,
+    self_ty: Ref<Type>,
+    targs: &Vec<Ref<Type>>,
+) -> String {
     `${trait_name}.${method.name}.${self_ty.id}.${args_key(targs)}`.to_string()
 }
 
-pub fn args_key(args: &Vec<&Type>) -> String {
+pub fn args_key(args: &Vec<Ref<Type>>) -> String {
     let mut parts: Vec<String> = Vec::new();
     for a in args.iter() {
         parts.push(`${a.id}`.to_string());
@@ -75,7 +81,7 @@ pub fn op_of(trait_name: &str) -> BinOp {
     }
 }
 
-fn is_scalar_type(t: &Type) -> bool {
+fn is_scalar_type(t: Ref<Type>) -> bool {
     let k = t.kind;
     k == types::K_INT
         || k == types::K_FLOAT
@@ -88,7 +94,7 @@ fn is_scalar_type(t: &Type) -> bool {
 }
 
 /// The element types of a tuple or array.
-fn elems(t: &Type) -> Vec<&Type> {
+fn elems(t: Ref<Type>) -> Vec<Ref<Type>> {
     if t.kind == types::K_TUPLE {
         return t.elems.clone();
     }
@@ -101,11 +107,11 @@ fn elems(t: &Type) -> Vec<&Type> {
     out
 }
 
-fn str_const(ctx: &mut Ctx, v: &str) -> Operand {
+fn str_const(mut ctx: Mut<Ctx>, v: &str) -> Operand {
     let s = ctx.str_;
-    let c = cnst(C_STR, Some(ctx.reference(false, s)));
+    let mut c = cnst(C_STR, Some(ctx.reference(false, s)));
     c.bytes = v.as_bytes().to_vec();
-    const_op(c)
+    const_op(c.as_ref())
 }
 
 fn vec1<T>(x: T) -> Vec<T> {
@@ -123,20 +129,20 @@ fn vec2<T>(x: T, y: T) -> Vec<T> {
 
 /// Builds a shim body.
 pub struct Sb {
-    p: &mut Program,
-    f: &mut Func,
+    p: Mut<Program>,
+    f: Mut<Func>,
     cur: usize,
-    ctx: &mut Ctx,
-    lay: &mut Computer,
+    ctx: Mut<Ctx>,
+    lay: Mut<Computer>,
 }
 
 impl Sb {
     // (Drop glue, D4: a call that may unwind, the parts after it still to
     // drop then: the call's block's landing pad.)
-    fn glue_unwind(&mut self, rest: &Vec<(Place, &Type)>) {
+    fn glue_unwind(&mut self, rest: &Vec<(Place, Ref<Type>)>) {
         let mut drops: Vec<UnwindDrop> = Vec::new();
         for (p, t) in rest.iter() {
-            if self.p.info.needs_drop(None, *t) {
+            if self.p.info.m().needs_drop(None, *t) {
                 drops.push(UnwindDrop {
                     place: p.clone(),
                     flag: None,
@@ -145,10 +151,10 @@ impl Sb {
             }
         }
         if drops.len() > 0 {
-            self.f.unwinds.push(&mut Unwind {
+            self.f.unwinds.push(alloc_mut(Unwind {
                 block: self.cur,
                 drops,
-            });
+            }));
         }
     }
 }
@@ -158,12 +164,12 @@ impl Sb {
 struct VariantArm {
     v: i64,
     fp: Place,
-    fts: Vec<&Type>,
+    fts: Vec<Ref<Type>>,
     block: usize,
 }
 
 impl Sb {
-    fn local(&mut self, t: &Type) -> Place {
+    fn local(&mut self, t: Ref<Type>) -> Place {
         local_place(self.f.add_local(t, "", 0))
     }
 
@@ -172,8 +178,7 @@ impl Sb {
     }
 
     fn emit(&mut self, st: Stmt) {
-        let mut stmts = self.f.blocks[self.cur].stmts;
-        stmts.push(st);
+        self.f.blocks[self.cur].stmts.push(st);
     }
 
     fn assign(&mut self, p: Place, rv: Rvalue) {
@@ -191,21 +196,21 @@ impl Sb {
     /// Calls def (a function or trait method) and continues in a new block.
     fn call(
         &mut self,
-        def: &mut Def,
-        self_ty: Option<&Type>,
-        targs: Vec<&Type>,
+        def: Mut<Def>,
+        self_ty: Option<Ref<Type>>,
+        targs: Vec<Ref<Type>>,
         args: Vec<Operand>,
         dest: Place,
     ) {
         let next = self.block();
-        let r = &FnRef {
+        let r = alloc(FnRef {
             def: Some(def),
             args: targs,
             self_ty,
             closure: None,
             ctor: false,
             inst: None,
-        };
+        });
         self.term(Term::Call {
             fn_op: fn_op(r, None),
             args,
@@ -216,15 +221,15 @@ impl Sb {
         self.cur = next;
     }
 
-    fn trait_item(&self, name: &str, method: &str) -> &mut Def {
+    fn trait_item(&self, name: &str, method: &str) -> Mut<Def> {
         self.p.info.trait_item(name, method).unwrap()
     }
 
-    fn std_fn(&self, path: &[&str]) -> &mut Def {
+    fn std_fn(&self, path: &[&str]) -> Mut<Def> {
         self.p.std_fn(path)
     }
 
-    fn r(&mut self, p: Place, t: &Type) -> Operand {
+    fn r(&mut self, p: Place, t: Ref<Type>) -> Operand {
         let rt = self.ctx.reference(false, t);
         let r = self.local(rt);
         self.assign(
@@ -258,20 +263,20 @@ impl Sb {
         &mut self,
         trait_name: &str,
         method: &str,
-        self_ty: &Type,
-        targs: &Vec<&Type>,
-        params: &Vec<&Type>,
+        self_ty: Ref<Type>,
+        targs: &Vec<Ref<Type>>,
+        params: &Vec<Ref<Type>>,
     ) {
         let ret = local_place(0);
         let a1 = local_place(1);
         let a2 = local_place(2);
         let t = trait_name;
-        let unit = const_op(cnst(C_UNIT, Some(self.ctx.unit)));
+        let unit = const_op(cnst(C_UNIT, Some(self.ctx.unit)).as_ref());
         match t {
             "Clone" => {
                 // (A closure: its environment's elements cloned.)
                 let env = if self_ty.kind == types::K_CLOSURE && !self_ty.is_self {
-                    self.p.info.closure_env(self_ty)
+                    self.p.info.m().closure_env(self_ty)
                 } else {
                     None
                 };
@@ -301,11 +306,7 @@ impl Sb {
             // call with the tuple's elements as the arguments.)
             "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce" => {
                 let by_val = method == "call_once" || method == "async_call_once";
-                let callee = if by_val {
-                    a1.clone()
-                } else {
-                    a1.deref()
-                };
+                let callee = if by_val { a1.clone() } else { a1.deref() };
                 let tt = params[1];
                 let mut ops = Vec::new();
                 let mut i = 0;
@@ -534,17 +535,17 @@ impl Sb {
     /// The place of element i of a tuple or array place.
     // Drops the value at p, of type t: Drop::drop if t has it, then its
     // parts.
-    fn drop_value(&mut self, t: &Type, p: Place) {
-        let info = self.p.info;
+    fn drop_value(&mut self, t: Ref<Type>, p: Place) {
+        let mut info = self.p.info;
         let m = self.trait_item("Drop", "drop");
         let has_drop = match info.resolve_method(m, t, &Vec::new()) {
-            Some(r) => r.builtin.len() == 0 && !std::ptr::eq(r.def, m),
+            Some(r) => r.builtin.len() == 0 && !r.def.is_same(m),
             None => false,
         };
         // The parts, for the landing pads: a panic in Drop::drop or in a
         // part's glue leaves the parts after it to drop (structs and
         // tuples).
-        let mut parts: Vec<(Place, &Type)> = Vec::new();
+        let mut parts: Vec<(Place, Ref<Type>)> = Vec::new();
         if t.kind == types::K_TUPLE {
             let mut i = 0;
             while i < t.elems.len() {
@@ -579,7 +580,7 @@ impl Sb {
             types::K_TUPLE => {
                 let mut i = 0;
                 while i < t.elems.len() {
-                    let rest: Vec<(Place, &Type)> = parts[i + 1..].to_vec();
+                    let rest: Vec<(Place, Ref<Type>)> = parts[i + 1..].to_vec();
                     self.drop_part_unwinding(t.elems[i], p.field(i), &rest);
                     i += 1;
                 }
@@ -663,7 +664,7 @@ impl Sb {
                     let fts = self.lay.field_types(t, -1);
                     let mut i = 0;
                     while i < fts.len() {
-                        let rest: Vec<(Place, &Type)> = parts[i + 1..].to_vec();
+                        let rest: Vec<(Place, Ref<Type>)> = parts[i + 1..].to_vec();
                         self.drop_part_unwinding(fts[i], p.field(i), &rest);
                         i += 1;
                     }
@@ -713,8 +714,8 @@ impl Sb {
     }
 
     // drop_part, with rest (the parts after it) dropped if it unwinds.
-    fn drop_part_unwinding(&mut self, t: &Type, p: Place, rest: &Vec<(Place, &Type)>) {
-        if !self.p.info.needs_drop(None, t) {
+    fn drop_part_unwinding(&mut self, t: Ref<Type>, p: Place, rest: &Vec<(Place, Ref<Type>)>) {
+        if !self.p.info.m().needs_drop(None, t) {
             return;
         }
         self.glue_unwind(rest);
@@ -723,8 +724,8 @@ impl Sb {
 
     // Drops part p (of type t) of a value: a call of its glue,
     // std::ptr::drop_in_place::<t>.
-    fn drop_part(&mut self, t: &Type, p: Place) {
-        if !self.p.info.needs_drop(None, t) {
+    fn drop_part(&mut self, t: Ref<Type>, p: Place) {
+        if !self.p.info.m().needs_drop(None, t) {
             return;
         }
         let pt = self.ctx.ptr(true, t);
@@ -743,7 +744,7 @@ impl Sb {
         self.call(d, None, vec1(t), vec1(Operand::Move(r)), u);
     }
 
-    fn elem_place(&mut self, t: &Type, p: Place, i: usize) -> Place {
+    fn elem_place(&mut self, t: Ref<Type>, p: Place, i: usize) -> Place {
         if t.kind == types::K_TUPLE {
             return p.field(i);
         }
@@ -754,7 +755,7 @@ impl Sb {
     }
 
     /// Clones the value at p (of type t) into dest.
-    fn clone_into(&mut self, t: &Type, p: Place, dest: Place) {
+    fn clone_into(&mut self, t: Ref<Type>, p: Place, dest: Place) {
         if is_scalar_type(t) || t.kind == types::K_REF && !t.is_mut {
             self.assign(dest, Rvalue::Use(copy(p)));
         } else if t.kind == types::K_TUPLE || t.kind == types::K_ARRAY {
@@ -766,7 +767,7 @@ impl Sb {
         }
     }
 
-    fn fieldwise_clone(&mut self, t: &Type, p: Place, dest: Place) {
+    fn fieldwise_clone(&mut self, t: Ref<Type>, p: Place, dest: Place) {
         let es = elems(t);
         let mut ops = Vec::new();
         let mut i = 0;
@@ -785,11 +786,11 @@ impl Sb {
         self.assign(dest, aggregate(kind, t, 0, ops));
     }
 
-    fn default_val(&mut self, t: &Type, dest: Place) {
+    fn default_val(&mut self, t: Ref<Type>, dest: Place) {
         match t.kind {
             types::K_REF => {
                 let c = cnst(C_STR, Some(t));
-                self.assign(dest, Rvalue::Use(const_op(c)));
+                self.assign(dest, Rvalue::Use(const_op(c.as_ref())));
             }
             _ if is_scalar_type(t) => {
                 self.assign(dest, Rvalue::Use(zero_const(t)));
@@ -817,7 +818,7 @@ impl Sb {
     }
 
     /// Stores a == b into dest.
-    fn eq(&mut self, t: &Type, rhs: &Type, a: Place, b: Place, dest: Place) {
+    fn eq(&mut self, t: Ref<Type>, rhs: Ref<Type>, a: Place, b: Place, dest: Place) {
         if is_scalar_type(t) {
             self.assign(
                 dest,
@@ -881,7 +882,7 @@ impl Sb {
     }
 
     /// A &[T] for an array or slice place.
-    fn as_slice(&mut self, t: &Type, p: Place) -> Operand {
+    fn as_slice(&mut self, t: Ref<Type>, p: Place) -> Operand {
         if t.kind == types::K_SLICE {
             return self.r(p, t);
         }
@@ -900,17 +901,17 @@ impl Sb {
         copy(out)
     }
 
-    fn ordering(&mut self) -> &Type {
+    fn ordering(&mut self) -> Ref<Type> {
         let d = self.p.info.lang_def("Ordering").unwrap();
         self.ctx.adt(d, Vec::new())
     }
 
-    fn option_of(&mut self, t: &Type) -> &Type {
+    fn option_of(&mut self, t: Ref<Type>) -> Ref<Type> {
         let d = self.p.info.lang_def("Option").unwrap();
         self.ctx.adt(d, vec1(t))
     }
 
-    fn variant_named(&self, t: &Type, name: &str) -> usize {
+    fn variant_named(&self, t: Ref<Type>, name: &str) -> usize {
         let ai = self.p.info.adts[&t.d().id];
         let mut i = 0;
         while i < ai.variants.len() {
@@ -939,7 +940,7 @@ impl Sb {
 
     /// Stores the comparison of a and b in dest (Ordering for Ord,
     /// Option<Ordering> for PartialOrd).
-    fn cmp(&mut self, trait_name: &str, t: &Type, a: Place, b: Place, dest: Place) {
+    fn cmp(&mut self, trait_name: &str, t: Ref<Type>, a: Place, b: Place, dest: Place) {
         let partial = trait_name == "PartialOrd";
         if is_scalar_type(t) {
             let bt = self.ctx.bool_;
@@ -1058,7 +1059,7 @@ impl Sb {
     fn lexicographic(
         &mut self,
         trait_name: &str,
-        fts: &Vec<&Type>,
+        fts: &Vec<Ref<Type>>,
         a: Place,
         b: Place,
         dest: Place,
@@ -1119,7 +1120,7 @@ impl Sb {
     }
 
     /// Option<Ordering> for partial comparisons, else Ordering.
-    fn cmp_type(&mut self, partial: bool) -> &Type {
+    fn cmp_type(&mut self, partial: bool) -> Ref<Type> {
         let ord = self.ordering();
         if partial {
             return self.option_of(ord);
@@ -1127,7 +1128,7 @@ impl Sb {
         ord
     }
 
-    fn hash(&mut self, t: &Type, p: Place, state: Operand, hasher: &Type) {
+    fn hash(&mut self, t: Ref<Type>, p: Place, state: Operand, hasher: Ref<Type>) {
         let unit_t = self.ctx.unit;
         let unit = self.local(unit_t);
         let k = t.kind;
@@ -1207,11 +1208,11 @@ impl Sb {
         }
     }
 
-    fn hasher_write(&self) -> &mut Def {
+    fn hasher_write(&self) -> Mut<Def> {
         self.hasher_method("write")
     }
 
-    fn hasher_method(&self, name: &str) -> &mut Def {
+    fn hasher_method(&self, name: &str) -> Mut<Def> {
         for (_, ti) in self.p.info.traits.iter() {
             if ti.def.krate.is_std && ti.def.name == "Hasher" {
                 return ti.items[&name.to_string()];
@@ -1227,7 +1228,7 @@ impl Sb {
         self.call(d, None, Vec::new(), a, dest);
     }
 
-    fn cast_to(&mut self, p: Place, from: &Type, to: &Type) -> Operand {
+    fn cast_to(&mut self, p: Place, from: Ref<Type>, to: Ref<Type>) -> Operand {
         let tmp = self.local(to);
         self.assign(
             tmp.clone(),
@@ -1242,7 +1243,7 @@ impl Sb {
     }
 
     /// Formats the value at p with trait (Display, Debug, ...).
-    fn format(&mut self, trait_name: &str, t: &Type, p: Place, f: Operand, dest: Place) {
+    fn format(&mut self, trait_name: &str, t: Ref<Type>, p: Place, f: Operand, dest: Place) {
         let u64_ = self.ctx.int(types::U64);
         let i64_ = self.ctx.int(types::I64);
         let k = t.kind;
@@ -1389,7 +1390,14 @@ impl Sb {
     }
 
     /// Writes name(f0, f1, ...) with Formatter::debug_tuple.
-    fn debug_tuple(&mut self, name: &str, fts: &Vec<&Type>, base: Place, f: Operand, dest: Place) {
+    fn debug_tuple(
+        &mut self,
+        name: &str,
+        fts: &Vec<Ref<Type>>,
+        base: Place,
+        f: Operand,
+        dest: Place,
+    ) {
         let fmtr = self.p.info.lang_def("Formatter").unwrap();
         let bt = self.p.std_type(&["fmt", "DebugTuple"]);
         let b = self.local(bt);
@@ -1419,14 +1427,14 @@ impl Sb {
     }
 
     /// &field as &dyn Debug.
-    fn dyn_debug(&mut self, p: Place, t: &Type) -> Operand {
+    fn dyn_debug(&mut self, p: Place, t: Ref<Type>) -> Operand {
         let dbg = self.p.info.lang_def("Debug").unwrap();
-        let tr = &TraitRef {
+        let tr = alloc(TraitRef {
             tdef: Some(dbg),
             self_ty: None,
             args: Vec::new(),
             bindings: Vec::new(),
-        };
+        });
         let dt = self.ctx.dyn_(vec1(tr));
         let dyn_ref = self.ctx.reference(false, dt);
         let out = self.local(dyn_ref);
@@ -1442,7 +1450,7 @@ impl Sb {
         copy(out)
     }
 
-    fn index(&mut self, self_ty: &Type, params: &Vec<&Type>, ret: Place, is_mut: bool) {
+    fn index(&mut self, self_ty: Ref<Type>, params: &Vec<Ref<Type>>, ret: Place, is_mut: bool) {
         let idx_ty = params[1];
         let recv = local_place(1);
         let sl = if self_ty.kind == types::K_ARRAY {
@@ -1519,7 +1527,7 @@ impl Sb {
 
 impl Program {
     /// A std function by path (module segments then name).
-    pub fn std_fn(&self, path: &[&str]) -> &mut Def {
+    pub fn std_fn(&self, path: &[&str]) -> Mut<Def> {
         let p = path.join("::");
         match resolve::std_item(&self.info.res.crates, p.as_str(), resolve::VALUE_NS) {
             Some(d) => d,
@@ -1528,7 +1536,7 @@ impl Program {
     }
 
     /// An inherent method of a std ADT.
-    pub fn inherent_fn(&self, adt: &Def, name: &str) -> &mut Def {
+    pub fn inherent_fn(&self, adt: Mut<Def>, name: &str) -> Mut<Def> {
         for ii in self
             .info
             .impls_of_trait(crate::types::collect::INHERENT)
@@ -1547,10 +1555,10 @@ impl Program {
     pub fn shim(
         &mut self,
         trait_name: &str,
-        method: &mut Def,
-        self_ty: &Type,
-        targs: &Vec<&Type>,
-    ) -> &mut Func {
+        method: Mut<Def>,
+        self_ty: Ref<Type>,
+        targs: &Vec<Ref<Type>>,
+    ) -> Mut<Func> {
         let key = shim_key(trait_name, method, self_ty, targs);
         if let Some(f) = self.shims.get(&key) {
             return *f;
@@ -1572,7 +1580,7 @@ impl Program {
             }
             i += 1;
         }
-        let f = new_func(
+        let mut f = new_func(
             `<${self_ty} as ${trait_name}>::${method.name}`.to_string(),
             None,
             None,
@@ -1580,8 +1588,9 @@ impl Program {
         );
         f.shim = true;
         f.shim_for = Some((method, self_ty));
-        let s = &mut Sb {
-            p: self,
+        let p = Mut::from_mut(self);
+        let mut s = Sb {
+            p,
             f,
             cur: 0,
             ctx,
@@ -1590,7 +1599,7 @@ impl Program {
         let rt = subst(ctx, sig.ret, &m, Some(self_ty));
         let ret_ty = self.info.normalize(None, rt);
         f.add_local(ret_ty, "", 0);
-        let mut params: Vec<&Type> = Vec::new();
+        let mut params: Vec<Ref<Type>> = Vec::new();
         if let Some(st) = sig.self_ty {
             let x = subst(ctx, st, &m, Some(self_ty));
             params.push(self.info.normalize(None, x));
@@ -1606,7 +1615,7 @@ impl Program {
         s.cur = s.block();
         self.shims.insert(key, f);
         s.gen(trait_name, method.name.as_str(), self_ty, targs, &params);
-        finish_func(self, f);
+        finish_func(p, f);
         f
     }
 
@@ -1616,20 +1625,21 @@ impl Program {
     /// (docs/codegen-own.md): its Drop::drop if it has one, then its parts
     /// in order (a struct's fields, an enum's variant's, a tuple's, an
     /// array's elements, a closure's environment), each by its own glue.
-    pub fn drop_glue(&mut self, t: &Type) -> &mut Func {
+    pub fn drop_glue(&mut self, t: Ref<Type>) -> Mut<Func> {
         let key = `drop.${t.id}`.to_string();
         if let Some(f) = self.shims.get(&key) {
             return *f;
         }
-        let ctx = self.info.ctx;
-        let f = new_func(`drop_in_place::<${t}>`.to_string(), None, None, None);
+        let mut ctx = self.info.ctx;
+        let mut f = new_func(`drop_in_place::<${t}>`.to_string(), None, None, None);
         f.shim = true;
         f.add_local(ctx.unit, "", 0);
         f.add_local(ctx.ptr(true, t), "", 0);
         f.nargs = 1;
         self.shims.insert(key, f);
-        let s = &mut Sb {
-            p: self,
+        let p = Mut::from_mut(self);
+        let mut s = Sb {
+            p,
             f,
             cur: 0,
             ctx,
@@ -1643,12 +1653,12 @@ impl Program {
 
     /// Ownership semantics: the function a closure that captures nothing is
     /// as a fn pointer: cf called with its (empty) environment.
-    pub fn reify_thunk(&mut self, cf: &mut Func) -> &mut Func {
+    pub fn reify_thunk(&mut self, cf: Mut<Func>) -> Mut<Func> {
         let key = `reify.${cf.id}`.to_string();
         if let Some(f) = self.shims.get(&key) {
             return *f;
         }
-        let f = new_func(`${cf.name}::{reify}`.to_string(), None, cf.owner, cf.file);
+        let mut f = new_func(`${cf.name}::{reify}`.to_string(), None, cf.owner, cf.file);
         f.closure = true;
         f.nargs = cf.nargs - 1;
         f.add_local(cf.locals[0].ty, "", 0);
@@ -1689,17 +1699,17 @@ impl Program {
             args.push(Operand::Move(local_place(i)));
             i += 1;
         }
-        let c = cnst(C_FN, None);
-        c.fn_ref = Some(&FnRef {
+        let mut c = cnst(C_FN, None);
+        c.fn_ref = Some(alloc(FnRef {
             def: cf.owner,
             args: Vec::new(),
             self_ty: None,
             closure: None,
             ctor: false,
             inst: Some(cf),
-        });
+        }));
         let call = Term::Call {
-            fn_op: const_op(c),
+            fn_op: const_op(c.as_ref()),
             args,
             dest: local_place(0),
             target: 1,
@@ -1711,12 +1721,12 @@ impl Program {
         f
     }
 
-    pub fn ctor_thunk(&mut self, def: &Def, adt: &Type) -> &mut Func {
+    pub fn ctor_thunk(&mut self, def: Mut<Def>, adt: Ref<Type>) -> Mut<Func> {
         let key = `ctor.${def.id}.${adt.id}`.to_string();
         if let Some(f) = self.shims.get(&key) {
             return *f;
         }
-        let lay = layout::new_computer(self.info);
+        let mut lay = layout::new_computer(self.info);
         let variant: i64 = if def.kind == resolve::DEF_VARIANT {
             variant_index(self.info, def) as i64
         } else {
@@ -1726,7 +1736,7 @@ impl Program {
         if self.optimized {
             self.late_built.push(`constructor ${def.name}`.to_string());
         }
-        let f = new_func(`ctor ${def.name}`.to_string(), None, None, None);
+        let mut f = new_func(`ctor ${def.name}`.to_string(), None, None, None);
         f.shim = true;
         f.nargs = fts.len();
         f.add_local(adt, "", 0);
@@ -1744,7 +1754,7 @@ impl Program {
             rv: aggregate(AGG_ADT, adt, v, ops),
         });
         f.add_block(stmts, Term::Return, 0);
-        finish_func(self, f);
+        finish_func(Mut::from_mut(self), f);
         self.shims.insert(key, f);
         f
     }

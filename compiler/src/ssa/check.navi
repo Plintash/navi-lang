@@ -3,10 +3,13 @@
 //! (dominates it), phis match their predecessors, use counts are right and
 //! memory arguments are memory.
 
-use crate::ssa::{dom, *};
+use crate::{
+    arena::Mut,
+    ssa::{dom, *},
+};
 
 /// The problems found ("" if none).
-pub fn check(f: &Func) -> String {
+pub fn check(f: Mut<Func>) -> String {
     let mut errs = String::new();
     let n = f.values.len();
     let mut uses: Vec<i32> = Vec::new();
@@ -162,7 +165,7 @@ pub fn check(f: &Func) -> String {
                 }
                 i += 1;
             }
-            check_types(v, &mut errs);
+            check_types(*v, &mut errs);
         }
         if let Some(c) = b.control {
             let cb = c.block.unwrap();
@@ -174,7 +177,7 @@ pub fn check(f: &Func) -> String {
     errs
 }
 
-fn check_types(v: &Value, errs: &mut String) {
+fn check_types(v: Mut<Value>, errs: &mut String) {
     let n = v.args.len();
     // The memory argument of ops that take one: the last.
     let takes_mem = v.op == OP_LOAD

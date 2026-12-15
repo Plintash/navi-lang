@@ -3,6 +3,8 @@
 //! (as Go's layout), blocks that end in a panic come last; and the loop
 //! headers that poll.
 
+use crate::arena::Mut;
+
 /// Where a function's blocks go.
 pub(crate) struct BlockLayout {
     /// By block: the block a jump to it goes to (past empty ones).
@@ -17,19 +19,19 @@ pub(crate) struct BlockLayout {
 /// The layout of sf's blocks, its registers allocated (al); loop
 /// headers poll if poll.
 pub(crate) fn layout(
-    sf: &mut crate::ssa::Func,
-    al: &crate::ssa::regalloc::Alloc,
+    sf: Mut<crate::ssa::Func>,
+    al: Mut<crate::ssa::regalloc::Alloc>,
     poll: bool,
-) -> &mut BlockLayout {
+) -> BlockLayout {
     let to = forwarding(sf, al);
     let polls = loop_polls(sf, &to, poll);
     let order = block_order(sf, &to);
-    &mut BlockLayout { to, polls, order }
+    BlockLayout { to, polls, order }
 }
 
 /// Where a jump to each block goes: past blocks that are empty (no
 /// values, no phi moves in al) and jump on.
-fn forwarding(sf: &mut crate::ssa::Func, al: &crate::ssa::regalloc::Alloc) -> Vec<usize> {
+fn forwarding(sf: Mut<crate::ssa::Func>, al: Mut<crate::ssa::regalloc::Alloc>) -> Vec<usize> {
     let nb = sf.blocks.len();
     let mut to: Vec<usize> = Vec::new();
     let mut i = 0;
@@ -74,7 +76,7 @@ fn forwarding(sf: &mut crate::ssa::Func, al: &crate::ssa::regalloc::Alloc) -> Ve
 /// the G's stack limit as prologues do, so that a loop calling nothing
 /// still stops for a collector (as a JVM's safepoint polls; Go
 /// interrupts the thread instead): none unless poll.
-fn loop_polls(sf: &mut crate::ssa::Func, to: &Vec<usize>, poll: bool) -> Vec<bool> {
+fn loop_polls(sf: Mut<crate::ssa::Func>, to: &Vec<usize>, poll: bool) -> Vec<bool> {
     let nb = sf.blocks.len();
     let mut polls: Vec<bool> = Vec::new();
     polls.resize(nb, false);
@@ -103,7 +105,7 @@ fn loop_polls(sf: &mut crate::ssa::Func, to: &Vec<usize>, poll: bool) -> Vec<boo
 /// successor not placed yet, so that its edge falls through; of a
 /// branch's two the one that stays in the loop (as deep in loops), else
 /// not a return, else the first. Blocks that end in a panic come last.
-fn block_order(sf: &mut crate::ssa::Func, to: &Vec<usize>) -> Vec<usize> {
+fn block_order(sf: Mut<crate::ssa::Func>, to: &Vec<usize>) -> Vec<usize> {
     let nb = sf.blocks.len();
     let mut i = 0;
     let depth = crate::ssa::dom::loop_depths(sf);

@@ -1,20 +1,23 @@
 //! Integer arithmetic and comparisons from SSA: overflow checks, carries
 //! (ssa_carry_plan) and compares fused into branches.
 
-use crate::backend::{fngen::*, lower::*, machine::*};
+use crate::{
+    arena::Mut,
+    backend::{fngen::*, lower::*, machine::*},
+};
 
 impl FnGen {
     // Whether v is a constant left to the instruction using it (no
     // register or slot: an immediate).
-    fn ssa_is_imm(&self, v: &crate::ssa::Value) -> bool {
+    fn ssa_is_imm(&self, v: Mut<crate::ssa::Value>) -> bool {
         v.op == crate::ssa::OP_CONST
             && self.ssa_alloc.reg[v.id as usize] < 0
             && self.ssa_alloc.slot[v.id as usize] < 0
     }
 
     /// Compares a fused comparison's operands; the condition its value is.
-    pub(crate) fn ssa_compare(&mut self, c: &crate::ssa::Value) -> Cond {
-        let m = self.m;
+    pub(crate) fn ssa_compare(&mut self, c: Mut<crate::ssa::Value>) -> Cond {
+        let mut m = self.m;
         let signed = c.aux_int & 2 != 0;
         let size = crate::ssa::ty_size(c.args[0].ty);
         // A constant on the left goes right (an immediate), the condition
@@ -83,13 +86,13 @@ impl FnGen {
     /// between sets them: on arm64 loads, stores, moves and unchecked
     /// integer ops do not; on x64 only the selects, and making a constant
     /// operand may xor); whether its carry out is read other than so.
-    pub(crate) fn ssa_carry_plan(&mut self, sf: &mut crate::ssa::Func, fused: &Vec<bool>) {
+    pub(crate) fn ssa_carry_plan(&mut self, sf: Mut<crate::ssa::Func>, fused: &Vec<bool>) {
         self.ssa_func = Some(sf);
         let n = sf.values.len();
-        let mut sel0 = self.ssa_sel0;
-        let mut sel1 = self.ssa_sel1;
-        let mut chained = self.ssa_chained;
-        let mut need = self.ssa_need_carry;
+        let mut sel0 = std::mem::take(&mut self.ssa_sel0);
+        let mut sel1 = std::mem::take(&mut self.ssa_sel1);
+        let mut chained = std::mem::take(&mut self.ssa_chained);
+        let mut need = std::mem::take(&mut self.ssa_need_carry);
         sel0.clear();
         sel1.clear();
         chained.clear();
@@ -115,6 +118,10 @@ impl FnGen {
             }
         }
         if !any {
+            self.ssa_sel0 = sel0;
+            self.ssa_sel1 = sel1;
+            self.ssa_chained = chained;
+            self.ssa_need_carry = need;
             return;
         }
         let mut uses: Vec<i32> = Vec::new();
@@ -179,8 +186,8 @@ impl FnGen {
 
     /// An AddC or SubB: the sum and the carry made straight in its selects'
     /// places (see ssa_carry_plan).
-    pub(crate) fn ssa_add_carry(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_add_carry(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         // The sum and the carry made straight in the selects'
         // places (see ssa_carry_plan).
@@ -214,14 +221,14 @@ impl FnGen {
     }
 
     /// Whether v is made where used (no register or slot of its own).
-    fn ssa_remade(&self, v: &crate::ssa::Value) -> bool {
+    fn ssa_remade(&self, v: Mut<crate::ssa::Value>) -> bool {
         let id = v.id as usize;
         self.ssa_alloc.reg[id] < 0 && self.ssa_alloc.slot[id] < 0
     }
 
     /// The address of an element: base + index * size.
-    pub(crate) fn ssa_index_ptr(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_index_ptr(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let a = self.ssa_in(v.args[0], V1);
         let ix = self.ssa_in(v.args[1], V2);
         let d = self.ssa_dst(v, V1);
@@ -248,8 +255,8 @@ impl FnGen {
         self.ssa_out(v, d);
     }
 
-    pub(crate) fn ssa_arith(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_arith(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         let size = crate::ssa::ty_size(v.ty);
         let signed = v.aux_int & 2 != 0;
@@ -465,8 +472,8 @@ impl FnGen {
     }
 
     /// A negation (checked for overflow if aux_int has 2) or a complement.
-    pub(crate) fn ssa_neg_not(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_neg_not(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         let a = self.ssa_in(v.args[0], V1);
         let d = self.ssa_dst(v, V1);
@@ -499,8 +506,8 @@ impl FnGen {
 
     /// Floating point arithmetic and comparisons (the remainder is C's
     /// fmod).
-    pub(crate) fn ssa_float(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_float(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_FADD
@@ -573,8 +580,8 @@ impl FnGen {
 
     /// Conversions: integer extensions and truncations, between floats, and
     /// between integers and floats (saturating, as Rust's as).
-    pub(crate) fn ssa_convert(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_convert(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_SEXT => {
@@ -647,7 +654,7 @@ impl FnGen {
 /// Whether the code for v leaves the flags alone where operations may
 /// (TargetInfo.ops_keep_flags; no compares, checks or calls): loads,
 /// stores, addresses, moves and unchecked integer ops.
-fn keeps_flags(v: &crate::ssa::Value) -> bool {
+fn keeps_flags(v: Mut<crate::ssa::Value>) -> bool {
     let i = crate::ssa::op_info(v.op);
     i & crate::ssa::I_KEEPS_FLAGS != 0
         && (i & crate::ssa::I_CHECKED == 0 || v.aux_int & 1 == 0)

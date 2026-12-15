@@ -1,13 +1,17 @@
 //! A preorder walk over expressions, statements and patterns in the same
 //! order as stage0's syntax.Inspect (later phases depend on the order).
 
-use crate::syntax::ast::*;
+use crate::{
+    arena::{Mut, Ref},
+    syntax::ast::*,
+};
 
 /// A node reached by the walk.
+#[derive(Copy, Clone)]
 pub enum Visit {
-    Expr(&Expr),
-    Stmt(&Stmt),
-    Pat(&Pat),
+    Expr(Ref<Expr>),
+    Stmt(Ref<Stmt>),
+    Pat(Ref<Pat>),
 }
 
 /// Calls f for every node under the item it (in preorder); the children
@@ -101,7 +105,7 @@ fn inspect_item_dyn(it: &Item, f: &mut dyn FnMut(Visit) -> bool) {
     }
 }
 
-fn generics(g: &Generics, f: &mut dyn FnMut(Visit) -> bool) {
+fn generics(g: Mut<Generics>, f: &mut dyn FnMut(Visit) -> bool) {
     for p in g.params.iter() {
         bounds(&p.bounds, f);
         if let Some(d) = p.default {
@@ -114,7 +118,7 @@ fn generics(g: &Generics, f: &mut dyn FnMut(Visit) -> bool) {
     for w in g.wheres.iter() {
         if let WherePredicate::Type {
             ty: t, bounds: bs, ..
-        } = *w
+        } = w.r()
         {
             ty(*t, f);
             bounds(bs, f);
@@ -122,7 +126,7 @@ fn generics(g: &Generics, f: &mut dyn FnMut(Visit) -> bool) {
     }
 }
 
-fn bounds(bs: &Vec<&Bound>, f: &mut dyn FnMut(Visit) -> bool) {
+fn bounds(bs: &Vec<Ref<Bound>>, f: &mut dyn FnMut(Visit) -> bool) {
     for b in bs.iter() {
         if let Some(p) = b.path() {
             path(p, f);
@@ -130,7 +134,7 @@ fn bounds(bs: &Vec<&Bound>, f: &mut dyn FnMut(Visit) -> bool) {
     }
 }
 
-fn path(p: &Path, f: &mut dyn FnMut(Visit) -> bool) {
+fn path(p: Ref<Path>, f: &mut dyn FnMut(Visit) -> bool) {
     if let Some(q) = p.qself {
         ty(q.ty, f);
         if let Some(tp) = q.trait_path {
@@ -149,7 +153,7 @@ fn path(p: &Path, f: &mut dyn FnMut(Visit) -> bool) {
     }
 }
 
-fn ty(t: &Type, f: &mut dyn FnMut(Visit) -> bool) {
+fn ty(t: Ref<Type>, f: &mut dyn FnMut(Visit) -> bool) {
     match &t.kind {
         TypeKind::Path(p) => path(*p, f),
         TypeKind::Ref { elem, .. } | TypeKind::Ptr { elem, .. } | TypeKind::Slice { elem, .. } => {
@@ -178,14 +182,14 @@ fn ty(t: &Type, f: &mut dyn FnMut(Visit) -> bool) {
     }
 }
 
-fn opt(x: Option<&Expr>, f: &mut dyn FnMut(Visit) -> bool) {
+fn opt(x: Option<Ref<Expr>>, f: &mut dyn FnMut(Visit) -> bool) {
     if let Some(e) = x {
         inspect_expr_dyn(e, f);
     }
 }
 
 /// Calls f for x and every node under it (in preorder).
-fn inspect_expr_dyn(x: &Expr, f: &mut dyn FnMut(Visit) -> bool) {
+fn inspect_expr_dyn(x: Ref<Expr>, f: &mut dyn FnMut(Visit) -> bool) {
     if !f(Visit::Expr(x)) {
         return;
     }
@@ -331,11 +335,11 @@ fn inspect_expr_dyn(x: &Expr, f: &mut dyn FnMut(Visit) -> bool) {
     }
 }
 
-fn inspect_stmt_dyn(s: &Stmt, f: &mut dyn FnMut(Visit) -> bool) {
+fn inspect_stmt_dyn(s: Ref<Stmt>, f: &mut dyn FnMut(Visit) -> bool) {
     if !f(Visit::Stmt(s)) {
         return;
     }
-    match s {
+    match s.r() {
         Stmt::Let(l) => {
             inspect_pat_dyn(l.pat, f);
             if let Some(t) = l.ty {
@@ -352,7 +356,7 @@ fn inspect_stmt_dyn(s: &Stmt, f: &mut dyn FnMut(Visit) -> bool) {
 }
 
 /// Calls f for p and every node under it (in preorder).
-fn inspect_pat_dyn(p: &Pat, f: &mut dyn FnMut(Visit) -> bool) {
+fn inspect_pat_dyn(p: Ref<Pat>, f: &mut dyn FnMut(Visit) -> bool) {
     if !f(Visit::Pat(p)) {
         return;
     }
@@ -405,18 +409,18 @@ pub fn inspect_item<F: FnMut(Visit) -> bool>(it: &Item, mut f: F) {
 
 /// inspect_expr_dyn with f called through a reference (one copy of the walk for
 /// every closure).
-pub fn inspect_expr<F: FnMut(Visit) -> bool>(x: &Expr, mut f: F) {
+pub fn inspect_expr<F: FnMut(Visit) -> bool>(x: Ref<Expr>, mut f: F) {
     inspect_expr_dyn(x, &mut f)
 }
 
 /// inspect_stmt_dyn with f called through a reference (one copy of the walk for
 /// every closure).
-pub fn inspect_stmt<F: FnMut(Visit) -> bool>(s: &Stmt, mut f: F) {
+pub fn inspect_stmt<F: FnMut(Visit) -> bool>(s: Ref<Stmt>, mut f: F) {
     inspect_stmt_dyn(s, &mut f)
 }
 
 /// inspect_pat_dyn with f called through a reference (one copy of the walk for
 /// every closure).
-pub fn inspect_pat<F: FnMut(Visit) -> bool>(p: &Pat, mut f: F) {
+pub fn inspect_pat<F: FnMut(Visit) -> bool>(p: Ref<Pat>, mut f: F) {
     inspect_pat_dyn(p, &mut f)
 }

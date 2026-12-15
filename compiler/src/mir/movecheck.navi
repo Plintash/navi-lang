@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     diag::Sink,
     mir::{cfg::*, own::place_type, *},
     resolve::Def,
@@ -23,9 +24,9 @@ struct MovePath {
 }
 
 struct Checker {
-    info: &mut Info,
-    f: &Func,
-    owner: Option<&mut Def>,
+    info: Mut<Info>,
+    f: Mut<Func>,
+    owner: Option<Mut<Def>>,
     paths: Vec<MovePath>,
     by_key: HashMap<String, usize>,
     words: usize,
@@ -33,7 +34,7 @@ struct Checker {
     moved_at: HashMap<usize, Vec<Pos>>,
     // Where each local was assigned as a whole (for the notes).
     assigned_at: HashMap<usize, Pos>,
-    errs: &mut Sink,
+    errs: Mut<Sink>,
     // Locals already reported (one error a local: the rest follow).
     reported: HashMap<usize, bool>,
     // By block: whether its terminator, a drop, may find a value there.
@@ -91,7 +92,7 @@ impl crate::mir::visit::Visitor for PlaceCollector {
     }
 }
 
-pub fn check(info: &mut Info, f: &Func, errs: &mut Sink) -> Vec<bool> {
+pub fn check(info: Mut<Info>, f: Mut<Func>, errs: Mut<Sink>) -> Vec<bool> {
     let mut all: Vec<bool> = Vec::new();
     let mut b = 0;
     while b < f.blocks.len() {
@@ -102,7 +103,7 @@ pub fn check(info: &mut Info, f: &Func, errs: &mut Sink) -> Vec<bool> {
         Some(o) => Some(o),
         None => f.def,
     };
-    let c = &mut Checker {
+    let mut c = Checker {
         info,
         f,
         owner,
@@ -122,7 +123,7 @@ pub fn check(info: &mut Info, f: &Func, errs: &mut Sink) -> Vec<bool> {
         c.words = 1;
     }
     c.run();
-    c.drop_live.clone()
+    c.drop_live
 }
 
 impl Checker {
@@ -132,6 +133,9 @@ impl Checker {
     // went through one).
     fn path_of(&mut self, p: &Place) -> (usize, bool) {
         let mut cur = self.local_path(p.local);
+        if p.proj.len() == 0 {
+            return (cur, false);
+        }
         let mut projs: Vec<Proj> = Vec::new();
         for pr in p.proj.iter() {
             if pr.kind == P_DEREF || pr.kind == P_INDEX {
@@ -146,6 +150,9 @@ impl Checker {
     }
 
     fn local_path(&mut self, l: usize) -> usize {
+        if l < self.paths.len() && self.paths[l].parent < 0 && self.paths[l].place.local == l {
+            return l;
+        }
         let key = `${l}`.to_string();
         if let Some(i) = self.by_key.get(&key) {
             return *i;
@@ -197,8 +204,8 @@ impl Checker {
         // (Every place the function names: borrowed, dropped, switched on
         // too, not only assigned and passed; a path made later would be
         // past the states' words.)
-        let pc = &mut PlaceCollector { places: Vec::new() };
-        crate::mir::visit::walk_func(pc, self.f);
+        let mut pc = PlaceCollector { places: Vec::new() };
+        crate::mir::visit::walk_func(&mut pc, self.f);
         for p in pc.places.iter() {
             self.path_of(p);
         }
@@ -275,6 +282,16 @@ impl Checker {
     // --- Transfer ------------------------------------------------------------
 
     fn uninit_tree(&self, st: &mut State, i: usize, moved: bool) {
+        if self.paths[i].children.len() == 0 {
+            set(&mut st.uninit, i);
+            clear(&mut st.init, i);
+            if moved {
+                set(&mut st.moved, i);
+            } else {
+                clear(&mut st.moved, i);
+            }
+            return;
+        }
         let mut t: Vec<usize> = Vec::new();
         self.subtree(i, &mut t);
         for x in t.iter() {
@@ -289,6 +306,12 @@ impl Checker {
     }
 
     fn init_tree(&self, st: &mut State, i: usize) {
+        if self.paths[i].children.len() == 0 {
+            clear(&mut st.uninit, i);
+            clear(&mut st.moved, i);
+            set(&mut st.init, i);
+            return;
+        }
         let mut t: Vec<usize> = Vec::new();
         self.subtree(i, &mut t);
         for x in t.iter() {
@@ -309,7 +332,7 @@ impl Checker {
         if !self.moved_at.contains_key(&i) {
             self.moved_at.insert(i, Vec::new());
         }
-        let mut v = self.moved_at[&i];
+        let v = self.moved_at.get_mut(&i).unwrap();
         if !v.contains(&pos) {
             v.push(pos);
         }
@@ -413,7 +436,7 @@ impl Checker {
         let mut b = 0;
         while b < nb {
             if reach[b] {
-                if let Some(s0) = ins[b] {
+                if let Some(s0) = &ins[b] {
                     let mut st = s0.clone();
                     self.block(&mut st, b, true);
                 }
@@ -446,34 +469,72 @@ impl Checker {
             b += 1;
         }
         ins[0] = Some(entry);
-        let mut work: Vec<usize> = Vec::new();
-        work.push(0);
-        let mut queued: Vec<bool> = Vec::new();
+        // Reverse postorder so acyclic diamonds converge in a single pass.
+        let mut seen: Vec<bool> = Vec::new();
         b = 0;
         while b < nb {
-            queued.push(b == 0);
+            seen.push(false);
             b += 1;
         }
-        while let Some(bi) = work.pop() {
-            queued[bi] = false;
-            let mut st = ins[bi].unwrap().clone();
-            self.block(&mut st, bi, false);
-            for s in successors(&f.blocks[bi].term).iter() {
-                let changed = match ins[*s] {
-                    None => {
-                        ins[*s] = Some(st.clone());
-                        true
+        let mut post: Vec<usize> = Vec::new();
+        let mut stk: Vec<(usize, usize)> = Vec::new();
+        if nb > 0 {
+            seen[0] = true;
+            stk.push((0, 0));
+        }
+        while let Some((cur, si)) = stk.pop() {
+            let ss = successors(&f.blocks[cur].term);
+            if si < ss.len() {
+                stk.push((cur, si + 1));
+                let nx = ss[si];
+                if nx < nb && !seen[nx] {
+                    seen[nx] = true;
+                    stk.push((nx, 0));
+                }
+            } else {
+                post.push(cur);
+            }
+        }
+        let mut rpo: Vec<usize> = Vec::new();
+        let mut k = post.len();
+        while k > 0 {
+            k -= 1;
+            rpo.push(post[k]);
+        }
+        let mut dirty: Vec<bool> = Vec::new();
+        b = 0;
+        while b < nb {
+            dirty.push(b == 0);
+            b += 1;
+        }
+        let mut again = true;
+        while again {
+            again = false;
+            for rp in rpo.iter() {
+                let bi = *rp;
+                if !dirty[bi] {
+                    continue;
+                }
+                dirty[bi] = false;
+                let mut st = ins[bi].as_ref().unwrap().clone();
+                self.block(&mut st, bi, false);
+                for s in successors(&f.blocks[bi].term).iter() {
+                    let changed = match &mut ins[*s] {
+                        None => {
+                            ins[*s] = Some(st.clone());
+                            true
+                        }
+                        Some(old) => {
+                            let c1 = union(&mut old.uninit, &st.uninit);
+                            let c2 = union(&mut old.moved, &st.moved);
+                            let c3 = union(&mut old.init, &st.init);
+                            c1 || c2 || c3
+                        }
+                    };
+                    if changed {
+                        dirty[*s] = true;
+                        again = true;
                     }
-                    Some(mut old) => {
-                        let c1 = union(&mut old.uninit, &st.uninit);
-                        let c2 = union(&mut old.moved, &st.moved);
-                        let c3 = union(&mut old.init, &st.init);
-                        c1 || c2 || c3
-                    }
-                };
-                if changed && !queued[*s] {
-                    queued[*s] = true;
-                    work.push(*s);
                 }
             }
         }
@@ -670,7 +731,7 @@ impl Checker {
         }
     }
 
-    fn has_drop(&mut self, t: &Type) -> bool {
+    fn has_drop(&mut self, t: Ref<Type>) -> bool {
         let drop = match self.info.lang_def("Drop") {
             Some(d) => d,
             None => return false,
@@ -850,13 +911,23 @@ struct DropOf {
 /// fields not moved if some were, and where it depends on the way there, a
 /// drop flag (a bool local set as the path is initialized and moved) tested
 /// first.
-pub fn elaborate(info: &mut Info, f: &mut Func) {
+pub fn elaborate(info: Mut<Info>, mut f: Mut<Func>) {
+    let mut has_drop = false;
+    for blk in f.blocks.iter() {
+        if let Term::Drop { .. } = &blk.term {
+            has_drop = true;
+            break;
+        }
+    }
+    if !has_drop {
+        return;
+    }
     let owner = match f.owner {
         Some(o) => Some(o),
         None => f.def,
     };
-    let mut all: Vec<bool> = Vec::new();
-    let c = &mut Checker {
+    let all: Vec<bool> = Vec::new();
+    let mut c = Checker {
         info,
         f,
         owner,
@@ -881,8 +952,12 @@ pub fn elaborate(info: &mut Info, f: &mut Func) {
     let mut flagged: HashMap<usize, bool> = HashMap::new();
     let mut b = 0;
     while b < f.blocks.len() {
-        if let Term::Drop { place, .. } = &f.blocks[b].term {
-            if let Some(s0) = ins[b] {
+        let drop_place = match &f.blocks[b].term {
+            Term::Drop { place, .. } => Some(place.clone()),
+            _ => None,
+        };
+        if let Some(place) = drop_place {
+            if let Some(s0) = &ins[b] {
                 let mut st = s0.clone();
                 let blk = f.blocks[b];
                 let mut i = 0;
@@ -891,15 +966,12 @@ pub fn elaborate(info: &mut Info, f: &mut Func) {
                     c.stmt(&mut st, &blk.stmts[i], pos, false);
                     i += 1;
                 }
-                let (pi, indirect) = c.path_of(place);
+                let (pi, indirect) = c.path_of(&place);
                 let mut out: Vec<DropOf> = Vec::new();
                 if indirect {
-                    out.push(DropOf {
-                        place: place.clone(),
-                        flag: None,
-                    });
+                    out.push(DropOf { place, flag: None });
                 } else {
-                    c.plan(place, pi, &st, &mut out);
+                    c.plan(&place, pi, &st, &mut out);
                 }
                 for d in out.iter() {
                     if let Some(x) = d.flag {
@@ -914,7 +986,8 @@ pub fn elaborate(info: &mut Info, f: &mut Func) {
     // The flags: a bool local a path.
     let bool_ = c.info.ctx.bool_;
     let mut flag_local: HashMap<usize, usize> = HashMap::new();
-    let keys: Vec<usize> = flagged.keys().map(|k| *k).collect();
+    let mut keys: Vec<usize> = flagged.keys().map(|k| *k).collect();
+    keys.sort();
     for x in keys.iter() {
         let l = f.add_local(bool_, "", 0);
         flag_local.insert(*x, l);
@@ -923,7 +996,8 @@ pub fn elaborate(info: &mut Info, f: &mut Func) {
         c.set_flags(f, &flag_local, false);
     }
     // The drops rewritten.
-    let ids: Vec<usize> = plans.keys().map(|k| *k).collect();
+    let mut ids: Vec<usize> = plans.keys().map(|k| *k).collect();
+    ids.sort();
     for bi in ids.iter() {
         let (target, unwind) = match &f.blocks[*bi].term {
             Term::Drop { target, unwind, .. } => (*target, *unwind),
@@ -1083,7 +1157,7 @@ impl Checker {
     }
 
     // The fields' types of a struct (with no Drop of its own) or tuple.
-    fn field_types(&mut self, t: &Type) -> Option<Vec<&Type>> {
+    fn field_types(&mut self, t: Ref<Type>) -> Option<Vec<Ref<Type>>> {
         if t.kind == types::K_TUPLE {
             return Some(t.elems.clone());
         }
@@ -1095,7 +1169,7 @@ impl Checker {
             return None;
         }
         let m = crate::types::lower::param_map(Some(ai.generics), &t.args);
-        let mut out: Vec<&Type> = Vec::new();
+        let mut out: Vec<Ref<Type>> = Vec::new();
         for fd in ai.fields.iter() {
             out.push(crate::types::lower::subst(self.info.ctx, fd.ty, &m, None));
         }
@@ -1121,7 +1195,7 @@ impl Checker {
     // (the arguments' true).
     // (at_drops: a drop's place's flags cleared before it, for landing
     // pads; drop elaboration's own drops test them instead.)
-    fn set_flags(&mut self, f: &mut Func, flag_local: &HashMap<usize, usize>, at_drops: bool) {
+    fn set_flags(&mut self, mut f: Mut<Func>, flag_local: &HashMap<usize, usize>, at_drops: bool) {
         let bool_ = self.info.ctx.bool_;
         let set_to = |l: usize, v: bool| -> Stmt {
             Stmt::Assign {
@@ -1206,7 +1280,10 @@ impl Checker {
             let mut stmts: Vec<Stmt> = Vec::new();
             let mut poss: Vec<Pos> = Vec::new();
             if b == 0 {
-                for (x, l) in flag_local.iter() {
+                let mut fkeys: Vec<usize> = flag_local.keys().map(|k| *k).collect();
+                fkeys.sort();
+                for x in fkeys.iter() {
+                    let l = flag_local[x];
                     let root = self.paths[*x].place.local;
                     let arg = root >= 1 && root <= f.nargs;
                     // (An argument is there whole: its variants' fields are
@@ -1216,7 +1293,7 @@ impl Checker {
                         .proj
                         .iter()
                         .any(|p: &Proj| p.kind == P_DOWNCAST);
-                    stmts.push(set_to(*l, arg && !in_variant));
+                    stmts.push(set_to(l, arg && !in_variant));
                     poss.push(0);
                 }
             }
@@ -1233,18 +1310,18 @@ impl Checker {
                             if o.is_move() {
                                 let (pi, ind) = self.path_of(o.place());
                                 if !ind {
-                                    under(self, pi, false, &mut extra);
+                                    under(&mut *self, pi, false, &mut extra);
                                 }
                             }
                         }
                         let (pi, ind) = self.path_of(place);
                         if !ind {
-                            under(self, pi, true, &mut extra);
+                            under(&mut *self, pi, true, &mut extra);
                         }
                     }
                     Stmt::StorageLive(l) | Stmt::StorageDead(l) => {
                         let pi = self.local_path(*l);
-                        under(self, pi, false, &mut extra);
+                        under(&mut *self, pi, false, &mut extra);
                     }
                     _ => {}
                 }
@@ -1256,6 +1333,7 @@ impl Checker {
             }
             // A call's moved arguments before it; its destination on the way
             // out (a block of its own).
+            let mut new_call: Option<Term> = None;
             if let Term::Call {
                 fn_op,
                 args,
@@ -1268,14 +1346,14 @@ impl Checker {
                 if fn_op.is_move() {
                     let (pi, ind) = self.path_of(fn_op.place());
                     if !ind {
-                        under(self, pi, false, &mut moved);
+                        under(&mut *self, pi, false, &mut moved);
                     }
                 }
                 for a in args.iter() {
                     if a.is_move() {
                         let (pi, ind) = self.path_of(a.place());
                         if !ind {
-                            under(self, pi, false, &mut moved);
+                            under(&mut *self, pi, false, &mut moved);
                         }
                     }
                 }
@@ -1286,7 +1364,7 @@ impl Checker {
                 let mut inits: Vec<Stmt> = Vec::new();
                 let (pi, ind) = self.path_of(dest);
                 if !ind {
-                    under(self, pi, true, &mut inits);
+                    under(&mut *self, pi, true, &mut inits);
                 }
                 if inits.len() > 0 && *target >= 0 {
                     let tp = f.term_pos_of(b);
@@ -1298,21 +1376,24 @@ impl Checker {
                         k += 1;
                     }
                     f.stmt_pos[eb] = ps;
-                    f.blocks[b].term = Term::Call {
+                    new_call = Some(Term::Call {
                         fn_op: fn_op.clone(),
                         args: args.clone(),
                         dest: dest.clone(),
                         target: eb as i64,
                         pos: *pos,
-                    };
+                    });
                 }
+            }
+            if let Some(nc) = new_call {
+                f.blocks[b].term = nc;
             }
             // A drop's place is gone, even if the drop unwinds (D4).
             if let (true, Term::Drop { place, .. }) = (at_drops, &blk.term) {
                 let (pi, ind) = self.path_of(place);
                 if !ind {
                     let mut gone: Vec<Stmt> = Vec::new();
-                    under(self, pi, false, &mut gone);
+                    under(&mut *self, pi, false, &mut gone);
                     let tp = f.term_pos_of(b);
                     for g in gone.iter() {
                         stmts.push(g.clone());
@@ -1334,12 +1415,23 @@ impl Checker {
 /// fields left after partial moves, and drop flags where it depends on the
 /// way there (made and kept here). Run on concrete code, its drops not yet
 /// calls.
-pub fn plan_unwinds(info: &mut Info, f: &mut Func) -> Vec<&mut Unwind> {
+pub fn plan_unwinds(mut info: Mut<Info>, mut f: Mut<Func>) -> Vec<Mut<Unwind>> {
     let owner = match f.owner {
         Some(o) => Some(o),
         None => f.def,
     };
-    let c = &mut Checker {
+    let mut drop_locals: Vec<usize> = Vec::new();
+    let mut l0 = f.locals.len();
+    while l0 > 1 {
+        l0 -= 1;
+        if info.needs_drop(owner, f.locals[l0].ty) {
+            drop_locals.push(l0);
+        }
+    }
+    if drop_locals.len() == 0 {
+        return Vec::new();
+    }
+    let mut c = Checker {
         info,
         f,
         owner,
@@ -1373,7 +1465,7 @@ pub fn plan_unwinds(info: &mut Info, f: &mut Func) -> Vec<&mut Unwind> {
                 Term::Call { .. } | Term::Drop { .. } | Term::Assert { .. } => true,
                 _ => false,
             };
-        let s0 = match ins[b] {
+        let s0 = match &ins[b] {
             Some(s) => s,
             None => {
                 b += 1;
@@ -1414,13 +1506,8 @@ pub fn plan_unwinds(info: &mut Info, f: &mut Func) -> Vec<&mut Unwind> {
             _ => {}
         }
         let mut out: Vec<DropOf> = Vec::new();
-        let mut l = f.locals.len();
-        while l > 1 {
-            l -= 1;
-            if !c.info.needs_drop(owner, f.locals[l].ty) {
-                continue;
-            }
-            let lp = local_place(l);
+        for dl in drop_locals.iter() {
+            let lp = local_place(*dl);
             let (pi, ind) = c.path_of(&lp);
             if ind {
                 continue;
@@ -1439,7 +1526,8 @@ pub fn plan_unwinds(info: &mut Info, f: &mut Func) -> Vec<&mut Unwind> {
     }
     let bool_ = c.info.ctx.bool_;
     let mut flag_local: HashMap<usize, usize> = HashMap::new();
-    let keys: Vec<usize> = flagged.keys().map(|k| *k).collect();
+    let mut keys: Vec<usize> = flagged.keys().map(|k| *k).collect();
+    keys.sort();
     for x in keys.iter() {
         let l = f.add_local(bool_, "", 0);
         flag_local.insert(*x, l);
@@ -1447,7 +1535,7 @@ pub fn plan_unwinds(info: &mut Info, f: &mut Func) -> Vec<&mut Unwind> {
     if flag_local.len() > 0 {
         c.set_flags(f, &flag_local, true);
     }
-    let mut res: Vec<&mut Unwind> = Vec::new();
+    let mut res: Vec<Mut<Unwind>> = Vec::new();
     for (b, out) in plans.iter() {
         let mut drops: Vec<UnwindDrop> = Vec::new();
         for d in out.iter() {
@@ -1460,7 +1548,7 @@ pub fn plan_unwinds(info: &mut Info, f: &mut Func) -> Vec<&mut Unwind> {
                 glue: None,
             });
         }
-        res.push(&mut Unwind { block: *b, drops });
+        res.push(alloc_mut(Unwind { block: *b, drops }));
     }
     res
 }

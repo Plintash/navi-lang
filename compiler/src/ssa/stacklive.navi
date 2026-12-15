@@ -6,13 +6,16 @@
 //! makes sure such a slot was written on every path to the call (-d
 //! racheck), so it never holds what an earlier frame left there.
 
-use crate::ssa::{
-    regalloc::{Alloc, is_call},
-    *,
+use crate::{
+    arena::Mut,
+    ssa::{
+        regalloc::{Alloc, is_call},
+        *,
+    },
 };
 
 // The slot v is in (-1: a register, or none).
-fn slot_of(a: &Alloc, v: &Value) -> i32 {
+fn slot_of(a: Mut<Alloc>, v: Mut<Value>) -> i32 {
     let i = v.id as usize;
     if i < a.reg.len() && a.reg[i] >= 0 {
         return -1;
@@ -36,7 +39,7 @@ fn clear(bits: &mut Vec<u64>, s: i32) {
 
 // What v reads and writes: before v, live loses the slot it writes and
 // gains those it reads.
-fn step(a: &Alloc, v: &Value, live: &mut Vec<u64>) {
+fn step(a: Mut<Alloc>, v: Mut<Value>, live: &mut Vec<u64>) {
     clear(live, slot_of(a, v));
     if v.op == OP_PHI {
         // (Its inputs are the predecessors' edge moves.)
@@ -51,11 +54,11 @@ fn step(a: &Alloc, v: &Value, live: &mut Vec<u64>) {
 // out, records each call's live slots (by value id), and with start those
 // live after its phis (where a loop's poll stops).
 fn block(
-    a: &Alloc,
-    b: &Block,
+    a: Mut<Alloc>,
+    b: Mut<Block>,
     end: &Vec<u64>,
-    out: Option<&mut Vec<Vec<u64>>>,
-    start: Option<&mut Vec<u64>>,
+    mut out: Option<&mut Vec<Vec<u64>>>,
+    mut start: Option<&mut Vec<u64>>,
 ) -> Vec<u64> {
     let mut live = end.clone();
     // The successors' phis read their inputs from this block at its end
@@ -74,7 +77,7 @@ fn block(
     if b.kind == B_PLAIN && (b.id as usize) < a.edge_moves.len() {
         // A parallel copy: every source read before any destination is
         // written.
-        let ms = a.edge_moves[b.id as usize];
+        let ms = &a.edge_moves[b.id as usize];
         for m in ms.iter() {
             if m.dst_slot >= 0 {
                 clear(&mut live, m.dst_slot);
@@ -95,25 +98,25 @@ fn block(
         i -= 1;
         let v = b.values[i];
         if v.op == OP_PHI && !recorded {
-            if let Some(st) = start {
-                *st = live.clone();
+            if let Some(st) = start.as_mut() {
+                **st = live.clone();
             }
             recorded = true;
         }
         if is_call(v) {
-            if let Some(o) = out {
+            if let Some(o) = out.as_mut() {
                 // (During the call: what it writes, its result, is not in
                 // the slot yet.)
                 let mut during = live.clone();
                 clear(&mut during, slot_of(a, v));
-                o[v.id as usize] = during;
+                (**o)[v.id as usize] = during;
             }
         }
         step(a, v, &mut live);
     }
     if !recorded {
-        if let Some(st) = start {
-            *st = live.clone();
+        if let Some(st) = start.as_mut() {
+            **st = live.clone();
         }
     }
     live
@@ -122,7 +125,7 @@ fn block(
 /// By call value id: the bits of the spill slots live across it (one per
 /// slot of a.slot_ptr; empty for other values); and by block id those live
 /// at its start, after its phis (a loop's poll; docs/precisestops.md).
-pub fn live_at_calls(f: &Func, a: &Alloc) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+pub fn live_at_calls(f: Mut<Func>, a: Mut<Alloc>) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
     let nw = (a.slot_ptr.len() + 63) / 64;
     let mut empty: Vec<u64> = Vec::new();
     empty.resize(nw, 0);
@@ -150,7 +153,7 @@ pub fn live_at_calls(f: &Func, a: &Alloc) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
             let b = f.blocks[k];
             let mut end = empty.clone();
             for s in b.succs.iter() {
-                let si = ins[s.id as usize];
+                let si = &ins[s.id as usize];
                 let mut w = 0;
                 while w < nw {
                     end[w] = end[w] | si[w];
@@ -167,7 +170,7 @@ pub fn live_at_calls(f: &Func, a: &Alloc) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
     for b in f.blocks.iter() {
         let mut end = empty.clone();
         for s in b.succs.iter() {
-            let si = ins[s.id as usize];
+            let si = &ins[s.id as usize];
             let mut w = 0;
             while w < nw {
                 end[w] = end[w] | si[w];
@@ -191,7 +194,7 @@ pub fn live_at_calls(f: &Func, a: &Alloc) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
 // kind none it interferes with took, in order.
 
 // The slots live at each block's entry (a fixed point, as live_at_calls).
-fn slot_ins(f: &Func, a: &Alloc, empty: &Vec<u64>) -> Vec<Vec<u64>> {
+fn slot_ins(f: Mut<Func>, a: Mut<Alloc>, empty: &Vec<u64>) -> Vec<Vec<u64>> {
     let nb = f.blocks.len();
     let nw = empty.len();
     let mut ins: Vec<Vec<u64>> = Vec::new();
@@ -209,7 +212,7 @@ fn slot_ins(f: &Func, a: &Alloc, empty: &Vec<u64>) -> Vec<Vec<u64>> {
             let b = f.blocks[k];
             let mut end = empty.clone();
             for s in b.succs.iter() {
-                let si = ins[s.id as usize];
+                let si = &ins[s.id as usize];
                 let mut w = 0;
                 while w < nw {
                     end[w] = end[w] | si[w];
@@ -253,7 +256,7 @@ fn interfere(g: &mut Vec<Vec<u64>>, s: i32, live: &Vec<u64>) {
 
 /// Makes the spill slots of a's allocation of f shared by live range:
 /// a.slot, the edges' moves and a.slot_ptr renumbered.
-pub fn share_slots(f: &Func, a: &mut Alloc) {
+pub fn share_slots(f: Mut<Func>, mut a: Mut<Alloc>) {
     let ns = a.slot_ptr.len();
     if ns < 2 {
         return;
@@ -271,7 +274,7 @@ pub fn share_slots(f: &Func, a: &mut Alloc) {
     for b in f.blocks.iter() {
         let mut live = empty.clone();
         for s in b.succs.iter() {
-            let si = ins[s.id as usize];
+            let si = &ins[s.id as usize];
             let mut w = 0;
             while w < nw {
                 live[w] = live[w] | si[w];
@@ -290,7 +293,7 @@ pub fn share_slots(f: &Func, a: &mut Alloc) {
             }
         }
         if b.kind == B_PLAIN && (b.id as usize) < a.edge_moves.len() {
-            let ms = a.edge_moves[b.id as usize];
+            let ms = &a.edge_moves[b.id as usize];
             let mut touched = live.clone();
             for m in ms.iter() {
                 set(&mut touched, m.src_slot);
@@ -407,7 +410,7 @@ const USE_WRITE: u8 = 2;
 const USE_ESCAPE: u8 = 3;
 
 // How v uses its argument p, an address in a memory local.
-fn use_of(v: &Value, p: usize) -> u8 {
+fn use_of(v: Mut<Value>, p: usize) -> u8 {
     match v.op {
         OP_OFFPTR | OP_INDEXPTR | OP_COPY | OP_RETYPE | OP_STOREREG | OP_LOADREG => {
             if p == 0 {
@@ -486,7 +489,7 @@ fn clearb(bits: &mut Vec<u64>, i: usize) {
 /// records' numbers, numbered as locals after the MIR's (mem, size and
 /// entry have them there: OpDeferRec is their address).
 pub fn locals_at_calls(
-    f: &Func,
+    f: Mut<Func>,
     mem: &Vec<bool>,
     size: &Vec<i64>,
     entry: &Vec<bool>,
@@ -616,7 +619,7 @@ pub fn locals_at_calls(
     // (An address going elsewhere is a read too: the call it is given to,
     // or whatever it is stored for, may read the local: a stack object the
     // function uses on so is live, as Go keeps a live reference to one.)
-    let step_reads = |v: &Value, bits: &mut Vec<u64>| {
+    let step_reads = |v: Mut<Value>, bits: &mut Vec<u64>| {
         for (p, x) in v.args.iter().enumerate() {
             let l = of[x.id as usize];
             if l >= 0 {
@@ -631,7 +634,7 @@ pub fn locals_at_calls(
         }
     };
     // (kill: what v writes whole cleared from bits instead of set.)
-    let step_writes_k = |v: &Value, bits: &mut Vec<u64>, whole: bool, kill: bool| {
+    let step_writes_k = |v: Mut<Value>, bits: &mut Vec<u64>, whole: bool, kill: bool| {
         for (p, x) in v.args.iter().enumerate() {
             let l = of[x.id as usize];
             if l >= 0 {
@@ -671,13 +674,13 @@ pub fn locals_at_calls(
             }
         }
     };
-    let step_writes = |v: &Value, bits: &mut Vec<u64>, whole: bool| {
+    let step_writes = |v: Mut<Value>, bits: &mut Vec<u64>, whole: bool| {
         step_writes_k(v, bits, whole, false);
     };
     // Backward over v: what it writes whole is not read before (what was
     // there is gone), then what it reads.
-    let step_back = |v: &Value, bits: &mut Vec<u64>| {
-        step_writes_k(v, bits, true, true);
+    let step_back = |v: Mut<Value>, bits: &mut Vec<u64>| {
+        step_writes_k(v, &mut *bits, true, true);
         step_reads(v, bits);
     };
     let nb = f.blocks.len();
@@ -863,7 +866,7 @@ pub fn locals_at_calls(
                 // ambiguous one: any time after); or its address is given
                 // to this call, which may write it while it runs (zeroed
                 // first if not every path wrote it).
-                let r = after[i + 1];
+                let r = &after[i + 1];
                 let mut given = empty.clone();
                 for (p, x) in v.args.iter().enumerate() {
                     let l = of[x.id as usize];
@@ -887,7 +890,7 @@ pub fn locals_at_calls(
                 let mut live = empty.clone();
                 let mut l = 0;
                 while l < nl {
-                    if mem[l] && (bit(&given, l) || l != res && bit(&may, l) && bit(&r, l)) {
+                    if mem[l] && (bit(&given, l) || l != res && bit(&may, l) && bit(r, l)) {
                         setb(&mut live, l);
                         if !bit(&must, l) {
                             out.zero[l] = true;

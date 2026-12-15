@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     mir::{visit::Visitor, *},
     resolve,
     types::{self, Type},
@@ -19,7 +20,7 @@ use crate::{
 /// caller (what the closure's (*env).k is).
 pub struct Known {
     pub block: usize,
-    pub closure: &mut Func,
+    pub closure: Mut<Func>,
     pub env: Vec<Place>,
 }
 
@@ -41,7 +42,7 @@ struct Write {
 }
 
 struct Facts {
-    f: &Func,
+    f: Mut<Func>,
     writes: Vec<Vec<Write>>,
     // Locals holding a reference to a path (assigned once).
     alias: HashMap<usize, Path>,
@@ -247,7 +248,7 @@ impl Facts {
 
     // The closure (its function, the aggregate's operands and block) the
     // value at path p can only be.
-    fn resolve(&self, p: &Path, depth: usize) -> Option<(&mut Func, Vec<Operand>, usize)> {
+    fn resolve(&self, p: &Path, depth: usize) -> Option<(Mut<Func>, Vec<Operand>, usize)> {
         if depth > 16 || p.local <= self.f.nargs {
             return None;
         }
@@ -312,7 +313,7 @@ impl Facts {
         o: &Operand,
         more: &Vec<usize>,
         depth: usize,
-    ) -> Option<(&mut Func, Vec<Operand>, usize)> {
+    ) -> Option<(Mut<Func>, Vec<Operand>, usize)> {
         if !o.is_place() {
             return None;
         }
@@ -388,7 +389,7 @@ impl Facts {
     }
 }
 
-fn is_struct(t: &Type) -> bool {
+fn is_struct(t: Ref<Type>) -> bool {
     t.kind == types::K_ADT && t.d().kind == resolve::DEF_STRUCT
 }
 
@@ -413,23 +414,23 @@ impl visit::Visitor for EnvUses {
     }
 }
 
-fn env_fields_only(cf: &Func) -> bool {
-    let v = &mut EnvUses { ok: true };
+fn env_fields_only(cf: Mut<Func>) -> bool {
+    let mut v = EnvUses { ok: true };
     for b in cf.blocks.iter() {
         for s in b.stmts.iter() {
             if let Stmt::PushDefer { .. } = s {
                 return false;
             }
-            visit::walk_stmt(v, s);
+            visit::walk_stmt(&mut v, s);
         }
-        visit::walk_term(v, &b.term);
+        visit::walk_term(&mut v, &b.term);
     }
     v.ok
 }
 
 // Whether the closure's types mean the same in the caller: it was made in
 // the same generic scope, or mentions no generic parameters.
-fn same_scope(caller: &Func, cf: &Func) -> bool {
+fn same_scope(caller: Mut<Func>, cf: Mut<Func>) -> bool {
     let same = match (caller.owner, cf.owner) {
         (Some(a), Some(b)) => a.id == b.id,
         _ => false,
@@ -448,7 +449,7 @@ fn same_scope(caller: &Func, cf: &Func) -> bool {
 /// The calls of f through closure values whose closure is known, with
 /// where each closure's captures are; ok says which closures may be
 /// copied.
-pub fn known_calls<F: FnMut(&Func) -> bool>(f: &Func, mut ok: F) -> Vec<Known> {
+pub fn known_calls<F: FnMut(Mut<Func>) -> bool>(f: Mut<Func>, mut ok: F) -> Vec<Known> {
     let mut out: Vec<Known> = Vec::new();
     let mut any = false;
     for b in f.blocks.iter() {
@@ -477,7 +478,7 @@ pub fn known_calls<F: FnMut(&Func) -> bool>(f: &Func, mut ok: F) -> Vec<Known> {
             counts[dest.local] += 1;
         }
     }
-    let facts = &mut Facts {
+    let mut facts = Facts {
         f,
         writes: Vec::new(),
         alias: HashMap::new(),
@@ -498,11 +499,7 @@ pub fn known_calls<F: FnMut(&Func) -> bool>(f: &Func, mut ok: F) -> Vec<Known> {
             if fn_op.is_place() {
                 if let Some((path, 0)) = facts.norm(fn_op.place()) {
                     if let Some((cf, ops, _)) = facts.resolve(&path, 0) {
-                        if !std::ptr::eq(cf, f)
-                            && ok(cf)
-                            && same_scope(f, cf)
-                            && env_fields_only(cf)
-                        {
+                        if !cf.is_same(f) && ok(cf) && same_scope(f, cf) && env_fields_only(cf) {
                             // (The environment's address: the captures are its
                             // fields after the dictionary's.)
                             let mut env: Vec<Place> = Vec::new();

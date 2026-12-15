@@ -21,14 +21,12 @@ pub static mut READ: Vec<(String, Vec<u8>)> = Vec::new();
 
 /// Records a source file read by the build.
 pub fn note(path: &str, src: &String) {
-    // (The String's buffer, shared: nothing copied.)
-    let s = *src;
-    READ.push((path.to_string(), s.into_bytes()));
+    READ.push((path.to_string(), src.as_bytes().to_vec()));
 }
 
 /// Records a file of bytes read by the build (include_bytes).
 pub fn note_bytes(path: &str, b: &Vec<u8>) {
-    READ.push((path.to_string(), *b));
+    READ.push((path.to_string(), b.clone()));
 }
 
 /// Source texts that stand in for files (an editor's unsaved buffers, for
@@ -346,7 +344,7 @@ pub fn trim(dir: &str) {
             Ok(e) => e,
             Err(_) => continue,
         };
-        let name: String = e.file_name();
+        let name: String = e.file_name().to_string_lossy().into_owned();
         if !(name.ends_with(".m")
             || name.ends_with(".out")
             || name.ends_with(".w")
@@ -398,7 +396,8 @@ pub fn clean_command(a: &crate::cli::CleanArgs) -> i32 {
                         Ok(e) => e,
                         Err(_) => continue,
                     };
-                    let p = util::path_join(d.as_str(), e.file_name().as_str());
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = util::path_join(d.as_str(), name.as_str());
                     if let Some(k) = &pkg {
                         if &p == k {
                             continue;
@@ -439,7 +438,8 @@ fn remove(path: &str, n: &mut (u64, u64)) -> std::io::Result<()> {
     }
     for e in std::fs::read_dir(path)? {
         let e = e?;
-        remove(util::path_join(path, e.file_name().as_str()).as_str(), n)?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        remove(util::path_join(path, name.as_str()).as_str(), n)?;
     }
     std::fs::remove_dir(path)
 }

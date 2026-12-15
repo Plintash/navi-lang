@@ -58,7 +58,52 @@ fn hex_digit(v: u32) -> char {
 
 /// Quotes bytes like Go's %q on a byte slice.
 pub fn quote_bytes(b: &[u8]) -> String {
-    quote(String::from_utf8_lossy(b).as_str())
+    quote(String::from_utf8_lossy(b).as_ref())
+}
+
+// Length of a valid UTF-8 sequence starting at b[i], or 0 if invalid.
+fn utf8_seq_len(b: &[u8], i: usize) -> usize {
+    let b0 = b[i];
+    if b0 < 0x80 {
+        return 1;
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if i + 1 < b.len() && (b[i + 1] & 0xC0) == 0x80 {
+            return 2;
+        }
+        return 0;
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if i + 2 < b.len() {
+            let b1 = b[i + 1];
+            let b2 = b[i + 2];
+            if (b1 & 0xC0) == 0x80
+                && (b2 & 0xC0) == 0x80
+                && !(b0 == 0xE0 && b1 < 0xA0)
+                && !(b0 == 0xED && b1 >= 0xA0)
+            {
+                return 3;
+            }
+        }
+        return 0;
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if i + 3 < b.len() {
+            let b1 = b[i + 1];
+            let b2 = b[i + 2];
+            let b3 = b[i + 3];
+            if (b1 & 0xC0) == 0x80
+                && (b2 & 0xC0) == 0x80
+                && (b3 & 0xC0) == 0x80
+                && !(b0 == 0xF0 && b1 < 0x90)
+                && !(b0 == 0xF4 && b1 >= 0x90)
+            {
+                return 4;
+            }
+        }
+        return 0;
+    }
+    0
 }
 
 /// Decodes the UTF-8 character at b[i] (U+FFFD and size 1 if invalid).
@@ -66,7 +111,7 @@ pub fn decode_rune(b: &[u8], i: usize) -> (char, usize) {
     if i >= b.len() {
         return ('\u{FFFD}', 0);
     }
-    let n = std::str::utf8_seq_len(b, i);
+    let n = utf8_seq_len(b, i);
     if n == 0 {
         return ('\u{FFFD}', 1);
     }
@@ -319,7 +364,7 @@ pub fn par_for<F: FnMut(usize)>(n: usize, chunk: usize, mut f: F) {
 /// The number of workers par_for_w may use at most.
 pub fn max_workers() -> usize {
     match std::thread::available_parallelism() {
-        Ok(k) => k,
+        Ok(k) => k.get(),
         Err(_) => 1,
     }
 }
@@ -339,29 +384,30 @@ pub fn par_for_w<F: FnMut(usize, usize)>(n: usize, chunk: usize, mut f: F) {
         }
         return;
     }
-    let next = &std::sync::atomic::AtomicUsize::new(0);
-    let mut hs = Vec::new();
-    let mut k = 0;
-    while k < nw {
-        let w = k;
-        hs.push(std::thread::spawn(|| {
-            loop {
-                let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
-                if start >= n {
-                    return;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let f_mut = crate::arena::Mut::from_mut(&mut f);
+    std::thread::scope(|s| {
+        let next = &next;
+        let mut k = 0;
+        while k < nw {
+            let w = k;
+            s.spawn(move || {
+                loop {
+                    let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    if start >= n {
+                        return;
+                    }
+                    let mut i = start;
+                    while i < start + chunk && i < n {
+                        let fp = f_mut.m();
+                        fp(w, i);
+                        i += 1;
+                    }
                 }
-                let mut i = start;
-                while i < start + chunk && i < n {
-                    f(w, i);
-                    i += 1;
-                }
-            }
-        }));
-        k += 1;
-    }
-    for h in hs.iter() {
-        h.join().unwrap();
-    }
+            });
+            k += 1;
+        }
+    });
 }
 
 /// The /// comments above the line holding pos (attribute lines skipped).

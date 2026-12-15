@@ -5,10 +5,13 @@
 //! branch its condition is known; a branch on a known condition becomes a
 //! jump, which removes repeated bounds checks).
 
-use crate::ssa::{dom, *};
+use crate::{
+    arena::Mut,
+    ssa::{dom, *},
+};
 
 /// Whether two values with the same operation and arguments are equal.
-fn pure(v: &Value) -> bool {
+fn pure(v: Mut<Value>) -> bool {
     op_info(v.op) & I_PURE != 0
 }
 
@@ -22,7 +25,7 @@ fn aux_id(a: &Aux) -> u64 {
     }
 }
 
-fn same(a: &Value, b: &Value) -> bool {
+fn same(a: Mut<Value>, b: Mut<Value>) -> bool {
     if a.op != b.op || a.ty != b.ty || a.aux_int != b.aux_int || a.args.len() != b.args.len() {
         return false;
     }
@@ -40,7 +43,7 @@ fn same(a: &Value, b: &Value) -> bool {
     true
 }
 
-fn hash(v: &Value) -> u64 {
+fn hash(v: Mut<Value>) -> u64 {
     let mut h = (v.op as u64).wrapping_mul(0x9E3779B97F4A7C15)
         ^ (v.ty as u64) << 16
         ^ (v.aux_int as u64).wrapping_mul(31)
@@ -53,7 +56,7 @@ fn hash(v: &Value) -> u64 {
 
 /// The dominator tree: by block id its first child and next sibling
 /// (indexes into rpo + 1; 0: none).
-fn children(f: &Func, d: &dom::Dom) -> (Vec<u32>, Vec<u32>) {
+fn children(f: Mut<Func>, d: Mut<dom::Dom>) -> (Vec<u32>, Vec<u32>) {
     let mut first: Vec<u32> = Vec::new();
     let mut sib: Vec<u32> = Vec::new();
     first.resize(f.blocks.len(), 0);
@@ -72,7 +75,7 @@ fn children(f: &Func, d: &dom::Dom) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// Replaces values equal to one that dominates them with copies of it.
-pub fn cse(f: &mut Func, d: &dom::Dom) {
+pub fn cse(f: Mut<Func>, d: Mut<dom::Dom>) {
     let ch = children(f, d);
     // Buckets (a power of two, at least twice the values) hold the latest
     // entry (index + 1); entries chain to the one they hid, and are popped
@@ -82,27 +85,25 @@ pub fn cse(f: &mut Func, d: &dom::Dom) {
         nbits += 1;
     }
     let mask = (1u64 << nbits) - 1;
-    let c = f.cache.unwrap();
-    let mut table = c.cse_heads;
-    table.clear();
-    table.resize(1usize << nbits, 0);
-    let mut entries = c.cse_entries;
-    entries.clear();
+    let mut cache = f.cache.unwrap();
+    cache.cse_heads.clear();
+    cache.cse_heads.resize(1usize << nbits, 0);
+    cache.cse_entries.clear();
     // (block, marks): the walk, with where each block's additions start.
-    let mut stack: Vec<(&mut Block, usize, bool)> = Vec::new();
+    let mut stack: Vec<(Mut<Block>, usize, bool)> = Vec::new();
     stack.push((f.entry.unwrap(), 0, false));
     while let Some((b, mark, done)) = stack.pop() {
         if done {
-            while entries.len() > mark {
-                let e = entries.pop().unwrap();
-                table[e.0 as usize] = e.2;
+            while cache.cse_entries.len() > mark {
+                let e = cache.cse_entries.pop().unwrap();
+                cache.cse_heads[e.0 as usize] = e.2;
             }
             continue;
         }
-        let m = entries.len();
+        let m = cache.cse_entries.len();
         stack.push((b, m, true));
         for vv in b.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             if !pure(v) {
                 continue;
             }
@@ -116,21 +117,22 @@ pub fn cse(f: &mut Func, d: &dom::Dom) {
                 i += 1;
             }
             let bkt = (hash(v) & mask) as usize;
-            let head = table[bkt];
-            let mut found: Option<&mut Value> = None;
+            let head = cache.cse_heads[bkt];
+            let mut found: Option<Mut<Value>> = None;
             let mut k = head as usize;
             while k > 0 {
-                if same(entries[k - 1].1, v) {
-                    found = Some(entries[k - 1].1);
+                if same(cache.cse_entries[k - 1].1, v) {
+                    found = Some(cache.cse_entries[k - 1].1);
                     break;
                 }
-                k = entries[k - 1].2 as usize;
+                k = cache.cse_entries[k - 1].2 as usize;
             }
             match found {
                 Some(w) => v.become_copy(w),
                 None => {
-                    entries.push((bkt as u32, v, head));
-                    table[bkt] = entries.len() as u32;
+                    cache.cse_entries.push((bkt as u32, v, head));
+                    let idx = cache.cse_entries.len() as u32;
+                    cache.cse_heads[bkt] = idx;
                 }
             }
         }
@@ -145,8 +147,8 @@ pub fn cse(f: &mut Func, d: &dom::Dom) {
 }
 
 /// Removes the i-th successor edge of b (and the phi arguments for it).
-fn remove_edge(b: &mut Block, i: usize) {
-    let s = b.succs[i];
+fn remove_edge(mut b: Mut<Block>, i: usize) {
+    let mut s = b.succs[i];
     b.succs.remove(i);
     let mut k = 0;
     while k < s.preds.len() {
@@ -157,18 +159,18 @@ fn remove_edge(b: &mut Block, i: usize) {
     }
     s.preds.remove(k);
     for vv in s.values.iter() {
-        let v = *vv;
+        let mut v = *vv;
         if v.op != OP_PHI {
             continue;
         }
-        let a = v.args[k];
+        let mut a = v.args[k];
         a.uses -= 1;
         v.args.remove(k);
     }
 }
 
 /// Drops blocks no longer reachable from the entry and renumbers.
-pub fn prune(f: &mut Func) {
+pub fn prune(mut f: Mut<Func>) {
     f.invalidate_cfg();
     let rpo = dom::postorder_rev(f);
     if rpo.len() == f.blocks.len() {
@@ -180,7 +182,7 @@ pub fn prune(f: &mut Func) {
         seen[b.id as usize] = true;
     }
     for bb in f.blocks.iter() {
-        let b = *bb;
+        let mut b = *bb;
         if seen[b.id as usize] {
             continue;
         }
@@ -194,9 +196,9 @@ pub fn prune(f: &mut Func) {
             }
         }
         for vv in b.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             for aa in v.args.iter() {
-                let a = *aa;
+                let mut a = *aa;
                 a.uses -= 1;
             }
             v.args.clear();
@@ -204,16 +206,16 @@ pub fn prune(f: &mut Func) {
             v.block = None;
         }
         b.values.clear();
-        if let Some(c) = b.control {
+        if let Some(mut c) = b.control {
             c.uses -= 1;
         }
         b.control = None;
     }
-    let mut kept: Vec<&mut Block> = Vec::new();
+    let mut kept: Vec<Mut<Block>> = Vec::new();
     for bb in f.blocks.iter() {
-        let b = *bb;
+        let mut b = *bb;
         if seen[b.id as usize] {
-            let mut ps: Vec<&mut Block> = Vec::new();
+            let mut ps: Vec<Mut<Block>> = Vec::new();
             for p in b.preds.iter() {
                 if seen[p.id as usize] {
                     ps.push(*p);
@@ -225,7 +227,7 @@ pub fn prune(f: &mut Func) {
     }
     let mut i = 0;
     while i < kept.len() {
-        kept[i].id = i as u32;
+        kept[i].m().id = i as u32;
         i += 1;
     }
     f.blocks = kept;
@@ -240,7 +242,7 @@ pub fn prune(f: &mut Func) {
 /// into fixed-size arrays lose their bounds checks this way.
 /// (magic: integer division by a constant may become a multiplication;
 /// not where the high word of a product is slow, wasm.)
-pub fn fold(f: &mut Func, magic: bool) {
+pub fn fold(mut f: Mut<Func>, magic: bool) {
     let mut changed = divisible(f);
     let mut again = true;
     while again {
@@ -251,12 +253,12 @@ pub fn fold(f: &mut Func, magic: bool) {
             bi += 1;
             let mut vi = 0;
             while vi < b.values.len() {
-                let v = b.values[vi];
+                let mut v = b.values[vi];
                 vi += 1;
                 // A constant index: a constant offset (loads and stores
                 // take it in their addressing).
                 if v.op == OP_INDEXPTR && v.args.len() == 2 && v.args[1].op == OP_CONST {
-                    let k = v.args[1];
+                    let mut k = v.args[1];
                     k.uses -= 1;
                     v.args.truncate(1);
                     v.aux_int = k.aux_int.wrapping_mul(v.aux_int);
@@ -280,10 +282,10 @@ pub fn fold(f: &mut Func, magic: bool) {
                         } else {
                             (k - 1) as i64
                         };
-                        let kv = f.new_value(OP_CONST, v.ty, c);
+                        let mut kv = f.new_value(OP_CONST, v.ty, c);
                         kv.args.clear();
                         kv.aux = Aux::None;
-                        f.entry.unwrap().add(kv);
+                        f.entry.unwrap().m().add(kv);
                         v.set_arg(1, kv);
                         v.op = if v.op == OP_DIV { OP_SHR } else { OP_AND };
                         v.aux_int = 0;
@@ -325,7 +327,7 @@ pub fn fold(f: &mut Func, magic: bool) {
                 if let Some(c) = fold_value(v) {
                     let mut ai = 0;
                     while ai < v.args.len() {
-                        let a = v.args[ai];
+                        let mut a = v.args[ai];
                         a.uses -= 1;
                         ai += 1;
                     }
@@ -341,12 +343,12 @@ pub fn fold(f: &mut Func, magic: bool) {
     }
     let mut bi = 0;
     while bi < f.blocks.len() {
-        let b = f.blocks[bi];
+        let mut b = f.blocks[bi];
         bi += 1;
         if b.kind != B_IF {
             continue;
         }
-        let c = b.control.unwrap();
+        let mut c = b.control.unwrap();
         if c.op != OP_CONST {
             continue;
         }
@@ -367,25 +369,25 @@ pub fn fold(f: &mut Func, magic: bool) {
 /// predecessor (Go's fuse): chains that folded or proved checks left are
 /// one block again (no jumps between them, longer straight code for the
 /// register allocator).
-pub fn fuse(f: &mut Func) {
+pub fn fuse(mut f: Mut<Func>) {
     f.invalidate_cfg();
     let entry = f.entry.unwrap().id;
     let mut changed = false;
     let mut bi = 0;
     while bi < f.blocks.len() {
-        let b = f.blocks[bi];
+        let mut b = f.blocks[bi];
         bi += 1;
         loop {
             if b.kind != B_PLAIN || b.succs.len() != 1 {
                 break;
             }
-            let s = b.succs[0];
+            let mut s = b.succs[0];
             if s.id == b.id || s.id == entry || s.preds.len() != 1 {
                 break;
             }
             let mut vi = 0;
             while vi < s.values.len() {
-                let v = s.values[vi];
+                let mut v = s.values[vi];
                 vi += 1;
                 v.block = Some(b);
                 // (A phi of one predecessor is its argument.)
@@ -401,7 +403,7 @@ pub fn fuse(f: &mut Func) {
             b.succs.clear();
             let mut si = 0;
             while si < s.succs.len() {
-                let t = s.succs[si];
+                let mut t = s.succs[si];
                 si += 1;
                 b.succs.push(t);
                 let mut k = 0;
@@ -468,7 +470,7 @@ fn inverse(d: u64) -> u64 {
 // x & (c - 1) for a power of two, else x times c's inverse (plus a bias if
 // signed), rotated by c's trailing zeros, against a bound. Whether it
 // changed f.
-fn divisible(f: &mut Func) -> bool {
+fn divisible(f: Mut<Func>) -> bool {
     let mut changed = false;
     let mut bi = 0;
     while bi < f.blocks.len() {
@@ -476,7 +478,7 @@ fn divisible(f: &mut Func) -> bool {
         bi += 1;
         let mut vi = 0;
         while vi < b.values.len() {
-            let v = b.values[vi];
+            let mut v = b.values[vi];
             vi += 1;
             if (v.op != OP_EQ && v.op != OP_NE) || v.args.len() != 2 {
                 continue;
@@ -599,16 +601,16 @@ fn divisible(f: &mut Func) -> bool {
 
 // A new value op(x, y) of type ty, inserted in b at at.
 fn ins(
-    f: &mut Func,
-    b: &mut Block,
+    mut f: Mut<Func>,
+    mut b: Mut<Block>,
     at: usize,
     op: Op,
     ty: Ty,
     aux_int: i64,
-    x: &mut Value,
-    y: Option<&mut Value>,
-) -> &mut Value {
-    let v = f.new_value(op, ty, aux_int);
+    x: Mut<Value>,
+    y: Option<Mut<Value>>,
+) -> Mut<Value> {
+    let mut v = f.new_value(op, ty, aux_int);
     v.args.clear();
     v.aux = Aux::None;
     v.add_arg(x);
@@ -621,15 +623,15 @@ fn ins(
 }
 
 // A new constant in f's entry block.
-fn int_k(f: &mut Func, c: i64) -> &mut Value {
+fn int_k(f: Mut<Func>, c: i64) -> Mut<Value> {
     ty_k(f, T_I64, c)
 }
 
-fn ty_k(f: &mut Func, ty: Ty, c: i64) -> &mut Value {
-    let k = f.new_value(OP_CONST, ty, c);
+fn ty_k(mut f: Mut<Func>, ty: Ty, c: i64) -> Mut<Value> {
+    let mut k = f.new_value(OP_CONST, ty, c);
     k.args.clear();
     k.aux = Aux::None;
-    f.entry.unwrap().add(k);
+    f.entry.unwrap().m().add(k);
     k
 }
 
@@ -638,7 +640,7 @@ fn ty_k(f: &mut Func, ty: Ty, c: i64) -> &mut Value {
 // a multiplication with the divisor's magic number and shifts, on 64 bits
 // (Go's umagic and smagic, Hacker's Delight 10); v becomes a copy of the
 // result. The number of values put before v, 0 if it stays.
-fn div_by_const(f: &mut Func, b: &mut Block, at: usize, v: &mut Value) -> usize {
+fn div_by_const(f: Mut<Func>, b: Mut<Block>, at: usize, mut v: Mut<Value>) -> usize {
     let size = int_size(v.ty);
     let signed = v.aux_int & 2 != 0;
     let c = if signed {
@@ -775,7 +777,7 @@ fn zx(x: i64, size: i64) -> i64 {
 }
 
 // The constant v is, if its arguments are constants and it folds.
-fn fold_value(v: &Value) -> Option<i64> {
+fn fold_value(v: Mut<Value>) -> Option<i64> {
     let size = int_size(v.ty);
     let a = v.args[0].aux_int;
     match v.op {
@@ -969,7 +971,7 @@ fn fold_value(v: &Value) -> Option<i64> {
     }
 }
 
-pub fn prove(f: &mut Func, d: &dom::Dom) {
+pub fn prove(f: Mut<Func>, d: Mut<dom::Dom>) {
     let ch = children(f, d);
     // Known booleans: (value id, truth), a stack the walk unwinds.
     let mut facts: Vec<(u32, bool)> = Vec::new();
@@ -979,9 +981,9 @@ pub fn prove(f: &mut Func, d: &dom::Dom) {
     let mut rel_marks: Vec<usize> = Vec::new();
     let low = lower_bounds(f);
     let mut changed = false;
-    let mut stack: Vec<(&mut Block, usize, bool)> = Vec::new();
+    let mut stack: Vec<(Mut<Block>, usize, bool)> = Vec::new();
     stack.push((f.entry.unwrap(), 0, false));
-    while let Some((b, mark, done)) = stack.pop() {
+    while let Some((mut b, mark, done)) = stack.pop() {
         if done {
             facts.truncate(mark);
             let rm = rel_marks.pop().unwrap();
@@ -1005,7 +1007,7 @@ pub fn prove(f: &mut Func, d: &dom::Dom) {
         // type): the induction variable's step past its bound check.
         let mut vi = 0;
         while vi < b.values.len() {
-            let v = b.values[vi];
+            let mut v = b.values[vi];
             vi += 1;
             if v.op == OP_ADD
                 && v.aux_int & 3 == 1
@@ -1027,7 +1029,7 @@ pub fn prove(f: &mut Func, d: &dom::Dom) {
             }
         }
         if b.kind == B_IF {
-            let c = b.control.unwrap();
+            let mut c = b.control.unwrap();
             let mut known = -1;
             for fc in facts.iter() {
                 if fc.0 == c.id {
@@ -1066,7 +1068,7 @@ pub fn prove(f: &mut Func, d: &dom::Dom) {
 }
 
 /// The unsigned order a branch on c tells (c is t).
-fn add_rel(rel: &mut Vec<(u32, u32, bool)>, c: &Value, t: bool) {
+fn add_rel(rel: &mut Vec<(u32, u32, bool)>, c: Mut<Value>, t: bool) {
     if c.aux_int & 2 != 0 || c.args.len() != 2 {
         return;
     }
@@ -1099,7 +1101,7 @@ fn has_rel(rel: &Vec<(u32, u32, bool)>, a: u32, b: u32, strict: bool) -> bool {
 
 /// Whether y <= x (unsigned) follows: known, or y + k <= x (or <) for a
 /// checked unsigned y + k with k >= 0 a constant.
-fn le_known(f: &Func, rel: &Vec<(u32, u32, bool)>, y: &Value, x: &Value) -> bool {
+fn le_known(f: Mut<Func>, rel: &Vec<(u32, u32, bool)>, y: Mut<Value>, x: Mut<Value>) -> bool {
     if has_rel(rel, y.id, x.id, false) {
         return true;
     }
@@ -1123,7 +1125,7 @@ fn le_known(f: &Func, rel: &Vec<(u32, u32, bool)>, y: &Value, x: &Value) -> bool
 /// Whether x < len (unsigned) follows: known, through one other value
 /// (x < y <= len, x <= y < len), or x = i - k with i < len and i >= k (an
 /// induction variable's start).
-fn lt_known(rel: &Vec<(u32, u32, bool)>, low: &Vec<i64>, x: &Value, len: &Value) -> bool {
+fn lt_known(rel: &Vec<(u32, u32, bool)>, low: &Vec<i64>, x: Mut<Value>, len: Mut<Value>) -> bool {
     if has_rel(rel, x.id, len.id, true) {
         return true;
     }
@@ -1152,7 +1154,7 @@ fn lt_known(rel: &Vec<(u32, u32, bool)>, low: &Vec<i64>, x: &Value, len: &Value)
 /// By value: a lower bound of induction variables (phi(c0, phi + s) with
 /// c0 >= 0 a constant and s > 0: they only grow while the loop runs), -1
 /// for others.
-fn lower_bounds(f: &Func) -> Vec<i64> {
+fn lower_bounds(f: Mut<Func>) -> Vec<i64> {
     let mut low: Vec<i64> = Vec::new();
     low.resize(f.values.len(), -1);
     for b in f.blocks.iter() {
@@ -1183,7 +1185,7 @@ fn lower_bounds(f: &Func) -> Vec<i64> {
 
 /// Records that c is t, and what follows: not c is !t, and a comparison and
 /// its negation.
-fn add_fact(facts: &mut Vec<(u32, bool)>, c: &Value, t: bool) {
+fn add_fact(facts: &mut Vec<(u32, bool)>, c: Mut<Value>, t: bool) {
     facts.push((c.id, t));
     if c.op == OP_NOT && c.ty == T_BOOL {
         facts.push((c.args[0].id, !t));
@@ -1191,7 +1193,7 @@ fn add_fact(facts: &mut Vec<(u32, bool)>, c: &Value, t: bool) {
 }
 
 /// Whether v may run where it was not going to (no panic, no memory).
-fn safe_anywhere(v: &Value) -> bool {
+fn safe_anywhere(v: Mut<Value>) -> bool {
     let i = op_info(v.op);
     i & I_SAFE != 0 && (i & I_CHECKED == 0 || v.aux_int & 1 == 0)
 }
@@ -1202,12 +1204,12 @@ fn safe_anywhere(v: &Value) -> bool {
 /// (the header runs whenever the loop is entered), loads included when
 /// their memory is from outside; elsewhere only values that cannot panic
 /// or read memory. Comparisons stay (they are fused into branches).
-pub fn licm(f: &mut Func) {
+pub fn licm(f: Mut<Func>) {
     let d = dom::dominators(f);
     let n = f.blocks.len();
     let mut in_loop: Vec<bool> = Vec::new();
     in_loop.resize(n, false);
-    let mut work: Vec<&mut Block> = Vec::new();
+    let mut work: Vec<Mut<Block>> = Vec::new();
     let mut outside: Vec<bool> = Vec::new();
     for hh in d.rpo.iter() {
         let h = *hh;
@@ -1242,7 +1244,7 @@ pub fn licm(f: &mut Func) {
             }
         }
         // The preheader: the one predecessor from outside, ending in a jump.
-        let mut pre: Option<&mut Block> = None;
+        let mut pre: Option<Mut<Block>> = None;
         let mut entries = 0;
         for p in h.preds.iter() {
             if !in_loop[p.id as usize] {
@@ -1253,7 +1255,7 @@ pub fn licm(f: &mut Func) {
         if entries != 1 {
             continue;
         }
-        let ph = pre.unwrap();
+        let mut ph = pre.unwrap();
         if ph.kind != B_PLAIN {
             continue;
         }
@@ -1262,7 +1264,7 @@ pub fn licm(f: &mut Func) {
         outside.clear();
         outside.resize(f.values.len(), false);
         for bb in d.rpo.iter() {
-            let b = *bb;
+            let mut b = *bb;
             if !in_loop[b.id as usize] {
                 continue;
             }
@@ -1270,7 +1272,7 @@ pub fn licm(f: &mut Func) {
             let mut kept = 0;
             let mut i = 0;
             while i < b.values.len() {
-                let v = b.values[i];
+                let mut v = b.values[i];
                 let mut moves = (header && pure(v) || safe_anywhere(v))
                     && !(v.op == OP_EQ || v.op == OP_NE || v.op == OP_LT || v.op == OP_LE);
                 if moves {
@@ -1304,12 +1306,12 @@ pub fn licm(f: &mut Func) {
 /// the collector) whose every LocalAddr is only such a destination go,
 /// their memory passed on. An inlined constructor's temporary is then
 /// neither filled nor copied.
-pub fn dead_stores(f: &mut Func, quiet: &Vec<bool>) {
+pub fn dead_stores(f: Mut<Func>, quiet: &Vec<bool>) {
     copyelim(f);
-    let is_local = |a: &Value| -> bool { a.op == OP_LOCALADDR };
+    let is_local = |a: Mut<Value>| -> bool { a.op == OP_LOCALADDR };
     for bb in f.blocks.iter() {
         for vv in bb.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             if v.op != OP_MOVE {
                 continue;
             }
@@ -1325,7 +1327,7 @@ pub fn dead_stores(f: &mut Func, quiet: &Vec<bool>) {
                 // Move dst src mem -> Zero dst mem.
                 let dst = v.args[0];
                 for x in v.args.iter() {
-                    let a = *x;
+                    let mut a = *x;
                     a.uses -= 1;
                 }
                 v.args.clear();
@@ -1362,7 +1364,7 @@ pub fn dead_stores(f: &mut Func, quiet: &Vec<bool>) {
     let mut any = false;
     for bb in f.blocks.iter() {
         for vv in bb.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             if v.op != OP_ZERO && v.op != OP_STORE && v.op != OP_MOVE {
                 continue;
             }
@@ -1384,7 +1386,7 @@ pub fn dead_stores(f: &mut Func, quiet: &Vec<bool>) {
 }
 
 // a, if a local's address, reads the local.
-fn mark_read(read: &mut Vec<bool>, a: &Value) {
+fn mark_read(read: &mut Vec<bool>, a: Mut<Value>) {
     if a.op == OP_LOCALADDR && (a.aux_int as usize) < read.len() {
         read[a.aux_int as usize] = true;
     }
@@ -1396,19 +1398,21 @@ fn mark_read(read: &mut Vec<bool>, a: &Value) {
 /// passes those edges straight to the successor they pick. `a && b` and
 /// `a || b` so branch on a and b themselves (each compare then fuses with
 /// its branch) instead of on a bool merged from them.
-pub fn shortcircuit(f: &mut Func) {
+pub fn shortcircuit(mut f: Mut<Func>) {
     f.invalidate_cfg();
     // (Without the construction's copies: a block of just the phi, its
     // uses counted right.)
     copyelim(f);
     deadcode(f);
-    let mut t_const: Option<&mut Value> = None;
-    let mut f_const: Option<&mut Value> = None;
+    let mut t_const: Option<Mut<Value>> = None;
+    let mut f_const: Option<Mut<Value>> = None;
     let mut changed = false;
-    for bb in f.blocks.iter() {
-        let b = *bb;
+    let mut bi0 = 0;
+    while bi0 < f.blocks.len() {
+        let b = f.blocks[bi0];
+        bi0 += 1;
         for vv in b.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             if v.op != OP_PHI {
                 break;
             }
@@ -1418,7 +1422,7 @@ pub fn shortcircuit(f: &mut Func) {
             let mut i = 0;
             while i < v.args.len() {
                 let p = b.preds[i];
-                let a = v.args[i];
+                let mut a = v.args[i];
                 i += 1;
                 if p.kind != B_IF || p.succs[0].id == p.succs[1].id {
                     continue;
@@ -1431,7 +1435,7 @@ pub fn shortcircuit(f: &mut Func) {
                     continue;
                 }
                 let truth = p.succs[0].id == b.id;
-                let k = if truth {
+                let mut k = if truth {
                     match t_const {
                         Some(x) => x,
                         None => {
@@ -1472,7 +1476,7 @@ pub fn shortcircuit(f: &mut Func) {
     while again && rounds < 8 {
         again = false;
         rounds += 1;
-        let mut d: Option<&mut dom::Dom> = None;
+        let mut d: Option<Mut<dom::Dom>> = None;
         let mut stale = false;
         let mut any = false;
         let mut bi = 0;
@@ -1508,7 +1512,7 @@ pub fn shortcircuit(f: &mut Func) {
 
 // Threads the edges into b whose phi of constants decides its branch to
 // the successor taken (1), or not (0); 2: dominators needed (none or stale).
-fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) -> i32 {
+fn thread(mut f: Mut<Func>, mut b: Mut<Block>, d: Option<Mut<dom::Dom>>, stale: bool) -> i32 {
     // (The caller keeps the tree it got; f's may become stale.)
     f.invalidate_cfg();
     if b.kind != B_IF || b.succs[0].id == b.succs[1].id {
@@ -1523,7 +1527,7 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
     };
     // The phi, and the constant it is compared with (none: a bool).
     let mut ph = c;
-    let mut kc: Option<&mut Value> = None;
+    let mut kc: Option<Mut<Value>> = None;
     let mut eq = true;
     if c.op == OP_EQ || c.op == OP_NE {
         if c.uses != 1 {
@@ -1608,7 +1612,7 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
     let single = (b.succs[0].preds.len() == 1, b.succs[1].preds.len() == 1);
     // The other phis used past b: only below a successor b alone goes to
     // (or on its edges), which gets a phi of them.
-    let mut others: Vec<&mut Value> = Vec::new();
+    let mut others: Vec<Mut<Value>> = Vec::new();
     for vv in b.values.iter() {
         let v = *vv;
         if v.op == OP_PHI && v.id != ph.id && v.uses > 0 {
@@ -1658,12 +1662,12 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
         }
     }
     // Per successor and other phi: what its uses below get.
-    let mut reps: Vec<Option<&mut Value>> = Vec::new();
+    let mut reps: Vec<Option<Mut<Value>>> = Vec::new();
     reps.resize(2 * others.len(), None);
     let mut fresh: Vec<u32> = Vec::new();
     let mut si = 0;
     while si < 2 {
-        let s = b.succs[si];
+        let mut s = b.succs[si];
         let mut ins: Vec<usize> = Vec::new();
         for m in moves.iter() {
             if m.1 == si {
@@ -1679,7 +1683,7 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
                     reps[2 * (k - 1) + si] = Some(v.args[ins[0]]);
                     continue;
                 }
-                let np = f.new_value(OP_PHI, v.ty, 0);
+                let mut np = f.new_value(OP_PHI, v.ty, 0);
                 np.args.clear();
                 np.aux = Aux::None;
                 np.add_arg(v);
@@ -1697,14 +1701,14 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
     // The successors' phis: for each new edge, what came through b.
     for m in moves.iter() {
         let (pi, si) = *m;
-        let p = b.preds[pi];
-        let t = b.succs[si];
+        let mut p = b.preds[pi];
+        let mut t = b.succs[si];
         let mut tk = 0;
         while tk < t.preds.len() && t.preds[tk].id != b.id {
             tk += 1;
         }
         for vv in t.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             if v.op != OP_PHI || fresh.contains(&v.id) {
                 continue;
             }
@@ -1729,9 +1733,9 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
     if others.len() > 0 {
         let dd = d.unwrap();
         for uu in f.blocks.iter() {
-            let u = *uu;
+            let mut u = *uu;
             for vv in u.values.iter() {
-                let v = *vv;
+                let mut v = *vv;
                 if v.op == OP_PHI && fresh.contains(&v.id) {
                     continue;
                 }
@@ -1775,11 +1779,11 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
         let pi = moves[k].0;
         b.preds.remove(pi);
         for vv in b.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             if v.op != OP_PHI {
                 continue;
             }
-            v.args[pi].uses -= 1;
+            v.args[pi].m().uses -= 1;
             v.args.remove(pi);
         }
     }
@@ -1788,7 +1792,7 @@ fn thread(f: &mut Func, b: &mut Block, d: Option<&mut dom::Dom>, stale: bool) ->
 
 // The successor of b (0 or 1) that dominates u and had b as its only
 // predecessor (single), or -1.
-fn region(b: &Block, d: &dom::Dom, u: &Block, single: (bool, bool)) -> i32 {
+fn region(b: Mut<Block>, d: Mut<dom::Dom>, u: Mut<Block>, single: (bool, bool)) -> i32 {
     if u.id as usize >= d.idom.len() || d.order[u.id as usize] < 0 {
         return -1;
     }
@@ -1805,9 +1809,9 @@ fn region(b: &Block, d: &dom::Dom, u: &Block, single: (bool, bool)) -> i32 {
 }
 
 // A bool constant in the entry block.
-fn bool_const(f: &mut Func, t: bool) -> &mut Value {
-    let e = f.entry.unwrap();
-    let c = f.new_value(OP_CONST, T_BOOL, if t { 1 } else { 0 });
+fn bool_const(mut f: Mut<Func>, t: bool) -> Mut<Value> {
+    let mut e = f.entry.unwrap();
+    let mut c = f.new_value(OP_CONST, T_BOOL, if t { 1 } else { 0 });
     c.args.clear();
     e.add(c);
     c

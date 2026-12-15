@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def, Res},
     syntax::{
         ast::{self, Expr, GenericArgs, Path, PathSegment, StructKind},
@@ -14,7 +15,7 @@ use crate::{
 
 /// Groups types for inherent impl lookup: the ADT definition or the kind
 /// of primitive.
-fn impl_key(t: &Type) -> String {
+fn impl_key(t: Ref<Type>) -> String {
     match t.kind {
         K_ADT => `adt${t.d().id}`.to_string(),
         K_INT => int_name(t.int).to_string(),
@@ -43,56 +44,55 @@ fn impl_key(t: &Type) -> String {
 }
 
 /// Generics holding only the given parameters (no parent).
-pub fn own_generics(params: Vec<&mut TypeParam>) -> &mut Generics {
-    &mut Generics {
+pub fn own_generics(params: Vec<Mut<TypeParam>>) -> Mut<Generics> {
+    alloc_mut(Generics {
         parent: None,
         params,
         preds: Vec::new(),
         self_trait: None,
         lifetimes: Vec::new(),
         outlives: Vec::new(),
-    }
+    })
 }
 
-fn preds_only(preds: Vec<&Pred>) -> &mut Generics {
-    &mut Generics {
+fn preds_only(preds: Vec<Ref<Pred>>) -> Mut<Generics> {
+    alloc_mut(Generics {
         parent: None,
         params: Vec::new(),
         preds,
         self_trait: None,
         lifetimes: Vec::new(),
         outlives: Vec::new(),
-    }
+    })
 }
 
-fn callee(def: &mut Def, args: Vec<&Type>, self_ty: Option<&Type>) -> &mut Callee {
-    &mut Callee {
+fn callee(def: Mut<Def>, args: Vec<Ref<Type>>, self_ty: Option<Ref<Type>>) -> Mut<Callee> {
+    alloc_mut(Callee {
         def,
         args,
         self_ty,
         recv: None,
-    }
+    })
 }
 
 impl Collector {
     /// The inherent impls that may apply to t.
-    pub fn inherent_impls(&mut self, t: &Type) -> Vec<&mut ImplInfo> {
+    pub fn inherent_impls(&mut self, t: Ref<Type>) -> Vec<Mut<ImplInfo>> {
         if self.inherent.is_none() {
-            let mut m: HashMap<String, Vec<&mut ImplInfo>> = HashMap::new();
+            let mut m: HashMap<String, Vec<Mut<ImplInfo>>> = HashMap::new();
             for ii in self.info.impls_of_trait(INHERENT).iter() {
                 let k = impl_key(ii.self_ty);
                 if k.len() > 0 {
                     if !m.contains_key(&k) {
                         m.insert(k.clone(), Vec::new());
                     }
-                    let mut list = m[&k];
-                    list.push(*ii);
+                    m.get_mut(&k).unwrap().push(*ii);
                 }
             }
             self.inherent = Some(m);
         }
-        match self.inherent.unwrap().get(&impl_key(t)) {
-            Some(v) => *v,
+        match self.inherent.as_ref().unwrap().get(&impl_key(t)) {
+            Some(v) => v.clone(),
             None => Vec::new(),
         }
     }
@@ -100,7 +100,12 @@ impl Collector {
 
 impl FnCtx {
     /// The function type of a signature after substitution.
-    pub fn fn_type(&mut self, fs: &FnSig, m: &ParamMap, self_ty: Option<&Type>) -> &Type {
+    pub fn fn_type(
+        &mut self,
+        fs: Mut<FnSig>,
+        m: &ParamMap,
+        self_ty: Option<Ref<Type>>,
+    ) -> Ref<Type> {
         let mut params = Vec::new();
         if let Some(s) = fs.self_ty {
             let t = subst(self.ctx(), s, m, self_ty);
@@ -116,7 +121,13 @@ impl FnCtx {
     }
 
     /// Registers the where clauses of g (and parents) under m.
-    pub fn require_preds(&mut self, g: &Generics, m: &ParamMap, self_ty: Option<&Type>, pos: Pos) {
+    pub fn require_preds(
+        &mut self,
+        g: Mut<Generics>,
+        m: &ParamMap,
+        self_ty: Option<Ref<Type>>,
+        pos: Pos,
+    ) {
         for p in g.all_preds().iter() {
             let tr0 = subst_trait_ref(self.ctx(), p.trait_ref, m, self_ty);
             let s = self.normalize(tr0.self_ty.unwrap());
@@ -124,12 +135,12 @@ impl FnCtx {
             for a in tr0.args.iter() {
                 args.push(self.normalize(*a));
             }
-            let tr = &TraitRef {
+            let tr = alloc(TraitRef {
                 tdef: Some(tr0.trait_def()),
                 self_ty: Some(s),
                 args,
                 bindings: tr0.bindings.clone(),
-            };
+            });
             self.require(tr, pos);
         }
     }
@@ -138,8 +149,8 @@ impl FnCtx {
     /// unifying them with the fresh variables in m.
     pub fn explicit_args(
         &mut self,
-        params: &Vec<&mut TypeParam>,
-        args: Option<&GenericArgs>,
+        params: &Vec<Mut<TypeParam>>,
+        args: Option<Ref<GenericArgs>>,
         m: &ParamMap,
         what: String,
     ) {
@@ -160,7 +171,7 @@ impl FnCtx {
     }
 
     /// Types a path used as an expression.
-    pub fn value_path(&mut self, x: &Expr, path: &Path) -> &Type {
+    pub fn value_path(&mut self, x: Ref<Expr>, path: Ref<Path>) -> Ref<Type> {
         let res = match self.info.res.paths.get(&path.id) {
             Some(r) => r.clone(),
             None => return self.ctx().err,
@@ -168,7 +179,7 @@ impl FnCtx {
         if res.kind == resolve::RES_ERR {
             return self.ctx().err;
         }
-        let segs = path.segments;
+        let segs = &path.segments;
         if res.rest.len() > 0 || res.kind == resolve::RES_QUALIFIED {
             return self.assoc_path(x, path, res);
         }
@@ -179,7 +190,7 @@ impl FnCtx {
             };
         }
         if res.kind == resolve::RES_SELF_TY {
-            if let Some(st) = self.env.unwrap().self_ty {
+            if let Some(st) = self.env.as_ref().unwrap().self_ty {
                 if st.kind == K_ADT && !self.c.adt(st.d()).is_enum {
                     let ad = self.c.adt(st.d()).def;
                     return self.ctor_type(ad, st, x);
@@ -268,16 +279,16 @@ impl FnCtx {
 
     /// The type of a struct or variant constructor used as a value: the ADT
     /// itself for unit forms, a function for tuple forms.
-    pub fn ctor_type(&mut self, d: &mut Def, adt: &Type, x: &Expr) -> &Type {
+    pub fn ctor_type(&mut self, d: Mut<Def>, adt: Ref<Type>, x: Ref<Expr>) -> Ref<Type> {
         let ai = self.c.adt(adt.d());
         let m = param_map(Some(ai.generics), &adt.args);
-        let mut kind = ai.kind.clone();
-        let mut fields = ai.fields;
+        let mut kind = ai.kind;
+        let mut fields = &ai.r().fields;
         if d.kind == resolve::DEF_VARIANT {
             for v in ai.variants.iter() {
                 if v.def.id == d.id {
-                    kind = v.kind.clone();
-                    fields = v.fields;
+                    kind = v.kind;
+                    fields = &v.r().fields;
                 }
             }
         }
@@ -302,7 +313,7 @@ impl FnCtx {
     /// The type named by a path with associated-item segments, before the
     /// first such segment. Missing generic arguments become inference
     /// variables. For trait bases (Trait::item) the trait is returned too.
-    pub fn base_type(&mut self, p: &Path, res: &Res) -> (&Type, Option<&TraitRef>) {
+    pub fn base_type(&mut self, p: Ref<Path>, res: &Res) -> (Ref<Type>, Option<Ref<TraitRef>>) {
         if res.kind == resolve::RES_QUALIFIED {
             let q = p.qself.unwrap();
             let self_ty = self.lower(q.ty);
@@ -310,7 +321,7 @@ impl FnCtx {
                 Some(t) => t,
                 None => return (self_ty, None),
             };
-            let e = self.env.unwrap();
+            let e = self.env.clone().unwrap();
             let tr = self.c.lower_trait_ref(e, tp, Some(self_ty));
             return (self_ty, tr);
         }
@@ -318,7 +329,7 @@ impl FnCtx {
         match res.kind {
             resolve::RES_PRIM => return (self.c.prim(res.prim.as_str()), None),
             resolve::RES_SELF_TY => {
-                return match self.env.unwrap().self_ty {
+                return match self.env.as_ref().unwrap().self_ty {
                     Some(s) => (s, None),
                     None => (self.ctx().err, None),
                 };
@@ -358,19 +369,19 @@ impl FnCtx {
                 if k == resolve::DEF_TRAIT {
                     let ti = self.c.trait_info(d).unwrap();
                     let self_ty = self.inf.fresh();
-                    let (m, vars) = self.instantiate(own_generics(ti.generics.params));
+                    let (m, vars) = self.instantiate(own_generics(ti.generics.params.clone()));
                     self.explicit_args(
                         &ti.generics.params,
                         seg.args,
                         &m,
                         `trait ${d.name}`.to_string(),
                     );
-                    let tr = &TraitRef {
+                    let tr = alloc(TraitRef {
                         tdef: Some(d),
                         self_ty: Some(self_ty),
                         args: vars,
                         bindings: Vec::new(),
-                    };
+                    });
                     return (self_ty, Some(tr));
                 }
             }
@@ -381,7 +392,7 @@ impl FnCtx {
 
     /// Types Base::item: an enum variant through an alias or Self, an
     /// associated function or constant of an inherent impl or of a trait.
-    pub fn assoc_path(&mut self, x: &Expr, path: &Path, res: Res) -> &Type {
+    pub fn assoc_path(&mut self, x: Ref<Expr>, path: Ref<Path>, res: Res) -> Ref<Type> {
         if res.rest.len() > 1 {
             self.errorf(
                 res.rest[1].name.pos,
@@ -403,7 +414,7 @@ impl FnCtx {
         // Variants through Self or an alias: Self::Circle.
         if trait_ref.is_none() && base.kind == K_ADT {
             let ai = self.c.adt(base.d());
-            for v in ai.variants.iter_mut() {
+            for v in ai.variants.iter() {
                 if v.def.name == name {
                     return self.ctor_type(v.def, base, x);
                 }
@@ -432,7 +443,7 @@ impl FnCtx {
             );
         }
         let mut m: ParamMap = HashMap::new();
-        let mut args: Vec<&Type> = Vec::new();
+        let mut args: Vec<Ref<Type>> = Vec::new();
         if let Some(ow) = owner {
             // Inherent or trait impl: instantiate and match its self type.
             let (om, vars) = self.instantiate(ow.generics);
@@ -463,7 +474,7 @@ impl FnCtx {
         }
         if item.kind == resolve::DEF_ASSOC_FN {
             let fs = self.c.fn_sig(item);
-            let (own, vars) = self.instantiate(own_generics(fs.generics.params));
+            let (own, vars) = self.instantiate(own_generics(fs.generics.params.clone()));
             for (k, v) in own.iter() {
                 m.insert(*k, *v);
             }
@@ -476,7 +487,7 @@ impl FnCtx {
                 &m,
                 `function ${name}`.to_string(),
             );
-            self.require_preds(preds_only(fs.generics.preds), &m, self_ty, x.pos());
+            self.require_preds(preds_only(fs.generics.preds.clone()), &m, self_ty, x.pos());
             self.set_callee(x, callee(item, args, self_ty));
             if fs.is_unsafe {
                 self.unsafe_path(x, `call to unsafe function ${name}`.to_string());
@@ -503,15 +514,15 @@ impl FnCtx {
     /// that owns it or the trait reference it comes from, plus the Self type.
     pub fn find_assoc(
         &mut self,
-        base: &Type,
-        trait_ref: Option<&TraitRef>,
+        base: Ref<Type>,
+        trait_ref: Option<Ref<TraitRef>>,
         name: &str,
         pos: Pos,
     ) -> (
-        Option<&mut Def>,
-        Option<&mut ImplInfo>,
-        Option<&Type>,
-        Option<&TraitRef>,
+        Option<Mut<Def>>,
+        Option<Mut<ImplInfo>>,
+        Option<Ref<Type>>,
+        Option<Ref<TraitRef>>,
     ) {
         if let Some(t0) = trait_ref {
             for t in self.c.supertraits(t0).iter() {
@@ -542,8 +553,8 @@ impl FnCtx {
                 return (Some(it), Some(*ii), Some(base), None);
             }
         }
-        let mut hits: Vec<&TraitRef> = Vec::new();
-        let mut items: Vec<&mut Def> = Vec::new();
+        let mut hits: Vec<Ref<TraitRef>> = Vec::new();
+        let mut items: Vec<Mut<Def>> = Vec::new();
         for td in self.candidate_traits(base).iter() {
             let ti = self.c.trait_info(*td).unwrap();
             let it = match ti.items.get(&name.to_string()) {
@@ -553,13 +564,13 @@ impl FnCtx {
             if it.kind == resolve::DEF_ASSOC_TYPE {
                 continue;
             }
-            let (_, vars) = self.instantiate(own_generics(ti.generics.params));
-            let tr = &TraitRef {
+            let (_, vars) = self.instantiate(own_generics(ti.generics.params.clone()));
+            let tr = alloc(TraitRef {
                 tdef: Some(*td),
                 self_ty: Some(base),
                 args: vars,
                 bindings: Vec::new(),
-            };
+            });
             if self.holds(tr) != SEL_NO {
                 hits.push(tr);
                 items.push(it);
@@ -577,9 +588,9 @@ impl FnCtx {
 
     /// Traits whose items may apply to t: traits in scope, plus the bounds
     /// of parameters, dyn and impl Trait types.
-    pub fn candidate_traits(&mut self, t: &Type) -> Vec<&mut Def> {
+    pub fn candidate_traits(&mut self, t: Ref<Type>) -> Vec<Mut<Def>> {
         let mut seen: HashMap<u32, bool> = HashMap::new();
-        let mut out: Vec<&mut Def> = Vec::new();
+        let mut out: Vec<Mut<Def>> = Vec::new();
         let s = self.inf.shallow(t);
         for p in self.preds.clone().iter() {
             if same(self.inf.shallow(p.self_ty.unwrap()), s) {
@@ -588,12 +599,12 @@ impl FnCtx {
         }
         if s.kind == K_DYN || s.kind == K_OPAQUE {
             for b in s.bounds.iter() {
-                let tr = &TraitRef {
+                let tr = alloc(TraitRef {
                     tdef: Some(b.trait_def()),
                     self_ty: Some(s),
                     args: b.args.clone(),
                     bindings: Vec::new(),
-                };
+                });
                 for sup in self.c.supertraits(tr).iter() {
                     add_def(sup.trait_def(), &mut seen, &mut out);
                 }
@@ -607,7 +618,7 @@ impl FnCtx {
 
     // A path to an unsafe function outside an unsafe block: an error when
     // it is called (FnCtx::unsafe_paths).
-    fn unsafe_path(&mut self, x: &Expr, what: String) {
+    fn unsafe_path(&mut self, x: Ref<Expr>, what: String) {
         if self.unsafe_depth == 0 {
             self.unsafe_paths.push((x.id, x.pos(), what));
         }
@@ -623,7 +634,7 @@ impl FnCtx {
     }
 }
 
-fn add_def(d: &mut Def, seen: &mut HashMap<u32, bool>, out: &mut Vec<&mut Def>) {
+fn add_def(d: Mut<Def>, seen: &mut HashMap<u32, bool>, out: &mut Vec<Mut<Def>>) {
     if !seen.contains_key(&d.id) {
         seen.insert(d.id, true);
         out.push(d);

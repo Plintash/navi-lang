@@ -2,6 +2,7 @@
 //! visitor.rs, stmt.rs and missed_spans.rs).
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     fmt::{ctx::*, lists::*, overflow::*},
     syntax::{ast::*, source::Pos, token::*},
 };
@@ -83,7 +84,7 @@ impl Ctx {
     /// of its own at indent, every one after a newline.
     pub fn items_body(
         &self,
-        attrs: &Vec<&Attr>,
+        attrs: &Vec<Ref<Attr>>,
         items: &Vec<Item>,
         lo: Pos,
         hi: Pos,
@@ -366,7 +367,7 @@ impl Ctx {
 
     // --- Attributes ----------------------------------------------------------
 
-    pub fn attr_end(&self, a: &Attr) -> Pos {
+    pub fn attr_end(&self, a: Ref<Attr>) -> Pos {
         let i = self.tok_index(a.hash);
         let mut j = i;
         while j < self.toks.len() && self.toks[j].kind != L_BRACKET {
@@ -375,7 +376,7 @@ impl Ctx {
         self.toks[self.close[j]].end
     }
 
-    pub fn attr(&self, a: &Attr, sh: Shape) -> String {
+    pub fn attr(&self, a: Ref<Attr>, sh: Shape) -> String {
         let prefix = if a.inner { "#![" } else { "#[" };
         // A list (rustfmt formats its meta item as a call).
         if a.value.is_none() && (a.args.len() > 0 || self.kind_at(self.path_end(a.path)) == L_PAREN)
@@ -415,7 +416,7 @@ impl Ctx {
 
     // An attribute's path(items) as a meta item, or None if its tokens are
     // not meta items.
-    fn attr_meta(&self, a: &Attr) -> Option<&Meta> {
+    fn attr_meta(&self, a: Ref<Attr>) -> Option<Ref<Meta>> {
         let mut text = String::new();
         for seg in a.path.segments.iter() {
             if text.len() > 0 {
@@ -431,12 +432,12 @@ impl Ctx {
         }
         let hi = self.close_end(open);
         // (rustfmt keeps a trailing comma only in nested lists.)
-        Some(&Meta {
+        Some(alloc(Meta {
             lo: a.path.segments[0].name.pos,
             hi,
             text,
             kind: MetaKind::List(items, open, false),
-        })
+        }))
     }
 
     // Meta items separated by commas, up to ) or the end; whether a comma
@@ -461,17 +462,21 @@ impl Ctx {
         Some((items, comma))
     }
 
-    fn meta_item(&self, toks: &Vec<crate::syntax::token::Token>, i: &mut usize) -> Option<&Meta> {
+    fn meta_item(
+        &self,
+        toks: &Vec<crate::syntax::token::Token>,
+        i: &mut usize,
+    ) -> Option<Ref<Meta>> {
         let t = &toks[*i];
         let lo = t.pos;
         if is_lit(t.kind) {
             *i += 1;
-            return Some(&Meta {
+            return Some(alloc(Meta {
                 lo,
                 hi: t.end,
                 text: self.snippet(t.pos, t.end).to_string(),
                 kind: MetaKind::Lit,
-            });
+            }));
         }
         if t.kind != IDENT && !is_keyword(t.kind) {
             return None;
@@ -497,12 +502,12 @@ impl Ctx {
             }
             hi = toks[*i].end;
             *i += 1;
-            return Some(&Meta {
+            return Some(alloc(Meta {
                 lo,
                 hi,
                 text,
                 kind: MetaKind::List(items, open, comma),
-            });
+            }));
         }
         if *i < toks.len() && toks[*i].kind == EQ {
             if *i + 1 >= toks.len() || !is_lit(toks[*i + 1].kind) {
@@ -510,22 +515,22 @@ impl Ctx {
             }
             let v = &toks[*i + 1];
             *i += 2;
-            return Some(&Meta {
+            return Some(alloc(Meta {
                 lo,
                 hi: v.end,
                 text,
                 kind: MetaKind::NameValue(self.snippet(v.pos, v.end).to_string()),
-            });
+            }));
         }
-        Some(&Meta {
+        Some(alloc(Meta {
             lo,
             hi,
             text,
             kind: MetaKind::Word,
-        })
+        }))
     }
 
-    fn is_derive(&self, a: &Attr) -> bool {
+    fn is_derive(&self, a: Ref<Attr>) -> bool {
         a.value.is_none()
             && a.path.segments.len() == 1
             && self.ident(a.path.segments[0].name) == "derive"
@@ -534,7 +539,7 @@ impl Ctx {
 
     // The end of the run of attributes from i that format as one: derives
     // with no comment or blank line between them (rustfmt's merge_derives).
-    fn attr_run(&self, outer: &Vec<&Attr>, i: usize) -> usize {
+    fn attr_run(&self, outer: &Vec<Ref<Attr>>, i: usize) -> usize {
         if !self.is_derive(outer[i]) {
             return i + 1;
         }
@@ -551,7 +556,7 @@ impl Ctx {
 
     // Attributes i..j: one, or derives merged into one (rustfmt's
     // format_derive).
-    fn attrs_at(&self, outer: &Vec<&Attr>, i: usize, j: usize, indent: usize) -> String {
+    fn attrs_at(&self, outer: &Vec<Ref<Attr>>, i: usize, j: usize, indent: usize) -> String {
         if self.is_derive(outer[i]) {
             if let Some(d) = self.format_derive(outer, i, j, indent) {
                 return d;
@@ -572,7 +577,7 @@ impl Ctx {
 
     fn format_derive(
         &self,
-        outer: &Vec<&Attr>,
+        outer: &Vec<Ref<Attr>>,
         i: usize,
         j: usize,
         indent: usize,
@@ -654,7 +659,7 @@ impl Ctx {
 
     /// The outer attributes of a node, each on a line of its own, then the
     /// indentation for the node.
-    pub fn outer_attrs(&self, attrs: &Vec<&Attr>, indent: usize) -> String {
+    pub fn outer_attrs(&self, attrs: &Vec<Ref<Attr>>, indent: usize) -> String {
         let outer = outer_of(attrs);
         let mut out = String::new();
         let mut i = 0;
@@ -673,7 +678,7 @@ impl Ctx {
     // blank line among them, None: the source is kept.
     fn outer_attrs_with_comments(
         &self,
-        attrs: &Vec<&Attr>,
+        attrs: &Vec<Ref<Attr>>,
         start: Pos,
         indent: usize,
     ) -> Option<String> {
@@ -743,7 +748,7 @@ impl Ctx {
         Some(cat(attrs.as_str(), body.as_str()))
     }
 
-    fn mod_item(&self, m: &ModDecl, indent: usize) -> Option<String> {
+    fn mod_item(&self, m: Mut<ModDecl>, indent: usize) -> Option<String> {
         let mut out = vis_str(&m.base.vis);
         out.push_str("mod ");
         out.push_str(self.ident(m.name).as_str());
@@ -773,7 +778,7 @@ impl Ctx {
         Some(out)
     }
 
-    fn extern_item(&self, e: &ExternBlock, indent: usize) -> Option<String> {
+    fn extern_item(&self, e: Mut<ExternBlock>, indent: usize) -> Option<String> {
         let mut out = vis_str(&e.base.vis);
         out.push_str("extern \"");
         out.push_str(e.abi.as_str());
@@ -797,9 +802,9 @@ impl Ctx {
         b: &ItemBase,
         kw: &str,
         is_mut: bool,
-        name: &Name,
-        ty: &Type,
-        value: Option<&Expr>,
+        name: Ref<Name>,
+        ty: Ref<Type>,
+        value: Option<Ref<Expr>>,
         indent: usize,
     ) -> Option<String> {
         let mut prefix = vis_str(&b.vis);
@@ -834,7 +839,7 @@ impl Ctx {
         }
     }
 
-    fn type_alias(&self, t: &TypeAlias, indent: usize) -> Option<String> {
+    fn type_alias(&self, t: Mut<TypeAlias>, indent: usize) -> Option<String> {
         let mut out = vis_str(&t.base.vis);
         out.push_str("type ");
         let name = self.ident(t.name);
@@ -878,7 +883,7 @@ impl Ctx {
 
     // --- Functions -----------------------------------------------------------
 
-    fn fn_item(&self, f: &FnDecl, indent: usize, in_extern: bool) -> Option<String> {
+    fn fn_item(&self, f: Mut<FnDecl>, indent: usize, in_extern: bool) -> Option<String> {
         let has_body = f.body.is_some();
         let (sig, _, force_brace) = self.fn_sig(f, indent, in_extern, has_body)?;
         let body = match f.body {
@@ -916,7 +921,7 @@ impl Ctx {
     /// the next line). rustfmt's rewrite_fn_base.
     fn fn_sig(
         &self,
-        f: &FnDecl,
+        f: Mut<FnDecl>,
         indent: usize,
         in_extern: bool,
         has_body: bool,
@@ -1062,7 +1067,7 @@ impl Ctx {
         Some((out, ends_with_comment, force_brace))
     }
 
-    fn ret_type(&self, r: &Type, sh: Shape) -> Option<String> {
+    fn ret_type(&self, r: Ref<Type>, sh: Shape) -> Option<String> {
         let w = sub_opt4(sh.width, 3)?;
         let a = sh.align + 3;
         let t = self.typ(
@@ -1079,7 +1084,7 @@ impl Ctx {
 
     fn fn_params(
         &self,
-        f: &FnDecl,
+        f: Mut<FnDecl>,
         one_line_budget: usize,
         multi_line_budget: usize,
         indent: usize,
@@ -1155,7 +1160,7 @@ impl Ctx {
         write_list(&items, &fm)
     }
 
-    fn fn_param(&self, pat: &Pat, ty: &Type, sh: Shape) -> Option<String> {
+    fn fn_param(&self, pat: Ref<Pat>, ty: Ref<Type>, sh: Shape) -> Option<String> {
         let name = self.pat(pat, Shape::legacy(sh.width, sh.indent_width()))?;
         let mut out = cat(name.as_str(), ": ");
         let w = sub_opt4(sh.width, last_line_width(out.as_str()))?;
@@ -1166,7 +1171,7 @@ impl Ctx {
     // --- Statements and blocks -----------------------------------------------
 
     /// A block's braces and statements at indent.
-    pub fn block_body(&self, b: &Block, indent: usize) -> Option<String> {
+    pub fn block_body(&self, b: Mut<Block>, indent: usize) -> Option<String> {
         let inner = indent + TAB;
         let mut out = s("{");
         let mut body = String::new();
@@ -1176,7 +1181,7 @@ impl Ctx {
         let mut i = 0;
         while i < n {
             let st = b.stmts[i];
-            if let Stmt::Empty(_) = st {
+            if let Stmt::Empty(_) = st.r() {
                 i += 1;
                 continue;
             }
@@ -1185,13 +1190,13 @@ impl Ctx {
                 let mut uses: Vec<Item> = Vec::new();
                 let mut j = i;
                 while j < n && is_use_stmt(b.stmts[j]) {
-                    if let Stmt::Item(it) = b.stmts[j] {
-                        uses.push(it.clone());
+                    if let Stmt::Item(it) = b.stmts[j].r() {
+                        uses.push(*it);
                     }
                     j += 1;
                 }
                 let next = if j < n {
-                    self.stmt_span(b.stmts[j]).0
+                    self.stmt_span(b.stmts[j].r()).0
                 } else {
                     match b.tail {
                         Some(t) => self.expr_start(t),
@@ -1203,7 +1208,7 @@ impl Ctx {
                 i = j;
                 continue;
             }
-            let (lo, hi) = self.stmt_span(st);
+            let (lo, hi) = self.stmt_span(st.r());
             let blank = self.emit_gap(&mut body, prev, lo, inner, at_start);
             push_sep(&mut body, blank, inner);
             let text = match self.stmt(st, inner) {
@@ -1288,9 +1293,9 @@ impl Ctx {
         }
     }
 
-    pub fn stmt(&self, st: &Stmt, indent: usize) -> Option<String> {
+    pub fn stmt(&self, st: Ref<Stmt>, indent: usize) -> Option<String> {
         let sh = Shape::indented(indent);
-        match st {
+        match st.r() {
             Stmt::Let(l) => self.local(*l, sh),
             Stmt::Expr { x, semi } => {
                 let suffix = if *semi && semicolon_for_stmt(*x) {
@@ -1315,7 +1320,7 @@ impl Ctx {
         }
     }
 
-    fn local(&self, l: &LetStmt, sh: Shape) -> Option<String> {
+    fn local(&self, l: Ref<LetStmt>, sh: Shape) -> Option<String> {
         // Comments inside a let are not formatted.
         let (lo, hi) = self.stmt_span(&Stmt::Let(l));
         if self.has_comment(lo, hi) {
@@ -1396,7 +1401,7 @@ impl Ctx {
 
     // --- Structs and enums ---------------------------------------------------
 
-    fn struct_item(&self, st: &StructDecl, indent: usize) -> Option<String> {
+    fn struct_item(&self, st: Mut<StructDecl>, indent: usize) -> Option<String> {
         let mut out = vis_str(&st.base.vis);
         out.push_str(if st.is_union { "union " } else { "struct " });
         out.push_str(self.ident(st.name).as_str());
@@ -1433,8 +1438,8 @@ impl Ctx {
     fn struct_body(
         &self,
         header: String,
-        generics: Option<&Generics>,
-        fields: &Vec<&Field>,
+        generics: Option<Mut<Generics>>,
+        fields: &Vec<Ref<Field>>,
         indent: usize,
         open: Pos,
         one_line_width: Option<usize>,
@@ -1523,8 +1528,8 @@ impl Ctx {
     fn tuple_struct(
         &self,
         header: String,
-        generics: &Generics,
-        fields: &Vec<&Field>,
+        generics: Mut<Generics>,
+        fields: &Vec<Ref<Field>>,
         indent: usize,
         name_pos: Pos,
     ) -> Option<String> {
@@ -1565,7 +1570,7 @@ impl Ctx {
     }
 
     /// A field of a struct or variant (rustfmt's rewrite_struct_field).
-    pub fn field_def(&self, f: &Field, sh: Shape) -> Option<String> {
+    pub fn field_def(&self, f: Ref<Field>, sh: Shape) -> Option<String> {
         let mut prefix = vis_str(&f.vis);
         if let Some(n) = f.name {
             prefix.push_str(self.ident(n).as_str());
@@ -1600,7 +1605,7 @@ impl Ctx {
     /// brace 1 forces it on the line (an empty body), 2 means none.
     fn format_generics(
         &self,
-        g: &Generics,
+        g: Mut<Generics>,
         brace: i32,
         indent: usize,
         used_width: usize,
@@ -1632,7 +1637,7 @@ impl Ctx {
         Some(out)
     }
 
-    fn enum_item(&self, e: &EnumDecl, indent: usize) -> Option<String> {
+    fn enum_item(&self, e: Mut<EnumDecl>, indent: usize) -> Option<String> {
         let mut out = vis_str(&e.base.vis);
         out.push_str("enum ");
         out.push_str(self.ident(e.name).as_str());
@@ -1710,7 +1715,7 @@ impl Ctx {
         Some(out)
     }
 
-    fn variant_end(&self, v: &Variant) -> Pos {
+    fn variant_end(&self, v: Ref<Variant>) -> Pos {
         if let Some(d) = v.discriminant {
             return self.expr_end(d);
         }
@@ -1721,7 +1726,7 @@ impl Ctx {
         self.tok_end(v.name.pos)
     }
 
-    fn variant(&self, v: &Variant, indent: usize, one_line_width: usize) -> Option<String> {
+    fn variant(&self, v: Ref<Variant>, indent: usize, one_line_width: usize) -> Option<String> {
         let sh = Shape::indented(indent);
         let attrs = self.outer_attrs(&v.attrs, indent);
         let sh1 = sh.sub_width(1)?;
@@ -1765,7 +1770,7 @@ impl Ctx {
 
     // --- impl and trait ------------------------------------------------------
 
-    fn impl_item(&self, im: &ImplDecl, indent: usize) -> Option<String> {
+    fn impl_item(&self, im: Mut<ImplDecl>, indent: usize) -> Option<String> {
         let mut out = vis_str(&im.base.vis);
         if im.is_unsafe {
             out.push_str("unsafe ");
@@ -1882,7 +1887,7 @@ impl Ctx {
         Some(out)
     }
 
-    fn trait_item(&self, t: &TraitDecl, indent: usize) -> Option<String> {
+    fn trait_item(&self, t: Mut<TraitDecl>, indent: usize) -> Option<String> {
         let mut out = vis_str(&t.base.vis);
         if t.is_unsafe {
             out.push_str("unsafe ");
@@ -1965,8 +1970,8 @@ pub fn vis_str(v: &Vis) -> String {
     }
 }
 
-fn is_use_stmt(st: &Stmt) -> bool {
-    match st {
+fn is_use_stmt(st: Ref<Stmt>) -> bool {
+    match st.r() {
         Stmt::Item(Item::Use(_)) => true,
         _ => false,
     }
@@ -2026,7 +2031,7 @@ fn normalize_block(raw: &str) -> String {
     out
 }
 
-fn outer_of(attrs: &Vec<&Attr>) -> Vec<&Attr> {
+fn outer_of(attrs: &Vec<Ref<Attr>>) -> Vec<Ref<Attr>> {
     let mut out = Vec::new();
     for a in attrs.iter() {
         if !a.inner {
@@ -2076,7 +2081,7 @@ fn reorder_kind(it: &Item) -> i32 {
     }
 }
 
-fn semicolon_for_stmt(x: &Expr) -> bool {
+fn semicolon_for_stmt(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::While { .. } | ExprKind::Loop { .. } | ExprKind::For { .. } => false,
         _ => true,
@@ -2143,12 +2148,14 @@ fn sort_group(
     while i < n {
         let mut j = i;
         while j > 0 {
-            let a = &group[j - 1];
-            let b = &group[j];
-            let gt = if uses {
-                crate::fmt::imports::cmp_use(&use_keys[a.2 - base], &use_keys[b.2 - base]) > 0
-            } else {
-                crate::fmt::imports::version_cmp(a.0.as_str(), b.0.as_str()) > 0
+            let gt = {
+                let a = &group[j - 1];
+                let b = &group[j];
+                if uses {
+                    crate::fmt::imports::cmp_use(&use_keys[a.2 - base], &use_keys[b.2 - base]) > 0
+                } else {
+                    crate::fmt::imports::version_cmp(a.0.as_str(), b.0.as_str()) > 0
+                }
             };
             if !gt {
                 break;

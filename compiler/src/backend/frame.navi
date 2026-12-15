@@ -2,6 +2,7 @@
 //! finish_meta) for the collector and stack moves.
 
 use crate::{
+    arena::Mut,
     backend::{fngen::*, lower::*, machine::*},
     mir::Term,
     types,
@@ -101,8 +102,7 @@ impl Gen {
     // offset) for each of n calls]; std::panicking reads it through
     // _navi_ftab.
     fn own_meta(&mut self, calls: &Vec<u64>) -> Vec<u64> {
-        let pads = self.cur_unw_pads;
-        self.cur_unw_pads = Vec::new();
+        let pads = std::mem::take(&mut self.cur_unw_pads);
         let mut es: Vec<u64> = Vec::new();
         for c in calls.iter() {
             let tag = *c & 0xffffffff;
@@ -128,8 +128,7 @@ impl Gen {
         if self.p.own {
             return self.own_meta(calls);
         }
-        let mut fm = self.cur_meta;
-        self.cur_meta = Vec::new();
+        let mut fm = std::mem::take(&mut self.cur_meta);
         if fm.len() == 0 {
             return fm;
         }
@@ -429,16 +428,15 @@ impl FnGen {
             }
             dj += 1;
         }
-        let mut tab = self.g.cur_objs;
-        tab.clear();
+        let mut g = self.g;
+        g.cur_objs.clear();
         if on > 0 {
-            tab.push(on);
+            g.cur_objs.push(on);
             for w in objs.iter() {
-                tab.push(*w);
+                g.cur_objs.push(*w);
             }
         }
-        self.g.cur_objs = tab;
-        let mut meta = self.g.cur_meta;
+        let mut meta = std::mem::take(&mut g.cur_meta);
         meta.clear();
         // (Flag 2, scanned whole as the runtime's, is no longer set: std
         // outside the runtime keeps no address only in an integer, and its
@@ -512,7 +510,7 @@ impl FnGen {
         lives.push(0);
         let mut t = 1;
         while t < self.ssa_lives.len() {
-            let live = self.ssa_lives[t];
+            let live = &self.ssa_lives[t];
             let mut b = base.clone();
             for (s, off) in spill.iter() {
                 if *s / 64 < live.len() && (live[*s / 64] >> (*s % 64) as u32) & 1 != 0 {
@@ -520,7 +518,7 @@ impl FnGen {
                 }
             }
             if t < self.ssa_locals.len() {
-                let ll = self.ssa_locals[t];
+                let ll = &self.ssa_locals[t];
                 for (l, ws) in lwords.iter() {
                     if *l / 64 < ll.len() && (ll[*l / 64] >> (*l % 64) as u32) & 1 != 0 {
                         for o in ws.iter() {
@@ -605,14 +603,12 @@ impl FnGen {
         }
         self.g.cur_all = all;
         // By call tag, from the register allocation.
-        let mut masks = self.g.cur_masks;
-        masks.clear();
+        g.cur_masks.clear();
         for x in self.ssa_masks.iter() {
-            masks.push(*x);
+            g.cur_masks.push(*x);
         }
-        self.g.cur_meta = meta;
-        self.g.cur_masks = masks;
-        self.g.cur_polls = self.ssa_polls.clone();
+        g.cur_meta = meta;
+        g.cur_polls = self.ssa_polls.clone();
     }
 
     // --- Terminators ---------------------------------------------------------
@@ -659,7 +655,7 @@ impl FnGen {
     /// Lays out the frame (docs: lower): the locals kept in memory, the
     /// defer records, the saved registers, the spill slots, the buffers
     /// and the outgoing area; sets loff, saved, the slots and frame.
-    pub(crate) fn ssa_frame(&mut self, sf: &mut crate::ssa::Func) {
+    pub(crate) fn ssa_frame(&mut self, sf: Mut<crate::ssa::Func>) {
         let f = self.f;
         let al = self.ssa_alloc;
         // The frame: the locals in memory, the saved registers, the spill
@@ -739,7 +735,7 @@ impl FnGen {
     /// calls between its first write and its defer, and a stack object
     /// after (the defer list reaches it until it is popped:
     /// docs/stalewords.md).
-    fn ssa_defer_records(&mut self, sf: &mut crate::ssa::Func, start: i64) -> i64 {
+    fn ssa_defer_records(&mut self, sf: Mut<crate::ssa::Func>, start: i64) -> i64 {
         let mut cur = start;
         for b in sf.blocks.iter() {
             for v in b.values.iter() {
@@ -788,8 +784,8 @@ impl FnGen {
 
     /// The prologue (after the stack-ABI entry): the stack check, the
     /// frame, the saved registers and the fixed slots kept.
-    pub(crate) fn ssa_prologue(&mut self, sf: &mut crate::ssa::Func) {
-        let m = self.m;
+    pub(crate) fn ssa_prologue(&mut self, sf: Mut<crate::ssa::Func>) {
+        let mut m = self.m;
         let f = self.f;
         let frame = self.frame;
         // (Ownership semantics: an OS thread's stack, which does not grow; a

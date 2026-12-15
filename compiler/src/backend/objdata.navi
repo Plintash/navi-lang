@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     backend::{lower::*, machine::*},
     codegen::{self, Target, Vtable},
     obj,
@@ -109,7 +110,7 @@ pub fn gcdata_bits(nwords: u64, ptr_words: &Vec<u64>) -> Vec<u8> {
 impl Gen {
     // A vtable of ownership semantics, as Rust's: [drop glue, size, align,
     // a code address per dyn method].
-    fn own_vtable(&mut self, v: &Vtable) {
+    fn own_vtable(&mut self, v: Mut<Vtable>) {
         // (A word apart from what is before: merge takes the word after a
         // dyn slot as the slot's (the old layout's [code, ctx]), which would
         // make this vtable's drop glue a previous vtable's last method.)
@@ -185,7 +186,8 @@ impl Gen {
         }
         // The pointer words, by their index from _navi_data_start.
         let mut ptr_words: Vec<u64> = Vec::new();
-        for st in self.p.statics.iter() {
+        let p = self.p;
+        for st in p.statics.iter() {
             let l = self.lay_of(st.ty);
             let size = if l.size > 0 { l.size } else { 8 };
             let sym = st.sym.clone();
@@ -283,7 +285,7 @@ impl Gen {
         let ll = self.lay_of(loc_ty);
         let mut li = 0;
         while li < self.loc_list.len() {
-            let l = &self.loc_list[li];
+            let l = self.loc_list[li].clone();
             let off = self.o.define(l.sym.as_str(), obj::DATA_CONST, 8, false);
             let mut buf = zeros(ll.size);
             put_u64(&mut buf, (ll.fields[0] + 8) as usize, l.file.len() as u64);
@@ -326,7 +328,7 @@ impl Gen {
             li += 1;
         }
         // Vtables: [code, ctx] per dyn method.
-        let mut vts: Vec<&mut Vtable> = self.p.vtable_list.clone();
+        let mut vts: Vec<Mut<Vtable>> = self.p.vtable_list.clone();
         vts.sort_by(|a, b| a.sym.cmp(&b.sym));
         for v in vts.iter() {
             if self.p.own {
@@ -354,8 +356,8 @@ impl Gen {
         self.gen_asm();
         // Strings last: code generation adds file names.
         let mut strs: Vec<(String, Vec<u8>)> = Vec::new();
-        for s in self.p.string_list.iter() {
-            strs.push((self.p.strings[s].clone(), s.clone()));
+        for s in p.string_list.iter() {
+            strs.push((p.strings[s].clone(), s.clone()));
         }
         strs.sort_by(|a, b| a.0.cmp(&b.0));
         for s in strs.iter() {
@@ -370,8 +372,9 @@ impl Gen {
     /// symbols (asm_sym). (Every one: merging drops those not called.)
     fn gen_asm(&mut self) {
         let mut names: Vec<String> = Vec::new();
-        let mut decls: HashMap<String, Vec<&mut Def>> = HashMap::new();
-        for d in self.p.info.res.defs.iter() {
+        let mut decls: HashMap<String, Vec<Mut<Def>>> = HashMap::new();
+        let p = self.p;
+        for d in p.info.res.defs.iter() {
             if d.kind != crate::resolve::DEF_FN && d.kind != crate::resolve::DEF_ASSOC_FN {
                 continue;
             }
@@ -434,7 +437,7 @@ impl Gen {
                 }
             };
             for f in funcs.iter() {
-                let mut decl: Option<&mut Def> = None;
+                let mut decl: Option<Mut<Def>> = None;
                 for d in ds.iter() {
                     if d.name == f.name {
                         decl = Some(*d);
@@ -484,7 +487,7 @@ impl Gen {
     /// align, name (pointer, length). std::any::type_name reads the name,
     /// std::unique takes the address for the type.
     fn gen_descs(&mut self) {
-        let mut ds: Vec<&mut codegen::Desc> = self.p.desc_list.clone();
+        let mut ds: Vec<Mut<codegen::Desc>> = self.p.desc_list.clone();
         ds.sort_by(|a, b| a.sym.cmp(&b.sym));
         for d in ds.iter() {
             if d.info.len() > 0 {
@@ -515,7 +518,7 @@ impl Gen {
     }
 
     // The kind a descriptor records.
-    fn desc_kind(&mut self, t: &Type) -> u64 {
+    fn desc_kind(&mut self, t: Ref<Type>) -> u64 {
         let k = t.kind;
         if k == types::K_BOOL {
             return DK_BOOL;
@@ -610,7 +613,7 @@ impl Gen {
         }
     }
 
-    fn target_words(&mut self, at: u32, t: &Target) {
+    fn target_words(&mut self, at: u32, t: Mut<Target>) {
         match t.kind {
             codegen::T_INST => {
                 let i = t.inst.unwrap();

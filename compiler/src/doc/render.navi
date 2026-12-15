@@ -2,6 +2,7 @@
 //! each type a link to its page when it has one.
 
 use crate::{
+    arena::{Mut, Ref},
     doc::{
         markdown::escape,
         model::{ImplRef, Model},
@@ -12,7 +13,7 @@ use crate::{
 
 /// Renders for a page in directory dir (links are relative to it).
 pub struct R {
-    pub m: &Model,
+    pub m: Ref<Model>,
     pub dir: String,
 }
 
@@ -31,7 +32,7 @@ pub fn up(dir: &str) -> String {
     s
 }
 
-pub fn kind_class(d: &Def) -> &str {
+pub fn kind_class(d: Mut<Def>) -> &'static str {
     match d.kind {
         resolve::DEF_STRUCT => "struct",
         resolve::DEF_ENUM => "enum",
@@ -56,16 +57,16 @@ impl R {
     }
 
     /// A link to d's page (its name as text), or the name.
-    pub fn def_link(&self, d: &Def, text: &str) -> String {
+    pub fn def_link(&self, d: Mut<Def>, text: &str) -> String {
         match self.m.url_of(d) {
             Some(u) => `<a class="${kind_class(d)}" href="${self.rel(u.as_str())}" title="${kind_class(d)} ${escape(full_name(d).as_str())}">${escape(text)}</a>`.to_string(),
             None => escape(text),
         }
     }
 
-    pub fn ty(&self, t: &Type) -> String {
+    pub fn ty(&self, t: Ref<Type>) -> String {
         match &t.kind {
-            TypeKind::Path(p) => self.path(p),
+            TypeKind::Path(p) => self.path(*p),
             TypeKind::Ref {
                 lifetime,
                 is_mut,
@@ -73,22 +74,22 @@ impl R {
                 ..
             } => {
                 let l = match lifetime {
-                    Some(l) => `${lt(l)} `.to_string(),
+                    Some(l) => `${lt(*l)} `.to_string(),
                     None => String::new(),
                 };
-                `&amp;${l}${if *is_mut { "mut " } else { "" }}${self.ty(elem)}`.to_string()
+                `&amp;${l}${if *is_mut { "mut " } else { "" }}${self.ty(*elem)}`.to_string()
             }
             TypeKind::Ptr { is_mut, elem, .. } => {
-                `*${if *is_mut { "mut" } else { "const" }} ${self.ty(elem)}`.to_string()
+                `*${if *is_mut { "mut" } else { "const" }} ${self.ty(*elem)}`.to_string()
             }
-            TypeKind::Slice { elem, .. } => `[${self.ty(elem)}]`.to_string(),
+            TypeKind::Slice { elem, .. } => `[${self.ty(*elem)}]`.to_string(),
             TypeKind::Array { elem, len, .. } => {
-                `[${self.ty(elem)}; ${self.expr(len)}]`.to_string()
+                `[${self.ty(*elem)}; ${self.expr(*len)}]`.to_string()
             }
             TypeKind::Tuple { elems, .. } => {
                 let v: Vec<String> = elems
                     .iter()
-                    .map(|e: &&Type| -> String { self.ty(*e) })
+                    .map(|e: &Ref<Type>| -> String { self.ty(*e) })
                     .collect();
                 if v.len() == 1 {
                     `(${v[0]},)`.to_string()
@@ -105,7 +106,7 @@ impl R {
             } => {
                 let v: Vec<String> = params
                     .iter()
-                    .map(|e: &&Type| -> String { self.ty(*e) })
+                    .map(|e: &Ref<Type>| -> String { self.ty(*e) })
                     .collect();
                 let ext = if abi.len() > 0 {
                     `<span class="kw">extern</span> "${escape(abi.as_str())}" `.to_string()
@@ -113,7 +114,7 @@ impl R {
                     String::new()
                 };
                 let r = match result {
-                    Some(r) => ` -&gt; ${self.ty(r)}`.to_string(),
+                    Some(r) => ` -&gt; ${self.ty(*r)}`.to_string(),
                     None => String::new(),
                 };
                 `${for_lts(binder)}${ext}<span class="kw">fn</span>(${v.join(", ")})${r}`
@@ -127,15 +128,15 @@ impl R {
             }
             TypeKind::Never(_) => "!".to_string(),
             TypeKind::Infer(_) => "_".to_string(),
-            TypeKind::Const(e) => self.expr(e),
+            TypeKind::Const(e) => self.expr(*e),
         }
     }
 
-    pub fn bounds(&self, bs: &Vec<&Bound>) -> String {
+    pub fn bounds(&self, bs: &Vec<Ref<Bound>>) -> String {
         let v: Vec<String> = bs
             .iter()
-            .map(|b: &&Bound| -> String {
-                match *b {
+            .map(|b: &Ref<Bound>| -> String {
+                match b.r() {
                     Bound::Trait {
                         binder,
                         maybe,
@@ -151,7 +152,7 @@ impl R {
 
     /// A path: its last segment linked when it names a documented item
     /// (with the segments before it when they name what is not a module).
-    pub fn path(&self, p: &Path) -> String {
+    pub fn path(&self, p: Ref<Path>) -> String {
         let mut out = String::new();
         if let Some(q) = p.qself {
             out.push_str("&lt;");
@@ -164,7 +165,7 @@ impl R {
             let v: Vec<String> = p
                 .segments
                 .iter()
-                .map(|s: &&PathSegment| -> String { self.segment(*s, None) })
+                .map(|s: &Ref<PathSegment>| -> String { self.segment(*s, None) })
                 .collect();
             out.push_str(v.join("::").as_str());
             return out;
@@ -197,7 +198,7 @@ impl R {
                     .segments
                     .iter()
                     .enumerate()
-                    .map(|(i, s): (usize, &&PathSegment)| -> String {
+                    .map(|(i, s): (usize, &Ref<PathSegment>)| -> String {
                         if prim && i + 1 == n {
                             `<span class="primitive">${self.segment(*s, None)}</span>`.to_string()
                         } else {
@@ -210,7 +211,7 @@ impl R {
         }
     }
 
-    fn segment(&self, s: &PathSegment, d: Option<&mut Def>) -> String {
+    fn segment(&self, s: Ref<PathSegment>, d: Option<Mut<Def>>) -> String {
         let name = s.name.value.as_str();
         let mut out = match d {
             Some(d) => self.def_link(d, name),
@@ -237,7 +238,7 @@ impl R {
 
     /// Simple expressions (constants' values, arrays' lengths); others as
     /// "_".
-    pub fn expr(&self, e: &Expr) -> String {
+    pub fn expr(&self, e: Ref<Expr>) -> String {
         match &e.kind {
             ExprKind::Lit { kind, value, .. } => {
                 if *kind == LitKind::Str
@@ -250,9 +251,9 @@ impl R {
                     escape(value.as_str())
                 }
             }
-            ExprKind::Path(p) => self.path(p),
-            ExprKind::Unary { x, .. } => `-${self.expr(x)}`.to_string(),
-            ExprKind::Paren { x, .. } => `(${self.expr(x)})`.to_string(),
+            ExprKind::Path(p) => self.path(*p),
+            ExprKind::Unary { x, .. } => `-${self.expr(*x)}`.to_string(),
+            ExprKind::Paren { x, .. } => `(${self.expr(*x)})`.to_string(),
             ExprKind::Block(b) => {
                 if b.stmts.len() == 0 {
                     match b.tail {
@@ -268,14 +269,14 @@ impl R {
     }
 
     /// <T: Bound, const N: usize>
-    pub fn generics(&self, g: &Generics) -> String {
+    pub fn generics(&self, g: Mut<Generics>) -> String {
         if g.lifetimes.len() == 0 && g.params.len() == 0 {
             return String::new();
         }
         let mut v: Vec<String> = g
             .lifetimes
             .iter()
-            .map(|p: &&LifetimeParam| -> String {
+            .map(|p: &Ref<LifetimeParam>| -> String {
                 if p.bounds.len() == 0 {
                     lt(p.name)
                 } else {
@@ -284,7 +285,7 @@ impl R {
                 }
             })
             .collect();
-        let ps: Vec<String> = g.params.iter().map(|p: &&GenericParam| -> String {
+        let ps: Vec<String> = g.params.iter().map(|p: &Ref<GenericParam>| -> String {
             let mut s = String::new();
             match p.ty {
                 Some(t) => s.push_str(`<span class="kw">const</span> ${escape(p.name.value.as_str())}: ${self.ty(t)}`.to_string().as_str()),
@@ -301,15 +302,15 @@ impl R {
     }
 
     /// " where T: A" (on a line of its own when long).
-    pub fn wheres(&self, g: &Generics, indent: &str) -> String {
+    pub fn wheres(&self, g: Mut<Generics>, indent: &str) -> String {
         if g.wheres.len() == 0 {
             return String::new();
         }
         let v: Vec<String> = g
             .wheres
             .iter()
-            .map(|w: &&WherePredicate| -> String {
-                match *w {
+            .map(|w: &Ref<WherePredicate>| -> String {
+                match w.r() {
                     WherePredicate::Type { binder, ty, bounds } => {
                         `${for_lts(binder)}${self.ty(*ty)}: ${self.bounds(bounds)}`.to_string()
                     }
@@ -325,7 +326,7 @@ impl R {
 
     /// pub fn name<T>(&self, x: T) -> R where ... (the name a link to href
     /// when given).
-    pub fn fn_sig(&self, f: &FnDecl, vis: &str, href: Option<String>, indent: &str) -> String {
+    pub fn fn_sig(&self, f: Mut<FnDecl>, vis: &str, href: Option<String>, indent: &str) -> String {
         let mut s = String::new();
         s.push_str(vis);
         if f.is_const {
@@ -401,7 +402,7 @@ impl R {
     pub fn decl(&self, it: &Item, name: &str) -> String {
         let vis = "<span class=\"kw\">pub</span> ";
         match it {
-            Item::Fn(f) => self.fn_sig(f, vis, None, ""),
+            Item::Fn(f) => self.fn_sig(*f, vis, None, ""),
             Item::Struct(s) => {
                 let mut out = `${vis}<span class="kw">${if s.is_union { "union" } else { "struct" }}</span> <span class="struct">${escape(name)}</span>${self.generics(s.generics)}`.to_string();
                 match s.kind {
@@ -410,7 +411,7 @@ impl R {
                         out.push(';');
                     }
                     StructKind::Tuple => {
-                        let v: Vec<String> = s.fields.iter().map(|f: &&Field| -> String { if f.vis == Vis::Pub { `<span class="kw">pub</span> ${self.ty(f.ty)}`.to_string() } else { "<span class=\"comment\">/* private field */</span>".to_string() } }).collect();
+                        let v: Vec<String> = s.fields.iter().map(|f: &Ref<Field>| -> String { if f.vis == Vis::Pub { `<span class="kw">pub</span> ${self.ty(f.ty)}`.to_string() } else { "<span class=\"comment\">/* private field */</span>".to_string() } }).collect();
                         out.push_str(`(${v.join(", ")})`.to_string().as_str());
                         out.push_str(self.wheres(s.generics, "").as_str());
                         out.push(';');
@@ -439,7 +440,7 @@ impl R {
                 out.push_str(" {\n");
                 for v in e.variants.iter() {
                     if crate::doc::model::hidden(&v.attrs) { continue; }
-                    out.push_str(`    ${self.variant(v)},\n`.to_string().as_str());
+                    out.push_str(`    ${self.variant(*v)},\n`.to_string().as_str());
                 }
                 out.push('}');
                 out
@@ -455,7 +456,7 @@ impl R {
                     let mut any = false;
                     for x in t.items.iter() {
                         if crate::doc::model::hidden(&x.base().attrs) { continue; }
-                        let line = match (pass, x) {
+                        let line = match (pass, *x) {
                             (0, Item::TypeAlias(a)) => {
                                 let b = if a.bounds.len() > 0 { `: ${self.bounds(&a.bounds)}`.to_string() } else { String::new() };
                                 let d = match a.ty { Some(t) => ` = ${self.ty(t)}`.to_string(), None => String::new() };
@@ -496,7 +497,7 @@ impl R {
         }
     }
 
-    pub fn variant(&self, v: &Variant) -> String {
+    pub fn variant(&self, v: Ref<Variant>) -> String {
         let name = `<a class="variant" href="#variant.${v.name.value}">${escape(v.name.value.as_str())}</a>`.to_string();
         match v.kind {
             StructKind::Unit => match v.discriminant {
@@ -507,7 +508,7 @@ impl R {
                 let fs: Vec<String> = v
                     .fields
                     .iter()
-                    .map(|f: &&Field| -> String { self.ty(f.ty) })
+                    .map(|f: &Ref<Field>| -> String { self.ty(f.ty) })
                     .collect();
                 `${name}(${fs.join(", ")})`.to_string()
             }
@@ -515,7 +516,7 @@ impl R {
                 let fs: Vec<String> = v
                     .fields
                     .iter()
-                    .map(|f: &&Field| -> String {
+                    .map(|f: &Ref<Field>| -> String {
                         `${escape(f.name.unwrap().value.as_str())}: ${self.ty(f.ty)}`.to_string()
                     })
                     .collect();
@@ -548,12 +549,12 @@ impl R {
 }
 
 // 'a.
-fn lt(l: &Name) -> String {
+fn lt(l: Ref<Name>) -> String {
     `'${escape(l.value.as_str())}`.to_string()
 }
 
 // for<'a, 'b> (and a space), if any.
-fn for_lts(ls: &Vec<&Name>) -> String {
+fn for_lts(ls: &Vec<Ref<Name>>) -> String {
     if ls.len() == 0 {
         return String::new();
     }
@@ -562,7 +563,7 @@ fn for_lts(ls: &Vec<&Name>) -> String {
 }
 
 // A parameter's pattern (a name, mut name, or _ / a tuple of those).
-pub fn pat(p: &Pat) -> String {
+pub fn pat(p: Ref<Pat>) -> String {
     match &p.kind {
         PatKind::Ident {
             by_ref,
@@ -571,16 +572,19 @@ pub fn pat(p: &Pat) -> String {
             ..
         } => `${if *by_ref { "<span class=\"kw\">ref</span> " } else { "" }}${if *is_mut { "<span class=\"kw\">mut</span> " } else { "" }}${escape(name.value.as_str())}`.to_string(),
         PatKind::Tuple { elems, .. } => {
-            let v: Vec<String> = elems.iter().map(|e: &&Pat| -> String { pat(*e) }).collect();
+            let v: Vec<String> = elems
+                .iter()
+                .map(|e: &Ref<Pat>| -> String { pat(*e) })
+                .collect();
             `(${v.join(", ")})`.to_string()
         }
-        PatKind::Ref { pat: q, .. } => `&amp;${pat(q)}`.to_string(),
+        PatKind::Ref { pat: q, .. } => `&amp;${pat(*q)}`.to_string(),
         _ => "_".to_string(),
     }
 }
 
 /// d's path from its crate (std::vec::Vec).
-pub fn full_name(d: &Def) -> String {
+pub fn full_name(d: Mut<Def>) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(d.name.clone());
     let mut x = d.parent;

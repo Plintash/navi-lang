@@ -18,9 +18,12 @@
 //! live across a call is in a callee-saved register (its bit in the call's
 //! mask) or a pointer slot.
 
-use crate::ssa::{
-    regalloc::{Alloc, Config, Move, is_call, needs_reg, remat},
-    *,
+use crate::{
+    arena::Mut,
+    ssa::{
+        regalloc::{Alloc, Config, Move, is_call, needs_reg, remat},
+        *,
+    },
 };
 
 const INF: i32 = 1 << 30;
@@ -121,7 +124,7 @@ impl Ra {
 
 // The blocks in reverse postorder from the entry, then the unreachable
 // ones.
-fn rpo(f: &Func) -> Vec<usize> {
+fn rpo(f: Mut<Func>) -> Vec<usize> {
     let nb = f.blocks.len();
     let mut seen: Vec<bool> = Vec::new();
     seen.resize(nb, false);
@@ -133,10 +136,10 @@ fn rpo(f: &Func) -> Vec<usize> {
     while stack.len() > 0 {
         let top = stack.len() - 1;
         let (b, i) = stack[top];
-        let succs = f.blocks[b].succs;
-        if i < succs.len() {
+        let blk = f.blocks[b];
+        if i < blk.succs.len() {
             stack[top] = (b, i + 1);
-            let s = succs[i].id as usize;
+            let s = blk.succs[i].id as usize;
             if !seen[s] {
                 seen[s] = true;
                 stack.push((s, 0));
@@ -162,7 +165,7 @@ fn rpo(f: &Func) -> Vec<usize> {
     out
 }
 
-fn has_phis(b: &Block) -> bool {
+fn has_phis(b: Mut<Block>) -> bool {
     b.values.len() > 0 && b.values[0].op == OP_PHI
 }
 
@@ -170,7 +173,7 @@ fn has_phis(b: &Block) -> bool {
 // their next use (Go's computeLive), and whether each value is live across
 // a call.
 fn liveness(
-    f: &Func,
+    f: Mut<Func>,
     order: &Vec<usize>,
     needs: &Vec<bool>,
     fused: &Vec<bool>,
@@ -254,12 +257,11 @@ fn liveness(
             let mut k = 0;
             while k < b.preds.len() {
                 let p = b.preds[k];
-                let pl = live[p.id as usize];
-                for e in pl.iter() {
+                let mut nl = live[p.id as usize].clone();
+                for e in nl.iter() {
                     pd[e.0 as usize] = e.1;
                 }
                 let mut grew = false;
-                let mut nl = pl.clone();
                 for id in set.iter() {
                     let d = dist[*id as usize];
                     if d == INF {
@@ -321,7 +323,7 @@ fn liveness(
 /// Allocates f's registers into a; false (f untouched) where this
 /// allocator does not apply (an edge with moves out of a block that is not
 /// plain).
-pub fn allocate(f: &mut Func, cfg: &Config, fused: &Vec<bool>, a: &mut Alloc) {
+pub fn allocate(f: Mut<Func>, cfg: &Config, fused: &Vec<bool>, a: Mut<Alloc>) {
     // (An edge's moves go at the end of its source: crate::ssa::prep's
     // split_critical made that a plain block.)
     for b in f.blocks.iter() {
@@ -344,17 +346,17 @@ pub fn allocate(f: &mut Func, cfg: &Config, fused: &Vec<bool>, a: &mut Alloc) {
     let mut crosses: Vec<bool> = Vec::new();
     crosses.resize(n0, false);
     let live = liveness(f, &order, &needs, fused, &mut crosses);
-    let s = new_ra(f, cfg, needs, crosses);
-    alloc_blocks(f, cfg, fused, s, &order, &live);
-    edge_moves(f, s);
-    place_spills(f, s);
-    let (slot, slot_ptr) = slots(f, s);
-    write_outputs(f, s, &slot, &slot_ptr, a);
+    let mut s = new_ra(f, cfg, needs, crosses);
+    alloc_blocks(f, cfg, fused, &mut s, &order, &live);
+    edge_moves(f, &mut s);
+    place_spills(f, &mut s);
+    let (slot, slot_ptr) = slots(f, &mut s);
+    write_outputs(f, &s, &slot, &slot_ptr, a);
 }
 
 // The allocator's state (needs, crosses: by value, whether it needs a
 // register and whether it is live across a call).
-fn new_ra(f: &Func, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> &mut Ra {
+fn new_ra(f: Mut<Func>, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> Ra {
     let n0 = f.values.len();
     let nb = f.blocks.len();
     let ncaller = cfg.caller.len();
@@ -370,7 +372,7 @@ fn new_ra(f: &Func, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> &mut 
         abs.push(*r);
     }
     let nreg = abs.len();
-    let s = &mut Ra {
+    let mut s = Ra {
         nint,
         ncaller,
         abs,
@@ -416,7 +418,7 @@ fn new_ra(f: &Func, cfg: &Config, needs: Vec<bool>, crosses: Vec<bool>) -> &mut 
 
 // The blocks in reverse postorder.
 fn alloc_blocks(
-    f: &mut Func,
+    f: Mut<Func>,
     cfg: &Config,
     fused: &Vec<bool>,
     s: &mut Ra,
@@ -439,7 +441,7 @@ fn alloc_blocks(
 // Block bi (done: by block, its place in the order, -1 if not visited yet;
 // live_in: all false).
 fn alloc_block(
-    f: &mut Func,
+    f: Mut<Func>,
     cfg: &Config,
     fused: &Vec<bool>,
     s: &mut Ra,
@@ -449,18 +451,16 @@ fn alloc_block(
     live_in: &mut Vec<bool>,
 ) {
     let nreg = s.abs.len();
-    let b = f.blocks[bi];
+    let mut b = f.blocks[bi];
     uses_ahead(fused, s, live, b, bi);
     let prim = start_regs(s, b, bi, done, live_in);
-    let mut new_vals: Vec<&mut Value> = Vec::new();
+    let mut new_vals: Vec<Mut<Value>> = Vec::new();
     alloc_phis(s, b, prim, &mut new_vals);
     for rr in 0..nreg {
         if s.holds[rr] >= 0 {
-            s.start[bi].push(Held {
-                r: rr,
-                id: s.holds[rr] as u32,
-                cur: s.cur_of[rr],
-            });
+            let id = s.holds[rr] as u32;
+            let cur = s.cur_of[rr];
+            s.start[bi].push(Held { r: rr, id, cur });
         }
     }
     alloc_values(f, cfg, s, b, bi, &mut new_vals);
@@ -468,22 +468,32 @@ fn alloc_block(
     for rr in 0..nreg {
         let id = s.holds[rr];
         if id >= 0 && s.next_use(id as u32) < INF {
+            let cur = s.cur_of[rr];
             s.end[bi].push(Held {
                 r: rr,
                 id: id as u32,
-                cur: s.cur_of[rr],
+                cur,
             });
         }
     }
     b.values = new_vals;
-    for t in s.touched.iter() {
-        s.head[*t as usize] = -1;
+    let mut ti = 0;
+    while ti < s.touched.len() {
+        let t = s.touched[ti];
+        s.head[t as usize] = -1;
+        ti += 1;
     }
 }
 
 // The uses ahead: beyond the end (live out), the control, then the
 // values' arguments.
-fn uses_ahead(fused: &Vec<bool>, s: &mut Ra, live: &Vec<Vec<(u32, i32)>>, b: &Block, bi: usize) {
+fn uses_ahead(
+    fused: &Vec<bool>,
+    s: &mut Ra,
+    live: &Vec<Vec<(u32, i32)>>,
+    b: Mut<Block>,
+    bi: usize,
+) {
     let n0 = s.n0;
     s.udist.clear();
     s.unext.clear();
@@ -520,7 +530,13 @@ fn uses_ahead(fused: &Vec<bool>, s: &mut Ra, live: &Vec<Vec<(u32, i32)>>, b: &Bl
 
 // The start: the registers of the predecessor visited last, for the values
 // live in. Returns that predecessor's index in b.preds (-1: none).
-fn start_regs(s: &mut Ra, b: &Block, bi: usize, done: &Vec<i32>, live_in: &mut Vec<bool>) -> i32 {
+fn start_regs(
+    s: &mut Ra,
+    b: Mut<Block>,
+    bi: usize,
+    done: &Vec<i32>,
+    live_in: &mut Vec<bool>,
+) -> i32 {
     let nreg = s.abs.len();
     let mut r = 0;
     while r < nreg {
@@ -543,9 +559,14 @@ fn start_regs(s: &mut Ra, b: &Block, bi: usize, done: &Vec<i32>, live_in: &mut V
     }
     if prim >= 0 {
         let p = b.preds[prim as usize].id as usize;
-        for h in s.end[p].iter() {
-            if live_in[h.id as usize] && s.next_use(h.id) < INF {
-                s.put(h.r, h.id, h.cur);
+        let mut hi = 0;
+        while hi < s.end[p].len() {
+            let hr = s.end[p][hi].r;
+            let hid = s.end[p][hi].id;
+            let hcur = s.end[p][hi].cur;
+            hi += 1;
+            if live_in[hid as usize] && s.next_use(hid) < INF {
+                s.put(hr, hid, hcur);
             }
         }
     }
@@ -557,7 +578,7 @@ fn start_regs(s: &mut Ra, b: &Block, bi: usize, done: &Vec<i32>, live_in: &mut V
 
 // Phis: the register of the primary predecessor's argument if free,
 // else any free one, else a slot.
-fn alloc_phis(s: &mut Ra, b: &Block, prim: i32, new_vals: &mut Vec<&mut Value>) {
+fn alloc_phis(s: &mut Ra, b: Mut<Block>, prim: i32, new_vals: &mut Vec<Mut<Value>>) {
     for v in b.values.iter() {
         if v.op != OP_PHI {
             break;
@@ -592,12 +613,12 @@ fn alloc_phis(s: &mut Ra, b: &Block, prim: i32, new_vals: &mut Vec<&mut Value>) 
 
 // The values after the phis, in order, into new_vals.
 fn alloc_values(
-    f: &mut Func,
+    f: Mut<Func>,
     cfg: &Config,
     s: &mut Ra,
-    b: &mut Block,
+    b: Mut<Block>,
     bi: usize,
-    new_vals: &mut Vec<&mut Value>,
+    new_vals: &mut Vec<Mut<Value>>,
 ) {
     let nreg = s.abs.len();
     let entry = bi == f.entry.unwrap().id as usize;
@@ -636,11 +657,11 @@ fn alloc_values(
 
 // v's arguments into registers (pinned for v).
 fn args_into_regs(
-    f: &mut Func,
+    mut f: Mut<Func>,
     s: &mut Ra,
-    b: &mut Block,
-    v: &mut Value,
-    new_vals: &mut Vec<&mut Value>,
+    b: Mut<Block>,
+    mut v: Mut<Value>,
+    new_vals: &mut Vec<Mut<Value>>,
 ) {
     let n0 = s.n0;
     // Arguments into registers.
@@ -662,7 +683,7 @@ fn args_into_regs(
                     continue;
                 }
                 let rr = rr as usize;
-                let c = f.new_value(OP_LOADREG, x.ty, 0);
+                let mut c = f.new_value(OP_LOADREG, x.ty, 0);
                 c.args.clear();
                 c.args.push(f.values[sp as usize]);
                 c.pos = v.pos;
@@ -696,7 +717,7 @@ fn args_into_regs(
 }
 
 // At call v: its mask, then the registers calls clobber are free.
-fn at_call(f: &Func, s: &mut Ra, v: &Value) {
+fn at_call(f: Mut<Func>, s: &mut Ra, v: Mut<Value>) {
     let nreg = s.abs.len();
     // The mask: pointers in callee-saved registers needed after.
     let mut mask = 0u32;
@@ -720,11 +741,11 @@ fn at_call(f: &Func, s: &mut Ra, v: &Value) {
 // v's result (vi: the index of the value after v in b; args_prefix: v is
 // among the arguments set at the entry).
 fn alloc_result(
-    f: &mut Func,
+    f: Mut<Func>,
     cfg: &Config,
     s: &mut Ra,
-    b: &Block,
-    v: &Value,
+    b: Mut<Block>,
+    v: Mut<Value>,
     vi: usize,
     args_prefix: bool,
     call: bool,
@@ -797,7 +818,7 @@ fn alloc_result(
 }
 
 // Dead arguments, a dead result.
-fn free_dead(f: &Func, s: &mut Ra, v: &Value, args_prefix: bool) {
+fn free_dead(f: Mut<Func>, s: &mut Ra, v: Mut<Value>, args_prefix: bool) {
     let n0 = s.n0;
     let id = v.id as usize;
     let mut k = 0;
@@ -818,11 +839,11 @@ fn free_dead(f: &Func, s: &mut Ra, v: &Value, args_prefix: bool) {
 
 // A control in a register at the end.
 fn control_in_reg(
-    f: &mut Func,
+    mut f: Mut<Func>,
     fused: &Vec<bool>,
     s: &mut Ra,
-    b: &mut Block,
-    new_vals: &mut Vec<&mut Value>,
+    mut b: Mut<Block>,
+    new_vals: &mut Vec<Mut<Value>>,
 ) {
     let n0 = s.n0;
     let nreg = s.abs.len();
@@ -840,7 +861,7 @@ fn control_in_reg(
                     b.control = Some(f.values[sp as usize]);
                 } else {
                     let rr = rr as usize;
-                    let lc = f.new_value(OP_LOADREG, c.ty, 0);
+                    let mut lc = f.new_value(OP_LOADREG, c.ty, 0);
                     lc.args.clear();
                     lc.args.push(f.values[sp as usize]);
                     lc.pos = b.pos;
@@ -861,7 +882,7 @@ fn control_in_reg(
 }
 
 // The edges' moves.
-fn edge_moves(f: &mut Func, s: &mut Ra) {
+fn edge_moves(f: Mut<Func>, s: &mut Ra) {
     for bb in f.blocks.iter() {
         let b = *bb;
         if b.preds.len() < 2 && !has_phis(b) {
@@ -877,32 +898,40 @@ fn edge_moves(f: &mut Func, s: &mut Ra) {
 }
 
 // The moves on the edge from b's k-th predecessor.
-fn moves_on_edge(f: &mut Func, s: &mut Ra, b: &Block, k: usize) -> Vec<(u32, i32, i32, i32, i32)> {
+fn moves_on_edge(
+    f: Mut<Func>,
+    s: &mut Ra,
+    b: Mut<Block>,
+    k: usize,
+) -> Vec<(u32, i32, i32, i32, i32)> {
     let n0 = s.n0;
     let bi = b.id as usize;
     let p = b.preds[k];
     let pi = p.id as usize;
     let mut ms: Vec<(u32, i32, i32, i32, i32)> = Vec::new();
     // (value, src reg, src spill value, dst reg, dst slot value)
-    for h in s.start[bi].iter() {
-        if f.values[h.id as usize].op == OP_PHI && f.values[h.id as usize].block.unwrap().id == b.id
-        {
+    let mut hi = 0;
+    while hi < s.start[bi].len() {
+        let hr = s.start[bi][hi].r;
+        let hid = s.start[bi][hi].id;
+        hi += 1;
+        if f.values[hid as usize].op == OP_PHI && f.values[hid as usize].block.unwrap().id == b.id {
             continue;
         }
         let mut src: i32 = -1;
         for e in s.end[pi].iter() {
-            if e.id == h.id {
+            if e.id == hid {
                 src = e.r as i32;
             }
         }
-        if src == h.r as i32 {
+        if src == hr as i32 {
             continue;
         }
         if src >= 0 {
-            ms.push((h.id, src, -1, h.r as i32, -1));
+            ms.push((hid, src, -1, hr as i32, -1));
         } else {
-            let sp = get_spill(f, s, h.id);
-            ms.push((h.id, -1, sp, h.r as i32, -1));
+            let sp = get_spill(f, s, hid);
+            ms.push((hid, -1, sp, hr as i32, -1));
         }
     }
     for v in b.values.iter() {
@@ -948,7 +977,7 @@ fn moves_on_edge(f: &mut Func, s: &mut Ra, b: &Block, k: usize) -> Vec<(u32, i32
 // tree, the first block the value is in a register at the start of (and
 // no deeper in loops than the value's), else right after the value. A
 // spill nothing reads is dropped.
-fn place_spills(f: &mut Func, s: &mut Ra) {
+fn place_spills(f: Mut<Func>, s: &mut Ra) {
     let d = crate::ssa::dom::dominators(f);
     let depth = crate::ssa::dom::loop_depths(f);
     let lca = spill_readers(f, s, d);
@@ -958,7 +987,7 @@ fn place_spills(f: &mut Func, s: &mut Ra) {
 
 // By spill: the nearest common dominator of the reachable blocks that read
 // it (-1: none).
-fn spill_readers(f: &Func, s: &Ra, d: &crate::ssa::dom::Dom) -> Vec<i32> {
+fn spill_readers(f: Mut<Func>, s: &Ra, d: Mut<crate::ssa::dom::Dom>) -> Vec<i32> {
     let nv = f.values.len();
     let mut lca: Vec<i32> = Vec::new();
     lca.resize(nv, -1);
@@ -992,7 +1021,7 @@ fn spill_readers(f: &Func, s: &Ra, d: &crate::ssa::dom::Dom) -> Vec<i32> {
 }
 
 // The nearest common dominator of blocks x and y (x < 0: none yet, y).
-fn meet_b(d: &crate::ssa::dom::Dom, x: i32, y: i32) -> i32 {
+fn meet_b(d: Mut<crate::ssa::dom::Dom>, x: i32, y: i32) -> i32 {
     if x < 0 {
         return y;
     }
@@ -1014,9 +1043,9 @@ fn meet_b(d: &crate::ssa::dom::Dom, x: i32, y: i32) -> i32 {
 // Where each spill goes: by value, the spill right after it (-1: none
 // there); by block, the spills at its start.
 fn spill_blocks(
-    f: &mut Func,
+    f: Mut<Func>,
     s: &mut Ra,
-    d: &crate::ssa::dom::Dom,
+    d: Mut<crate::ssa::dom::Dom>,
     depth: &Vec<i32>,
     lca: &Vec<i32>,
 ) -> (Vec<i32>, Vec<Vec<i32>>) {
@@ -1059,7 +1088,7 @@ fn spill_blocks(
                     }
                     if held && depth[b2 as usize] <= depth[db as usize] {
                         at_start[b2 as usize].push(sp);
-                        f.values[sp as usize].block = Some(f.blocks[b2 as usize]);
+                        f.values[sp as usize].m().block = Some(f.blocks[b2 as usize]);
                         placed = true;
                         break;
                     }
@@ -1077,11 +1106,11 @@ fn spill_blocks(
 
 // The spills into the blocks' values: those at a block's start and those
 // after a value, each past the phis, selects and arguments there.
-fn insert_spills(f: &mut Func, s: &Ra, after: &Vec<i32>, at_start: &Vec<Vec<i32>>) {
+fn insert_spills(f: Mut<Func>, s: &Ra, after: &Vec<i32>, at_start: &Vec<Vec<i32>>) {
     let n0 = s.n0;
     for bb in f.blocks.iter() {
-        let b = *bb;
-        let mut out: Vec<&mut Value> = Vec::new();
+        let mut b = *bb;
+        let mut out: Vec<Mut<Value>> = Vec::new();
         let mut pending: Vec<i32> = Vec::new();
         let mut started = false;
         let mut vi = 0;
@@ -1103,7 +1132,7 @@ fn insert_spills(f: &mut Func, s: &Ra, after: &Vec<i32>, at_start: &Vec<Vec<i32>
             out.push(v);
             let id = v.id as usize;
             if id < n0 && after[id] >= 0 {
-                let sv = f.values[after[id] as usize];
+                let mut sv = f.values[after[id] as usize];
                 sv.block = Some(b);
                 pending.push(after[id]);
             }
@@ -1123,7 +1152,7 @@ fn insert_spills(f: &mut Func, s: &Ra, after: &Vec<i32>, at_start: &Vec<Vec<i32>
 
 // Slots: one per spill (pointers apart). Returns by value its slot, by
 // slot whether it holds a pointer.
-fn slots(f: &Func, s: &mut Ra) -> (Vec<i32>, Vec<bool>) {
+fn slots(f: Mut<Func>, s: &mut Ra) -> (Vec<i32>, Vec<bool>) {
     let n0 = s.n0;
     let n = f.values.len();
     while s.reg.len() < n {
@@ -1148,49 +1177,42 @@ fn slots(f: &Func, s: &mut Ra) -> (Vec<i32>, Vec<bool>) {
 }
 
 // Outputs.
-fn write_outputs(f: &Func, s: &Ra, slot: &Vec<i32>, slot_ptr: &Vec<bool>, a: &mut Alloc) {
+fn write_outputs(f: Mut<Func>, s: &Ra, slot: &Vec<i32>, slot_ptr: &Vec<bool>, mut a: Mut<Alloc>) {
     let n = f.values.len();
     let nb = f.blocks.len();
-    let mut out_reg = a.reg;
-    out_reg.clear();
+    a.reg.clear();
     let mut j = 0;
     while j < n {
-        out_reg.push(if s.reg[j] >= 0 {
+        a.reg.push(if s.reg[j] >= 0 {
             s.abs[s.reg[j] as usize] as i32
         } else {
             -1
         });
         j += 1;
     }
-    let mut out_slot = a.slot;
-    out_slot.clear();
+    a.slot.clear();
     for x in slot.iter() {
-        out_slot.push(*x);
+        a.slot.push(*x);
     }
-    let mut sp_out = a.slot_ptr;
-    sp_out.clear();
+    a.slot_ptr.clear();
     for x in slot_ptr.iter() {
-        sp_out.push(*x);
+        a.slot_ptr.push(*x);
     }
-    let mut uc = a.used_callee;
-    uc.clear();
+    a.used_callee.clear();
     let mut rr = s.ncaller;
     while rr < s.nint {
         if s.used[rr] {
-            uc.push(s.abs[rr]);
+            a.used_callee.push(s.abs[rr]);
         }
         rr += 1;
     }
-    let mut cm = a.call_mask;
-    cm.clear();
+    a.call_mask.clear();
     for x in s.call_mask.iter() {
-        cm.push(*x);
+        a.call_mask.push(*x);
     }
     // The pointers in registers at each block's start (a loop's poll).
-    let mut sp = a.start_ptrs;
-    sp.clear();
-    let mut sc = a.start_callee;
-    sc.clear();
+    a.start_ptrs.clear();
+    a.start_callee.clear();
     let mut bi = 0;
     while bi < nb {
         let mut m = 0u64;
@@ -1206,30 +1228,28 @@ fn write_outputs(f: &Func, s: &Ra, slot: &Vec<i32>, slot_ptr: &Vec<bool>, a: &mu
                 }
             }
         }
-        sp.push(m);
-        sc.push(c);
+        a.start_ptrs.push(m);
+        a.start_callee.push(c);
         bi += 1;
     }
-    let mut ord = a.ord;
-    ord.clear();
-    ord.resize(n, -1);
+    a.ord.clear();
+    a.ord.resize(n, -1);
     write_moves(s, slot, nb, a);
 }
 
 // The edges' moves, in machine registers and slots.
-fn write_moves(s: &Ra, slot: &Vec<i32>, nb: usize, a: &mut Alloc) {
-    let mut em = a.edge_moves;
-    for e in em.iter_mut() {
+fn write_moves(s: &Ra, slot: &Vec<i32>, nb: usize, mut a: Mut<Alloc>) {
+    for e in a.edge_moves.iter_mut() {
         e.clear();
     }
-    while em.len() < nb {
-        em.push(Vec::new());
+    while a.edge_moves.len() < nb {
+        a.edge_moves.push(Vec::new());
     }
     let mut i = 0;
     while i < nb {
         for m in s.moves[i].iter() {
             let (val, sr, ss, dr, ds) = *m;
-            em[i].push(Move {
+            a.edge_moves[i].push(Move {
                 val,
                 src_reg: if sr >= 0 {
                     s.abs[sr as usize] as i32
@@ -1250,7 +1270,7 @@ fn write_moves(s: &Ra, slot: &Vec<i32>, nb: usize, a: &mut Alloc) {
 }
 
 // The value a (possibly restored) argument stands for.
-fn orig_of(f: &Func, x: &Value) -> u32 {
+fn orig_of(f: Mut<Func>, x: Mut<Value>) -> u32 {
     if x.op == OP_STOREREG {
         return x.args[0].id;
     }
@@ -1292,7 +1312,7 @@ fn free_reg(s: &Ra, fl: bool, callee: bool) -> i32 {
 
 // A register of the class: a free one, else the one whose value is used
 // farthest ahead (that value keeps a spill); -1 if all are pinned.
-fn alloc_reg(f: &mut Func, s: &mut Ra, fl: bool, callee: bool) -> i32 {
+fn alloc_reg(f: Mut<Func>, s: &mut Ra, fl: bool, callee: bool) -> i32 {
     let r = free_reg(s, fl, callee);
     if r >= 0 {
         return r;
@@ -1328,13 +1348,13 @@ fn alloc_reg(f: &mut Func, s: &mut Ra, fl: bool, callee: bool) -> i32 {
 }
 
 // The spill of value id (a StoreReg made now, placed after it later).
-fn get_spill(f: &mut Func, s: &mut Ra, id: u32) -> i32 {
+fn get_spill(mut f: Mut<Func>, s: &mut Ra, id: u32) -> i32 {
     let i = id as usize;
     if s.spill[i] >= 0 {
         return s.spill[i];
     }
     let v = f.values[i];
-    let sv = f.new_value(OP_STOREREG, v.ty, 0);
+    let mut sv = f.new_value(OP_STOREREG, v.ty, 0);
     sv.args.clear();
     sv.args.push(v);
     sv.pos = v.pos;
@@ -1356,7 +1376,7 @@ fn meet(a: i32, b: i32) -> i32 {
 }
 
 // v's location: its register, 64 + its slot, or -1.
-fn loc_of(a: &Alloc, v: &Value) -> i32 {
+fn loc_of(a: Mut<Alloc>, v: Mut<Value>) -> i32 {
     let r = a.reg[v.id as usize];
     if r >= 0 {
         return r;
@@ -1370,11 +1390,11 @@ fn loc_of(a: &Alloc, v: &Value) -> i32 {
 
 // Checks that v's argument x (in block b) is where st says.
 fn check_arg(
-    f: &Func,
-    a: &Alloc,
-    b: &Block,
-    v: &Value,
-    x: &Value,
+    f: Mut<Func>,
+    a: Mut<Alloc>,
+    b: Mut<Block>,
+    v: Mut<Value>,
+    x: Mut<Value>,
     st: &Vec<i32>,
     last: bool,
     errs: &mut Vec<String>,
@@ -1396,7 +1416,7 @@ fn check_arg(
 }
 
 // w is defined: its location holds it.
-fn def_loc(f: &Func, a: &Alloc, w: &Value, st: &mut Vec<i32>) {
+fn def_loc(f: Mut<Func>, a: Mut<Alloc>, w: Mut<Value>, st: &mut Vec<i32>) {
     let l = loc_of(a, w);
     if l >= 0 {
         st[l as usize] = orig_of(f, w) as i32;
@@ -1406,7 +1426,7 @@ fn def_loc(f: &Func, a: &Alloc, w: &Value, st: &mut Vec<i32>) {
 /// Checks an allocation by following what each register and slot holds
 /// along the edges (after their moves): every argument must be where the
 /// allocation says it is. Returns what is wrong.
-pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
+pub fn check(f: Mut<Func>, cfg: &Config, a: Mut<Alloc>) -> Vec<String> {
     let mut errs: Vec<String> = Vec::new();
     let nb = f.blocks.len();
     let nslot = a.slot_ptr.len();
@@ -1459,7 +1479,7 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
                 } else {
                     let sp = v.args[0];
                     let l = loc_of(a, sp);
-                    let o = orig_of(f, v);
+                    let o = orig_of(f, *v);
                     if l >= 0 && st[l as usize] != o as i32 {
                         errs.push(
                             `${f.name}: b${b.id} v${v.id} LoadReg of v${o} from s${l - 64}, which holds ${st[l as usize]}`
@@ -1473,7 +1493,7 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
                     // on every path: no slot an earlier frame left is
                     // taken as a pointer.
                     if last && (v.id as usize) < a.call_live.len() {
-                        let live = a.call_live[v.id as usize];
+                        let live = &a.call_live[v.id as usize];
                         let mut sl = 0;
                         while sl < nslot {
                             if sl / 64 < live.len()
@@ -1521,7 +1541,7 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
             }
             // The edges: this block's moves, then the successors' phis.
             if b.kind == B_PLAIN {
-                let ms = a.edge_moves[b.id as usize];
+                let ms = &a.edge_moves[b.id as usize];
                 let mut vals: Vec<i32> = Vec::new();
                 for m in ms.iter() {
                     let x = if m.src_reg >= 0 {
@@ -1599,7 +1619,7 @@ pub fn check(f: &Func, cfg: &Config, a: &Alloc) -> Vec<String> {
 }
 
 /// The allocated function, for debugging (-d radump=name).
-pub fn dump(f: &Func, a: &Alloc) -> String {
+pub fn dump(f: Mut<Func>, a: Mut<Alloc>) -> String {
     let mut out = `${f.name}\n`.to_string();
     for b in f.blocks.iter() {
         out.push_str(&`b${b.id} ${b.kind} preds`.to_string());

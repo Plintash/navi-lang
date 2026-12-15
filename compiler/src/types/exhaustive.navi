@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def, Res},
     syntax::{
         ast::{self, Expr, ExprKind, LitKind, MatchArm, Pat, PatKind, StructKind},
@@ -48,12 +49,12 @@ pub struct DPat {
     /// An or-pattern (a C_WILD whose fields are the alternatives).
     or: bool,
     /// Subpatterns (for slices with ..: prefix and suffix).
-    fields: Vec<&DPat>,
-    ty: Option<&Type>,
+    fields: Vec<Mut<DPat>>,
+    ty: Option<Ref<Type>>,
 }
 
-fn dpat(kind: CtorKind, ty: Option<&Type>) -> &mut DPat {
-    &mut DPat {
+fn dpat(kind: CtorKind, ty: Option<Ref<Type>>) -> Mut<DPat> {
+    alloc_mut(DPat {
         kind,
         index: 0,
         lo: 0,
@@ -65,14 +66,14 @@ fn dpat(kind: CtorKind, ty: Option<&Type>) -> &mut DPat {
         or: false,
         fields: Vec::new(),
         ty,
-    }
+    })
 }
 
-fn wild() -> &DPat {
+fn wild() -> Mut<DPat> {
     dpat(C_WILD, None)
 }
 
-fn wilds(n: usize) -> Vec<&DPat> {
+fn wilds(n: usize) -> Vec<Mut<DPat>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < n {
@@ -104,8 +105,8 @@ fn ctor(kind: CtorKind) -> Ctor {
     }
 }
 
-fn ctor_dpat(c: &Ctor, t: &Type) -> &mut DPat {
-    let d = dpat(c.kind, Some(t));
+fn ctor_dpat(c: &Ctor, t: Ref<Type>) -> Mut<DPat> {
+    let mut d = dpat(c.kind, Some(t));
     d.index = c.index;
     d.lo = c.lo;
     d.hi = c.hi;
@@ -114,7 +115,7 @@ fn ctor_dpat(c: &Ctor, t: &Type) -> &mut DPat {
     d
 }
 
-fn is_or(d: &DPat) -> bool {
+fn is_or(d: Mut<DPat>) -> bool {
     d.kind == C_WILD && d.or
 }
 
@@ -163,7 +164,7 @@ fn char_value(lit: &str) -> (i64, bool) {
 }
 
 /// The value range of an integer or char type.
-fn domain(t: &Type) -> (i64, i64, bool) {
+fn domain(t: Ref<Type>) -> (i64, i64, bool) {
     if t.kind == K_CHAR {
         return (0, 0x10FFFF, true);
     }
@@ -184,7 +185,7 @@ fn domain(t: &Type) -> (i64, i64, bool) {
 }
 
 /// Whether head pattern d matches all values of ctor c.
-fn covers(d: &DPat, c: &Ctor) -> bool {
+fn covers(d: Mut<DPat>, c: &Ctor) -> bool {
     let k = d.kind;
     match k {
         C_WILD => return true,
@@ -206,7 +207,7 @@ fn covers(d: &DPat, c: &Ctor) -> bool {
 }
 
 /// The fields of head pattern d for constructor c with nfields fields.
-fn specialize_fields(d: &DPat, nfields: usize) -> Vec<&DPat> {
+fn specialize_fields(d: Mut<DPat>, nfields: usize) -> Vec<Mut<DPat>> {
     let mut out = wilds(nfields);
     if d.kind == C_SINGLE || d.kind == C_VARIANT || d.kind == C_SLICE && !d.var_len {
         let mut i = 0;
@@ -234,7 +235,7 @@ fn specialize_fields(d: &DPat, nfields: usize) -> Vec<&DPat> {
     out
 }
 
-fn concat(a: Vec<&DPat>, b: &[&DPat]) -> Vec<&DPat> {
+fn concat(a: Vec<Mut<DPat>>, b: &[Mut<DPat>]) -> Vec<Mut<DPat>> {
     let mut out = a;
     for x in b.iter() {
         out.push(*x);
@@ -244,30 +245,30 @@ fn concat(a: Vec<&DPat>, b: &[&DPat]) -> Vec<&DPat> {
 
 impl FnCtx {
     /// Records a match for checking after inference.
-    pub fn check_exhaustive(&mut self, pos: Pos, arms: &Vec<&MatchArm>, scrut: &Type) {
-        self.deferred.push(&Deferred {
+    pub fn check_exhaustive(&mut self, pos: Pos, arms: &Vec<Ref<MatchArm>>, scrut: Ref<Type>) {
+        self.deferred.push(alloc(Deferred {
             pos,
             arms: arms.clone(),
             pat: None,
             ty: scrut,
             what: String::new(),
-        });
+        }));
     }
 
     /// Requires p to match every value of type t.
-    pub fn check_irrefutable(&mut self, p: &Pat, t: &Type, what: &str) {
-        self.deferred.push(&Deferred {
+    pub fn check_irrefutable(&mut self, p: Ref<Pat>, t: Ref<Type>, what: &str) {
+        self.deferred.push(alloc(Deferred {
             pos: p.pos(),
             arms: Vec::new(),
             pat: Some(p),
             ty: t,
             what: what.to_string(),
-        });
+        }));
     }
 
-    pub fn run_deferred(&mut self, d: &Deferred) {
+    pub fn run_deferred(&mut self, d: Ref<Deferred>) {
         let t = self.inf.resolve(d.ty);
-        let mut rows: Vec<Vec<&DPat>> = Vec::new();
+        let mut rows: Vec<Vec<Mut<DPat>>> = Vec::new();
         match d.pat {
             Some(p) => {
                 let dp = self.deconstruct(p, t);
@@ -285,7 +286,7 @@ impl FnCtx {
                     let alts = self.expand_or(dp);
                     let mut reachable = false;
                     for x in alts.iter() {
-                        let mut prev: Vec<Vec<&DPat>> = Vec::new();
+                        let mut prev: Vec<Vec<Mut<DPat>>> = Vec::new();
                         for r in rows.iter() {
                             prev.push(r.clone());
                         }
@@ -330,7 +331,7 @@ impl FnCtx {
         }
     }
 
-    fn show_witness(&mut self, w: &Vec<&DPat>, t: &Type) -> String {
+    fn show_witness(&mut self, w: &Vec<Mut<DPat>>, t: Ref<Type>) -> String {
         if w.len() == 0 {
             return "_".to_string();
         }
@@ -338,13 +339,12 @@ impl FnCtx {
     }
 
     /// Converts a pattern matched against type t.
-    fn deconstruct(&mut self, p: &Pat, t0: &Type) -> &DPat {
+    fn deconstruct(&mut self, p: Ref<Pat>, t0: Ref<Type>) -> Mut<DPat> {
         let t = self.inf.resolve(t0);
         match &p.kind {
             PatKind::Wild(_) | PatKind::Rest(_) => return wild(),
             PatKind::Ident { sub, .. } => {
-                if let Some(res) = self.info.res.pat_consts.get(&p.id) {
-                    let r = res.clone();
+                if let Some(r) = self.info.res.pat_consts.get(&p.id).map(|res| res.clone()) {
                     return self.with_refs_const(t, &r);
                 }
                 if let Some(s) = sub {
@@ -356,12 +356,12 @@ impl FnCtx {
                 if t.kind != K_REF {
                     return wild();
                 }
-                let d = dpat(C_SINGLE, Some(t));
+                let mut d = dpat(C_SINGLE, Some(t));
                 d.fields.push(self.deconstruct(*pat, t.el()));
                 return d;
             }
             PatKind::Or(alts) => {
-                let out = dpat(C_WILD, None);
+                let mut out = dpat(C_WILD, None);
                 for a in alts.iter() {
                     out.fields.push(self.deconstruct(*a, t));
                 }
@@ -373,11 +373,11 @@ impl FnCtx {
                     if *kind == LitKind::Str || *kind == LitKind::ByteStr {
                         // &str literal: peel references above &str.
                         if t.kind == K_REF && t.el().kind == K_REF {
-                            let d = dpat(C_SINGLE, Some(t));
+                            let mut d = dpat(C_SINGLE, Some(t));
                             d.fields.push(self.deconstruct(p, t.el()));
                             return d;
                         }
-                        let d = dpat(C_OPAQUE, Some(t));
+                        let mut d = dpat(C_OPAQUE, Some(t));
                         d.lit = value.clone();
                         return d;
                     }
@@ -389,30 +389,30 @@ impl FnCtx {
     }
 
     /// Wraps the result for implicit dereferences (match ergonomics).
-    fn with_refs_pat(&mut self, t: &Type, p: &Pat) -> &DPat {
+    fn with_refs_pat(&mut self, t: Ref<Type>, p: Ref<Pat>) -> Mut<DPat> {
         if t.kind == K_REF {
-            let d = dpat(C_SINGLE, Some(t));
+            let mut d = dpat(C_SINGLE, Some(t));
             d.fields.push(self.with_refs_pat(t.el(), p));
             return d;
         }
         self.deconstruct_non_ref(p, t)
     }
 
-    fn with_refs_const(&mut self, t: &Type, res: &Res) -> &DPat {
+    fn with_refs_const(&mut self, t: Ref<Type>, res: &Res) -> Mut<DPat> {
         if t.kind == K_REF {
-            let d = dpat(C_SINGLE, Some(t));
+            let mut d = dpat(C_SINGLE, Some(t));
             d.fields.push(self.with_refs_const(t.el(), res));
             return d;
         }
         self.const_pat(res, t)
     }
 
-    fn const_pat(&mut self, res: &Res, t: &Type) -> &DPat {
+    fn const_pat(&mut self, res: &Res, t: Ref<Type>) -> Mut<DPat> {
         let d = res.def.unwrap();
         match d.kind {
             resolve::DEF_STRUCT => return dpat(C_SINGLE, Some(t)),
             resolve::DEF_VARIANT => {
-                let out = dpat(C_VARIANT, Some(t));
+                let mut out = dpat(C_VARIANT, Some(t));
                 out.index = self.variant_index(d);
                 out.fields = self.wild_fields(d);
                 return out;
@@ -420,7 +420,7 @@ impl FnCtx {
             resolve::DEF_CONST => {
                 let (v, ok) = self.c.const_value(d);
                 if ok && domain(t).2 {
-                    let out = dpat(C_RANGE, Some(t));
+                    let mut out = dpat(C_RANGE, Some(t));
                     out.lo = v;
                     out.hi = v;
                     return out;
@@ -428,12 +428,12 @@ impl FnCtx {
             }
             _ => {}
         }
-        let out = dpat(C_OPAQUE, Some(t));
+        let mut out = dpat(C_OPAQUE, Some(t));
         out.lit = d.name.clone();
         out
     }
 
-    fn variant_index(&mut self, d: &Def) -> i32 {
+    fn variant_index(&mut self, d: Mut<Def>) -> i32 {
         let ai = self.c.adt(d.parent.unwrap());
         let mut i = 0;
         while i < ai.variants.len() {
@@ -445,7 +445,7 @@ impl FnCtx {
         -1
     }
 
-    fn wild_fields(&mut self, variant: &Def) -> Vec<&DPat> {
+    fn wild_fields(&mut self, variant: Mut<Def>) -> Vec<Mut<DPat>> {
         for v in self.c.adt(variant.parent.unwrap()).variants.iter() {
             if v.def.id == variant.id {
                 return wilds(v.fields.len());
@@ -454,7 +454,7 @@ impl FnCtx {
         Vec::new()
     }
 
-    fn deconstruct_non_ref(&mut self, p: &Pat, t: &Type) -> &DPat {
+    fn deconstruct_non_ref(&mut self, p: Ref<Pat>, t: Ref<Type>) -> Mut<DPat> {
         match &p.kind {
             PatKind::Lit(x) => return self.lit_pat(*x, t),
             PatKind::Range {
@@ -483,7 +483,7 @@ impl FnCtx {
                 }
                 if !ok {
                     // (Its bounds as written are its identity.)
-                    let d = dpat(C_OPAQUE, Some(t));
+                    let mut d = dpat(C_OPAQUE, Some(t));
                     let mut s = String::new();
                     if let Some(x) = lo {
                         s.push_str(print::expr(*x).as_str());
@@ -495,7 +495,7 @@ impl FnCtx {
                     d.lit = s;
                     return d;
                 }
-                let d = dpat(C_RANGE, Some(t));
+                let mut d = dpat(C_RANGE, Some(t));
                 d.lo = l;
                 d.hi = h;
                 return d;
@@ -508,7 +508,7 @@ impl FnCtx {
                 if res.kind == resolve::RES_DEF && res.rest.len() == 0 {
                     return self.const_pat(&res, t);
                 }
-                let d = dpat(C_OPAQUE, Some(t));
+                let mut d = dpat(C_OPAQUE, Some(t));
                 d.lit = print::path(*path);
                 return d;
             }
@@ -520,12 +520,12 @@ impl FnCtx {
                 let types = self.ctor_field_types(&res, t);
                 let fields = self.positional(elems, &types);
                 if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
-                    let d = dpat(C_VARIANT, Some(t));
+                    let mut d = dpat(C_VARIANT, Some(t));
                     d.index = self.variant_index(res.def.unwrap());
                     d.fields = fields;
                     return d;
                 }
-                let d = dpat(C_SINGLE, Some(t));
+                let mut d = dpat(C_SINGLE, Some(t));
                 d.fields = fields;
                 return d;
             }
@@ -536,11 +536,11 @@ impl FnCtx {
                     Some(r) => r.clone(),
                     None => resolve::res_err(),
                 };
-                let mut variant: Option<&mut Def> = None;
+                let mut variant: Option<Mut<Def>> = None;
                 if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
                     variant = res.def;
                 } else if res.rest.len() == 1 && t.kind == K_ADT {
-                    for v in self.c.adt(t.d()).variants.iter_mut() {
+                    for v in self.c.adt(t.d()).variants.iter() {
                         if v.def.name == res.rest[0].name.value {
                             variant = Some(v.def);
                         }
@@ -559,12 +559,12 @@ impl FnCtx {
                     }
                 }
                 if let Some(vd) = variant {
-                    let d = dpat(C_VARIANT, Some(t));
+                    let mut d = dpat(C_VARIANT, Some(t));
                     d.index = self.variant_index(vd);
                     d.fields = out;
                     return d;
                 }
-                let d = dpat(C_SINGLE, Some(t));
+                let mut d = dpat(C_SINGLE, Some(t));
                 d.fields = out;
                 return d;
             }
@@ -572,7 +572,7 @@ impl FnCtx {
                 if t.kind != K_TUPLE {
                     return wild();
                 }
-                let d = dpat(C_SINGLE, Some(t));
+                let mut d = dpat(C_SINGLE, Some(t));
                 d.fields = self.positional(elems, &t.elems);
                 return d;
             }
@@ -595,7 +595,7 @@ impl FnCtx {
                         types.push(t.el());
                         j += 1;
                     }
-                    let d = dpat(C_SINGLE, Some(t));
+                    let mut d = dpat(C_SINGLE, Some(t));
                     d.fields = self.positional(elems, &types);
                     return d;
                 }
@@ -605,7 +605,7 @@ impl FnCtx {
                         fields.push(self.deconstruct(*el, t.el()));
                     }
                 }
-                let d = dpat(C_SLICE, Some(t));
+                let mut d = dpat(C_SLICE, Some(t));
                 d.n = fields.len() as i32;
                 d.fields = fields;
                 if rest >= 0 {
@@ -620,7 +620,7 @@ impl FnCtx {
     }
 
     /// Maps tuple-like subpatterns (with an optional ..) to fields.
-    fn positional(&mut self, elems: &Vec<&Pat>, types: &Vec<&Type>) -> Vec<&DPat> {
+    fn positional(&mut self, elems: &Vec<Ref<Pat>>, types: &Vec<Ref<Type>>) -> Vec<Mut<DPat>> {
         let mut out = wilds(types.len());
         let mut rest = -1i32;
         let mut i = 0;
@@ -658,24 +658,24 @@ impl FnCtx {
         out
     }
 
-    fn adt_fields(&mut self, t: &Type, variant: Option<&mut Def>) -> Vec<&mut Field> {
+    fn adt_fields(&mut self, t: Ref<Type>, variant: Option<Mut<Def>>) -> Vec<Mut<Field>> {
         if t.kind != K_ADT {
             return Vec::new();
         }
         let ai = self.c.adt(t.d());
         let vd = match variant {
             Some(v) => v,
-            None => return ai.fields,
+            None => return ai.fields.clone(),
         };
         for v in ai.variants.iter() {
             if v.def.id == vd.id {
-                return v.fields;
+                return v.fields.clone();
             }
         }
         Vec::new()
     }
 
-    fn field_type(&mut self, t: &Type, f: &Field) -> &Type {
+    fn field_type(&mut self, t: Ref<Type>, f: Mut<Field>) -> Ref<Type> {
         let ai = self.c.adt(t.d());
         let m = param_map(Some(ai.generics), &t.args);
         let st = subst(self.ctx(), f.ty, &m, None);
@@ -683,12 +683,12 @@ impl FnCtx {
         self.inf.resolve(n)
     }
 
-    fn ctor_field_types(&mut self, res: &Res, t: &Type) -> Vec<&Type> {
+    fn ctor_field_types(&mut self, res: &Res, t: Ref<Type>) -> Vec<Ref<Type>> {
         let mut out = Vec::new();
         if t.kind != K_ADT {
             return out;
         }
-        let mut variant: Option<&mut Def> = None;
+        let mut variant: Option<Mut<Def>> = None;
         if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
             variant = res.def;
         }
@@ -698,11 +698,11 @@ impl FnCtx {
         out
     }
 
-    fn lit_pat(&mut self, x: &Expr, t: &Type) -> &DPat {
+    fn lit_pat(&mut self, x: Ref<Expr>, t: Ref<Type>) -> Mut<DPat> {
         if t.kind == K_BOOL {
             if let ExprKind::Lit { kind, value, .. } = &x.kind {
                 if *kind == LitKind::Bool {
-                    let d = dpat(C_BOOL, Some(t));
+                    let mut d = dpat(C_BOOL, Some(t));
                     d.index = if value == "true" { 1 } else { 0 };
                     return d;
                 }
@@ -710,18 +710,18 @@ impl FnCtx {
         }
         let (v, ok) = self.pat_value(x);
         if ok && domain(t).2 {
-            let d = dpat(C_RANGE, Some(t));
+            let mut d = dpat(C_RANGE, Some(t));
             d.lo = v;
             d.hi = v;
             return d;
         }
-        let d = dpat(C_OPAQUE, Some(t));
+        let mut d = dpat(C_OPAQUE, Some(t));
         d.lit = print::expr(x);
         d
     }
 
     /// Evaluates an integer, char or constant in a pattern.
-    fn pat_value(&mut self, x: &Expr) -> (i64, bool) {
+    fn pat_value(&mut self, x: Ref<Expr>) -> (i64, bool) {
         match &x.kind {
             ExprKind::Lit { kind, value, .. } => {
                 if *kind == LitKind::Int {
@@ -767,7 +767,7 @@ impl FnCtx {
 
     /// Turns or-patterns at the top into separate patterns. Nested
     /// or-patterns are expanded lazily during specialization.
-    fn expand_or(&mut self, d: &DPat) -> Vec<&DPat> {
+    fn expand_or(&mut self, d: Mut<DPat>) -> Vec<Mut<DPat>> {
         let mut out = Vec::new();
         if is_or(d) {
             for a in d.fields.iter() {
@@ -782,8 +782,8 @@ impl FnCtx {
     }
 
     /// Expands or-patterns in the first column.
-    fn expand_rows(&mut self, rows: Vec<Vec<&DPat>>) -> Vec<Vec<&DPat>> {
-        let mut out: Vec<Vec<&DPat>> = Vec::new();
+    fn expand_rows(&mut self, rows: Vec<Vec<Mut<DPat>>>) -> Vec<Vec<Mut<DPat>>> {
+        let mut out: Vec<Vec<Mut<DPat>>> = Vec::new();
         for r in rows.iter() {
             if r.len() > 0 && is_or(r[0]) {
                 for a in self.expand_or(r[0]).iter() {
@@ -806,7 +806,7 @@ impl FnCtx {
     }
 
     /// The field types of a constructor at type t.
-    fn arity(&mut self, c: &Ctor, t: &Type) -> Vec<&Type> {
+    fn arity(&mut self, c: &Ctor, t: Ref<Type>) -> Vec<Ref<Type>> {
         let mut out = Vec::new();
         match c.kind {
             C_SINGLE => match t.kind {
@@ -851,7 +851,7 @@ impl FnCtx {
 
     /// The constructors of t split according to the patterns in the first
     /// column, and whether that set is complete (finite).
-    fn all_ctors(&mut self, t: &Type, heads: &Vec<&DPat>) -> (Vec<Ctor>, bool) {
+    fn all_ctors(&mut self, t: Ref<Type>, heads: &Vec<Mut<DPat>>) -> (Vec<Ctor>, bool) {
         let mut out: Vec<Ctor> = Vec::new();
         let k = t.kind;
         match k {
@@ -940,15 +940,15 @@ impl FnCtx {
 
     fn specialize(
         &mut self,
-        rows: &Vec<Vec<&DPat>>,
-        head: &DPat,
-        v: &Vec<&DPat>,
-        tys: &Vec<&Type>,
+        rows: &Vec<Vec<Mut<DPat>>>,
+        head: Mut<DPat>,
+        v: &Vec<Mut<DPat>>,
+        tys: &Vec<Ref<Type>>,
         c: &Ctor,
-        t: &Type,
-    ) -> (bool, Vec<&DPat>) {
+        t: Ref<Type>,
+    ) -> (bool, Vec<Mut<DPat>>) {
         let ftys = self.arity(c, t);
-        let mut srows: Vec<Vec<&DPat>> = Vec::new();
+        let mut srows: Vec<Vec<Mut<DPat>>> = Vec::new();
         for r in rows.iter() {
             if covers(r[0], c) {
                 srows.push(concat(specialize_fields(r[0], ftys.len()), &r[1..]));
@@ -963,13 +963,13 @@ impl FnCtx {
         if !ok {
             return (false, Vec::new());
         }
-        let wd = ctor_dpat(c, t);
+        let mut wd = ctor_dpat(c, t);
         let mut i = 0;
         while i < ftys.len() {
             wd.fields.push(w[i]);
             i += 1;
         }
-        let mut out: Vec<&DPat> = Vec::new();
+        let mut out: Vec<Mut<DPat>> = Vec::new();
         out.push(wd);
         for x in w[ftys.len()..].iter() {
             out.push(*x);
@@ -981,10 +981,10 @@ impl FnCtx {
     /// as a witness.
     fn useful(
         &mut self,
-        rows0: Vec<Vec<&DPat>>,
-        v: Vec<&DPat>,
-        tys: Vec<&Type>,
-    ) -> (bool, Vec<&DPat>) {
+        rows0: Vec<Vec<Mut<DPat>>>,
+        v: Vec<Mut<DPat>>,
+        tys: Vec<Ref<Type>>,
+    ) -> (bool, Vec<Mut<DPat>>) {
         if v.len() == 0 {
             return (rows0.len() == 0, Vec::new());
         }
@@ -1004,7 +1004,7 @@ impl FnCtx {
             return (false, Vec::new());
         }
         let t = tys[0];
-        let mut heads: Vec<&DPat> = Vec::new();
+        let mut heads: Vec<Mut<DPat>> = Vec::new();
         for r in rows.iter() {
             heads.push(r[0]);
         }
@@ -1060,7 +1060,7 @@ impl FnCtx {
             return (false, Vec::new());
         }
         // Default matrix: rows whose head is a wildcard.
-        let mut drows: Vec<Vec<&DPat>> = Vec::new();
+        let mut drows: Vec<Vec<Mut<DPat>>> = Vec::new();
         for r in rows.iter() {
             if r[0].kind == C_WILD {
                 drows.push(r[1..].to_vec());
@@ -1070,9 +1070,9 @@ impl FnCtx {
         if !ok {
             return (false, Vec::new());
         }
-        let wd: &DPat = if missing.len() > 0 {
+        let wd: Mut<DPat> = if missing.len() > 0 {
             let c = missing[0].clone();
-            let d = ctor_dpat(&c, t);
+            let mut d = ctor_dpat(&c, t);
             let n = self.arity(&c, t).len();
             let mut i = 0;
             while i < n {
@@ -1092,7 +1092,7 @@ impl FnCtx {
     }
 
     /// Renders a witness pattern for messages.
-    fn show_pat(&mut self, od: Option<&DPat>, t0: Option<&Type>) -> String {
+    fn show_pat(&mut self, od: Option<Mut<DPat>>, t0: Option<Ref<Type>>) -> String {
         let d = match od {
             Some(d) => d,
             None => return "_".to_string(),
@@ -1100,7 +1100,7 @@ impl FnCtx {
         if d.kind == C_WILD {
             return "_".to_string();
         }
-        let t: Option<&Type> = match d.ty {
+        let t: Option<Ref<Type>> = match d.ty {
             Some(x) => Some(x),
             None => t0,
         };
@@ -1188,7 +1188,7 @@ impl FnCtx {
         "_".to_string()
     }
 
-    fn show_fields(&mut self, d: &DPat, tys: &Vec<&Type>) -> Vec<String> {
+    fn show_fields(&mut self, d: Mut<DPat>, tys: &Vec<Ref<Type>>) -> Vec<String> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < d.fields.len() {

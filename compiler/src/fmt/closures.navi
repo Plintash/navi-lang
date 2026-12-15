@@ -1,12 +1,13 @@
 //! Closures (rustfmt's closures.rs).
 
 use crate::{
+    arena::Ref,
     fmt::{ctx::*, lists::*},
     syntax::{ast::*, source::Pos, token::*},
 };
 
 impl Ctx {
-    pub fn closure(&self, x: &Expr, sh: Shape) -> Option<String> {
+    pub fn closure(&self, x: Ref<Expr>, sh: Shape) -> Option<String> {
         let (params, result, body) = match &x.kind {
             ExprKind::Closure {
                 params,
@@ -49,7 +50,7 @@ impl Ctx {
 
     fn closure_without_block(
         &self,
-        body: &Expr,
+        body: Ref<Expr>,
         prefix: &str,
         sh: Shape,
         body_shape: Shape,
@@ -61,7 +62,7 @@ impl Ctx {
         self.closure_expr(inner, prefix, body_shape)
     }
 
-    fn inner_closure_expr(&self, x: &Expr, prefix: &str) -> &Expr {
+    fn inner_closure_expr(&self, x: Ref<Expr>, prefix: &str) -> Ref<Expr> {
         if let ExprKind::Block(b) = &x.kind {
             if !b.is_unsafe && !prefix.contains('\n') && destructure(*b).is_none() {
                 if let Some(t) = self.simple_block_expr(*b) {
@@ -72,7 +73,7 @@ impl Ctx {
         x
     }
 
-    fn closure_expr(&self, x: &Expr, prefix: &str, sh: Shape) -> Option<String> {
+    fn closure_expr(&self, x: Ref<Expr>, prefix: &str, sh: Shape) -> Option<String> {
         let veto_multiline = !allow_multi_line(x);
         let r = self.expr(x, sh)?;
         if veto_multiline && r.contains('\n') {
@@ -82,7 +83,7 @@ impl Ctx {
     }
 
     // A closure whose body gets braces it did not have.
-    fn closure_with_block(&self, body: &Expr, prefix: &str, sh: Shape) -> Option<String> {
+    fn closure_with_block(&self, body: Ref<Expr>, prefix: &str, sh: Shape) -> Option<String> {
         let left = left_most_sub_expr(body);
         if veto_block(body) && !requires_semi(left) {
             return None;
@@ -102,10 +103,10 @@ impl Ctx {
     // |params| -> result, and the width of its last line plus a space.
     fn closure_decl(
         &self,
-        x: &Expr,
-        params: &Vec<&Param>,
-        result: Option<&Type>,
-        body: &Expr,
+        x: Ref<Expr>,
+        params: &Vec<Ref<Param>>,
+        result: Option<Ref<Type>>,
+        body: Ref<Expr>,
         sh: Shape,
     ) -> Option<(String, usize)> {
         let mover = match &x.kind {
@@ -187,14 +188,14 @@ impl Ctx {
         Some((prefix, extra))
     }
 
-    fn param_end(&self, p: &Param) -> Pos {
+    fn param_end(&self, p: Ref<Param>) -> Pos {
         match p.ty {
             Some(t) => self.type_end(t),
             None => self.pat_end(p.pat),
         }
     }
 
-    fn closure_param(&self, p: &Param, sh: Shape) -> Option<String> {
+    fn closure_param(&self, p: Ref<Param>, sh: Shape) -> Option<String> {
         let ps = self.pat(p.pat, sh.clone())?;
         match p.ty {
             Some(t) => {
@@ -208,7 +209,7 @@ impl Ctx {
 
     /// A closure as the last argument of a call (rustfmt's
     /// rewrite_last_closure).
-    pub fn rewrite_last_closure(&self, x: &Expr, sh: Shape) -> Option<String> {
+    pub fn rewrite_last_closure(&self, x: Ref<Expr>, sh: Shape) -> Option<String> {
         let (params, result, body0) = match &x.kind {
             ExprKind::Closure {
                 params,
@@ -262,7 +263,7 @@ pub fn sub_opt2(a: usize, b: usize) -> Option<usize> {
     if a >= b { Some(a - b) } else { None }
 }
 
-pub fn is_block_closure_forced(x: &Expr) -> bool {
+pub fn is_block_closure_forced(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::If { .. }
         | ExprKind::While { .. }
@@ -276,7 +277,7 @@ pub fn is_block_closure_forced(x: &Expr) -> bool {
     }
 }
 
-fn allow_multi_line(x: &Expr) -> bool {
+fn allow_multi_line(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Match { .. }
         | ExprKind::Block(_)
@@ -292,7 +293,7 @@ fn allow_multi_line(x: &Expr) -> bool {
     }
 }
 
-fn veto_block(x: &Expr) -> bool {
+fn veto_block(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Call { .. }
         | ExprKind::Binary { .. }
@@ -306,7 +307,7 @@ fn veto_block(x: &Expr) -> bool {
     }
 }
 
-pub fn left_most_sub_expr(x: &Expr) -> &Expr {
+pub fn left_most_sub_expr(x: Ref<Expr>) -> Ref<Expr> {
     match &x.kind {
         ExprKind::Call { fun, .. } => left_most_sub_expr(*fun),
         ExprKind::Binary { x: l, .. } => left_most_sub_expr(*l),
@@ -321,7 +322,7 @@ pub fn left_most_sub_expr(x: &Expr) -> &Expr {
 }
 
 /// Whether x as a statement needs a ; (it is not block-like).
-pub fn requires_semi(x: &Expr) -> bool {
+pub fn requires_semi(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::If { .. }
         | ExprKind::Match { .. }

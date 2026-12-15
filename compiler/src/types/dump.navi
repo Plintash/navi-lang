@@ -1,6 +1,7 @@
 //! Dumps of type-checking results (to check the port against stage0).
 
 use crate::{
+    arena::{Mut, Ref},
     syntax::{
         ast::{ExprKind, PatKind},
         source::{File, Pos},
@@ -10,7 +11,7 @@ use crate::{
 
 impl BodyInfo {
     /// Every recorded expression, local and pattern in recording order.
-    pub fn dump_lines(&self, f: &File) -> Vec<String> {
+    pub fn dump_lines(&self, f: Ref<File>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for x in self.type_order.iter() {
             let mut s = `e ${f.position(x.pos())} ${self.types[&x.id]}`.to_string();
@@ -48,7 +49,7 @@ impl BodyInfo {
     }
 }
 
-fn callee_string(cl: &Callee) -> String {
+fn callee_string(cl: Mut<Callee>) -> String {
     let mut args: Vec<String> = Vec::new();
     for a in cl.args.iter() {
         args.push(type_string(*a));
@@ -64,7 +65,7 @@ fn callee_string(cl: &Callee) -> String {
     s
 }
 
-fn adjust_string(a: &Adjust) -> String {
+fn adjust_string(a: Mut<Adjust>) -> String {
     let mut s = `d=${a.derefs} r=${a.autoref} u=${a.unsize}`.to_string();
     if let Some(t) = a.to_dyn {
         s.push_str(&` dyn=${t}`.to_string());

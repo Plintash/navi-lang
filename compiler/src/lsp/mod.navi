@@ -14,17 +14,20 @@ use std::{
     io::{Read, Write},
 };
 
-use crate::lsp::{
-    analysis::{Analysis, Doc},
-    json::{Json, arr, int, obj, str},
+use crate::{
+    arena::Mut,
+    lsp::{
+        analysis::{Analysis, Doc},
+        json::{Json, arr, int, obj, str},
+    },
 };
 
 /// The server's state.
 pub struct Server {
     /// Open documents by URI.
-    pub docs: HashMap<String, &mut Doc>,
+    pub docs: HashMap<String, Mut<Doc>>,
     /// The latest analysis of each crate, by its root.
-    pub analyses: HashMap<String, &mut Analysis>,
+    pub analyses: HashMap<String, Mut<Analysis>>,
     /// Crates whose documents changed since they were analyzed.
     pub dirty: HashMap<String, bool>,
     /// The analyzed crates, least recently analyzed first.
@@ -35,13 +38,11 @@ pub struct Server {
 
 pub fn lsp_command(args: &Vec<String>) -> i32 {
     let _ = args;
-    // A long-running process: collect as usual, not as a compile does.
-    std::gc::set_percent(100);
-    let (tx, rx) = std::sync::mpmc::channel::<Option<Json>>();
-    std::thread::spawn(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Json>>();
+    std::thread::spawn(move || {
         read_loop(tx);
     });
-    let s = &mut Server {
+    let mut s = Server {
         docs: HashMap::new(),
         analyses: HashMap::new(),
         dirty: HashMap::new(),
@@ -77,13 +78,26 @@ pub fn lsp_command(args: &Vec<String>) -> i32 {
     }
 }
 
+// Synchronous adapter over std::io::Stdin (which is AsyncRead).
+struct SyncStdin {
+    inner: std::io::Stdin,
+}
+
+impl Read for SyncStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::task::block_on(async { std::io::AsyncReadExt::read(&mut self.inner, buf).await })
+    }
+}
+
 // Reads messages (Content-Length framed) and sends them on; None at the
 // end of input.
-fn read_loop(tx: std::sync::mpmc::Sender<Option<Json>>) {
-    let mut f = std::io::stdin();
+fn read_loop(tx: std::sync::mpsc::Sender<Option<Json>>) {
+    let mut f = SyncStdin {
+        inner: std::io::stdin(),
+    };
     read_messages(&mut f, tx);
 }
-fn read_messages<R: Read>(f: &mut R, tx: std::sync::mpmc::Sender<Option<Json>>) {
+fn read_messages<R: Read>(f: &mut R, tx: std::sync::mpsc::Sender<Option<Json>>) {
     loop {
         let mut len: usize = 0;
         let mut ok = false;
@@ -134,7 +148,7 @@ fn read_messages<R: Read>(f: &mut R, tx: std::sync::mpmc::Sender<Option<Json>>) 
             }
         }
         let text = String::from_utf8_lossy(body.as_slice());
-        match json::parse(text.as_str()) {
+        match json::parse(text.as_ref()) {
             Ok(v) => {
                 if tx.send(Some(v)).is_err() {
                     return;
@@ -164,7 +178,7 @@ fn read_line<R: Read>(f: &mut R) -> Option<String> {
             b.push(one[0]);
         }
     }
-    Some(String::from_utf8_lossy(b.as_slice()))
+    Some(String::from_utf8_lossy(b.as_slice()).into_owned())
 }
 
 /// Writes a message.
@@ -172,7 +186,9 @@ pub fn send(msg: &Json) {
     let body = msg.to_string();
     let mut out = `Content-Length: ${body.len()}\r\n\r\n`.to_string();
     out.push_str(body.as_str());
-    let _ = std::io::stdout().write_all(out.as_bytes());
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
 }
 
 pub fn log(msg: String) {
@@ -228,8 +244,7 @@ impl Server {
                 if method == "exit" {
                     return Some(if self.shutdown { 0 } else { 1 });
                 }
-                let me = self;
-                let r = std::panic::catch_unwind(|| me.request(method, &params));
+                let r = std::panic::catch_unwind(|| self.request(method, &params));
                 match r {
                     Ok(Ok(v)) => reply(&idc, v),
                     Ok(Err((code, m))) => reply_error(&idc, code, m.as_str()),
@@ -241,9 +256,8 @@ impl Server {
                 if method == "exit" {
                     return Some(if self.shutdown { 0 } else { 1 });
                 }
-                let me = self;
                 let r = std::panic::catch_unwind(|| {
-                    me.notification(method, &params);
+                    self.notification(method, &params);
                 });
                 if r.is_err() {
                     log(`${method}: internal error`.to_string());
@@ -368,7 +382,7 @@ impl Server {
                 } else {
                     self.analyses.remove(&k);
                     self.dirty.remove(&k);
-                    self.order.retain(|x| *x != k);
+                    self.order.retain(|x| x.as_str() != k.as_str());
                 }
             }
             _ => {}

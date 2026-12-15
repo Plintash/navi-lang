@@ -1,7 +1,10 @@
 //! What register allocation (crate::ssa::greedy, Go's allocator) is given
 //! and gives: the registers it may use, and where each value is.
 
-use crate::ssa::*;
+use crate::{
+    arena::{Mut, alloc_mut},
+    ssa::*,
+};
 
 /// One move of an edge: value val's bits from a register (src_reg), a slot
 /// (src_slot), or made again (both -1: val is a constant or an address) to
@@ -83,8 +86,8 @@ pub struct Alloc {
 }
 
 /// An empty allocation (and buffers for allocate).
-pub fn empty() -> &mut Alloc {
-    &mut Alloc {
+pub fn empty() -> Mut<Alloc> {
+    alloc_mut(Alloc {
         reg: Vec::new(),
         slot: Vec::new(),
         slot_ptr: Vec::new(),
@@ -121,21 +124,21 @@ pub fn empty() -> &mut Alloc {
         slot_end: Vec::new(),
         diff: Vec::new(),
         run: Vec::new(),
-    }
+    })
 }
 
 /// Whether the op's value is made where used instead of held.
-pub fn remat(v: &Value) -> bool {
+pub fn remat(v: Mut<Value>) -> bool {
     op_info(v.op) & I_REMAT != 0
 }
 
 /// Whether the op calls (so registers calls clobber do not survive it).
-pub fn is_call(v: &Value) -> bool {
+pub fn is_call(v: Mut<Value>) -> bool {
     op_info(v.op) & I_CALL != 0
 }
 
 /// Whether v needs a register for its result.
-pub fn needs_reg(v: &Value, fused: &Vec<bool>) -> bool {
+pub fn needs_reg(v: Mut<Value>, fused: &Vec<bool>) -> bool {
     let t = v.ty;
     if t == T_VOID || t == T_MEM || t == T_TUPLE || t == T_FLAGS {
         return false;

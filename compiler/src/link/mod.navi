@@ -160,7 +160,7 @@ pub struct Syms {
     pub stub_size: u64,
 }
 
-pub fn syms(o: &Object, imps: &Imports, stub_size: u64) -> &mut Syms {
+pub fn syms(o: &Object, imps: &Imports, stub_size: u64) -> Syms {
     let n = o.names.len();
     let mut defined: Vec<bool> = Vec::with_capacity(n);
     let mut import: Vec<i64> = Vec::with_capacity(n);
@@ -180,7 +180,7 @@ pub fn syms(o: &Object, imps: &Imports, stub_size: u64) -> &mut Syms {
             import[*id as usize] = *ix as i64;
         }
     }
-    &mut Syms {
+    Syms {
         defined,
         import,
         addr,
@@ -374,7 +374,7 @@ pub struct Ref {
 /// The DWARF sections (abbrev, info, line) of o's code at text_addr, the
 /// compilation directory the project's (its files' paths are relative to
 /// it: util::display_path), else the working one.
-pub fn dwarf(o: &Object, text_addr: u64, text_len: u64) -> [Vec<u8>; 3] {
+pub fn dwarf(o: &Object, text_addr: u64, text_len: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let root = crate::util::display_root();
     let pwd = if root.len() > 0 {
         root
@@ -385,5 +385,5 @@ pub fn dwarf(o: &Object, text_addr: u64, text_len: u64) -> [Vec<u8>; 3] {
         }
     };
     let ds = crate::dwarf::sections(o, text_addr, text_len, pwd.as_str());
-    [ds.abbrev, ds.info, ds.line]
+    (ds.abbrev, ds.info, ds.line)
 }

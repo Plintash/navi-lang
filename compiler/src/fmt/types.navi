@@ -1,13 +1,14 @@
 //! Paths, types, generics and bounds (rustfmt's types.rs).
 
 use crate::{
+    arena::{Mut, Ref},
     fmt::{ctx::*, lists::*, overflow::*},
     syntax::{ast::*, token::*},
 };
 
 impl Ctx {
     /// A path; with :: before generic arguments in expressions.
-    pub fn path(&self, p: &Path, expr_ctx: bool, sh: Shape) -> Option<String> {
+    pub fn path(&self, p: Ref<Path>, expr_ctx: bool, sh: Shape) -> Option<String> {
         let mut out = String::new();
         if let Some(q) = p.qself {
             out.push('<');
@@ -25,7 +26,7 @@ impl Ctx {
         &self,
         expr_ctx: bool,
         buf0: String,
-        segs: &Vec<&PathSegment>,
+        segs: &Vec<Ref<PathSegment>>,
         sh0: Shape,
     ) -> Option<String> {
         let sh = sh0.visual_indent(0);
@@ -60,7 +61,7 @@ impl Ctx {
         Some(buf)
     }
 
-    pub fn generic_args(&self, ga: &GenericArgs, sh: Shape) -> Option<String> {
+    pub fn generic_args(&self, ga: Ref<GenericArgs>, sh: Shape) -> Option<String> {
         if ga.paren {
             // Fn(A, B) -> C
             let params = match &ga.args[0].kind {
@@ -87,7 +88,7 @@ impl Ctx {
         self.with_angles("", &items, sh, ga.lt)
     }
 
-    pub fn typ(&self, t: &Type, sh: Shape) -> Option<String> {
+    pub fn typ(&self, t: Ref<Type>, sh: Shape) -> Option<String> {
         match &t.kind {
             TypeKind::Path(p) => self.path(*p, false, sh),
             TypeKind::Ref {
@@ -188,7 +189,7 @@ impl Ctx {
     }
 
     // A type after & or *: dyn A + B needs parentheses there.
-    fn elem_type(&self, t: &Type, sh: Shape) -> Option<String> {
+    fn elem_type(&self, t: Ref<Type>, sh: Shape) -> Option<String> {
         let paren = match &t.kind {
             TypeKind::Dyn { bounds, .. } => bounds.len() > 1,
             TypeKind::Impl { bounds, .. } => bounds.len() > 1,
@@ -203,8 +204,8 @@ impl Ctx {
 
     fn fn_type(
         &self,
-        params: &Vec<&Type>,
-        result: Option<&Type>,
+        params: &Vec<Ref<Type>>,
+        result: Option<Ref<Type>>,
         open: crate::syntax::source::Pos,
         sh: Shape,
     ) -> Option<String> {
@@ -270,10 +271,10 @@ impl Ctx {
     }
 
     /// Bounds joined by +.
-    pub fn bounds(&self, bs: &Vec<&Bound>, sh: Shape) -> Option<String> {
+    pub fn bounds(&self, bs: &Vec<Ref<Bound>>, sh: Shape) -> Option<String> {
         let mut parts = Vec::new();
         for b in bs.iter() {
-            match *b {
+            match b.r() {
                 Bound::Trait {
                     binder: bd,
                     maybe,
@@ -309,7 +310,7 @@ impl Ctx {
         Some(out)
     }
 
-    pub fn generic_param(&self, g: &GenericParam, sh: Shape) -> Option<String> {
+    pub fn generic_param(&self, g: Ref<GenericParam>, sh: Shape) -> Option<String> {
         let mut out = String::new();
         if let Some(t) = g.ty {
             out.push_str("const ");
@@ -344,7 +345,7 @@ impl Ctx {
     }
 
     /// ident<params> (rustfmt's rewrite_generics).
-    pub fn generics(&self, ident: &str, g: &Generics, sh: Shape) -> Option<String> {
+    pub fn generics(&self, ident: &str, g: Mut<Generics>, sh: Shape) -> Option<String> {
         if g.lifetimes.len() == 0 && g.params.len() == 0 {
             return Some(ident.to_string());
         }
@@ -361,7 +362,7 @@ impl Ctx {
     /// A where clause on lines of its own (rustfmt's rfc style), or "".
     pub fn where_clause(
         &self,
-        g: &Generics,
+        g: Mut<Generics>,
         sh: Shape,
         snuggle_space: bool,
         suppress_comma: bool,
@@ -373,7 +374,7 @@ impl Ctx {
     /// the line (an empty impl's, as rustfmt's allow_single_line).
     pub fn where_clause_opt(
         &self,
-        g: &Generics,
+        g: Mut<Generics>,
         sh: Shape,
         snuggle_space: bool,
         suppress_comma: bool,
@@ -386,7 +387,7 @@ impl Ctx {
         let clause = block.block_left(TAB)?.sub_width(1)?;
         let mut parts = Vec::new();
         for w in g.wheres.iter() {
-            match *w {
+            match w.r() {
                 WherePredicate::Type {
                     binder: bd,
                     ty,

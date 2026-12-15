@@ -267,33 +267,42 @@ fn closing(line: &str) -> Option<usize> {
 }
 
 fn in_git(dir: &str) -> bool {
-    match std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .arg("rev-parse")
-        .arg("--is-inside-work-tree")
-        .output()
-    {
-        Ok(o) => o.status.success(),
-        Err(_) => false,
-    }
+    std::task::block_on(async {
+        match std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .arg("rev-parse")
+            .arg("--is-inside-work-tree")
+            .output()
+            .await
+        {
+            Ok(o) => o.status.success(),
+            Err(_) => false,
+        }
+    })
 }
 
 fn git_init(dir: &str) -> Result<(), String> {
-    match std::process::Command::new("git")
-        .arg("init")
-        .arg("-q")
-        .arg(dir)
-        .output()
-    {
-        Ok(o) => {
-            if o.status.success() {
-                Ok(())
-            } else {
-                Err(`git init: ${String::from_utf8_lossy(o.stderr.as_slice()).trim()}`.to_string())
+    std::task::block_on(async {
+        match std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(dir)
+            .output()
+            .await
+        {
+            Ok(o) => {
+                if o.status.success() {
+                    Ok(())
+                } else {
+                    Err(
+                        `git init: ${String::from_utf8_lossy(o.stderr.as_slice()).trim()}`
+                            .to_string(),
+                    )
+                }
             }
+            // No git: no repository (as cargo without git).
+            Err(_) => Ok(()),
         }
-        // No git: no repository (as cargo without git).
-        Err(_) => Ok(()),
-    }
+    })
 }

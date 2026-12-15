@@ -1,18 +1,19 @@
 //! Expressions (rustfmt's expr.rs, pairs.rs and matches.rs).
 
 use crate::{
+    arena::{Mut, Ref},
     fmt::{ctx::*, lists::*, overflow::*},
     syntax::{ast::*, source::Pos, token::*},
 };
 
 impl Ctx {
     /// An expression in a larger one.
-    pub fn expr(&self, x: &Expr, sh: Shape) -> Option<String> {
+    pub fn expr(&self, x: Ref<Expr>, sh: Shape) -> Option<String> {
         self.format_expr(x, false, sh)
     }
 
     /// An expression; as a statement when stmt.
-    pub fn format_expr(&self, x: &Expr, stmt: bool, sh: Shape) -> Option<String> {
+    pub fn format_expr(&self, x: Ref<Expr>, stmt: bool, sh: Shape) -> Option<String> {
         let rw = self.format_expr_inner(x, stmt, sh)?;
         // Keep the source when a comment inside got lost.
         let lo = self.expr_start(x);
@@ -31,7 +32,7 @@ impl Ctx {
         Some(rw)
     }
 
-    fn format_expr_inner(&self, x: &Expr, stmt: bool, sh0: Shape) -> Option<String> {
+    fn format_expr_inner(&self, x: Ref<Expr>, stmt: bool, sh0: Shape) -> Option<String> {
         let sh = if stmt && semicolon_for_expr(x) {
             sh0.sub_width(1)?
         } else {
@@ -185,7 +186,7 @@ impl Ctx {
         }
     }
 
-    pub fn ident(&self, n: &Name) -> String {
+    pub fn ident(&self, n: Ref<Name>) -> String {
         let e = self.tok_end(n.pos);
         if e > n.pos {
             self.snippet(n.pos, e).to_string()
@@ -302,15 +303,15 @@ impl Ctx {
     }
 
     /// A chain of binary operators of one kind (rustfmt's rewrite_all_pairs).
-    fn all_pairs(&self, x: &Expr, sh: Shape) -> Option<String> {
+    fn all_pairs(&self, x: Ref<Expr>, sh: Shape) -> Option<String> {
         let top = match &x.kind {
             ExprKind::Binary { op, .. } => *op,
             _ => return None,
         };
         // Flatten in order.
-        let mut list: Vec<&Expr> = Vec::new();
-        let mut seps: Vec<&str> = Vec::new();
-        let mut stack: Vec<&Expr> = Vec::new();
+        let mut list: Vec<Ref<Expr>> = Vec::new();
+        let mut seps: Vec<&'static str> = Vec::new();
+        let mut stack: Vec<Ref<Expr>> = Vec::new();
         let mut node = x;
         loop {
             let mut descend = false;
@@ -381,9 +382,9 @@ impl Ctx {
 
     fn pairs_one_line(
         &self,
-        list: &Vec<&Expr>,
+        list: &Vec<Ref<Expr>>,
         rws: &Vec<Option<String>>,
-        seps: &Vec<&str>,
+        seps: &Vec<&'static str>,
         sh: Shape,
     ) -> Option<String> {
         let mut out = String::new();
@@ -420,9 +421,9 @@ impl Ctx {
 
     fn pairs_multiline(
         &self,
-        list: &Vec<&Expr>,
+        list: &Vec<Ref<Expr>>,
         rws: &Vec<Option<String>>,
-        seps: &Vec<&str>,
+        seps: &Vec<&'static str>,
         sh: Shape,
     ) -> Option<String> {
         let rhs_offset = sh.rhs_overhead();
@@ -473,8 +474,8 @@ impl Ctx {
 
     fn range(
         &self,
-        lo: Option<&Expr>,
-        hi: Option<&Expr>,
+        lo: Option<Ref<Expr>>,
+        hi: Option<Ref<Expr>>,
         inclusive: bool,
         sh: Shape,
     ) -> Option<String> {
@@ -510,7 +511,7 @@ impl Ctx {
         }
     }
 
-    fn paren(&self, lparen: Pos, x0: &Expr, sh: Shape) -> Option<String> {
+    fn paren(&self, lparen: Pos, x0: Ref<Expr>, sh: Shape) -> Option<String> {
         let mut x = x0;
         let mut open = lparen;
         loop {
@@ -539,7 +540,7 @@ impl Ctx {
         Some(cat3("(", inner.as_str(), ")"))
     }
 
-    fn index(&self, x: &Expr, index: &Expr, sh: Shape) -> Option<String> {
+    fn index(&self, x: Ref<Expr>, index: Ref<Expr>, sh: Shape) -> Option<String> {
         let xs = self.expr(x, sh.clone())?;
         let offset = last_line_width(xs.as_str()) + 1;
         let rhs_overhead = sh.rhs_overhead();
@@ -598,10 +599,10 @@ impl Ctx {
 
     fn struct_lit(
         &self,
-        x: &Expr,
-        path: &Path,
-        fields: &Vec<&FieldInit>,
-        base: Option<&Expr>,
+        x: Ref<Expr>,
+        path: Ref<Path>,
+        fields: &Vec<Ref<FieldInit>>,
+        base: Option<Ref<Expr>>,
         sh: Shape,
     ) -> Option<String> {
         let path_str = self.path(path, true, sh.sub_width(2)?)?;
@@ -692,7 +693,7 @@ impl Ctx {
         ))
     }
 
-    fn field_init(&self, f: &FieldInit, sh: Shape) -> Option<String> {
+    fn field_init(&self, f: Ref<FieldInit>, sh: Shape) -> Option<String> {
         let name = self.ident(f.name);
         let shorthand = match &f.value.kind {
             ExprKind::Path(p) => p.segments.len() == 1 && p.segments[0].name.pos == f.name.pos,
@@ -717,7 +718,7 @@ impl Ctx {
         }
     }
 
-    fn assignment(&self, l: &Expr, r: &Expr, op: &str, sh: Shape) -> Option<String> {
+    fn assignment(&self, l: Ref<Expr>, r: Ref<Expr>, op: &str, sh: Shape) -> Option<String> {
         let lsh = sh.sub_width(op.len() + 1)?;
         let lhs = cat3(self.expr(l, lsh)?.as_str(), " ", op);
         self.assign_rhs(lhs.as_str(), &Node::E(r), sh, false)
@@ -726,13 +727,13 @@ impl Ctx {
     // A destructuring assignment the parser expanded (see destructure).
     fn destructure_assign(
         &self,
-        b: &Block,
-        pat: &Pat,
-        places: &Vec<&Expr>,
+        b: Mut<Block>,
+        pat: Ref<Pat>,
+        places: &Vec<Ref<Expr>>,
         sh: Shape,
     ) -> Option<String> {
-        let l = match b.stmts[0] {
-            Stmt::Let(l) => l,
+        let l = match b.stmts[0].r() {
+            Stmt::Let(l) => *l,
             _ => return None,
         };
         let init = l.init?;
@@ -744,7 +745,7 @@ impl Ctx {
 
     // The source of an assignee (the pattern the parser made of it has
     // its positions); kept as written when on one line.
-    fn assignee(&self, p: &Pat) -> Option<String> {
+    fn assignee(&self, p: Ref<Pat>) -> Option<String> {
         let t = self.snippet(self.pat_start(p), self.pat_end(p));
         if t.contains('\n') {
             return None;
@@ -846,7 +847,7 @@ impl Ctx {
         }
     }
 
-    fn let_expr(&self, pat: &Pat, x: &Expr, sh: Shape) -> Option<String> {
+    fn let_expr(&self, pat: Ref<Pat>, x: Ref<Expr>, sh: Shape) -> Option<String> {
         let psh = sh.offset_left(4)?;
         let p = self.pat(pat, psh)?;
         let lhs = cat3("let ", p.as_str(), " =");
@@ -856,14 +857,14 @@ impl Ctx {
     // --- Blocks --------------------------------------------------------------
 
     /// A block in an expression: {}, { e } or several lines.
-    pub fn block(&self, b: &Block, label: Option<&Name>, sh: Shape) -> Option<String> {
+    pub fn block(&self, b: Mut<Block>, label: Option<Ref<Name>>, sh: Shape) -> Option<String> {
         self.block_inner(b, label, true, sh)
     }
 
     pub fn block_inner(
         &self,
-        b: &Block,
-        label: Option<&Name>,
+        b: Mut<Block>,
+        label: Option<Ref<Name>>,
         allow_single_line: bool,
         sh: Shape,
     ) -> Option<String> {
@@ -884,7 +885,7 @@ impl Ctx {
         Some(r)
     }
 
-    fn unsafe_prefix(&self, b: &Block) -> Option<String> {
+    fn unsafe_prefix(&self, b: Mut<Block>) -> Option<String> {
         let kw = self.prev_tok_pos(b.lbrace);
         if self.has_comment(kw, b.lbrace) {
             return None;
@@ -894,9 +895,9 @@ impl Ctx {
 
     pub fn empty_block(
         &self,
-        b: &Block,
+        b: Mut<Block>,
         prefix: &str,
-        label: Option<&Name>,
+        label: Option<Ref<Name>>,
         sh: Shape,
     ) -> Option<String> {
         if b.stmts.len() > 0 || b.tail.is_some() {
@@ -919,8 +920,8 @@ impl Ctx {
     fn single_line_block(
         &self,
         prefix: &str,
-        b: &Block,
-        label: Option<&Name>,
+        b: Mut<Block>,
+        label: Option<Ref<Name>>,
         sh: Shape,
     ) -> Option<String> {
         let t = self.simple_block_expr(b)?;
@@ -936,7 +937,7 @@ impl Ctx {
     }
 
     /// The tail of a block of nothing else (rustfmt's is_simple_block).
-    pub fn simple_block_expr(&self, b: &Block) -> Option<&Expr> {
+    pub fn simple_block_expr(&self, b: Mut<Block>) -> Option<Ref<Expr>> {
         if b.stmts.len() > 0 {
             return None;
         }
@@ -950,8 +951,8 @@ impl Ctx {
     pub fn block_with_visitor(
         &self,
         prefix: &str,
-        b: &Block,
-        label: Option<&Name>,
+        b: Mut<Block>,
+        label: Option<Ref<Name>>,
         sh: Shape,
     ) -> Option<String> {
         if let Some(s) = self.empty_block(b, prefix, label, sh.clone()) {
@@ -963,7 +964,7 @@ impl Ctx {
 
     // --- if, loops -----------------------------------------------------------
 
-    fn control_flow(&self, x: &Expr, allow_single_line: bool) -> Option<CF> {
+    fn control_flow(&self, x: Ref<Expr>, allow_single_line: bool) -> Option<CF> {
         match &x.kind {
             ExprKind::If {
                 pos,
@@ -1037,7 +1038,7 @@ impl Ctx {
         }
     }
 
-    fn pat_expr(&self, cf: &CF, x: &Expr, sh: Shape, offset: usize) -> Option<String> {
+    fn pat_expr(&self, cf: &CF, x: Ref<Expr>, sh: Shape, offset: usize) -> Option<String> {
         let csh = sh.offset_left(offset)?;
         if let Some(p) = cf.pat {
             let matcher = if cf.matcher.len() == 0 {
@@ -1238,7 +1239,7 @@ impl Ctx {
 
     /// The condition part of a control flow expression or match scrutinee
     /// (rustfmt's rewrite_cond).
-    pub fn rewrite_cond(&self, x: &Expr, sh: Shape) -> Option<String> {
+    pub fn rewrite_cond(&self, x: Ref<Expr>, sh: Shape) -> Option<String> {
         match &x.kind {
             ExprKind::Match { x: c, .. } => {
                 let csh = sh.offset_left(8)?;
@@ -1259,9 +1260,9 @@ impl Ctx {
 
     fn match_expr(
         &self,
-        x: &Expr,
-        cond: &Expr,
-        arms: &Vec<&MatchArm>,
+        x: Ref<Expr>,
+        cond: Ref<Expr>,
+        arms: &Vec<Ref<MatchArm>>,
         sh: Shape,
     ) -> Option<String> {
         let csh = sh
@@ -1309,12 +1310,12 @@ impl Ctx {
         Some(out)
     }
 
-    fn arm_start(&self, a: &MatchArm) -> Pos {
+    fn arm_start(&self, a: Ref<MatchArm>) -> Pos {
         self.pat_start(a.pat)
     }
 
     // The end of an arm: its body, and the comma after it.
-    fn arm_end(&self, a: &MatchArm) -> Pos {
+    fn arm_end(&self, a: Ref<MatchArm>) -> Pos {
         let e = self.expr_end(a.body);
         if self.next_kind(e) == COMMA {
             return self.next_pos(e) + 1;
@@ -1322,7 +1323,7 @@ impl Ctx {
         e
     }
 
-    fn match_arm(&self, a: &MatchArm, sh: Shape, is_last: bool) -> Option<String> {
+    fn match_arm(&self, a: Ref<MatchArm>, sh: Shape, is_last: bool) -> Option<String> {
         let psh = sh.sub_width(5)?;
         let ps = self.pat(a.pat, psh)?;
         let block_like_pat = trimmed_last_line_width(ps.as_str()) <= TAB;
@@ -1363,7 +1364,7 @@ impl Ctx {
         )
     }
 
-    fn guard(&self, g: Option<&Expr>, sh: Shape, pw: usize, multi: bool) -> Option<String> {
+    fn guard(&self, g: Option<Ref<Expr>>, sh: Shape, pw: usize, multi: bool) -> Option<String> {
         let g = match g {
             Some(g) => g,
             None => return Some(String::new()),
@@ -1389,7 +1390,7 @@ impl Ctx {
 
     // (extend, body): whether the body may follow => and the body with a
     // block of one expression flattened.
-    fn flatten_arm_body(&self, body: &Expr, opt_shape: Option<Shape>) -> (bool, &Expr) {
+    fn flatten_arm_body(&self, body: Ref<Expr>, opt_shape: Option<Shape>) -> (bool, Ref<Expr>) {
         if let ExprKind::Block(b) = &body.kind {
             if !b.is_unsafe && destructure(*b).is_none() {
                 if let Some(t) = self.simple_block_expr(*b) {
@@ -1416,7 +1417,7 @@ impl Ctx {
 
     fn match_body(
         &self,
-        body0: &Expr,
+        body0: Ref<Expr>,
         pats: &str,
         sh: Shape,
         has_guard: bool,
@@ -1557,7 +1558,13 @@ impl Ctx {
     }
 
     // select { pat = op => body, ... }: as a match.
-    fn select_expr(&self, pos: Pos, x: &Expr, arms: &Vec<&SelectArm>, sh: Shape) -> Option<String> {
+    fn select_expr(
+        &self,
+        pos: Pos,
+        x: Ref<Expr>,
+        arms: &Vec<Ref<SelectArm>>,
+        sh: Shape,
+    ) -> Option<String> {
         let open = self.find(pos, L_BRACE);
         let close = self.expr_end(x) - 1;
         if arms.len() == 0 {
@@ -1647,14 +1654,14 @@ impl Ctx {
 
 /// An if, loop, while or for (rustfmt's ControlFlow).
 struct CF {
-    keyword: &str,
-    label: Option<&Name>,
-    cond: Option<&Expr>,
-    pat: Option<&Pat>,
-    matcher: &str,
-    connector: &str,
-    block: &Block,
-    els: Option<&Expr>,
+    keyword: &'static str,
+    label: Option<Ref<Name>>,
+    cond: Option<Ref<Expr>>,
+    pat: Option<Ref<Pat>>,
+    matcher: &'static str,
+    connector: &'static str,
+    block: Mut<Block>,
+    els: Option<Ref<Expr>>,
     allow_single_line: bool,
     nested_if: bool,
     pos: Pos,
@@ -1675,21 +1682,21 @@ pub fn sub_opt(a: usize, b: usize) -> Option<usize> {
     if a >= b { Some(a - b) } else { None }
 }
 
-fn label_str(cx: &Ctx, l: Option<&Name>) -> String {
+fn label_str(cx: &Ctx, l: Option<Ref<Name>>) -> String {
     match l {
         Some(n) => cat(cx.ident(n).as_str(), ": "),
         None => String::new(),
     }
 }
 
-fn semicolon_for_expr(x: &Expr) -> bool {
+fn semicolon_for_expr(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Return { .. } | ExprKind::Continue { .. } | ExprKind::Break { .. } => true,
         _ => false,
     }
 }
 
-fn is_ident_expr(x: &Expr) -> bool {
+fn is_ident_expr(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Path(p) => {
             p.qself.is_none() && p.segments.len() == 1 && p.segments[0].args.is_none()
@@ -1698,7 +1705,7 @@ fn is_ident_expr(x: &Expr) -> bool {
     }
 }
 
-fn needs_space_before_range(cx: &Ctx, l: &Expr) -> bool {
+fn needs_space_before_range(cx: &Ctx, l: Ref<Expr>) -> bool {
     match &l.kind {
         ExprKind::Lit { pos, .. } => cx.snippet(*pos, cx.tok_end(*pos)).ends_with("."),
         ExprKind::Unary { x, .. } => needs_space_before_range(cx, *x),
@@ -1707,7 +1714,7 @@ fn needs_space_before_range(cx: &Ctx, l: &Expr) -> bool {
     }
 }
 
-fn needs_space_after_range(h: &Expr) -> bool {
+fn needs_space_after_range(h: Ref<Expr>) -> bool {
     match &h.kind {
         ExprKind::Range { lo: None, .. } => true,
         _ => false,
@@ -1776,7 +1783,7 @@ pub fn wrap_struct_field(
     cat3(" ", fields, " ")
 }
 
-fn arm_comma(body: &Expr) -> &str {
+fn arm_comma(body: Ref<Expr>) -> &'static str {
     match &body.kind {
         ExprKind::Block(b) => {
             if b.is_unsafe || destructure(*b).is_some() {
@@ -1814,7 +1821,7 @@ fn nop_block_collapse(b: Option<String>, budget: usize) -> Option<String> {
     }
 }
 
-fn can_flatten_block_around(x: &Expr) -> bool {
+fn can_flatten_block_around(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::If { .. } | ExprKind::For { .. } | ExprKind::While { .. } => false,
         ExprKind::Loop { .. }

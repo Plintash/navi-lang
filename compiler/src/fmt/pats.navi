@@ -1,12 +1,13 @@
 //! Patterns (rustfmt's patterns.rs).
 
 use crate::{
+    arena::Ref,
     fmt::{ctx::*, expr::*, lists::*, overflow::*},
     syntax::{ast::*, token::*},
 };
 
 impl Ctx {
-    pub fn pat(&self, p: &Pat, sh: Shape) -> Option<String> {
+    pub fn pat(&self, p: Ref<Pat>, sh: Shape) -> Option<String> {
         match &p.kind {
             PatKind::Wild(_) => {
                 if sh.width >= 1 {
@@ -124,9 +125,9 @@ impl Ctx {
 
     fn struct_pat(
         &self,
-        p: &Pat,
-        path: &Path,
-        fields: &Vec<&FieldPat>,
+        p: Ref<Pat>,
+        path: Ref<Path>,
+        fields: &Vec<Ref<FieldPat>>,
         rest: bool,
         sh: Shape,
     ) -> Option<String> {
@@ -200,7 +201,7 @@ impl Ctx {
         Some(cat3(ps.as_str(), " {", cat(body.as_str(), "}").as_str()))
     }
 
-    fn field_pat(&self, f: &FieldPat, sh: Shape) -> Option<String> {
+    fn field_pat(&self, f: Ref<FieldPat>, sh: Shape) -> Option<String> {
         let shorthand = match &f.pat.kind {
             PatKind::Ident {
                 name, sub: None, ..
@@ -225,7 +226,7 @@ impl Ctx {
     }
 }
 
-fn is_short_pattern(p: &Pat) -> bool {
+fn is_short_pattern(p: Ref<Pat>) -> bool {
     match &p.kind {
         PatKind::Rest(_) | PatKind::Wild(_) | PatKind::Lit(_) => true,
         PatKind::Ident { sub, .. } => sub.is_none(),

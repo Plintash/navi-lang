@@ -2,10 +2,13 @@
 //! them and where each node ends; and Shape, the room a rewrite has (as
 //! rustfmt's).
 
-use crate::syntax::{
-    ast::*,
-    source::{File, Pos},
-    token::*,
+use crate::{
+    arena::{Mut, Ref, alloc},
+    syntax::{
+        ast::*,
+        source::{File, Pos},
+        token::*,
+    },
 };
 
 /// The widest line (rustfmt's max_width).
@@ -14,7 +17,7 @@ pub const MAX_WIDTH: usize = 100;
 pub const TAB: usize = 4;
 
 /// A comment: // to the end of its line, or /* ... */.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Comment {
     pub pos: Pos,
     pub end: Pos,
@@ -22,8 +25,8 @@ pub struct Comment {
 }
 
 pub struct Ctx {
-    pub src: &str,
-    pub file: &File,
+    pub src: &'static str,
+    pub file: Ref<File>,
     pub toks: Vec<Token>,
     /// For a ( [ or { token, the index of the token closing it.
     pub close: Vec<usize>,
@@ -34,8 +37,8 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    pub fn new(file: &File, toks: Vec<Token>) -> &Ctx {
-        let src = file.src.as_str();
+    pub fn new(file: Ref<File>, toks: Vec<Token>) -> Ref<Ctx> {
+        let src = file.r().src.as_str();
         let mut close = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
         let mut comments = Vec::new();
@@ -97,14 +100,14 @@ impl Ctx {
             }
             i += 1;
         }
-        &Ctx {
+        alloc(Ctx {
             src,
             file,
             toks,
             close,
             comments,
             force_one_line_chain: std::sync::atomic::AtomicUsize::new(0),
-        }
+        })
     }
 
     pub fn snippet(&self, lo: Pos, hi: Pos) -> &str {
@@ -113,7 +116,7 @@ impl Ctx {
 
     /// A quote`...` template (the parser makes it a call of quote whose
     /// "parenthesis" is the template): the template's position.
-    pub fn quote_template(&self, x: &Expr) -> Option<Pos> {
+    pub fn quote_template(&self, x: Ref<Expr>) -> Option<Pos> {
         match &x.kind {
             ExprKind::Call { fun, lparen, .. } => {
                 let quote = match &fun.kind {
@@ -408,7 +411,7 @@ impl Ctx {
 
     // --- Where nodes end -----------------------------------------------------
 
-    pub fn path_end(&self, p: &Path) -> Pos {
+    pub fn path_end(&self, p: Ref<Path>) -> Pos {
         let last = p.segments[p.segments.len() - 1];
         match last.args {
             // Fn(A, B) -> C: at the parenthesis or the result type.
@@ -426,7 +429,7 @@ impl Ctx {
         }
     }
 
-    pub fn type_end(&self, t: &Type) -> Pos {
+    pub fn type_end(&self, t: Ref<Type>) -> Pos {
         match &t.kind {
             TypeKind::Path(p) => self.path_end(*p),
             TypeKind::Ref { elem, .. } => self.type_end(*elem),
@@ -446,8 +449,8 @@ impl Ctx {
         }
     }
 
-    pub fn where_end(&self, w: &WherePredicate) -> Pos {
-        match w {
+    pub fn where_end(&self, w: Ref<WherePredicate>) -> Pos {
+        match w.r() {
             WherePredicate::Type { ty, bounds, .. } => {
                 if bounds.len() > 0 {
                     self.bound_end(bounds[bounds.len() - 1])
@@ -465,14 +468,14 @@ impl Ctx {
         }
     }
 
-    pub fn bound_end(&self, b: &Bound) -> Pos {
-        match b {
+    pub fn bound_end(&self, b: Ref<Bound>) -> Pos {
+        match b.r() {
             Bound::Trait { path, .. } => self.path_end(*path),
             Bound::Lifetime(l) => self.tok_end(l.pos),
         }
     }
 
-    pub fn expr_end(&self, x: &Expr) -> Pos {
+    pub fn expr_end(&self, x: Ref<Expr>) -> Pos {
         match &x.kind {
             ExprKind::Lit { pos, .. } => self.tok_end(*pos),
             ExprKind::Template { pos, .. } => self.tok_end(*pos),
@@ -512,7 +515,7 @@ impl Ctx {
             ExprKind::Block(b) => match destructure(*b) {
                 Some(_) => {
                     let s = b.stmts[0];
-                    match s {
+                    match s.r() {
                         Stmt::Let(l) => match l.init {
                             Some(i) => self.expr_end(i),
                             None => b.rbrace,
@@ -556,7 +559,7 @@ impl Ctx {
 
     /// Where an expression starts (a labeled loop at its label, an unsafe
     /// block at unsafe).
-    pub fn expr_start(&self, x: &Expr) -> Pos {
+    pub fn expr_start(&self, x: Ref<Expr>) -> Pos {
         match &x.kind {
             ExprKind::Block(b) => {
                 if destructure(*b).is_some() {
@@ -613,7 +616,7 @@ impl Ctx {
         if i == 0 { EOF } else { self.toks[i - 1].kind }
     }
 
-    pub fn pat_end(&self, p: &Pat) -> Pos {
+    pub fn pat_end(&self, p: Ref<Pat>) -> Pos {
         match &p.kind {
             PatKind::Wild(q) => *q + 1,
             PatKind::Rest(q) => *q + 2,
@@ -640,7 +643,7 @@ impl Ctx {
         }
     }
 
-    pub fn pat_start(&self, p: &Pat) -> Pos {
+    pub fn pat_start(&self, p: Ref<Pat>) -> Pos {
         match &p.kind {
             PatKind::Ident {
                 by_ref,
@@ -722,7 +725,7 @@ impl Ctx {
         self.src.len() as Pos
     }
 
-    pub fn use_end(&self, t: &UseTree) -> Pos {
+    pub fn use_end(&self, t: Ref<UseTree>) -> Pos {
         if t.group || t.glob {
             return self.find(t.prefix_or_pos(), SEMI);
         }
@@ -747,12 +750,12 @@ impl UseTree {
 
 /// The parts of a destructuring assignment the parser turned into a block
 /// ({ let (a, b) = e; ... }): its pattern and places.
-pub fn destructure(b: &Block) -> Option<(&Pat, Vec<&Expr>)> {
+pub fn destructure(b: Mut<Block>) -> Option<(Ref<Pat>, Vec<Ref<Expr>>)> {
     if b.stmts.len() == 0 {
         return None;
     }
-    let l = match b.stmts[0] {
-        Stmt::Let(l) => l,
+    let l = match b.stmts[0].r() {
+        Stmt::Let(l) => *l,
         _ => return None,
     };
     if l.pos != b.lbrace || b.lbrace == b.rbrace {
@@ -761,7 +764,7 @@ pub fn destructure(b: &Block) -> Option<(&Pat, Vec<&Expr>)> {
     let mut places = Vec::new();
     let mut i = 1;
     while i < b.stmts.len() {
-        match b.stmts[i] {
+        match b.stmts[i].r() {
             Stmt::Expr { x, .. } => match &x.kind {
                 ExprKind::Assign { x: place, .. } => places.push(*place),
                 _ => return None,
@@ -777,7 +780,7 @@ pub fn destructure(b: &Block) -> Option<(&Pat, Vec<&Expr>)> {
 
 /// The room for a rewrite (rustfmt's Shape): its first line starts at column
 /// block + offset and has width columns; later lines start at block + align.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Shape {
     pub width: usize,
     pub block: usize,
@@ -1035,7 +1038,13 @@ pub fn is_single_line(s: &str) -> bool {
 }
 
 pub fn count_newlines(s: &str) -> usize {
-    s.matches_count('\n')
+    let mut n = 0;
+    for b in s.as_bytes().iter() {
+        if *b == b'\n' {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Whether the text after the first line fits (rustfmt's

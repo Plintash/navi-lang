@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     codegen::{self, Inst, Plan, Static, Target, Vtable},
     layout,
     mir::{self, Func, Operand, Place, Rvalue, Stmt, Term},
@@ -34,9 +35,9 @@ pub struct DataReloc {
     pub key: String,
     pub obj: i64,
     pub bytes: Vec<u8>,
-    pub target: Option<&mut Target>,
+    pub target: Option<Mut<Target>>,
     pub c_entry: bool,
-    pub vtable: Option<&mut Vtable>,
+    pub vtable: Option<Mut<Vtable>>,
 }
 
 /// A static's initial value, and the objects its initializer allocated
@@ -45,7 +46,7 @@ pub struct DataReloc {
 pub struct StaticData {
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
-    pub objs: Vec<&mut ObjData>,
+    pub objs: Vec<Mut<ObjData>>,
     /// Never written once the program runs and holding no heap pointer: a
     /// constant or a static that is not `mut` and has no atomic in its
     /// type (frozen), with no object of its own (Mutex and the like keep
@@ -60,7 +61,7 @@ pub struct StaticData {
 pub struct ObjData {
     pub bytes: Vec<u8>,
     pub relocs: Vec<DataReloc>,
-    pub ty: &Type,
+    pub ty: Ref<Type>,
     pub count: i64,
 }
 
@@ -98,7 +99,7 @@ struct Alloc {
     name: String,
     readable: bool,
     writable: bool,
-    ty: Option<&Type>,
+    ty: Option<Ref<Type>>,
     count: i64,
     obj: i64,
 }
@@ -224,7 +225,7 @@ fn sext(x: u64, n: i64) -> i64 {
     ((x << s) as i64) >> s
 }
 
-fn signed(t: &Type) -> bool {
+fn signed(t: Ref<Type>) -> bool {
     t.kind == types::K_INT
         && (t.int == types::I8
             || t.int == types::I16
@@ -243,36 +244,36 @@ struct Addr {
 }
 
 struct Frame {
-    inst: &mut Inst,
-    f: &mut Func,
+    inst: Mut<Inst>,
+    f: Mut<Func>,
     locals: Vec<usize>,
-    types: Vec<&Type>,
+    types: Vec<Ref<Type>>,
 }
 
 const MAX_STEPS: usize = 1000000;
 const MAX_DEPTH: usize = 64;
 
 struct Interp {
-    p: &mut Plan,
-    allocs: Vec<&mut Alloc>,
+    p: Mut<Plan>,
+    allocs: Vec<Mut<Alloc>>,
     strs: HashMap<Vec<u8>, usize>,
     statics: HashMap<String, usize>,
-    fns: Vec<(&mut Target, bool)>,
-    vtables: Vec<&mut Vtable>,
+    fns: Vec<(Mut<Target>, bool)>,
+    vtables: Vec<Mut<Vtable>>,
     // The objects the static being evaluated allocated.
     heap_now: Vec<usize>,
     // The interpreter's instances of functions the plan has none of (by
     // function id: Interp::eval_inst), and what their calls call (by the
     // instance's key and the site).
-    eval_insts: HashMap<u32, &mut Inst>,
-    eval_targets: HashMap<String, &mut Target>,
+    eval_insts: HashMap<u32, Mut<Inst>>,
+    eval_targets: HashMap<String, Mut<Target>>,
     steps: usize,
     depth: usize,
 }
 
 /// The initial values of the plan's statics that evaluate
 /// (codegen::Static::data).
-pub fn evaluate(p: &mut Plan) {
+pub fn evaluate(p: Mut<Plan>) {
     if crate::dflags::on("nostaticdata") {
         return;
     }
@@ -292,7 +293,7 @@ pub fn evaluate(p: &mut Plan) {
     };
     let statics = p.statics.clone();
     for sr in statics.iter() {
-        let st = *sr;
+        let mut st = *sr;
         let Some(inst) = st.init else {
             continue;
         };
@@ -336,7 +337,7 @@ pub fn evaluate(p: &mut Plan) {
 // that another static's initializer may read it here: a constant (an
 // associated one too), or a static not mut whose type has no atomic
 // (written through &self).
-fn frozen(p: &mut Plan, st: &Static) -> bool {
+fn frozen(p: Mut<Plan>, st: Mut<Static>) -> bool {
     if st.promoted {
         return true;
     }
@@ -355,7 +356,7 @@ fn frozen(p: &mut Plan, st: &Static) -> bool {
     !has_atomic(p, st.ty, &mut seen)
 }
 
-fn has_atomic(p: &mut Plan, t: &Type, seen: &mut HashMap<u32, bool>) -> bool {
+fn has_atomic(mut p: Mut<Plan>, t: Ref<Type>, seen: &mut HashMap<u32, bool>) -> bool {
     if seen.contains_key(&t.id) {
         return false;
     }
@@ -398,13 +399,13 @@ fn has_atomic(p: &mut Plan, t: &Type, seen: &mut HashMap<u32, bool>) -> bool {
 }
 
 impl Interp {
-    fn eval_static(&mut self, st: &mut Static, inst: &mut Inst) -> Result<&mut StaticData, String> {
+    fn eval_static(&mut self, st: Mut<Static>, inst: Mut<Inst>) -> Result<Mut<StaticData>, String> {
         self.steps = 0;
         self.depth = 0;
         let size = self.p.lay.of(st.ty).size;
         let a = self.static_alloc(st.key.as_str(), st.def.name.as_str());
         {
-            let al = self.allocs[a];
+            let mut al = self.allocs[a];
             al.bytes = zero_val(size).bytes;
             al.ptrs = HashMap::new();
             al.readable = true;
@@ -441,38 +442,38 @@ impl Interp {
     // static did before (named: d's, in order).
     fn data_of(
         &mut self,
-        st: &mut Static,
+        st: Mut<Static>,
         a: usize,
         named: &mut Vec<usize>,
-    ) -> Result<&mut StaticData, String> {
+    ) -> Result<Mut<StaticData>, String> {
         let relocs = self.relocs_of(st, a, named)?;
-        let mut objs: Vec<&mut ObjData> = Vec::new();
+        let mut objs: Vec<Mut<ObjData>> = Vec::new();
         let mut i = 0;
         while i < named.len() {
             let h = named[i];
             let rs = self.relocs_of(st, h, named)?;
             let al = self.allocs[h];
-            objs.push(&mut ObjData {
+            objs.push(alloc_mut(ObjData {
                 bytes: al.bytes.clone(),
                 relocs: rs,
                 ty: al.ty.unwrap(),
                 count: al.count,
-            });
+            }));
             i += 1;
         }
         let read_only = objs.len() == 0 && frozen(self.p, st);
-        Ok(&mut StaticData {
+        Ok(alloc_mut(StaticData {
             bytes: self.allocs[a].bytes.clone(),
             relocs,
             objs,
             read_only,
-        })
+        }))
     }
 
     // The relocations of allocation a's pointer words.
     fn relocs_of(
         &mut self,
-        st: &mut Static,
+        st: Mut<Static>,
         a: usize,
         named: &mut Vec<usize>,
     ) -> Result<Vec<DataReloc>, String> {
@@ -507,7 +508,7 @@ impl Interp {
                 r.kind = R_VTABLE;
                 r.vtable = Some(self.vtables[p.id]);
             } else {
-                let to = self.allocs[p.id];
+                let mut to = self.allocs[p.id];
                 if to.kind == A_STATIC {
                     r.key = to.key.clone();
                 } else if to.kind == A_STR {
@@ -533,7 +534,7 @@ impl Interp {
     }
 
     fn new_alloc(&mut self, kind: u8, bytes: Vec<u8>) -> usize {
-        self.allocs.push(&mut Alloc {
+        self.allocs.push(alloc_mut(Alloc {
             kind,
             bytes,
             ptrs: HashMap::new(),
@@ -544,12 +545,12 @@ impl Interp {
             ty: None,
             count: 0,
             obj: -1,
-        });
+        }));
         self.allocs.len() - 1
     }
 
     // An object the initializer allocates: count values of ty, zero.
-    fn heap_alloc(&mut self, ty: &Type, count: i64) -> Result<Val, String> {
+    fn heap_alloc(&mut self, ty: Ref<Type>, count: i64) -> Result<Val, String> {
         let es = self.size(ty);
         let n = count * if es == 0 { 1 } else { es };
         if count < 0 || n > 16777216 {
@@ -590,12 +591,12 @@ impl Interp {
 
     // --- Types ----------------------------------------------------------------
 
-    fn conc(&mut self, inst: &Inst, t: &Type) -> &Type {
+    fn conc(&mut self, inst: Mut<Inst>, t: Ref<Type>) -> Ref<Type> {
         let c = inst.concrete(self.p.info, t);
         self.reveal(inst, c)
     }
 
-    fn reveal(&mut self, inst: &Inst, t: &Type) -> &Type {
+    fn reveal(&mut self, inst: Mut<Inst>, t: Ref<Type>) -> Ref<Type> {
         if t.kind == types::K_OPAQUE {
             if let Some(h) = self.p.info.hidden_of(t) {
                 let c = inst.concrete(self.p.info, h);
@@ -605,18 +606,18 @@ impl Interp {
         t
     }
 
-    fn size(&mut self, t: &Type) -> i64 {
+    fn size(&mut self, t: Ref<Type>) -> i64 {
         self.p.lay.of(t).size
     }
 
     // A field's offset and type (variant -1: a struct's or tuple's).
     fn field_of(
         &mut self,
-        inst: &Inst,
-        t: &Type,
+        inst: Mut<Inst>,
+        t: Ref<Type>,
         variant: i64,
         field: usize,
-    ) -> Result<(i64, &Type), String> {
+    ) -> Result<(i64, Ref<Type>), String> {
         let l = self.p.lay.of(t);
         if t.kind == types::K_TUPLE {
             return Ok((l.fields[field], self.reveal(inst, t.elems[field])));
@@ -671,7 +672,7 @@ impl Interp {
     }
 
     fn write(&mut self, a: &Addr, v: &Val) -> Result<(), String> {
-        let al = self.allocs[a.alloc];
+        let mut al = self.allocs[a.alloc];
         if !al.writable {
             return Err(if al.name.len() > 0 {
                 `writes ${al.name}`.to_string()
@@ -712,7 +713,7 @@ impl Interp {
     }
 
     // A place's address and type.
-    fn place(&mut self, fr: &Frame, pl: &Place) -> Result<(Addr, &Type), String> {
+    fn place(&mut self, fr: &Frame, pl: &Place) -> Result<(Addr, Ref<Type>), String> {
         let mut a = self.local_addr(fr, pl.local);
         let mut ty = fr.types[pl.local];
         let mut variant = -1i64;
@@ -773,7 +774,7 @@ impl Interp {
     // --- Operands
     // -------------------------------------------------------------
 
-    fn operand(&mut self, fr: &Frame, op: &Operand) -> Result<(Val, &Type), String> {
+    fn operand(&mut self, fr: &Frame, op: &Operand) -> Result<(Val, Ref<Type>), String> {
         if op.is_place() {
             let (a, ty) = self.place(fr, op.place())?;
             let n = self.size(ty);
@@ -863,7 +864,7 @@ impl Interp {
     }
 
     // A function value's index in fns.
-    fn fn_id(&mut self, t: &mut Target) -> Result<usize, String> {
+    fn fn_id(&mut self, t: Mut<Target>) -> Result<usize, String> {
         if t.kind == codegen::T_VIRTUAL || t.kind == codegen::T_INTRINSIC && t.intrinsic != "extern"
         {
             return Err(`the value of ${t.def.name}`.to_string());
@@ -872,7 +873,7 @@ impl Interp {
         let mut i = 0;
         while i < self.fns.len() {
             let (u, uc) = self.fns[i];
-            if std::ptr::eq(u, t) && uc == c {
+            if u.is_same(t) && uc == c {
                 return Ok(i);
             }
             i += 1;
@@ -881,7 +882,7 @@ impl Interp {
         Ok(self.fns.len() - 1)
     }
 
-    fn int_of(&mut self, v: &Val, t: &Type) -> Result<i64, String> {
+    fn int_of(&mut self, v: &Val, t: Ref<Type>) -> Result<i64, String> {
         let n = self.size(t);
         let b = bits(v, 0, n)?;
         if signed(t) {
@@ -895,7 +896,7 @@ impl Interp {
     // ----------------------------------------------------------------
 
     // Runs inst with the arguments: its result.
-    fn call(&mut self, inst: &mut Inst, args: Vec<Val>) -> Result<Val, String> {
+    fn call(&mut self, inst: Mut<Inst>, args: Vec<Val>) -> Result<Val, String> {
         let f = inst.func;
         if inst.track_caller {
             return Err(`calls ${f.name} (#[track_caller])`.to_string());
@@ -959,7 +960,7 @@ impl Interp {
     // The target of function constant c in frame fr: its instance's, which
     // the plan resolved, or (an instance of the interpreter's: a template's,
     // or one it reaches) resolved now, the first time.
-    fn target(&mut self, fr: &Frame, c: &mir::Const) -> Result<&mut Target, String> {
+    fn target(&mut self, fr: &Frame, c: Ref<mir::Const>) -> Result<Mut<Target>, String> {
         let k = codegen::const_site(c);
         if let Some(t) = fr.inst.targets.get(&k) {
             return Ok(*t);
@@ -981,7 +982,7 @@ impl Interp {
     // generate, or a function with a body here (this crate's, or a
     // template of another crate's); a trait's method through a concrete
     // type is its impl's.
-    fn eval_target(&mut self, r: &mir::FnRef) -> Result<&mut Target, String> {
+    fn eval_target(&mut self, r: Ref<mir::FnRef>) -> Result<Mut<Target>, String> {
         let Some(d0) = r.def else {
             return Err("calls a function with no definition".to_string());
         };
@@ -998,14 +999,14 @@ impl Interp {
             if !codegen::is_inline(d0.name.as_str()) {
                 return Err(`calls the intrinsic ${d0.name}`.to_string());
             }
-            return Ok(&mut Target {
+            return Ok(alloc_mut(Target {
                 kind: codegen::T_INTRINSIC,
                 inst: None,
                 intrinsic: d0.name.clone(),
                 type_args: r.args.clone(),
                 method: 0,
                 def: d0,
-            });
+            }));
         }
         let mut d = d0;
         if let Some(p) = d0.parent {
@@ -1033,19 +1034,19 @@ impl Interp {
         if let Some(t) = self.p.mir.eval_template(d) {
             return Ok(eval_target_of(self.eval_inst(d, t), d));
         }
-        if let Some(f) = self.p.mir.funcs.get(&d.id) {
-            return Ok(eval_target_of(self.eval_inst(d, *f), d));
+        if let Some(f) = self.p.mir.funcs.get(&d.id).map(|f| *f) {
+            return Ok(eval_target_of(self.eval_inst(d, f), d));
         }
         Err(`calls ${d.name}, whose body is not here`.to_string())
     }
 
     // The interpreter's instance of f (d's body): no type arguments, its
     // targets resolved as they are reached (target).
-    fn eval_inst(&mut self, d: &mut Def, f: &mut Func) -> &mut Inst {
+    fn eval_inst(&mut self, d: Mut<Def>, f: Mut<Func>) -> Mut<Inst> {
         if let Some(i) = self.eval_insts.get(&f.id) {
             return *i;
         }
-        let i = &mut Inst {
+        let i = alloc_mut(Inst {
             key: `eval${f.id}`.to_string(),
             func: f,
             def: Some(d),
@@ -1059,7 +1060,7 @@ impl Interp {
             sites: Vec::new(),
             statics: Vec::new(),
             static_sites: HashMap::new(),
-        };
+        });
         self.eval_insts.insert(f.id, i);
         i
     }
@@ -1158,7 +1159,7 @@ impl Interp {
             self.target(fr, fn_op.constant())?
         };
         let mut vals: Vec<Val> = Vec::new();
-        let mut tys: Vec<&Type> = Vec::new();
+        let mut tys: Vec<Ref<Type>> = Vec::new();
         for a in args.iter() {
             let (v, ty) = self.operand(fr, a)?;
             vals.push(v);
@@ -1173,7 +1174,12 @@ impl Interp {
         Err(`calls ${t.def.name} through a vtable`.to_string())
     }
 
-    fn intrinsic(&mut self, t: &Target, vals: &Vec<Val>, tys: &Vec<&Type>) -> Result<Val, String> {
+    fn intrinsic(
+        &mut self,
+        t: Mut<Target>,
+        vals: &Vec<Val>,
+        tys: &Vec<Ref<Type>>,
+    ) -> Result<Val, String> {
         let name = t.intrinsic.as_str();
         match name {
             "size_of" | "align_of" | "has_pointers" => {
@@ -1284,7 +1290,7 @@ impl Interp {
         bi: usize,
         si: usize,
         rv: &Rvalue,
-        dt: &Type,
+        dt: Ref<Type>,
     ) -> Result<Val, String> {
         match rv {
             Rvalue::Use(x) => {
@@ -1351,7 +1357,8 @@ impl Interp {
                 let n = self.size(t);
                 let mut v = zero_val(n);
                 if *kind == mir::AGG_ARRAY {
-                    let es = self.size(self.reveal(fr.inst, t.el()));
+                    let elem = self.reveal(fr.inst, t.el());
+                    let es = self.size(elem);
                     let mut i = 0;
                     while i < ops.len() {
                         let (e, _) = self.operand(fr, &ops[i])?;
@@ -1543,8 +1550,8 @@ impl Interp {
         &mut self,
         kind: mir::CastKind,
         v: &Val,
-        from: &Type,
-        to: &Type,
+        from: Ref<Type>,
+        to: Ref<Type>,
     ) -> Result<Val, String> {
         let tn = self.size(to);
         match kind {
@@ -1653,7 +1660,7 @@ impl Interp {
 
     // --- Enums ----------------------------------------------------------------
 
-    fn set_tag(&mut self, v: &mut Val, t: &Type, variant: usize) -> Result<(), String> {
+    fn set_tag(&mut self, v: &mut Val, t: Ref<Type>, variant: usize) -> Result<(), String> {
         let l = self.p.lay.of(t);
         if l.tag == layout::TAG_INT {
             let d = self.p.info.adts[&t.d().id].variants[variant].discr;
@@ -1668,7 +1675,7 @@ impl Interp {
         Ok(())
     }
 
-    fn variant_of(&mut self, v: &Val, t: &Type) -> Result<usize, String> {
+    fn variant_of(&mut self, v: &Val, t: Ref<Type>) -> Result<usize, String> {
         let l = self.p.lay.of(t);
         if l.tag == layout::TAG_NICHE {
             return Ok(match ptr_at(v, 0)? {
@@ -1775,13 +1782,13 @@ fn mul_hi(a: u64, b: u64) -> u64 {
 }
 
 // A target calling instance i of d.
-fn eval_target_of(i: &mut Inst, d: &mut Def) -> &mut Target {
-    &mut Target {
+fn eval_target_of(i: Mut<Inst>, d: Mut<Def>) -> Mut<Target> {
+    alloc_mut(Target {
         kind: codegen::T_INST,
         inst: Some(i),
         intrinsic: String::new(),
         type_args: Vec::new(),
         method: 0,
         def: d,
-    }
+    })
 }

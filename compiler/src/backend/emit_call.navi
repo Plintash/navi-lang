@@ -4,6 +4,7 @@
 //! the return.
 
 use crate::{
+    arena::Mut,
     backend::{abi, emit_ssa::*, fngen::*, frame::*, lower::*, machine::*},
     obj,
 };
@@ -12,8 +13,8 @@ impl FnGen {
     /// Stores (or loads back) the register arguments at their stack slots,
     /// before the frame is made (SP as at the entry).
     pub(crate) fn ssa_spill_args(&mut self, store: bool) {
-        let m = self.m;
-        let aregs = &self.g.ti.arg_regs;
+        let mut m = self.m;
+        let aregs = &self.g.r().ti.arg_regs;
         let first = self.first_arg();
         let mut k = 0;
         while k < self.sig.params.len() {
@@ -39,8 +40,8 @@ impl FnGen {
     /// calls are loaded from the stack, then the register entry (.r)
     /// follows.
     pub(crate) fn ssa_stack_entry(&mut self) {
-        let m = self.m;
-        let aregs = &self.g.ti.arg_regs;
+        let mut m = self.m;
+        let aregs = &self.g.r().ti.arg_regs;
         let first = self.first_arg();
         let mut k = 0;
         while k < self.sig.params.len() {
@@ -61,9 +62,9 @@ impl FnGen {
     /// At the register entry: parameters in memory get their register words
     /// stored home; the Arg values of the others are moved from their
     /// registers (a parallel copy).
-    pub(crate) fn ssa_entry_args(&mut self, sf: &crate::ssa::Func, b: &crate::ssa::Block) {
-        let m = self.m;
-        let aregs = &self.g.ti.arg_regs;
+    pub(crate) fn ssa_entry_args(&mut self, sf: Mut<crate::ssa::Func>, b: Mut<crate::ssa::Block>) {
+        let mut m = self.m;
+        let aregs = &self.g.r().ti.arg_regs;
         let first = self.first_arg();
         let mut k = 0;
         while k < self.sig.params.len() {
@@ -114,8 +115,8 @@ impl FnGen {
 
     /// An argument: from its register (moved at the entry), CTX (a
     /// closure's environment) or its stack slot.
-    pub(crate) fn ssa_arg(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_arg(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let l = (v.aux_int >> 1) as usize;
         // Moved from its register at the entry.
         if let Some(p) = self.param(l) {
@@ -145,8 +146,8 @@ impl FnGen {
 
     /// The return: the result to the caller (in registers or at RET), the
     /// defers run, the saved registers restored.
-    pub(crate) fn ssa_return(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_return(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let nargs = v.args.len();
         let size = self.size(self.ltypes[0]);
         let rw = self.sig.ret_words;
@@ -207,8 +208,8 @@ impl FnGen {
     /// Returns a result of rw words (size bytes) in V1, V2, as direct
     /// calls take it, and at the caller's slot unless that is 0 (callers
     /// through the stack entry give one).
-    pub(crate) fn ssa_return_regs(&mut self, v: &crate::ssa::Value, rw: i64, size: i64) {
-        let m = self.m;
+    pub(crate) fn ssa_return_regs(&mut self, v: Mut<crate::ssa::Value>, rw: i64, size: i64) {
+        let mut m = self.m;
         let nargs = v.args.len();
         // The words' sizes (an aggregate's last may be short).
         let ws = if size < 8 { size } else { 8 };
@@ -263,15 +264,15 @@ impl FnGen {
 
     /// A call: each argument where its descriptor's slot says (registers,
     /// the outgoing area), then the call as the descriptor's kind.
-    pub(crate) fn ssa_call(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_call(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let d = match &v.aux {
             crate::ssa::Aux::Call(d) => *d,
             _ => return,
         };
-        let mut code: Option<&mut crate::ssa::Value> = None;
-        let mut env: Option<&mut crate::ssa::Value> = None;
-        let mut vtable: Option<&mut crate::ssa::Value> = None;
+        let mut code: Option<Mut<crate::ssa::Value>> = None;
+        let mut env: Option<Mut<crate::ssa::Value>> = None;
+        let mut vtable: Option<Mut<crate::ssa::Value>> = None;
         // The register arguments are moved together at the end.
         let mut ds: Vec<Loc> = Vec::new();
         let mut ss: Vec<Loc> = Vec::new();
@@ -377,8 +378,8 @@ impl FnGen {
 
     /// A word of a tuple value: an allocation's pointer, an intrinsic's or a
     /// call's result words, a closure's environment.
-    pub(crate) fn ssa_select(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_select(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         let t = v.args[0];
         if v.ty == crate::ssa::T_MEM {
@@ -419,7 +420,7 @@ impl FnGen {
     /// Points RET at where the call v's result goes: the destination
     /// local itself when the builder chose so (aux_int: local + 1; the
     /// callee writes it only on returning), else the result buffer.
-    fn ssa_ret_addr(&mut self, v: &crate::ssa::Value) {
+    fn ssa_ret_addr(&mut self, v: Mut<crate::ssa::Value>) {
         if v.aux_int > 0 {
             self.local_addr(RET, (v.aux_int - 1) as usize);
         } else {

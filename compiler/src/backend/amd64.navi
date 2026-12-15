@@ -15,6 +15,7 @@
 //! 72, FP at 80, the return address at 88 and SP at 96.
 
 use crate::{
+    arena::{Mut, alloc_mut},
     backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RT_ABI, RtRoutines},
     enc::amd64::{
         self as e, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
@@ -61,7 +62,7 @@ pub struct Asm {
 }
 
 pub struct Amd64 {
-    a: &mut Asm,
+    a: Mut<Asm>,
     /// The Windows x64 C ABI (else System V).
     win64: bool,
     /// Where the function's (first) prologue starts (-1: none yet).
@@ -70,21 +71,21 @@ pub struct Amd64 {
     save_errors: bool,
 }
 
-pub fn new_machine(win64: bool) -> &mut Amd64 {
-    let a = &mut Asm {
+pub fn new_machine(win64: bool) -> Mut<Amd64> {
+    let a = alloc_mut(Asm {
         code: Vec::new(),
         labels: Vec::new(),
         fixups: Vec::new(),
         relocs: Vec::new(),
         calls: Vec::new(),
         tag: 0,
-    };
-    &mut Amd64 {
+    });
+    alloc_mut(Amd64 {
         a,
         win64,
         frame: -1,
         save_errors: false,
-    }
+    })
 }
 
 const REGS: [R; 54] = [
@@ -303,7 +304,7 @@ impl Asm {
             sec: obj::TEXT,
             off: self.code.len() as u32,
             kind,
-            sym: *sym,
+            sym: sym.clone(),
         });
     }
 
@@ -316,7 +317,7 @@ impl Asm {
             sec: obj::TEXT,
             off: at as u32,
             kind: obj::PC32,
-            sym: *sym,
+            sym: sym.clone(),
         });
     }
 
@@ -452,7 +453,7 @@ impl Asm {
             sec: obj::TEXT,
             off: (self.code.len() + i.imm_at()) as u32,
             kind: obj::CALL32,
-            sym: *sym,
+            sym: sym.clone(),
         });
         self.put(&i);
     }
@@ -463,7 +464,7 @@ impl Asm {
             sec: obj::TEXT,
             off: (self.code.len() + i.imm_at()) as u32,
             kind: obj::CALL32,
-            sym: *sym,
+            sym: sym.clone(),
         });
         self.put(&i);
         self.note_call();
@@ -565,7 +566,7 @@ impl Amd64 {
     /// Loads the C argument registers of a 6-argument internal routine
     /// (scan_heap) into rax, rsi, rdx, rcx, r8, r9.
     fn routine_args6(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         if self.win64 {
             a.mov_rr(RAX, RCX);
             a.mov_rr(RSI, RDX);
@@ -580,7 +581,7 @@ impl Amd64 {
 
     // dst = a op b for add, sub, and, or, xor and mul.
     fn alu(&mut self, op: lm::Op, d: R, x: R, y: R) {
-        let a = self.a;
+        let mut a = self.a;
         let commutes = op != lm::SUB;
         if d == x {
             self.alu2(op, d, y);
@@ -599,7 +600,7 @@ impl Amd64 {
     }
 
     fn alu2(&mut self, op: lm::Op, d: R, y: R) {
-        let a = self.a;
+        let mut a = self.a;
         if op == lm::ADD {
             a.add(d, y);
         } else if op == lm::SUB {
@@ -617,7 +618,7 @@ impl Amd64 {
 
     // Shifts: the count must be in cl (rcx is V2).
     fn shift(&mut self, ext: R, d: R, x: R, y: R) {
-        let a = self.a;
+        let mut a = self.a;
         if y == RCX && d == x && d != RCX {
             a.shift_cl(ext, d);
             return;
@@ -648,7 +649,7 @@ impl Amd64 {
     // destination; a signed division by -1 does not trap (x86's idiv
     // faults on MIN / -1): the quotient wraps, the remainder is 0.
     fn divide(&mut self, signed: bool, rem: bool, d: R, x: R, y: R) {
-        let a = self.a;
+        let mut a = self.a;
         let mut dv = y;
         if dv == RAX || dv == RDX {
             a.mov_rr(R9, dv);
@@ -695,7 +696,7 @@ impl Amd64 {
 
     // d = the high word of x * y (mul: rdx:rax = rax * y).
     fn mul_hi(&mut self, d: R, x: R, y: R) {
-        let a = self.a;
+        let mut a = self.a;
         let mut src = y;
         if src == RAX || src == RDX {
             a.mov_rr(R9, src);
@@ -794,10 +795,8 @@ impl Machine for Amd64 {
                 frame: -1,
             };
         }
-        let relocs = self.a.relocs;
-        self.a.relocs = Vec::new();
-        let calls = self.a.calls;
-        self.a.calls = Vec::new();
+        let relocs = std::mem::replace(&mut self.a.relocs, Vec::new());
+        let calls = std::mem::replace(&mut self.a.calls, Vec::new());
         Code {
             code: self.a.code.clone(),
             relocs,
@@ -975,7 +974,7 @@ impl Machine for Amd64 {
 
     // dst = c + x*y through a clobberable register (I2 or T1).
     fn mul_add(&mut self, dst: lm::Reg, x: lm::Reg, y: lm::Reg, c: lm::Reg) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let k = r(y);
@@ -1079,7 +1078,7 @@ impl Machine for Amd64 {
     }
 
     fn select_reg(&mut self, dst: lm::Reg, x: lm::Reg, y: lm::Reg, c: lm::Cond) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let k = r(y);
@@ -1120,7 +1119,7 @@ impl Machine for Amd64 {
 
     // Flips the sign bit through r9.
     fn fneg(&mut self, dst: lm::Reg, src: lm::Reg, f64: bool) {
-        let a = self.a;
+        let mut a = self.a;
         a.movq_from_x(R9, r(src), f64);
         a.btc(R9, if f64 { 63 } else { 31 });
         a.movq_to_x(r(dst), R9, f64);
@@ -1142,7 +1141,7 @@ impl Machine for Amd64 {
     // Unsigned values with the top bit set are halved (keeping the low
     // bit for rounding), converted and doubled.
     fn int_to_float(&mut self, f: lm::Reg, x: lm::Reg, signed: bool, f64: bool) {
-        let a = self.a;
+        let mut a = self.a;
         let fr = r(f);
         let n = r(x);
         if signed {
@@ -1170,7 +1169,7 @@ impl Machine for Amd64 {
     // 0x8000000000000000 for NaN and values out of range. Clobbers r9,
     // xmm14 and xmm15.
     fn float_to_int(&mut self, x: lm::Reg, f: lm::Reg, signed: bool, f64: bool) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(x);
         let fr = r(f);
         let done = a.new_label();
@@ -1273,7 +1272,7 @@ impl Machine for Amd64 {
         y: lm::Reg,
         ovf: LLabel,
     ) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let mut k = r(y);
@@ -1342,7 +1341,7 @@ impl Machine for Amd64 {
         if size != 8 {
             panic(`amd64: arith_ovf_imm of size ${size}`);
         }
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let acc = if d == n { d } else { R9 };
@@ -1357,7 +1356,7 @@ impl Machine for Amd64 {
     }
 
     fn farith(&mut self, op: lm::Op, dst: lm::Reg, x: lm::Reg, y: lm::Reg, f64: bool) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let k = r(y);
@@ -1386,7 +1385,7 @@ impl Machine for Amd64 {
     // equal" (both false for NaN), < and <= swap the operands, == needs ZF
     // and not PF, != ZF clear or PF.
     fn fcompare(&mut self, dst: lm::Reg, c: lm::Cond, x: lm::Reg, y: lm::Reg, f64: bool) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let k = r(y);
@@ -1429,7 +1428,7 @@ impl Machine for Amd64 {
         ret: i64,
     ) {
         let _ = ret;
-        let a = self.a;
+        let mut a = self.a;
         let win = self.win64;
         if sym.len() == 0 && r(fn_reg) != R11 {
             a.mov_rr(R11, r(fn_reg));
@@ -1439,8 +1438,8 @@ impl Machine for Amd64 {
         let mut base = RSP;
         if sys {
             a.mov_rr(R10, RSP);
-            a.store(8, RSP, R14, RT_ABI.g_c_sp);
-            a.load(8, RAX, R14, RT_ABI.g_c_stack);
+            a.store(8, RSP, R14, unsafe { RT_ABI.g_c_sp });
+            a.load(8, RAX, R14, unsafe { RT_ABI.g_c_stack });
             a.test(RAX, RAX);
             let same = a.new_label();
             a.jcc(CE, same);
@@ -1523,12 +1522,12 @@ impl Machine for Amd64 {
             a.load_gs32(R10, 0x68);
             // (Bit 32: saved, see std::rt::sched::last_error.)
             a.op_ri(true, e::BT_IMM8, 5, R10, 32, 1);
-            a.store(8, R10, R14, RT_ABI.g_last_error);
+            a.store(8, R10, R14, unsafe { RT_ABI.g_last_error });
         }
         if sys {
             // Back on the G's stack (r14, the G register, is kept by C).
-            a.load(8, RSP, R14, RT_ABI.g_c_sp);
-            a.store_zero(8, R14, RT_ABI.g_c_sp);
+            a.load(8, RSP, R14, unsafe { RT_ABI.g_c_sp });
+            a.store_zero(8, R14, unsafe { RT_ABI.g_c_sp });
         } else {
             self.add_rsp(reserve);
         }
@@ -1538,7 +1537,7 @@ impl Machine for Amd64 {
     }
 
     fn c_callback(&mut self, cb: &lm::CCallback) {
-        let a = self.a;
+        let mut a = self.a;
         let win = self.win64;
         // C's saved registers (rbx, r12-r15, rdi, rsi at rsp; xmm6-xmm15 at
         // rsp + 64), then the argument registers (integers at rsp + 224,
@@ -1576,7 +1575,7 @@ impl Machine for Amd64 {
         } else {
             self.c_callback_g(cb, bad);
         }
-        let a = self.a;
+        let mut a = self.a;
         let n = if cb.args.len() > 0 { cb.args.len() } else { 1 };
         let res = (8 * n) as i64;
         a.imm81(e::SUB, RSP, (res + 16 + 15) / 16 * 16);
@@ -1593,7 +1592,7 @@ impl Machine for Amd64 {
     }
 
     fn copy_words(&mut self, dst: lm::Reg, src: lm::Reg, n: i64) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let s = r(src);
         a.mov_imm(RCX, n);
@@ -1609,7 +1608,7 @@ impl Machine for Amd64 {
 
     // V1 (rax) is always the old value's register.
     fn atomic_cas(&mut self, size: i64, old: lm::Reg, new: lm::Reg, addr: lm::Reg) {
-        let a = self.a;
+        let mut a = self.a;
         if r(old) != RAX {
             panic("amd64: atomic_cas needs the old value in rax");
         }
@@ -1617,7 +1616,7 @@ impl Machine for Amd64 {
     }
 
     fn atomic_add(&mut self, size: i64, dst: lm::Reg, delta: lm::Reg, addr: lm::Reg) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         if d == r(addr) {
             panic("amd64: atomic_add into its address register");
@@ -1694,7 +1693,7 @@ impl RtRoutines for Amd64 {
     // rbp-32 so unwinding can walk through it. The unused slots and each
     // call's result area start zeroed (arm64's).
     fn run_defers(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.push(RBP);
         a.mov_rr(RBP, RSP);
         a.imm81(e::SUB, RSP, RUNDEFERS_FRAME);
@@ -1766,29 +1765,29 @@ impl RtRoutines for Amd64 {
     // the stub's SP in the G (fourth word), clears the G's limit and calls
     // sym; then moves SP and FP by the result and restores.
     fn morestack(&mut self, sym: &str, loc: &str) {
-        let a = self.a;
+        let mut a = self.a;
         a.push(RBP);
         a.mov_rr(RBP, RSP);
         a.imm81(e::SUB, RSP, 256);
         self.morestack_slots(true);
         // The G's fifth word counts the morestacks it is in (see arm64's).
         let nested = a.new_label();
-        a.load(8, RAX, R14, RT_ABI.g_ms_depth);
+        a.load(8, RAX, R14, unsafe { RT_ABI.g_ms_depth });
         a.lea(RCX, RAX, 1);
-        a.store(8, RCX, R14, RT_ABI.g_ms_depth);
+        a.store(8, RCX, R14, unsafe { RT_ABI.g_ms_depth });
         a.test(RAX, RAX);
         a.jcc(CNE, nested);
-        a.store(8, RSP, R14, RT_ABI.g_entry_sp);
-        a.store(8, R8, R14, RT_ABI.g_need); // the need (r8 = I1)
+        a.store(8, RSP, R14, unsafe { RT_ABI.g_entry_sp });
+        a.store(8, R8, R14, unsafe { RT_ABI.g_need }); // the need (r8 = I1)
         a.bind(nested);
         a.store_zero(8, R14, 0);
         a.lea(R13, RSP, 240); // result slot: how far the stack moved
         a.op_sym(0x8D, R15, &loc.to_string());
         a.mov_imm(RDI, 0);
         a.call(&sym.to_string());
-        a.load(8, RCX, R14, RT_ABI.g_ms_depth);
+        a.load(8, RCX, R14, unsafe { RT_ABI.g_ms_depth });
         a.add_imm(RCX, -1);
-        a.store(8, RCX, R14, RT_ABI.g_ms_depth);
+        a.store(8, RCX, R14, unsafe { RT_ABI.g_ms_depth });
         a.load(8, RAX, RSP, 240);
         a.add(RSP, RAX);
         a.add(RBP, RAX);
@@ -1801,7 +1800,7 @@ impl RtRoutines for Amd64 {
     // xmm2-xmm5 (and 8 bytes keeping the stub's calls aligned), then a copy
     // of the return address under the pushed rbp: a frame record.
     fn poll_stub(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.imm81(e::SUB, RSP, 40);
         let mut k = 0;
         while k < 4 {
@@ -1824,7 +1823,7 @@ impl RtRoutines for Amd64 {
     }
 
     fn mstart(&mut self, sym: &str, loc: &str) {
-        let a = self.a;
+        let mut a = self.a;
         a.push(RBP);
         a.mov_rr(RBP, RSP);
         a.imm81(e::SUB, RSP, 64);
@@ -1839,7 +1838,7 @@ impl RtRoutines for Amd64 {
     // buf: S k at 8k, G at 72, FP at 80, the return address at 88, SP (the
     // caller's) at 96; returns 0.
     fn set_jmp(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         let buf = c_arg(self.win64, 0);
         a.store(8, RBX, buf, 0);
         a.store(8, R12, buf, 8);
@@ -1855,14 +1854,14 @@ impl RtRoutines for Amd64 {
 
     // buf saved by set_jmp, v the value set_jmp returns again.
     fn unw_jump(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.mov_rr(RBP, c_arg(self.win64, 1));
         a.mov_rr(RSP, c_arg(self.win64, 2));
         a.jmp_r(c_arg(self.win64, 0));
     }
 
     fn long_jmp(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         let buf = c_arg(self.win64, 0);
         a.mov_rr(RAX, c_arg(self.win64, 1));
         a.load(8, RBX, buf, 0);
@@ -1880,7 +1879,7 @@ impl RtRoutines for Amd64 {
     // arena index, as Go's spanOf). A leaf routine; rbx and r12 are pushed.
     fn scan_heap(&mut self) {
         self.routine_args6();
-        let a = self.a;
+        let mut a = self.a;
         // rax p, rsi hi, rdx index, rcx nidx, r8 limit, r9 offs.
         a.push(RBX);
         a.push(R12);
@@ -1955,7 +1954,7 @@ impl RtRoutines for Amd64 {
     // cleared with btr). A leaf routine; rbx, r12 and rbp are pushed.
     fn scan_heap_bits(&mut self) {
         self.routine_args6();
-        let a = self.a;
+        let mut a = self.a;
         // rax p, rsi m, rdx index, rcx nidx, r8 limit, r9 offs.
         a.push(RBX);
         a.push(R12);
@@ -2036,7 +2035,7 @@ impl RtRoutines for Amd64 {
     // one resumed (a new thread starts with it reserved below its stack
     // top, the G in its last word).
     fn swap_context(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         let save = c_arg(self.win64, 0);
         let load = c_arg(self.win64, 1);
         a.pop(RAX);
@@ -2078,7 +2077,7 @@ impl Amd64 {
     // register), whose stack the rest runs on; rbx keeps the C stack, r12
     // the M (navi code keeps both).
     fn c_callback_g(&mut self, cb: &lm::CCallback, bad: usize) {
-        let a = self.a;
+        let mut a = self.a;
         let win = self.win64;
         a.op_sym(0x8B, c_arg(win, 0), &"_navi_tls_key".to_string());
         if win {
@@ -2095,9 +2094,9 @@ impl Amd64 {
             R14,
             RAX,
             if cb.signal {
-                RT_ABI.m_gsignal
+                unsafe { RT_ABI.m_gsignal }
             } else {
-                RT_ABI.m_cb
+                unsafe { RT_ABI.m_cb }
             },
         );
         a.test(R14, R14);
@@ -2106,8 +2105,8 @@ impl Amd64 {
         a.mov_rr(R12, RAX);
         // Below C's frames: the callback G's system stack (G.c_stack: its
         // C calls and systemstack run there, as Go's g0 on a C thread).
-        a.store(8, RBX, R14, RT_ABI.g_c_stack);
-        a.load(8, RSP, R14, RT_ABI.g_cb_stack);
+        a.store(8, RBX, R14, unsafe { RT_ABI.g_c_stack });
+        a.load(8, RSP, R14, unsafe { RT_ABI.g_cb_stack });
         if cb.signal {
             // A fault's handler as the gsignal: on its stack already (a
             // Unix handler on the signal stack), on below; else from its
@@ -2126,7 +2125,7 @@ impl Amd64 {
 
     // c_callback from the arguments on: copied, the call, the result, back.
     fn c_callback_rest(&mut self, cb: &lm::CCallback, res: i64, bad: usize) {
-        let a = self.a;
+        let mut a = self.a;
         let win = self.win64;
         let saved: [R; 7] = [RBX, R12, R13, R14, R15, RDI, RSI];
         let mut k;

@@ -5,7 +5,11 @@
 //! only what differs for them, so a new kind of statement or rvalue is
 //! handled in one place.
 
-use crate::{mir::*, types::Type};
+use crate::{
+    arena::{Mut, Ref},
+    mir::*,
+    types::Type,
+};
 
 /// How a place is used.
 pub type Access = u8;
@@ -112,7 +116,7 @@ pub fn walk_term<V: Visitor>(v: &mut V, t: &Term) {
 }
 
 /// Every statement and terminator of f.
-pub fn walk_func<V: Visitor>(v: &mut V, f: &Func) {
+pub fn walk_func<V: Visitor>(v: &mut V, f: Mut<Func>) {
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
             walk_stmt(v, s);
@@ -144,7 +148,7 @@ pub trait Rewriter {
         l
     }
 
-    fn ty(&mut self, t: &Type) -> &Type {
+    fn ty(&mut self, t: Ref<Type>) -> Ref<Type> {
         t
     }
 
@@ -157,7 +161,7 @@ pub trait Rewriter {
     }
 
     /// The function a closure value is made of.
-    fn closure(&mut self, f: &mut Func) -> &mut Func {
+    fn closure(&mut self, f: Mut<Func>) -> Mut<Func> {
         f
     }
 }
@@ -364,13 +368,13 @@ impl Visitor for Operands {
 }
 
 pub fn stmt_operands(s: &Stmt) -> Vec<Operand> {
-    let v = &mut Operands { out: Vec::new() };
-    walk_stmt(v, s);
+    let mut v = Operands { out: Vec::new() };
+    walk_stmt(&mut v, s);
     v.out
 }
 
 pub fn term_operands(t: &Term) -> Vec<Operand> {
-    let v = &mut Operands { out: Vec::new() };
-    walk_term(v, t);
+    let mut v = Operands { out: Vec::new() };
+    walk_term(&mut v, t);
     v.out
 }

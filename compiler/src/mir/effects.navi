@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::Mut,
     mir::*,
     resolve::{self, Def, Node},
     syntax::ast::Item,
@@ -30,8 +31,8 @@ use crate::{
 // An effect: its name, what a function with it does (for errors), and
 // whether a call through a function value or dyn has it.
 struct Effect {
-    name: &str,
-    verb: &str,
+    name: &'static str,
+    verb: &'static str,
     unknown: bool,
 }
 
@@ -61,10 +62,10 @@ fn effect_named(name: &str) -> i64 {
 
 // What functions' effects come through ("": none), by effect.
 struct Check {
-    by_def: HashMap<u32, &mut Func>,
+    by_def: HashMap<u32, Mut<Func>>,
     // A trait method's bodies (its impls' and default) with their self
     // types' heads (crate::mir::escape::head; [-1]: any), by "trait.name".
-    impls: HashMap<String, Vec<(&mut Func, Vec<i64>)>>,
+    impls: HashMap<String, Vec<(Mut<Func>, Vec<i64>)>>,
     // By effect and func id: the reason (empty: none); in progress while
     // visited.
     memo: HashMap<String, String>,
@@ -74,7 +75,7 @@ struct Check {
 }
 
 // A function's #[forbid(...)]: the effects, and its note ("" if none).
-fn forbidden(d: &Def) -> (Vec<usize>, String, Vec<String>) {
+fn forbidden(d: Mut<Def>) -> (Vec<usize>, String, Vec<String>) {
     let mut effs: Vec<usize> = Vec::new();
     let mut note = String::new();
     let mut bad: Vec<String> = Vec::new();
@@ -97,7 +98,8 @@ fn forbidden(d: &Def) -> (Vec<usize>, String, Vec<String>) {
                 {
                     note = String::from_utf8_lossy(
                         crate::mir::expr::unquote(toks[i + 2].text).as_slice(),
-                    );
+                    )
+                    .into_owned();
                     i += 3;
                     continue;
                 }
@@ -115,7 +117,7 @@ fn forbidden(d: &Def) -> (Vec<usize>, String, Vec<String>) {
 }
 
 // Whether d is marked #[effect(e)].
-fn marked_effect(d: &Def, e: usize) -> bool {
+fn marked_effect(d: Mut<Def>, e: usize) -> bool {
     let attrs = match &d.node {
         Node::Item(Item::Fn(fd)) => fd.base.attrs.clone(),
         _ => return false,
@@ -138,13 +140,13 @@ fn marked_effect(d: &Def, e: usize) -> bool {
 /// crates compiled alone may block. A crate compiled alone (library): how
 /// each of its functions may block, by symbols::def_id, for its users.
 pub fn check(
-    info: &mut Info,
-    funcs: &Vec<&mut Func>,
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
     ext: &HashMap<String, String>,
     library: bool,
 ) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::new();
-    let mut marked: Vec<(&mut Func, Vec<usize>, String)> = Vec::new();
+    let mut marked: Vec<(Mut<Func>, Vec<usize>, String)> = Vec::new();
     for f in funcs.iter() {
         let d = match f.def {
             Some(d) => d,
@@ -154,7 +156,7 @@ pub fn check(
             continue;
         }
         if !d.krate.is_std && fn_attr(d, "effect") {
-            if let Some(col) = info.c {
+            if let Some(mut col) = info.c {
                 col.errorf(
                     d.file,
                     d.pos,
@@ -167,7 +169,7 @@ pub fn check(
         }
         let (effs, note, bad) = forbidden(d);
         for b in bad.iter() {
-            if let Some(col) = info.c {
+            if let Some(mut col) = info.c {
                 col.errorf(
                     d.file,
                     d.pos,
@@ -182,7 +184,7 @@ pub fn check(
     if marked.len() == 0 && !library {
         return out;
     }
-    let c = &mut Check {
+    let mut c = Check {
         by_def: HashMap::new(),
         impls: HashMap::new(),
         memo: HashMap::new(),
@@ -215,8 +217,7 @@ pub fn check(
                 if !c.impls.contains_key(&key) {
                     c.impls.insert(key.clone(), Vec::new());
                 }
-                let mut list = c.impls[&key];
-                list.push((*f, h));
+                c.impls.get_mut(&key).unwrap().push((*f, h));
             }
         }
     }
@@ -242,7 +243,7 @@ pub fn check(
                     why.clone(),
                 )
             };
-            if let Some(col) = info.c {
+            if let Some(mut col) = info.c {
                 col.errorf(d.file, d.pos, `${what}: ${chain}`.to_string());
             }
         }
@@ -271,7 +272,7 @@ pub fn check(
 // By block: whether the function may go on from it (it reaches a return, or
 // a loop: a function that never returns runs one); other blocks all end in
 // a call that does not return (a panic).
-fn going_on(f: &Func) -> Vec<bool> {
+fn going_on(f: Mut<Func>) -> Vec<bool> {
     let n = f.blocks.len();
     let lp = crate::mir::cfg::loop_blocks(f);
     let mut preds: Vec<Vec<usize>> = Vec::new();
@@ -311,7 +312,7 @@ fn going_on(f: &Func) -> Vec<bool> {
 
 // Whether d is an entry of the collector's allocator (std::rt::gc's alloc
 // and the like).
-fn allocator(d: &Def) -> bool {
+fn allocator(d: Mut<Def>) -> bool {
     if !d.name.starts_with("alloc") || !crate::mir::inline::in_runtime(d) {
         return false;
     }
@@ -321,7 +322,7 @@ fn allocator(d: &Def) -> bool {
     }
 }
 
-fn fn_attr(d: &Def, name: &str) -> bool {
+fn fn_attr(d: Mut<Def>, name: &str) -> bool {
     match &d.node {
         Node::Item(Item::Fn(fd)) => has_attr(&fd.base.attrs, name),
         _ => false,
@@ -330,7 +331,7 @@ fn fn_attr(d: &Def, name: &str) -> bool {
 
 impl Check {
     // How f may have effect e ("": it does not).
-    fn has(&mut self, e: usize, f: &Func) -> String {
+    fn has(&mut self, e: usize, f: Mut<Func>) -> String {
         let key = `${e}.${f.id}`.to_string();
         if let Some(r) = self.memo.get(&key) {
             return r.clone();
@@ -342,7 +343,7 @@ impl Check {
         why
     }
 
-    fn walk(&mut self, e: usize, f: &Func) -> String {
+    fn walk(&mut self, e: usize, f: Mut<Func>) -> String {
         let live = going_on(f);
         let mut bi = 0;
         while bi < f.blocks.len() {
@@ -388,7 +389,7 @@ impl Check {
     }
 
     // How a call in f through fn_op may have effect e.
-    fn call(&mut self, e: usize, f: &Func, fn_op: &Operand) -> String {
+    fn call(&mut self, e: usize, f: Mut<Func>, fn_op: &Operand) -> String {
         let heap = EFFECTS[e].name == "heap";
         if fn_op.is_place() || fn_op.constant().kind != C_FN {
             return if EFFECTS[e].unknown {
@@ -439,7 +440,7 @@ impl Check {
             if p.kind == resolve::DEF_TRAIT {
                 let key = `${p.id}.${d.name}`.to_string();
                 let list = match self.impls.get(&key) {
-                    Some(l) => *l,
+                    Some(l) => l.clone(),
                     None => return String::new(),
                 };
                 let ch = match r.self_ty {

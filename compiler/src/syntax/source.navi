@@ -1,6 +1,9 @@
 //! Source files, positions and diagnostics.
 
-use crate::syntax::token::Token;
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    syntax::token::Token,
+};
 
 /// A byte offset into a source file.
 pub type Pos = i32;
@@ -17,14 +20,14 @@ pub struct File {
     directives: Vec<Directive>,
     /// Code a derive macro generated: where its positions are in the
     /// user's file (crate::derive).
-    pub origin: Option<&Origin>,
+    pub origin: Option<Ref<Origin>>,
 }
 
 /// Where generated code comes from: bytes start..end of it come from
 /// position pos in file (the innermost span holds); the rest from at (the
 /// #[derive(...)] attribute).
 pub struct Origin {
-    pub file: &File,
+    pub file: Ref<File>,
     pub at: Pos,
     pub spans: Vec<(Pos, Pos, Pos)>,
     /// What generated it (derive X for T), for notes.
@@ -108,7 +111,7 @@ impl std::fmt::Display for Position {
 }
 
 impl File {
-    pub fn new(name: &str, src: String) -> &File {
+    pub fn new(name: &str, src: String) -> Ref<File> {
         let mut lines = Vec::new();
         lines.push(0);
         let b = src.as_bytes();
@@ -120,48 +123,48 @@ impl File {
             i += 1;
         }
         let directives = parse_directives(src.as_str());
-        &File {
+        alloc(File {
             name: name.to_string(),
             src,
             lines,
             directives,
             origin: None,
-        }
+        })
     }
 
     /// Code a derive macro generated (positions map through origin).
-    pub fn generated(name: &str, src: String, origin: &Origin) -> &File {
+    pub fn generated(name: &str, src: String, origin: Ref<Origin>) -> Ref<File> {
         let f = File::new(name, src);
-        &File {
+        alloc(File {
             name: f.name.clone(),
             src: f.src.clone(),
             lines: f.lines.clone(),
             directives: Vec::new(),
             origin: Some(origin),
-        }
+        })
     }
 
     /// A file known by its line starts only (from a crate's export data,
     /// crate::navih: positions in it still give lines; it has no text).
-    pub fn with_lines(name: &str, lines: Vec<Pos>) -> &File {
-        &File {
+    pub fn with_lines(name: &str, lines: Vec<Pos>) -> Ref<File> {
+        alloc(File {
             name: name.to_string(),
             src: String::new(),
             lines,
             directives: Vec::new(),
             origin: None,
-        }
+        })
     }
 
     /// The same for generated code (export data keeps where it comes from).
-    pub fn with_lines_origin(name: &str, lines: Vec<Pos>, origin: &Origin) -> &File {
-        &File {
+    pub fn with_lines_origin(name: &str, lines: Vec<Pos>, origin: Ref<Origin>) -> Ref<File> {
+        alloc(File {
             name: name.to_string(),
             src: String::new(),
             lines,
             directives: Vec::new(),
             origin: Some(origin),
-        }
+        })
     }
 
     /// Whether line directives say where its lines come from.
@@ -317,16 +320,16 @@ pub struct Diagnostic {
 
 /// The diagnostics of one file.
 pub struct Errors {
-    pub file: &File,
+    pub file: Ref<File>,
     pub diags: Vec<Diagnostic>,
 }
 
 impl Errors {
-    pub fn new(file: &File) -> &mut Errors {
-        &mut Errors {
+    pub fn new(file: Ref<File>) -> Mut<Errors> {
+        alloc_mut(Errors {
             file,
             diags: Vec::new(),
-        }
+        })
     }
 
     pub fn add(&mut self, pos: Pos, msg: String) {
@@ -358,7 +361,7 @@ mod tests {
     use super::*;
 
     // The position of the line of src starting with s.
-    fn at(f: &File, src: &str, s: &str) -> String {
+    fn at(f: Ref<File>, src: &str, s: &str) -> String {
         let k = src.find(`\n${s}`.to_string().as_str()).unwrap() + 1;
         f.position(k as Pos).to_string()
     }

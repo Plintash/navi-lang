@@ -69,7 +69,7 @@ impl Json {
     }
 
     /// The value at a path of keys.
-    pub fn at(&self, keys: &[&str]) -> Option<&Json> {
+    pub fn at<'a>(&'a self, keys: &[&str]) -> Option<&'a Json> {
         let mut cur = self;
         for k in keys.iter() {
             cur = cur.get(*k)?;
@@ -156,7 +156,7 @@ fn write(v: &Json, out: &mut String) {
     }
 }
 
-const HEX: &str = "0123456789abcdef";
+const HEX: &'static str = "0123456789abcdef";
 
 fn write_str(s: &str, out: &mut String) {
     out.push('"');
@@ -198,12 +198,12 @@ pub fn parse(s: &str) -> Result<Json, String> {
     Ok(v)
 }
 
-struct P {
-    b: &[u8],
+struct P<'a> {
+    b: &'a [u8],
     i: usize,
 }
 
-impl P {
+impl<'a> P<'a> {
     fn err(&self, msg: &str) -> String {
         `json: ${msg} at offset ${self.i}`.to_string()
     }
@@ -338,11 +338,11 @@ impl P {
         }
         let t = String::from_utf8_lossy(&self.b[start..self.i]);
         if !float {
-            if let Ok(n) = t.parse::<i64>() {
+            if let Ok(n) = t.as_ref().parse::<i64>() {
                 return Ok(Json::Int(n));
             }
         }
-        match t.parse::<f64>() {
+        match t.as_ref().parse::<f64>() {
             Ok(f) => Ok(Json::Num(f)),
             Err(_) => Err(self.err("bad number")),
         }
@@ -419,7 +419,7 @@ impl P {
                 _ => return Err(self.err("bad escape")),
             }
         }
-        Ok(String::from_utf8_lossy(out.as_slice()))
+        Ok(String::from_utf8_lossy(out.as_slice()).into_owned())
     }
 }
 

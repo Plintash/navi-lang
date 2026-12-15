@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     backend::{
         abi::{self, C_MEM, C_NONE, C_ONE, C_TWO, Class, int_ty},
         fngen::FnGen,
@@ -33,9 +34,9 @@ struct Agg {
 }
 
 struct Builder {
-    fg: &mut FnGen,
-    mf: &mut MFunc,
-    f: &mut ssa::Func,
+    fg: Mut<FnGen>,
+    mf: Mut<MFunc>,
+    f: Mut<ssa::Func>,
     /// By MIR local: its first variable (-1: in memory).
     var_of: Vec<i32>,
     /// By MIR local: a variable of two words.
@@ -46,19 +47,19 @@ struct Builder {
     /// By variable: its type. Variable 0 is the memory.
     var_ty: Vec<Ty>,
     /// The SSA block starting each MIR block.
-    blocks: Vec<&mut Block>,
-    cur: Option<&mut Block>,
+    blocks: Vec<Mut<Block>>,
+    cur: Option<Mut<Block>>,
     /// The current block's definitions, by variable.
-    defs: Vec<Option<&mut Value>>,
+    defs: Vec<Option<Mut<Value>>>,
     touched: Vec<usize>,
     /// Each block's last definitions: by block id the first entry (index +
     /// 1), entries (variable, value, next) chained (a block defines few
     /// variables: searched linearly).
     end_head: Vec<u32>,
-    end_defs: Vec<(usize, &mut Value, u32)>,
-    fwd: Vec<&mut Value>,
+    end_defs: Vec<(usize, Mut<Value>, u32)>,
+    fwd: Vec<Mut<Value>>,
     /// Forward references made, put at the start of their blocks at the end.
-    head: Vec<&mut Value>,
+    head: Vec<Mut<Value>>,
     /// Why the function cannot be built ("" if it can).
     fail: String,
     /// The defer records made so far.
@@ -103,12 +104,13 @@ pub fn counts() -> (usize, usize) {
 
 /// Builds f's SSA form; Err with the reason when it has something the SSA
 /// backend does not handle yet.
-pub fn build(fg: &mut FnGen) -> Result<&mut ssa::Func, String> {
-    let mf = fg.f;
-    let b = &mut Builder {
-        fg,
+pub fn build(fg: &mut FnGen) -> Result<Mut<ssa::Func>, String> {
+    let fg_h = Mut::from_mut(fg);
+    let mf = fg_h.f;
+    let mut b = Builder {
+        fg: fg_h,
         mf,
-        f: ssa::new_func_in(mf.name.clone(), fg.g.ssa_cache),
+        f: ssa::new_func_in(mf.name.clone(), fg_h.g.ssa_cache),
         var_of: Vec::new(),
         pair: Vec::new(),
         agg_of: Vec::new(),
@@ -221,7 +223,7 @@ impl Builder {
         self.resolve();
         // The forward references (now phis, copies and constants) go first
         // in their blocks.
-        let mut heads: Vec<Vec<&mut Value>> = Vec::new();
+        let mut heads: Vec<Vec<Mut<Value>>> = Vec::new();
         for _ in self.f.blocks.iter() {
             heads.push(Vec::new());
         }
@@ -250,9 +252,9 @@ impl Builder {
         }
         i = 0;
         while i < self.f.blocks.len() {
-            let b = self.f.blocks[i];
+            let mut b = self.f.blocks[i];
             if heads[i].len() > 0 {
-                let mut vs: Vec<&mut Value> = Vec::new();
+                let mut vs: Vec<Mut<Value>> = Vec::new();
                 for x in heads[i].iter() {
                     if x.op == ssa::OP_PHI {
                         vs.push(*x);
@@ -283,8 +285,8 @@ impl Builder {
     // --- Variables -----------------------------------------------------------
 
     /// t's class (abi::class).
-    fn class(&mut self, t: &Type) -> Class {
-        abi::class(self.fg, t)
+    fn class(&mut self, t: Ref<Type>) -> Class {
+        abi::class(self.fg.m(), t)
     }
 
     /// Whether a local is a variable of two words.
@@ -392,7 +394,7 @@ impl Builder {
         }
     }
 
-    fn start(&mut self, b: &mut Block) {
+    fn start(&mut self, b: Mut<Block>) {
         self.cur = Some(b);
         for v in self.touched.iter() {
             self.defs[*v] = None;
@@ -400,14 +402,14 @@ impl Builder {
         self.touched.clear();
     }
 
-    fn set_var(&mut self, v: usize, x: &mut Value) {
+    fn set_var(&mut self, v: usize, x: Mut<Value>) {
         if self.defs[v].is_none() {
             self.touched.push(v);
         }
         self.defs[v] = Some(x);
     }
 
-    fn get_var(&mut self, v: usize) -> &mut Value {
+    fn get_var(&mut self, v: usize) -> Mut<Value> {
         if let Some(x) = self.defs[v] {
             return x;
         }
@@ -418,15 +420,15 @@ impl Builder {
     }
 
     /// A forward reference to v at the start of b.
-    fn fwdref(&mut self, b: &mut Block, v: usize) -> &mut Value {
-        let x = self.f.new_value(ssa::OP_FWDREF, self.var_ty[v], v as i64);
+    fn fwdref(&mut self, b: Mut<Block>, v: usize) -> Mut<Value> {
+        let mut x = self.f.new_value(ssa::OP_FWDREF, self.var_ty[v], v as i64);
         x.block = Some(b);
         self.head.push(x);
         self.fwd.push(x);
         x
     }
 
-    fn mem(&mut self) -> &mut Value {
+    fn mem(&mut self) -> Mut<Value> {
         self.get_var(0)
     }
 
@@ -445,15 +447,15 @@ impl Builder {
         self.cur = None;
     }
 
-    fn finish_plain(&mut self, to: &mut Block) {
-        let b = self.cur.unwrap();
+    fn finish_plain(&mut self, to: Mut<Block>) {
+        let mut b = self.cur.unwrap();
         b.kind = ssa::B_PLAIN;
         b.add_succ(to);
         self.end_block();
     }
 
     /// v's value at the end of b.
-    fn end_def(&mut self, b: &mut Block, v: usize) -> &mut Value {
+    fn end_def(&mut self, b: Mut<Block>, v: usize) -> Mut<Value> {
         let id = b.id as usize;
         while self.end_head.len() <= id {
             self.end_head.push(0);
@@ -475,7 +477,7 @@ impl Builder {
     /// Drops the blocks the entry does not reach (no phis exist yet, so
     /// predecessor lists may change).
     fn prune(&mut self) {
-        let f = self.f;
+        let mut f = self.f;
         let rpo = crate::ssa::dom::postorder_rev(f);
         if rpo.len() == f.blocks.len() {
             return;
@@ -485,11 +487,11 @@ impl Builder {
         for b in rpo.iter() {
             seen[b.id as usize] = true;
         }
-        let mut kept: Vec<&mut Block> = Vec::new();
+        let mut kept: Vec<Mut<Block>> = Vec::new();
         for bb in f.blocks.iter() {
-            let b = *bb;
+            let mut b = *bb;
             if seen[b.id as usize] {
-                let mut ps: Vec<&mut Block> = Vec::new();
+                let mut ps: Vec<Mut<Block>> = Vec::new();
                 for p in b.preds.iter() {
                     if seen[p.id as usize] {
                         ps.push(*p);
@@ -500,9 +502,9 @@ impl Builder {
                 continue;
             }
             for vv in b.values.iter() {
-                let v = *vv;
+                let mut v = *vv;
                 for aa in v.args.iter() {
-                    let a = *aa;
+                    let mut a = *aa;
                     a.uses -= 1;
                 }
                 v.args.clear();
@@ -510,7 +512,7 @@ impl Builder {
                 v.block = None;
             }
             b.values.clear();
-            if let Some(c) = b.control {
+            if let Some(mut c) = b.control {
                 c.uses -= 1;
             }
             b.control = None;
@@ -518,10 +520,10 @@ impl Builder {
         // Renumbered after resolve (end_defs are kept by the ids).
         f.blocks = kept;
         for xx in self.head.iter() {
-            let x = *xx;
+            let mut x = *xx;
             if !seen[x.block.unwrap().id as usize] {
                 for aa in x.args.iter() {
-                    let a = *aa;
+                    let mut a = *aa;
                     a.uses -= 1;
                 }
                 x.args.clear();
@@ -529,7 +531,7 @@ impl Builder {
             }
         }
         // Forward references of dropped blocks are not resolved.
-        let mut fw: Vec<&mut Value> = Vec::new();
+        let mut fw: Vec<Mut<Value>> = Vec::new();
         for x in self.fwd.iter() {
             if x.op == ssa::OP_FWDREF {
                 fw.push(*x);
@@ -542,7 +544,7 @@ impl Builder {
         let entry = self.f.entry.unwrap().id;
         let mut i = 0;
         while i < self.fwd.len() {
-            let x = self.fwd[i];
+            let mut x = self.fwd[i];
             i += 1;
             let b = x.block.unwrap();
             let v = x.aux_int as usize;
@@ -576,14 +578,14 @@ impl Builder {
 
     // --- Values --------------------------------------------------------------
 
-    fn value0(&mut self, op: ssa::Op, ty: Ty, aux_int: i64) -> &mut Value {
+    fn value0(&mut self, op: ssa::Op, ty: Ty, aux_int: i64) -> Mut<Value> {
         let v = self.f.new_value(op, ty, aux_int);
-        self.cur.unwrap().add(v);
+        self.cur.unwrap().m().add(v);
         v
     }
 
-    fn value1(&mut self, op: ssa::Op, ty: Ty, aux_int: i64, a: &mut Value) -> &mut Value {
-        let v = self.value0(op, ty, aux_int);
+    fn value1(&mut self, op: ssa::Op, ty: Ty, aux_int: i64, a: Mut<Value>) -> Mut<Value> {
+        let mut v = self.value0(op, ty, aux_int);
         v.add_arg(a);
         v
     }
@@ -593,49 +595,49 @@ impl Builder {
         op: ssa::Op,
         ty: Ty,
         aux_int: i64,
-        a: &mut Value,
-        b: &mut Value,
-    ) -> &mut Value {
-        let v = self.value1(op, ty, aux_int, a);
+        a: Mut<Value>,
+        b: Mut<Value>,
+    ) -> Mut<Value> {
+        let mut v = self.value1(op, ty, aux_int, a);
         v.add_arg(b);
         v
     }
 
-    fn cnst(&mut self, ty: Ty, x: i64) -> &mut Value {
+    fn cnst(&mut self, ty: Ty, x: i64) -> Mut<Value> {
         self.value0(ssa::OP_CONST, ty, x)
     }
 
-    fn local_addr(&mut self, l: usize) -> &mut Value {
+    fn local_addr(&mut self, l: usize) -> Mut<Value> {
         self.value0(ssa::OP_LOCALADDR, ssa::T_PTR, l as i64)
     }
 
-    fn off_ptr(&mut self, p: &mut Value, off: i64) -> &mut Value {
+    fn off_ptr(&mut self, p: Mut<Value>, off: i64) -> Mut<Value> {
         if off == 0 {
             return p;
         }
         self.value1(ssa::OP_OFFPTR, ssa::T_PTR, off, p)
     }
 
-    fn load(&mut self, ty: Ty, p: &mut Value) -> &mut Value {
+    fn load(&mut self, ty: Ty, p: Mut<Value>) -> Mut<Value> {
         let m = self.mem();
         self.value2(ssa::OP_LOAD, ty, 0, p, m)
     }
 
-    fn store(&mut self, p: &mut Value, x: &mut Value) {
+    fn store(&mut self, p: Mut<Value>, x: Mut<Value>) {
         let m = self.mem();
-        let s = self.value2(ssa::OP_STORE, ssa::T_MEM, 0, p, x);
+        let mut s = self.value2(ssa::OP_STORE, ssa::T_MEM, 0, p, x);
         s.add_arg(m);
         self.set_var(0, s);
     }
 
-    fn mem_op2(&mut self, op: ssa::Op, size: i64, a: &mut Value, b: &mut Value) {
+    fn mem_op2(&mut self, op: ssa::Op, size: i64, a: Mut<Value>, b: Mut<Value>) {
         let m = self.mem();
-        let s = self.value2(op, ssa::T_MEM, size, a, b);
+        let mut s = self.value2(op, ssa::T_MEM, size, a, b);
         s.add_arg(m);
         self.set_var(0, s);
     }
 
-    fn mem_op1(&mut self, op: ssa::Op, aux_int: i64, a: &mut Value) -> &mut Value {
+    fn mem_op1(&mut self, op: ssa::Op, aux_int: i64, a: Mut<Value>) -> Mut<Value> {
         let m = self.mem();
         let s = self.value2(op, ssa::T_MEM, aux_int, a, m);
         self.set_var(0, s);
@@ -645,11 +647,11 @@ impl Builder {
     // --- Places --------------------------------------------------------------
 
     /// The address of a place, its type and (unsized places) its metadata.
-    fn addr(&mut self, pl: &Place) -> (&mut Value, &Type, Option<&mut Value>) {
+    fn addr(&mut self, pl: &Place) -> (Mut<Value>, Ref<Type>, Option<Mut<Value>>) {
         let mut ty = self.fg.ltypes[pl.local];
         let mut start = 0;
-        let mut base: &mut Value;
-        let mut meta: Option<&mut Value> = None;
+        let mut base: Mut<Value>;
+        let mut meta: Option<Mut<Value>> = None;
         let v = self.var_of[pl.local];
         if self.agg_of[pl.local] >= 0 {
             // A split local's pointer field, dereferenced: from its
@@ -674,7 +676,8 @@ impl Builder {
             if two {
                 meta = Some(self.get_var(fv as usize + 1));
             }
-            ty = self.fg.reveal(self.fg.reveal(ft).el());
+            let ft_rev = self.fg.reveal(ft);
+            ty = self.fg.reveal(ft_rev.el());
             start = k + 1;
         } else if v >= 0 {
             if pl.proj.len() == 0 || pl.proj[0].kind != mir::P_DEREF {
@@ -741,7 +744,7 @@ impl Builder {
     }
 
     /// The value of a usize local (indexes).
-    fn local_word(&mut self, l: usize) -> &mut Value {
+    fn local_word(&mut self, l: usize) -> Mut<Value> {
         let v = self.var_of[l];
         if v >= 0 {
             return self.get_var(v as usize);
@@ -752,10 +755,10 @@ impl Builder {
 
     /// The fields' types of an aggregate type by variant (structs and
     /// tuples: one), none if it cannot be split.
-    fn agg_fields(&mut self, t: &Type) -> Option<(bool, Vec<Vec<&Type>>)> {
-        let mut out: Vec<Vec<&Type>> = Vec::new();
+    fn agg_fields(&mut self, t: Ref<Type>) -> Option<(bool, Vec<Vec<Ref<Type>>>)> {
+        let mut out: Vec<Vec<Ref<Type>>> = Vec::new();
         if t.kind == types::K_TUPLE {
-            let mut fs: Vec<&Type> = Vec::new();
+            let mut fs: Vec<Ref<Type>> = Vec::new();
             for e in t.elems.iter() {
                 fs.push(self.fg.reveal(*e));
             }
@@ -769,8 +772,9 @@ impl Builder {
         if ai.is_enum {
             let mut v = 0;
             while v < ai.variants.len() {
-                let mut fs: Vec<&Type> = Vec::new();
-                for ft in self.fg.g.field_types(t, v as i64).iter() {
+                let mut fs: Vec<Ref<Type>> = Vec::new();
+                let fts = self.fg.g.field_types(t, v as i64);
+                for ft in fts.iter() {
                     fs.push(self.fg.reveal(*ft));
                 }
                 out.push(fs);
@@ -778,8 +782,9 @@ impl Builder {
             }
             return Some((true, out));
         }
-        let mut fs: Vec<&Type> = Vec::new();
-        for ft in self.fg.g.field_types(t, -1).iter() {
+        let mut fs: Vec<Ref<Type>> = Vec::new();
+        let fts = self.fg.g.field_types(t, -1);
+        for ft in fts.iter() {
             fs.push(self.fg.reveal(*ft));
         }
         out.push(fs);
@@ -994,7 +999,7 @@ impl Builder {
     /// Whether a split local of type t may be loaded from memory: every
     /// variant's fields read (enums: the inactive ones' bits too, so no
     /// pointers among them).
-    fn loadable(&mut self, t: &Type) -> bool {
+    fn loadable(&mut self, t: Ref<Type>) -> bool {
         let (is_enum, vs) = match self.agg_fields(t) {
             Some(x) => x,
             None => return false,
@@ -1014,13 +1019,13 @@ impl Builder {
     }
 
     /// Loads a split local from memory at p (its type's layout).
-    fn load_agg(&mut self, l: usize, p: &mut Value) {
+    fn load_agg(&mut self, l: usize, p: Mut<Value>) {
         let t = self.fg.ltypes[l];
         let k = self.agg_of[l] as usize;
         let (is_enum, vs) = self.agg_fields(t).unwrap();
         if is_enum {
             let m = self.mem();
-            let d = self.value2(ssa::OP_DISCR, ssa::T_I64, 0, p, m);
+            let mut d = self.value2(ssa::OP_DISCR, ssa::T_I64, 0, p, m);
             d.aux = ssa::Aux::Ty(t);
             self.set_var(self.aggs[k].tag as usize, d);
         }
@@ -1100,7 +1105,7 @@ impl Builder {
     // --- Operands ------------------------------------------------------------
 
     /// The words of a register-class operand.
-    fn operand(&mut self, op: &Operand, c: &Class) -> (&mut Value, Option<&mut Value>) {
+    fn operand(&mut self, op: &Operand, c: &Class) -> (Mut<Value>, Option<Mut<Value>>) {
         if op.is_place() {
             let (fv, two) = self.field_var(op.place());
             if fv >= 0 {
@@ -1154,20 +1159,20 @@ impl Builder {
                 (self.cnst(c.t0, bits), None)
             }
             mir::C_STR | mir::C_BYTES | mir::C_FN | mir::C_STATIC => {
-                let w0 = self.value0(ssa::OP_CONSTSYM, c.t0, 0);
+                let mut w0 = self.value0(ssa::OP_CONSTSYM, c.t0, 0);
                 w0.aux = ssa::Aux::Cnst(k);
                 if c.kind == C_TWO {
                     if k.kind == mir::C_STR || k.kind == mir::C_BYTES {
                         return (w0, Some(self.cnst(ssa::T_I64, k.bytes.len() as i64)));
                     }
-                    let w1 = self.value0(ssa::OP_CONSTSYM, c.t1, 1);
+                    let mut w1 = self.value0(ssa::OP_CONSTSYM, c.t1, 1);
                     w1.aux = ssa::Aux::Cnst(k);
                     return (w0, Some(w1));
                 }
                 (w0, None)
             }
             mir::C_PARAM => {
-                let v = self.value0(ssa::OP_CONSTPARAM, c.t0, 0);
+                let mut v = self.value0(ssa::OP_CONSTPARAM, c.t0, 0);
                 v.aux = ssa::Aux::Cnst(k);
                 (v, None)
             }
@@ -1181,12 +1186,12 @@ impl Builder {
         }
     }
 
-    fn op_type(&mut self, op: &Operand) -> &Type {
+    fn op_type(&mut self, op: &Operand) -> Ref<Type> {
         self.fg.operand_type(op)
     }
 
     /// Stores the operand of type t at p (any class).
-    fn store_operand(&mut self, p: &mut Value, op: &Operand, t: &Type) {
+    fn store_operand(&mut self, p: Mut<Value>, op: &Operand, t: Ref<Type>) {
         let c = self.class(t);
         match c.kind {
             C_NONE => {}
@@ -1216,7 +1221,7 @@ impl Builder {
     }
 
     /// Assigns words to a place.
-    fn assign_words(&mut self, pl: &Place, c: &Class, w0: &mut Value, w1: Option<&mut Value>) {
+    fn assign_words(&mut self, pl: &Place, c: &Class, w0: Mut<Value>, w1: Option<Mut<Value>>) {
         let (fv, _) = self.field_var(pl);
         if fv >= 0 {
             self.set_var(fv as usize, w0);
@@ -1302,14 +1307,14 @@ impl Builder {
                     return;
                 }
                 let (p, ty, _) = self.addr(place);
-                let s = self.mem_op1(ssa::OP_SETDISCR, *variant as i64, p);
+                let mut s = self.mem_op1(ssa::OP_SETDISCR, *variant as i64, p);
                 s.aux = ssa::Aux::Ty(ty);
             }
             Stmt::Box { local, ty } => {
                 let ct = self.fg.conc(*ty);
                 let size = self.fg.g.lay_of(ct).size;
                 let m = self.mem();
-                let a = self.value1(ssa::OP_ALLOC, ssa::T_TUPLE, size, m);
+                let mut a = self.value1(ssa::OP_ALLOC, ssa::T_TUPLE, size, m);
                 a.aux = ssa::Aux::Ty(ct);
                 let p = self.value1(ssa::OP_SELECT, ssa::T_PTR, 0, a);
                 let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, a);
@@ -1323,11 +1328,11 @@ impl Builder {
             }
             Stmt::PushDefer { fn_op, args } => self.push_defer(fn_op, args),
             Stmt::PopDefer => {
-                let d = self.f.new_value(ssa::OP_POPDEFER, ssa::T_MEM, 0);
+                let mut d = self.f.new_value(ssa::OP_POPDEFER, ssa::T_MEM, 0);
                 d.args.clear();
                 let m = self.mem();
                 d.add_arg(m);
-                self.cur.unwrap().add(d);
+                self.cur.unwrap().m().add(d);
                 self.set_var(0, d);
             }
             _ => {}
@@ -1340,13 +1345,13 @@ impl Builder {
     /// method through dyn takes its code and context from the vtable and
     /// only the receiver's data pointer as its first argument.
     fn push_defer(&mut self, fn_op: &Operand, args: &Vec<Operand>) {
-        let dd = match abi::defer_record(self.fg, fn_op, args) {
+        let dd = match abi::defer_record(self.fg.m(), fn_op, args) {
             Some(x) => x,
             None => return,
         };
         let k = self.ndefers;
         self.ndefers += 1;
-        let rec = self.value0(ssa::OP_DEFERREC, ssa::T_PTR, k);
+        let mut rec = self.value0(ssa::OP_DEFERREC, ssa::T_PTR, k);
         rec.aux = ssa::Aux::Defer(dd);
         let mut first = 0;
         let (code, ctx) = if dd.virt {
@@ -1372,7 +1377,7 @@ impl Builder {
             (w0, w1.unwrap())
         } else {
             // A function: its code, no context.
-            let c = self.value0(ssa::OP_CONSTSYM, ssa::T_I64, 0);
+            let mut c = self.value0(ssa::OP_CONSTSYM, ssa::T_I64, 0);
             c.aux = ssa::Aux::Cnst(fn_op.constant());
             (c, self.cnst(ssa::T_PTR, 0))
         };
@@ -1397,7 +1402,7 @@ impl Builder {
             i += 1;
         }
         let m = self.mem();
-        let d = self.value2(ssa::OP_DEFER, ssa::T_MEM, k, rec, m);
+        let mut d = self.value2(ssa::OP_DEFER, ssa::T_MEM, k, rec, m);
         d.aux = ssa::Aux::Defer(dd);
         self.set_var(0, d);
     }
@@ -1406,14 +1411,15 @@ impl Builder {
     /// (#[track_caller]), else pos's.
     fn loc_ptr(
         &mut self,
-        file: Option<&crate::syntax::source::File>,
+        file: Option<Ref<crate::syntax::source::File>>,
         pos: crate::syntax::source::Pos,
-    ) -> &mut Value {
+    ) -> Mut<Value> {
         if self.fg.inst.track_caller && !self.mf.closure {
             return self.value0(ssa::OP_CALLERLOC, ssa::T_PTR, 0);
         }
-        let l = self.fg.g.loc(file, pos, self.mf.arg_text(file, pos));
-        let v = self.value0(ssa::OP_SYMADDR, ssa::T_PTR, 0);
+        let mf = self.mf;
+        let l = self.fg.g.loc(file, pos, mf.arg_text(file, pos));
+        let mut v = self.value0(ssa::OP_SYMADDR, ssa::T_PTR, 0);
         v.aux = ssa::Aux::Str(l);
         v
     }
@@ -1423,8 +1429,8 @@ impl Builder {
     /// in memory: a zero word).
     fn args_into(
         &mut self,
-        v: &mut Value,
-        d: &abi::CallDesc,
+        v: Mut<Value>,
+        d: Ref<abi::CallDesc>,
         fn_op: &Operand,
         args: &Vec<Operand>,
     ) {
@@ -1439,7 +1445,7 @@ impl Builder {
         }
     }
 
-    fn word_args(&mut self, v: &mut Value, a: &Operand, c: &Class) {
+    fn word_args(&mut self, mut v: Mut<Value>, a: &Operand, c: &Class) {
         match c.kind {
             C_NONE => {}
             C_MEM => {
@@ -1528,7 +1534,7 @@ impl Builder {
                     self.value1(ssa::OP_NOT, c.t0, 0, a)
                 } else {
                     let chk = if is_signed(t) && *checked { 3 } else { 0 };
-                    let v = self.value1(ssa::OP_NEG, c.t0, chk, a);
+                    let mut v = self.value1(ssa::OP_NEG, c.t0, chk, a);
                     v.pos = *pos;
                     v
                 };
@@ -1545,8 +1551,8 @@ impl Builder {
                 ops,
                 closure,
             } => {
-                let kind = &self.agg_kind(*kind);
-                if *kind == mir::AGG_CLOSURE {
+                let kind = self.agg_kind(*kind);
+                if kind == mir::AGG_CLOSURE {
                     // ops[0] is the environment's address (a local tuple, in
                     // the frame or a heap cell): its first word is unused
                     // (it held a dictionary: docs/mono.md), zeroed; the
@@ -1558,8 +1564,10 @@ impl Builder {
                     let z = self.cnst(ssa::T_I64, 0);
                     self.store(e, z);
                     let env = self.off_ptr(e, 8);
-                    let code = self.value0(ssa::OP_CLOSURECODE, ssa::T_I64, 0);
-                    code.aux = ssa::Aux::Str(self.fg.g.closure_sym(self.fg.grp, closure.unwrap()));
+                    let mut code = self.value0(ssa::OP_CLOSURECODE, ssa::T_I64, 0);
+                    let grp = self.fg.grp;
+                    let csym = self.fg.g.closure_sym(grp, closure.unwrap());
+                    code.aux = ssa::Aux::Str(csym);
                     self.assign_words(place, &c, code, Some(env));
                     return;
                 }
@@ -1570,7 +1578,7 @@ impl Builder {
                 let (p, _, _) = self.addr(place);
                 let aty = self.fg.conc(*ty);
                 let l = self.fg.g.lay_of(aty);
-                if *kind == mir::AGG_TUPLE {
+                if kind == mir::AGG_TUPLE {
                     let mut i = 0;
                     while i < ops.len() {
                         let q = self.off_ptr(p, l.fields[i]);
@@ -1578,9 +1586,9 @@ impl Builder {
                         self.store_operand(q, &ops[i], t);
                         i += 1;
                     }
-                } else if *kind == mir::AGG_ARRAY && all_zero(ops) {
+                } else if kind == mir::AGG_ARRAY && all_zero(ops) {
                     self.mem_op1(ssa::OP_ZERO, l.size, p);
-                } else if *kind == mir::AGG_ARRAY {
+                } else if kind == mir::AGG_ARRAY {
                     if ops.len() > 0 {
                         let stride = l.size / ops.len() as i64;
                         let mut i = 0;
@@ -1619,7 +1627,8 @@ impl Builder {
                                 let mut fi = 0;
                                 while fi < l.variants[*variant].len() && fi < fts.len() {
                                     let fo = l.variants[*variant][fi];
-                                    let fsz = self.fg.g.lay_of(self.fg.reveal(fts[fi])).size;
+                                    let ft_rev = self.fg.reveal(fts[fi]);
+                                    let fsz = self.fg.g.lay_of(ft_rev).size;
                                     if *w >= fo && *w < fo + fsz {
                                         inside = true;
                                     }
@@ -1631,7 +1640,7 @@ impl Builder {
                                 }
                             }
                         }
-                        let s = self.mem_op1(ssa::OP_SETDISCR, *variant as i64, p);
+                        let mut s = self.mem_op1(ssa::OP_SETDISCR, *variant as i64, p);
                         s.aux = ssa::Aux::Ty(aty);
                     }
                 }
@@ -1650,7 +1659,7 @@ impl Builder {
                 }
                 let (a, ty, _) = self.addr(p);
                 let m = self.mem();
-                let d = self.value2(ssa::OP_DISCR, c.t0, 0, a, m);
+                let mut d = self.value2(ssa::OP_DISCR, c.t0, 0, a, m);
                 d.aux = ssa::Aux::Ty(ty);
                 self.assign_words(place, &c, d, None);
             }
@@ -1689,7 +1698,7 @@ impl Builder {
                     t1: ssa::T_VOID,
                 };
                 let (a, _) = self.operand(x, &pc);
-                let vt = self.value0(ssa::OP_VTABLE, ssa::T_I64, (bi as i64) << 32 | si as i64);
+                let mut vt = self.value0(ssa::OP_VTABLE, ssa::T_I64, (bi as i64) << 32 | si as i64);
                 let key = codegen::dyn_site(self.mf, bi, si);
                 vt.aux = ssa::Aux::Str(self.fg.g.p.site_vtable(self.fg.inst, &key).sym.clone());
                 self.assign_words(place, &c, a, Some(vt));
@@ -1765,11 +1774,11 @@ impl Builder {
         op: mir::BinOp,
         x: &Operand,
         y: &Operand,
-        ty0: &Type,
+        ty0: Ref<Type>,
         pos: crate::syntax::source::Pos,
         checked: bool,
         dc: &Class,
-    ) -> &mut Value {
+    ) -> Mut<Value> {
         let t = self.fg.conc(ty0);
         if op == mir::OFFSET {
             let pc = Class {
@@ -1836,7 +1845,7 @@ impl Builder {
             mir::LT | mir::GT => (ssa::OP_LT, signed),
             _ => (ssa::OP_LE, signed),
         };
-        let v = if op == mir::GT || op == mir::GE {
+        let mut v = if op == mir::GT || op == mir::GE {
             self.value2(iop, dc.t0, aux, b, a)
         } else {
             self.value2(iop, dc.t0, aux, a, b)
@@ -1849,8 +1858,8 @@ impl Builder {
         &mut self,
         kind: mir::CastKind,
         x: &Operand,
-        from: &Type,
-        to: &Type,
+        from: Ref<Type>,
+        to: Ref<Type>,
         place: &Place,
         dc: &Class,
     ) {
@@ -1896,7 +1905,8 @@ impl Builder {
                 return;
             }
             mir::CAST_ENUM => {
-                let vs = self.fg.g.p.info.adts[&from.d().id].variants;
+                let ai = self.fg.g.p.info.adts[&from.d().id];
+                let vs = &ai.variants;
                 let mut neg = false;
                 for v in vs.iter() {
                     if v.discr < 0 {
@@ -1952,7 +1962,7 @@ impl Builder {
     }
 
     /// An integer of size bytes (signed or not) as type t.
-    fn int_conv(&mut self, a: &mut Value, signed: bool, size: i64, t: Ty) -> &mut Value {
+    fn int_conv(&mut self, a: Mut<Value>, signed: bool, size: i64, t: Ty) -> Mut<Value> {
         let ts = ty_bytes(t);
         if ts == size {
             if a.ty == t {
@@ -2013,17 +2023,19 @@ impl Builder {
                 }
             }
             Term::Return => {
-                let r = self.f.new_value(ssa::OP_RETURN, ssa::T_MEM, 0);
+                let mut r = self.f.new_value(ssa::OP_RETURN, ssa::T_MEM, 0);
                 let v = self.var_of[0];
                 if v >= 0 {
-                    r.add_arg(self.get_var(v as usize));
+                    let a0 = self.get_var(v as usize);
+                    r.add_arg(a0);
                     if self.two(0) {
-                        r.add_arg(self.get_var(v as usize + 1));
+                        let a1 = self.get_var(v as usize + 1);
+                        r.add_arg(a1);
                     }
                 }
                 let m = self.mem();
                 r.add_arg(m);
-                self.cur.unwrap().add(r);
+                self.cur.unwrap().m().add(r);
                 self.finish_exit(ssa::B_RET, r);
             }
             Term::Unreachable => {
@@ -2053,9 +2065,10 @@ impl Builder {
                 let fail = self.f.new_block(ssa::B_EXIT);
                 self.finish_if(c, self.blocks[*target], fail);
                 self.start(fail);
-                let p = self.f.new_value(ssa::OP_PANIC, ssa::T_MEM, 0);
-                if self.fg.cur_unw >= 0 {
-                    self.fg.unw_of.insert(p.id, self.fg.cur_unw);
+                let mut p = self.f.new_value(ssa::OP_PANIC, ssa::T_MEM, 0);
+                let unw = self.fg.cur_unw;
+                if unw >= 0 {
+                    self.fg.unw_of.insert(p.id, unw);
                 }
                 p.aux = ssa::Aux::Str(msg.clone());
                 p.pos = *pos;
@@ -2073,7 +2086,7 @@ impl Builder {
                 }
                 let m = self.mem();
                 p.add_arg(m);
-                self.cur.unwrap().add(p);
+                self.cur.unwrap().m().add(p);
                 self.finish_exit(ssa::B_EXIT, p);
             }
             Term::None => self.failf(`${self.mf.name}: block without terminator`.to_string()),
@@ -2093,8 +2106,8 @@ impl Builder {
         }
     }
 
-    fn finish_if(&mut self, c: &mut Value, yes: &mut Block, no: &mut Block) {
-        let b = self.cur.unwrap();
+    fn finish_if(&mut self, c: Mut<Value>, yes: Mut<Block>, no: Mut<Block>) {
+        let mut b = self.cur.unwrap();
         b.kind = ssa::B_IF;
         b.set_control(c);
         b.add_succ(yes);
@@ -2102,8 +2115,8 @@ impl Builder {
         self.end_block();
     }
 
-    fn finish_exit(&mut self, kind: ssa::BlockKind, m: &mut Value) {
-        let b = self.cur.unwrap();
+    fn finish_exit(&mut self, kind: ssa::BlockKind, m: Mut<Value>) {
+        let mut b = self.cur.unwrap();
         b.kind = kind;
         b.set_control(m);
         self.end_block();
@@ -2119,7 +2132,7 @@ impl Builder {
     ) {
         let dt = self.fg.place_type(dest);
         let dc = self.class(dt);
-        let mut site: Option<&mut codegen::Target> = None;
+        let mut site: Option<Mut<codegen::Target>> = None;
         if !fn_op.is_place() && fn_op.constant().kind == mir::C_FN {
             let tg = self.fg.g.p.site_target(self.fg.inst, fn_op.constant());
             site = Some(tg);
@@ -2143,7 +2156,7 @@ impl Builder {
         // A direct call returns a result of up to two words in registers
         // (as Go's register ABI, abi::ret_words): a tuple of the words and
         // the memory.
-        let d = abi::call(self.fg, fn_op, args, site, dt);
+        let d = abi::call(self.fg.m(), fn_op, args, site, dt);
         let nw = d.ret_words;
         // A result in memory going to a whole local in the frame is made
         // there: RET points at it (the callee copies its result there only
@@ -2155,20 +2168,21 @@ impl Builder {
             && self.var_of[dest.local] < 0
             && self.agg_of[dest.local] < 0
             && !self.mf.locals[dest.local].boxed;
-        let v = self.f.new_value(
+        let mut v = self.f.new_value(
             ssa::OP_CALL,
             if nw > 0 { ssa::T_TUPLE } else { ssa::T_MEM },
             if rvo { dest.local as i64 + 1 } else { 0 },
         );
         v.aux = ssa::Aux::Call(d);
         v.pos = pos;
-        if self.fg.cur_unw >= 0 {
-            self.fg.unw_of.insert(v.id, self.fg.cur_unw);
+        let unw = self.fg.cur_unw;
+        if unw >= 0 {
+            self.fg.unw_of.insert(v.id, unw);
         }
         self.args_into(v, d, fn_op, args);
         let m = self.mem();
         v.add_arg(m);
-        self.cur.unwrap().add(v);
+        self.cur.unwrap().m().add(v);
         if nw > 0 {
             let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, nw, v);
             self.set_var(0, m2);
@@ -2217,11 +2231,11 @@ impl Builder {
     /// word, comes back as one.
     fn c_call(
         &mut self,
-        site: Option<&mut codegen::Target>,
+        site: Option<Mut<codegen::Target>>,
         fn_op: &Operand,
         args: &Vec<Operand>,
         dest: &Place,
-        dt: &Type,
+        dt: Ref<Type>,
         dc: &Class,
         target: i64,
         pos: crate::syntax::source::Pos,
@@ -2230,8 +2244,8 @@ impl Builder {
             self.failf(`${self.mf.name}: a C function's result of ${dt}`.to_string());
             return;
         }
-        let d = abi::c_call(self.fg, fn_op, args, site, dt);
-        let v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, 0);
+        let d = abi::c_call(self.fg.m(), fn_op, args, site, dt);
+        let mut v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, 0);
         v.aux = ssa::Aux::Call(d);
         v.pos = pos;
         if fn_op.is_place() {
@@ -2246,7 +2260,7 @@ impl Builder {
         }
         let m = self.mem();
         v.add_arg(m);
-        self.cur.unwrap().add(v);
+        self.cur.unwrap().m().add(v);
         let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
         self.set_var(0, m2);
         if target < 0 || dt.kind == types::K_NEVER {
@@ -2268,16 +2282,16 @@ impl Builder {
     /// type), its block ended.
     fn intrinsic(
         &mut self,
-        tg: &codegen::Target,
+        tg: Mut<codegen::Target>,
         args: &Vec<Operand>,
         dest: &Place,
-        dt: &Type,
+        dt: Ref<Type>,
         dc: &Class,
         target: i64,
         pos: crate::syntax::source::Pos,
     ) -> bool {
         let name = tg.intrinsic.as_str();
-        let targ0: Option<&Type> = if tg.type_args.len() > 0 {
+        let targ0: Option<Ref<Type>> = if tg.type_args.len() > 0 {
             Some(tg.type_args[0])
         } else {
             None
@@ -2298,8 +2312,8 @@ impl Builder {
             t1: ssa::T_I64,
         };
         // The result's words (none: the arm assigned it, or there is none).
-        let mut res: Option<&mut Value> = None;
-        let mut res1: Option<&mut Value> = None;
+        let mut res: Option<Mut<Value>> = None;
+        let mut res1: Option<Mut<Value>> = None;
         match name {
             // Never return: the block ends with a trap.
             "unreachable" => {}
@@ -2338,7 +2352,7 @@ impl Builder {
                 let k = self.cnst(ssa::T_I64, if es == 0 { 1 } else { es });
                 let size = self.value2(ssa::OP_MUL, ssa::T_I64, 0, n, k);
                 let m = self.mem();
-                let a = self.value2(ssa::OP_ALLOCN, ssa::T_TUPLE, 0, size, m);
+                let mut a = self.value2(ssa::OP_ALLOCN, ssa::T_TUPLE, 0, size, m);
                 a.aux = ssa::Aux::Ty(t);
                 let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, a);
                 self.set_var(0, m2);
@@ -2369,7 +2383,8 @@ impl Builder {
             // type's name, as Rust's.)
             "type_id" => {
                 let t = self.fg.conc(targ0.unwrap());
-                let name = crate::symbols::new_canon().ty(t);
+                let mut canon = crate::symbols::new_canon();
+                let name = canon.ty(t);
                 let mut h: u64 = 0xcbf29ce484222325;
                 for c in name.as_bytes().iter() {
                     h = (h ^ *c as u64).wrapping_mul(0x100000001b3);
@@ -2431,7 +2446,7 @@ impl Builder {
                 } else {
                     ssa::OP_MEMFILL
                 };
-                let v = self.value2(op, ssa::T_MEM, 0, d, x);
+                let mut v = self.value2(op, ssa::T_MEM, 0, d, x);
                 v.add_arg(n);
                 let m = self.mem();
                 v.add_arg(m);
@@ -2454,7 +2469,7 @@ impl Builder {
                 if size < 8 {
                     aux = aux | size;
                 }
-                let v = self.value1(op, ssa::T_TUPLE, aux, p);
+                let mut v = self.value1(op, ssa::T_TUPLE, aux, p);
                 let mut k = 1;
                 while k < args.len() {
                     let (x, _) = self.operand(&args[k], &ic);
@@ -2498,7 +2513,7 @@ impl Builder {
                 } else {
                     ssa::OP_SUBB
                 };
-                let t = self.value2(op, ssa::T_TUPLE, 0, a, b);
+                let mut t = self.value2(op, ssa::T_TUPLE, 0, a, b);
                 t.add_arg(c);
                 let w = self.value1(ssa::OP_SELECT, ssa::T_I64, 0, t);
                 let k = self.value1(ssa::OP_SELECT, ssa::T_BOOL, 1, t);
@@ -2646,14 +2661,14 @@ impl Builder {
     }
 
     /// The address of a symbol as a value of type ty.
-    fn sym_addr(&mut self, ty: Ty, sym: String) -> &mut Value {
-        let v = self.value0(ssa::OP_SYMADDR, ty, 0);
+    fn sym_addr(&mut self, ty: Ty, sym: String) -> Mut<Value> {
+        let mut v = self.value0(ssa::OP_SYMADDR, ty, 0);
         v.aux = ssa::Aux::Str(sym);
         v
     }
 
     /// x as type t (a pointer as an integer, or the same).
-    fn retype(&mut self, x: &mut Value, t: Ty) -> &mut Value {
+    fn retype(&mut self, x: Mut<Value>, t: Ty) -> Mut<Value> {
         if x.ty == t {
             return x;
         }
@@ -2668,9 +2683,9 @@ impl Builder {
         args: &Vec<Operand>,
         ret: i64,
         pos: crate::syntax::source::Pos,
-    ) -> &mut Value {
-        let d = abi::c_routine(self.fg, sym, args, ret);
-        let v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, ret);
+    ) -> Mut<Value> {
+        let d = abi::c_routine(self.fg.m(), sym, args, ret);
+        let mut v = self.f.new_value(ssa::OP_CCALL, ssa::T_TUPLE, ret);
         v.aux = ssa::Aux::Call(d);
         v.pos = pos;
         let mut i = 0;
@@ -2681,7 +2696,7 @@ impl Builder {
         }
         let m = self.mem();
         v.add_arg(m);
-        self.cur.unwrap().add(v);
+        self.cur.unwrap().m().add(v);
         let m2 = self.value1(ssa::OP_SELECT, ssa::T_MEM, 1, v);
         self.set_var(0, m2);
         v
@@ -2690,7 +2705,7 @@ impl Builder {
     /// A C argument as a word: an integer extended to 64 bits (as its
     /// signedness), a float as is (a variadic one a double, C's default
     /// promotion), something else of 1, 2, 4 or 8 bytes as an integer.
-    fn c_arg(&mut self, a: &Operand, c: &Class, variadic: bool) -> &mut Value {
+    fn c_arg(&mut self, a: &Operand, c: &Class, variadic: bool) -> Mut<Value> {
         let at = self.op_type(a);
         if c.kind == C_ONE {
             let (w, _) = self.operand(a, c);
@@ -2730,10 +2745,10 @@ impl Builder {
 
     /// Stores the nw words an aggregate result came in (the tuple call) at
     /// dest, or splits them into its variables through the result buffer.
-    fn words_to(&mut self, dest: &Place, dt: &Type, call: &mut Value, nw: i64) {
+    fn words_to(&mut self, dest: &Place, dt: Ref<Type>, call: Mut<Value>, nw: i64) {
         let size = self.fg.size(dt);
         let (mask, _) = self.fg.ptr_mask(dt);
-        let mut ws: Vec<&mut Value> = Vec::new();
+        let mut ws: Vec<Mut<Value>> = Vec::new();
         let mut k = 0;
         while k < nw {
             let n = if size - 8 * k < 8 { size - 8 * k } else { 8 };
@@ -2767,13 +2782,13 @@ impl Builder {
     }
 
     /// Copies the call result buffer to dest.
-    fn result_to(&mut self, dest: &Place, dt: &Type, dc: &Class) {
+    fn result_to(&mut self, dest: &Place, dt: Ref<Type>, dc: &Class) {
         let r = self.value0(ssa::OP_RESADDR, ssa::T_PTR, 0);
         self.copy_to(dest, dt, dc, r);
     }
 
     /// Copies the dt at r to dest.
-    fn copy_to(&mut self, dest: &Place, dt: &Type, dc: &Class, r: &mut Value) {
+    fn copy_to(&mut self, dest: &Place, dt: Ref<Type>, dc: &Class, r: Mut<Value>) {
         self.barrier(dest);
         if dest.proj.len() == 0 && self.agg_of[dest.local] >= 0 {
             self.load_agg(dest.local, r);
@@ -2895,9 +2910,9 @@ fn mark_op(bad: &mut Vec<bool>, x: &Operand) {
 }
 
 /// Moves a block's phis before its other values.
-fn phis_first(b: &mut Block) {
-    let mut phis: Vec<&mut Value> = Vec::new();
-    let mut rest: Vec<&mut Value> = Vec::new();
+fn phis_first(mut b: Mut<Block>) {
+    let mut phis: Vec<Mut<Value>> = Vec::new();
+    let mut rest: Vec<Mut<Value>> = Vec::new();
     for v in b.values.iter() {
         if v.op == ssa::OP_PHI {
             phis.push(*v);
@@ -2928,12 +2943,12 @@ fn canon(t: Ty, x: i64) -> i64 {
     }
 }
 
-fn is_signed(t: &Type) -> bool {
+fn is_signed(t: Ref<Type>) -> bool {
     t.kind == types::K_INT && types::int_signed(t.int)
 }
 
 /// Whether cloning a t is a bitwise copy.
-fn copy_clone(t: &Type) -> bool {
+fn copy_clone(t: Ref<Type>) -> bool {
     let k = t.kind;
     match k {
         types::K_INT

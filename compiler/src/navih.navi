@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut, alloc_str},
     sha256,
     syntax::{
         ast::*,
@@ -228,9 +229,8 @@ impl Dec {
         }
     }
 
-    pub fn s_str(&mut self) -> &str {
-        let s = self.s();
-        s.as_str()
+    pub fn s_str(&mut self) -> &'static str {
+        alloc_str(self.s())
     }
 
     /// The index of a node read before, if the next one is a reference to
@@ -244,26 +244,26 @@ impl Dec {
     }
 
     /// A function's body (see Enc::fn_body) and whether it was left out.
-    pub fn fn_body(&mut self) -> (Option<&Expr>, bool) {
+    pub fn fn_body(&mut self) -> (Option<Ref<Expr>>, bool) {
         match self.u() {
             0 => (None, false),
-            1 => (Some(Expr::codec_dec_ref(self)), false),
+            1 => (Some(Expr::codec_dec_ref(self).as_ref()), false),
             _ => {
                 let lbrace = self.pos();
                 let rbrace = self.pos();
-                let blk = &mut Block {
+                let blk = alloc_mut(Block {
                     lbrace,
                     rbrace,
                     is_unsafe: false,
                     stmts: Vec::new(),
                     tail: None,
-                };
+                });
                 let id = self.id();
                 (
-                    Some(&Expr {
+                    Some(alloc(Expr {
                         id,
                         kind: ExprKind::Block(blk),
-                    }),
+                    })),
                     true,
                 )
             }
@@ -275,7 +275,7 @@ pub fn dec_val_Token(d: &mut Dec) -> Token {
     let kind = d.k();
     let pos = d.i();
     let end = d.i();
-    let text = d.s_str();
+    let text = alloc_str(d.s());
     Token {
         kind,
         pos,
@@ -329,7 +329,7 @@ fn keep_items(items: &Vec<Item>, generic: bool, keep: &mut HashMap<u32, bool>) {
 const SMALL_BODY: usize = 80;
 
 // Whether f's body is small (and f may be inlined: not #[inline(never)]).
-fn small_body(f: &FnDecl) -> bool {
+fn small_body(f: Mut<FnDecl>) -> bool {
     let Some(b) = f.body else {
         return false;
     };
@@ -349,7 +349,7 @@ fn small_body(f: &FnDecl) -> bool {
 }
 
 // Whether attrs say #[inline] (not #[inline(never)]).
-fn inline_attr(attrs: &[&Attr]) -> bool {
+fn inline_attr(attrs: &Vec<Ref<Attr>>) -> bool {
     for a in attrs.iter() {
         if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
             for t in a.args.iter() {
@@ -365,7 +365,7 @@ fn inline_attr(attrs: &[&Attr]) -> bool {
 
 // Whether a function's body declares items (an impl there counts for the
 // whole program).
-fn has_items(f: &FnDecl) -> bool {
+fn has_items(f: Mut<FnDecl>) -> bool {
     let b = match f.body {
         Some(b) => b,
         None => return false,
@@ -373,7 +373,7 @@ fn has_items(f: &FnDecl) -> bool {
     let mut found = false;
     walk::inspect_expr(b, |v: Visit| -> bool {
         if let Visit::Stmt(s) = v {
-            if let Stmt::Item(_) = s {
+            if let Stmt::Item(_) = s.r() {
                 found = true;
             }
         }
@@ -382,7 +382,7 @@ fn has_items(f: &FnDecl) -> bool {
     found
 }
 
-fn has_impl_opt(t: Option<&Type>) -> bool {
+fn has_impl_opt(t: Option<Ref<Type>>) -> bool {
     match t {
         Some(x) => has_impl(x),
         None => false,
@@ -390,7 +390,7 @@ fn has_impl_opt(t: Option<&Type>) -> bool {
 }
 
 // Whether a type mentions impl Trait.
-fn has_impl(t: &Type) -> bool {
+fn has_impl(t: Ref<Type>) -> bool {
     match &t.kind {
         TypeKind::Impl { .. } => true,
         TypeKind::Ref { elem, .. } => has_impl(*elem),
@@ -435,12 +435,12 @@ fn has_impl(t: &Type) -> bool {
 }
 
 /// The export data of a crate's files (by path in the crate).
-pub fn encode(files: &HashMap<String, &SourceFile>) -> Vec<u8> {
+pub fn encode(files: &HashMap<String, Ref<SourceFile>>) -> Vec<u8> {
     encode_with(files, false)
 }
 
 /// encode, every body kept if all (to test the encoding).
-pub fn encode_with(files: &HashMap<String, &SourceFile>, all: bool) -> Vec<u8> {
+pub fn encode_with(files: &HashMap<String, Ref<SourceFile>>, all: bool) -> Vec<u8> {
     let mut keep: HashMap<u32, bool> = HashMap::new();
     let mut paths: Vec<String> = Vec::new();
     for (p, sf) in files.iter() {
@@ -453,7 +453,7 @@ pub fn encode_with(files: &HashMap<String, &SourceFile>, all: bool) -> Vec<u8> {
     for (p, sf) in files.iter() {
         by_name.insert(sf.file.name.clone(), p.clone());
     }
-    let out = &mut Enc {
+    let mut out = Enc {
         b: Vec::new(),
         seen: HashMap::new(),
         counts: Vec::new(),
@@ -464,7 +464,7 @@ pub fn encode_with(files: &HashMap<String, &SourceFile>, all: bool) -> Vec<u8> {
     out.u(paths.len() as u32);
     for p in paths.iter() {
         let sf = files[p];
-        let e = &mut Enc {
+        let mut e = Enc {
             b: Vec::new(),
             seen: HashMap::new(),
             counts: Vec::new(),
@@ -503,16 +503,17 @@ pub fn encode_with(files: &HashMap<String, &SourceFile>, all: bool) -> Vec<u8> {
         }
         e.u(sf.attrs.len() as u32);
         for a in sf.attrs.iter() {
-            a.codec_enc(e);
+            a.codec_enc(&mut e);
         }
         e.u(sf.items.len() as u32);
         for it in sf.items.iter() {
-            it.codec_enc(e);
+            it.codec_enc(&mut e);
         }
         out.s_str(p.as_str());
         out.u(e.ids);
         out.u(e.b.len() as u32);
         out.b.extend_from_slice(e.b.as_slice());
+        keep = e.keep;
     }
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(MAGIC.as_bytes());
@@ -523,7 +524,7 @@ pub fn encode_with(files: &HashMap<String, &SourceFile>, all: bool) -> Vec<u8> {
 
 /// A crate's files again from its export data, the crate's directory dir
 /// (resolve::Crate::dir) naming them (None: not export data, or damaged).
-pub fn decode(data: Vec<u8>, dir: &str) -> Option<HashMap<String, &SourceFile>> {
+pub fn decode(data: Vec<u8>, dir: &str) -> Option<HashMap<String, Ref<SourceFile>>> {
     let head = MAGIC.len() + 32;
     if data.len() < head || &data[0..MAGIC.len()] != MAGIC.as_bytes() {
         return None;
@@ -534,7 +535,7 @@ pub fn decode(data: Vec<u8>, dir: &str) -> Option<HashMap<String, &SourceFile>> 
     }
     // The files' parts and id ranges, then the parts decoded on several
     // threads.
-    let d = &mut Dec {
+    let mut d = Dec {
         b: body,
         at: 0,
         bad: false,
@@ -569,26 +570,27 @@ pub fn decode(data: Vec<u8>, dir: &str) -> Option<HashMap<String, &SourceFile>> 
         bases.push(b);
         b += *ids;
     }
-    let mut outs: Vec<Option<(&SourceFile, Option<&FileOrigin>)>> = Vec::new();
+    let mut outs_vec: Vec<Option<(Ref<SourceFile>, Option<Ref<FileOrigin>>)>> = Vec::new();
     for _ in parts.iter() {
-        outs.push(None);
+        outs_vec.push(None);
     }
+    let outs = alloc_mut(outs_vec);
     let all = d.b;
     crate::util::par_for(parts.len(), 1, |i| {
-        let (p, ids, from, to) = parts[i];
-        let fd = &mut Dec {
-            b: all[from..to].to_vec(),
+        let (p, ids, from, to) = &parts[i];
+        let mut fd = Dec {
+            b: all[*from..*to].to_vec(),
             at: 0,
             bad: false,
             seen: new_seen(),
             next: bases[i],
-            end: bases[i] + ids,
+            end: bases[i] + *ids,
         };
-        if let Some(x) = decode_file(fd, util::path_join(dir, p.as_str()).as_str()) {
-            outs[i] = Some(x);
+        if let Some(x) = decode_file(&mut fd, util::path_join(dir, p.as_str()).as_str()) {
+            outs.m()[i] = Some(x);
         }
     });
-    let mut out: HashMap<String, &SourceFile> = HashMap::new();
+    let mut out: HashMap<String, Ref<SourceFile>> = HashMap::new();
     let mut i = 0;
     while i < parts.len() {
         match outs[i] {
@@ -607,22 +609,22 @@ pub fn decode(data: Vec<u8>, dir: &str) -> Option<HashMap<String, &SourceFile>> 
                 Some(s) => *s,
                 None => return None,
             };
-            let o = &Origin {
+            let o = alloc(Origin {
                 file: src.file,
                 at: fo.at,
                 spans: fo.spans.clone(),
                 what: fo.what.clone(),
-            };
+            });
             let file =
                 File::with_lines_origin(sf.file.name.as_str(), sf.file.line_starts().clone(), o);
             out.insert(
                 parts[i].0.clone(),
-                &SourceFile {
+                alloc(SourceFile {
                     file,
                     attrs: sf.attrs.clone(),
                     items: sf.items.clone(),
                     own_syntax: sf.own_syntax.clone(),
-                },
+                }),
             );
         }
         i += 1;
@@ -639,7 +641,7 @@ struct FileOrigin {
 }
 
 // One file's part (see decode), and its origin if it is derived code.
-fn decode_file(d: &mut Dec, name: &str) -> Option<(&SourceFile, Option<&FileOrigin>)> {
+fn decode_file(d: &mut Dec, name: &str) -> Option<(Ref<SourceFile>, Option<Ref<FileOrigin>>)> {
     let nl = d.u() as usize;
     let mut lines: Vec<Pos> = Vec::with_capacity(nl);
     let mut prev = 0;
@@ -650,7 +652,7 @@ fn decode_file(d: &mut Dec, name: &str) -> Option<(&SourceFile, Option<&FileOrig
         i += 1;
     }
     let file = File::with_lines(name, lines);
-    let mut fo: Option<&FileOrigin> = None;
+    let mut fo: Option<Ref<FileOrigin>> = None;
     if d.u() == 1 {
         let path = d.s();
         let at = d.u() as Pos;
@@ -665,18 +667,18 @@ fn decode_file(d: &mut Dec, name: &str) -> Option<(&SourceFile, Option<&FileOrig
             spans.push((a, b, c));
             k += 1;
         }
-        fo = Some(&FileOrigin {
+        fo = Some(alloc(FileOrigin {
             path,
             at,
             what,
             spans,
-        });
+        }));
     }
     let na = d.u() as usize;
-    let mut attrs: Vec<&Attr> = Vec::with_capacity(na);
+    let mut attrs: Vec<Ref<Attr>> = Vec::with_capacity(na);
     i = 0;
     while i < na && !d.bad {
-        attrs.push(Attr::codec_dec_ref(d));
+        attrs.push(Attr::codec_dec_ref(d).as_ref());
         i += 1;
     }
     let ni = d.u() as usize;
@@ -690,40 +692,50 @@ fn decode_file(d: &mut Dec, name: &str) -> Option<(&SourceFile, Option<&FileOrig
         return None;
     }
     Some((
-        &SourceFile {
+        alloc(SourceFile {
             file,
             attrs,
             items,
             own_syntax: Vec::new(),
-        },
+        }),
         fo,
     ))
 }
 
 // The crates whose files come from their export data, by name (set before
 // the front end reads them).
-static mut PRELOADED: HashMap<String, HashMap<String, &SourceFile>> = HashMap::new();
+static PRELOADED: std::sync::Mutex<Option<HashMap<String, HashMap<String, Ref<SourceFile>>>>> =
+    std::sync::Mutex::new(None);
 
 /// Forgets the crates set to come from their export data.
 pub fn clear() {
-    PRELOADED = HashMap::new();
+    let mut g = PRELOADED.lock().unwrap();
+    *g = None;
 }
 
 /// Crate name's files are to come from export data.
-pub fn preload(name: &str, files: HashMap<String, &SourceFile>) {
-    PRELOADED.insert(name.to_string(), files);
+pub fn preload(name: &str, files: HashMap<String, Ref<SourceFile>>) {
+    let mut g = PRELOADED.lock().unwrap();
+    if g.is_none() {
+        *g = Some(HashMap::new());
+    }
+    g.as_mut().unwrap().insert(name.to_string(), files);
 }
 
 /// Crate name's files from its export data, if so set.
-pub fn preloaded(name: &str) -> Option<HashMap<String, &SourceFile>> {
-    match PRELOADED.get(&name.to_string()) {
-        Some(f) => Some(f.clone()),
+pub fn preloaded(name: &str) -> Option<HashMap<String, Ref<SourceFile>>> {
+    let g = PRELOADED.lock().unwrap();
+    match g.as_ref() {
+        Some(m) => match m.get(&name.to_string()) {
+            Some(f) => Some(f.clone()),
+            None => None,
+        },
         None => None,
     }
 }
 
 /// The export data stored under a crate's key (crate::libcache).
-pub fn load(key: &str, dir: &str) -> Option<HashMap<String, &SourceFile>> {
+pub fn load(key: &str, dir: &str) -> Option<HashMap<String, Ref<SourceFile>>> {
     let p = path(key)?;
     let data = std::fs::read(p.as_str()).ok()?;
     let out = decode(data, dir)?;
@@ -740,7 +752,7 @@ pub fn exists(key: &str) -> bool {
 }
 
 /// Stores a crate's export data under its key.
-pub fn store(key: &str, files: &HashMap<String, &SourceFile>) {
+pub fn store(key: &str, files: &HashMap<String, Ref<SourceFile>>) {
     let p = match path(key) {
         Some(p) => p,
         None => return,

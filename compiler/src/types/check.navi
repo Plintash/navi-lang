@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     resolve::{self, Crate, Def, Node},
     syntax::{ast, ast::Item},
     types::{collect::*, lower::*, *},
@@ -11,18 +12,18 @@ use crate::{
 /// Reports whether t counts as defined in crate cr for the orphan rule: a
 /// struct or enum of the crate, possibly behind & or &mut, or a dyn type of
 /// one of its traits.
-fn is_local(t: &Type, cr: &Crate) -> bool {
+fn is_local(t: Ref<Type>, cr: Mut<Crate>) -> bool {
     match t.kind {
-        K_ADT => std::ptr::eq(t.d().krate, cr),
+        K_ADT => t.d().krate.is_same(cr),
         K_REF => is_local(t.el(), cr),
-        K_DYN => t.bounds.len() > 0 && std::ptr::eq(t.bounds[0].trait_def().krate, cr),
+        K_DYN => t.bounds.len() > 0 && t.bounds[0].trait_def().krate.is_same(cr),
         _ => false,
     }
 }
 
 /// The type parameter t is, possibly behind & or &mut (fundamental, as
 /// Rust's): one no other type covers.
-fn uncovered_param(t: &Type) -> Option<&Type> {
+fn uncovered_param(t: Ref<Type>) -> Option<Ref<Type>> {
     match t.kind {
         K_PARAM => Some(t),
         K_REF => uncovered_param(t.el()),
@@ -30,7 +31,7 @@ fn uncovered_param(t: &Type) -> Option<&Type> {
     }
 }
 
-fn self_desc(s: &ast::SelfParam) -> &str {
+fn self_desc(s: Ref<ast::SelfParam>) -> &'static str {
     if s.is_ref && s.is_mut {
         return "&mut self";
     }
@@ -42,13 +43,13 @@ fn self_desc(s: &ast::SelfParam) -> &str {
 
 /// A struct or enum's field types, flattened (for the infinite size check).
 struct FieldTypes {
-    def: &mut Def,
-    types: Vec<&Type>,
+    def: Mut<Def>,
+    types: Vec<Ref<Type>>,
 }
 
 impl Collector {
     /// Reports duplicate fields and types of infinite size.
-    pub fn check_adt(&mut self, d: &mut Def) {
+    pub fn check_adt(&mut self, d: Mut<Def>) {
         let ai = self.adt(d);
         self.check_dup_fields(d, &ai.fields);
         for v in ai.variants.iter() {
@@ -61,7 +62,7 @@ impl Collector {
         }
     }
 
-    fn check_dup_fields(&mut self, d: &Def, fields: &Vec<&mut Field>) {
+    fn check_dup_fields(&mut self, d: Mut<Def>, fields: &Vec<Mut<Field>>) {
         let mut seen: HashMap<String, bool> = HashMap::new();
         for f in fields.iter() {
             if seen.contains_key(&f.name) {
@@ -80,7 +81,7 @@ impl Collector {
     fn contains_by_value(
         &mut self,
         ft: FieldTypes,
-        target: &Def,
+        target: Mut<Def>,
         on_stack: &mut HashMap<u32, bool>,
         depth: i32,
     ) -> bool {
@@ -101,8 +102,8 @@ impl Collector {
 
     fn type_contains(
         &mut self,
-        t: &Type,
-        target: &Def,
+        t: Ref<Type>,
+        target: Mut<Def>,
         on_stack: &mut HashMap<u32, bool>,
         depth: i32,
     ) -> bool {
@@ -142,7 +143,7 @@ impl Collector {
         }
     }
 
-    pub fn check_impl(&mut self, d: &mut Def) {
+    pub fn check_impl(&mut self, d: Mut<Def>) {
         let ii = self.impl_info(d);
         let n = impl_decl(d);
         if n.trait_path.is_none() {
@@ -178,8 +179,8 @@ impl Collector {
         // takes a local type among the self type and the trait's arguments,
         // and no type parameter uncovered before the first one (else
         // another crate could write an impl overlapping this one).
-        if !d.krate.is_std && !std::ptr::eq(ti.def.krate, d.krate) {
-            let mut tys: Vec<&Type> = Vec::new();
+        if !d.krate.is_std && !ti.def.krate.is_same(d.krate) {
+            let mut tys: Vec<Ref<Type>> = Vec::new();
             tys.push(ii.self_ty);
             for a in itr.args.iter() {
                 tys.push(*a);
@@ -245,7 +246,7 @@ impl Collector {
     /// #[caller_args] comes with #[track_caller].
     /// (The test driver used to check these, printing the first one
     /// wrong, without a position: build and the language server saw none.)
-    pub fn check_fn_attrs(&mut self, d: &mut Def) {
+    pub fn check_fn_attrs(&mut self, d: Mut<Def>) {
         let fd = match &d.node {
             Node::Item(Item::Fn(f)) => *f,
             _ => return,
@@ -296,7 +297,7 @@ impl Collector {
     }
 
     /// Reports whether a trait item has a default (body, value or type).
-    fn has_default(&self, it: &Def) -> bool {
+    fn has_default(&self, it: Mut<Def>) -> bool {
         match &it.node {
             Node::Item(Item::Fn(n)) => n.body.is_some(),
             Node::Item(Item::Const(n)) => n.value.is_some(),
@@ -307,7 +308,7 @@ impl Collector {
 
     /// Compares the receiver and parameter count of an impl method with the
     /// trait declaration; full signature comparison happens later.
-    fn check_method_shape(&mut self, imp: &Def, decl: &Def, trait_def: &Def) {
+    fn check_method_shape(&mut self, imp: Mut<Def>, decl: Mut<Def>, trait_def: Mut<Def>) {
         let is = fn_decl(imp);
         let ds = fn_decl(decl);
         match (is.self_param, ds.self_param) {
@@ -332,12 +333,12 @@ impl Collector {
         }
     }
 
-    fn check_inherent_impl(&mut self, d: &mut Def, ii: &mut ImplInfo) {
+    fn check_inherent_impl(&mut self, d: Mut<Def>, ii: Mut<ImplInfo>) {
         let t = ii.self_ty;
         match t.kind {
             K_ERROR => {}
             K_ADT => {
-                if !std::ptr::eq(t.d().krate, d.krate) {
+                if !t.d().krate.is_same(d.krate) {
                     self.errorf(d.file, d.pos, `cannot define an inherent impl for ${t}, which is defined in crate ${t.d().krate.name}; use a trait instead`.to_string());
                 }
             }
@@ -369,7 +370,7 @@ impl Collector {
         }
     }
 
-    pub fn check_trait(&mut self, d: &mut Def) {
+    pub fn check_trait(&mut self, d: Mut<Def>) {
         let ti = match self.trait_info(d) {
             Some(t) => t,
             None => return,
@@ -394,7 +395,7 @@ impl Collector {
     }
 }
 
-fn adt_field_types(ai: &mut AdtInfo) -> FieldTypes {
+fn adt_field_types(ai: Mut<AdtInfo>) -> FieldTypes {
     let mut types = Vec::new();
     for f in ai.fields.iter() {
         types.push(f.ty);
@@ -409,7 +410,7 @@ fn adt_field_types(ai: &mut AdtInfo) -> FieldTypes {
 
 // --- Signatures as text ------------------------------------------------------
 
-fn qual_name(d: &Def) -> String {
+fn qual_name(d: Mut<Def>) -> String {
     if let Some(p) = d.parent {
         if p.kind == resolve::DEF_TRAIT {
             return `${p.name}::${d.name}`.to_string();
@@ -418,7 +419,7 @@ fn qual_name(d: &Def) -> String {
     d.name.clone()
 }
 
-fn bounds_string(bs: &Vec<&TraitRef>) -> String {
+fn bounds_string(bs: &Vec<Ref<TraitRef>>) -> String {
     let mut parts: Vec<String> = Vec::new();
     for b in bs.iter() {
         if !is_sized(*b) {
@@ -429,7 +430,7 @@ fn bounds_string(bs: &Vec<&TraitRef>) -> String {
 }
 
 // Whether tr is std's Sized (implied, as Rust shows signatures: not shown).
-fn is_sized(tr: &TraitRef) -> bool {
+fn is_sized(tr: Ref<TraitRef>) -> bool {
     let d = tr.trait_def();
     d.krate.is_std && d.name == "Sized" && d.kind == resolve::DEF_TRAIT
 }
@@ -437,7 +438,7 @@ fn is_sized(tr: &TraitRef) -> bool {
 impl Info {
     /// The collected signature of a definition, for tests and dumps ("" for
     /// definitions without a signature).
-    pub fn sig_string(&self, d: &Def) -> String {
+    pub fn sig_string(&self, d: Mut<Def>) -> String {
         let k = d.kind;
         match k {
             resolve::DEF_STRUCT | resolve::DEF_ENUM => {
@@ -535,7 +536,7 @@ impl Info {
         String::new()
     }
 
-    fn fn_sig_string(&self, fs: &FnSig) -> String {
+    fn fn_sig_string(&self, fs: Mut<FnSig>) -> String {
         let mut b = String::new();
         if fs.abi.len() > 0 {
             b.push_str(&`extern ${crate::util::quote(fs.abi.as_str())} `.to_string());
@@ -551,8 +552,8 @@ impl Info {
         b.push('(');
         // (With regions when it has them.)
         let (st, params, ret) = match fs.rsig {
-            Some(r) => (r.self_ty, &r.params, r.ret),
-            None => (fs.self_ty, &fs.params, fs.ret),
+            Some(r) => (r.self_ty, &r.r().params, r.ret),
+            None => (fs.self_ty, &fs.r().params, fs.ret),
         };
         let mut parts: Vec<String> = Vec::new();
         if let Some(s) = st {
@@ -571,7 +572,7 @@ impl Info {
     }
 }
 
-fn adt_sig(ai: &AdtInfo) -> String {
+fn adt_sig(ai: Mut<AdtInfo>) -> String {
     let mut b = if ai.is_enum {
         "enum ".to_string()
     } else {
@@ -601,7 +602,7 @@ fn adt_sig(ai: &AdtInfo) -> String {
     b
 }
 
-fn write_fields(b: &mut String, kind: ast::StructKind, fields: &Vec<&mut Field>) {
+fn write_fields(b: &mut String, kind: ast::StructKind, fields: &Vec<Mut<Field>>) {
     let mut parts: Vec<String> = Vec::new();
     match kind {
         ast::StructKind::Tuple => {
@@ -625,7 +626,7 @@ fn write_fields(b: &mut String, kind: ast::StructKind, fields: &Vec<&mut Field>)
 }
 
 /// The item's own parameters with their simple bounds.
-fn write_generics(b: &mut String, g: &Generics) {
+fn write_generics(b: &mut String, g: Mut<Generics>) {
     if g.lifetimes.len() == 0 && g.params.len() == 0 {
         return;
     }
@@ -657,7 +658,7 @@ fn write_generics(b: &mut String, g: &Generics) {
         }
         first = false;
         b.push_str(p.def.name.as_str());
-        let mut bounds: Vec<&TraitRef> = Vec::new();
+        let mut bounds: Vec<Ref<TraitRef>> = Vec::new();
         for pr in g.preds.iter() {
             let tr = pr.rtrait_ref.unwrap_or(pr.trait_ref);
             if same_opt(tr.self_ty, Some(p.ty)) {
@@ -687,7 +688,7 @@ fn write_generics(b: &mut String, g: &Generics) {
 }
 
 /// Predicates whose self type is not one of the item's own parameters.
-fn write_where(b: &mut String, g: &Generics) {
+fn write_where(b: &mut String, g: Mut<Generics>) {
     let mut own: HashMap<u32, bool> = HashMap::new();
     for p in g.params.iter() {
         own.insert(p.ty.id, true);

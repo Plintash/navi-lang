@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     doc::{
         markdown::{self, Opts, escape},
         model::{ImplRef, Model, Page, docs_at, hidden, module_docs},
-        render::{R, kind_class, strip_tags, up},
+        render::{R, strip_tags, up},
     },
     resolve::{self, Def, Module},
     syntax::{
@@ -22,7 +23,7 @@ pub static mut BROKEN: Vec<(String, usize, String)> = Vec::new();
 /// rustdoc's: not its dependencies).
 pub static mut WARN_CRATE: String = String::new();
 
-const SECTIONS: [(&str, &str, &str); 10] = [
+const SECTIONS: [(&'static str, &'static str, &'static str); 10] = [
     ("mod", "modules", "Modules"),
     ("struct", "structs", "Structs"),
     ("enum", "enums", "Enums"),
@@ -35,7 +36,7 @@ const SECTIONS: [(&str, &str, &str); 10] = [
     ("primitive", "primitives", "Primitive Types"),
 ];
 
-fn kind_title(kind: &str) -> &str {
+fn kind_title(kind: &str) -> &'static str {
     match kind {
         "mod" => "Module",
         "struct" => "Struct",
@@ -54,18 +55,18 @@ fn kind_title(kind: &str) -> &str {
 /// Documentation as HTML for a page in dir: links resolved from scope
 /// (Self: self_def); those naming nothing are noted for WARN_CRATE.
 pub fn docs_html(
-    m: &Model,
+    m: Ref<Model>,
     text: &str,
-    scope: Option<&mut Module>,
-    self_def: Option<&mut Def>,
+    scope: Option<Mut<Module>>,
+    self_def: Option<Mut<Def>>,
     dir: &str,
-    whence: (Option<&File>, Pos),
+    whence: (Option<Ref<File>>, Pos),
     summary: bool,
 ) -> String {
     if text.trim().len() == 0 {
         return String::new();
     }
-    let r = &R {
+    let r = R {
         m,
         dir: dir.to_string(),
     };
@@ -92,18 +93,18 @@ pub fn docs_html(
 
 // text as HTML (its summary if summary), links resolved by link.
 fn render_docs<F: Fn(&str) -> Option<String>>(text: &str, summary: bool, link: F) -> String {
-    let o = &Opts {
+    let o = Opts {
         link: &link,
         shift: 1,
     };
     if summary {
-        markdown::summary(text, o)
+        markdown::summary(text, &o)
     } else {
-        markdown::to_html(text, o)
+        markdown::to_html(text, &o)
     }
 }
 
-fn in_warned_crate(m: &Model, f: &File) -> bool {
+fn in_warned_crate(m: Ref<Model>, f: Ref<File>) -> bool {
     for c in m.info.crates.iter() {
         if c.name == WARN_CRATE && f.name.starts_with(c.dir.as_str()) {
             return true;
@@ -114,7 +115,7 @@ fn in_warned_crate(m: &Model, f: &File) -> bool {
 
 /// Writes every page, the search index, the static files and the root's
 /// index under out; the number of pages.
-pub fn write_all(m: &Model, out: &str) -> Result<usize, String> {
+pub fn write_all(m: Ref<Model>, out: &str) -> Result<usize, String> {
     mkdirs(out)?;
     mkdirs(`${out}/static`.to_string().as_str())?;
     write(`${out}/static/style.css`.to_string().as_str(), CSS)?;
@@ -126,7 +127,7 @@ pub fn write_all(m: &Model, out: &str) -> Result<usize, String> {
             mkdirs(`${out}/${p.dir}`.to_string().as_str())?;
             dirs.insert(p.dir.clone(), true);
         }
-        let html = page_html(m, p);
+        let html = page_html(m, *p);
         write(`${out}/${p.url()}`.to_string().as_str(), html.as_str())?;
         n += 1;
     }
@@ -177,7 +178,7 @@ ${body}</section>
 }
 
 // The title's path, each module in it a link.
-fn breadcrumbs(m: &Model, p: &Page, root: &str) -> String {
+fn breadcrumbs(m: Ref<Model>, p: Mut<Page>, root: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut x = p.parent;
     while let Some(q) = x {
@@ -198,10 +199,10 @@ fn breadcrumbs(m: &Model, p: &Page, root: &str) -> String {
     s
 }
 
-fn page_html(m: &Model, p: &Page) -> String {
+fn page_html(m: Ref<Model>, p: Mut<Page>) -> String {
     let root = up(p.dir.as_str());
     // (A module's page is in its own directory; its links are from there.)
-    let r = &R {
+    let r = R {
         m,
         dir: p.dir.clone(),
     };
@@ -213,9 +214,9 @@ fn page_html(m: &Model, p: &Page) -> String {
     let mut body =
         `<h1 class="title">${title_kind} ${breadcrumbs(m, p, root.as_str())}</h1>\n`.to_string();
     let (b, side) = if p.kind == "mod" {
-        module_body(m, r, p)
+        module_body(m, &r, p)
     } else {
-        item_body(m, r, p)
+        item_body(m, &r, p)
     };
     body.push_str(b.as_str());
     let title = if p.kind == "mod" {
@@ -232,14 +233,14 @@ fn page_html(m: &Model, p: &Page) -> String {
     )
 }
 
-fn parent_path(p: &Page) -> String {
+fn parent_path(p: Mut<Page>) -> String {
     match p.parent {
         Some(q) => q.path.clone(),
         None => p.krate.clone(),
     }
 }
 
-fn module_body(m: &Model, r: &R, p: &Page) -> (String, String) {
+fn module_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
     let mut body = String::new();
     let docs = module_docs(p);
     // (A module's //! are in its own file.)
@@ -283,7 +284,7 @@ fn module_body(m: &Model, r: &R, p: &Page) -> (String, String) {
                     let mut segs: Vec<String> = imp
                         .segs
                         .iter()
-                        .map(|s: &&Name| -> String { s.value.clone() })
+                        .map(|s: &Ref<Name>| -> String { s.value.clone() })
                         .collect();
                     if imp.glob {
                         segs.push("*".to_string());
@@ -317,7 +318,7 @@ fn module_body(m: &Model, r: &R, p: &Page) -> (String, String) {
         body.push_str("</ul>\n");
     }
     for (kind, id, title) in SECTIONS.iter() {
-        let mut items: Vec<&Page> = Vec::new();
+        let mut items: Vec<Mut<Page>> = Vec::new();
         for c in p.children.iter() {
             if c.kind == *kind {
                 items.push(*c);
@@ -326,7 +327,7 @@ fn module_body(m: &Model, r: &R, p: &Page) -> (String, String) {
         if items.len() == 0 {
             continue;
         }
-        items.sort_by(|a: &&Page, b: &&Page| -> std::cmp::Ordering { a.name.cmp(&b.name) });
+        items.sort_by(|a: &Mut<Page>, b: &Mut<Page>| -> std::cmp::Ordering { a.name.cmp(&b.name) });
         body.push_str(
             `<h2 id="${id}" class="section">${title}</h2>\n<dl class="items">\n`
                 .to_string()
@@ -338,8 +339,8 @@ fn module_body(m: &Model, r: &R, p: &Page) -> (String, String) {
                 .as_str(),
         );
         for c in items.iter() {
-            let href = relative_child(p, c);
-            let sum = page_summary(m, c, p.dir.as_str());
+            let href = relative_child(p, *c);
+            let sum = page_summary(m, *c, p.dir.as_str());
             body.push_str(`<dt><a class="${c.kind}" href="${href}">${escape(c.name.as_str())}</a></dt><dd>${sum}</dd>\n`.to_string().as_str());
         }
         body.push_str("</dl>\n");
@@ -353,7 +354,7 @@ fn module_body(m: &Model, r: &R, p: &Page) -> (String, String) {
 }
 
 // The link from module page p to its child c.
-fn relative_child(p: &Page, c: &Page) -> String {
+fn relative_child(p: Mut<Page>, c: Mut<Page>) -> String {
     let _ = p;
     if c.kind == "mod" {
         return `${last_dir(c.dir.as_str())}/index.html`.to_string();
@@ -369,11 +370,11 @@ fn last_dir(d: &str) -> String {
 }
 
 // The first paragraph of a page's documentation (inline HTML).
-fn page_summary(m: &Model, c: &Page, dir: &str) -> String {
+fn page_summary(m: Ref<Model>, c: Mut<Page>, dir: &str) -> String {
     let text = if c.kind == "mod" {
         module_docs(c)
     } else {
-        match (&c.item, c.def) {
+        match (c.item, c.def) {
             (Some(it), Some(d)) => docs_at(d.file, it.pos()),
             _ => String::new(),
         }
@@ -381,13 +382,13 @@ fn page_summary(m: &Model, c: &Page, dir: &str) -> String {
     docs_html(m, text.as_str(), c.module, c.def, dir, (None, 0), true)
 }
 
-fn item_body(m: &Model, r: &R, p: &Page) -> (String, String) {
+fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
     let mut body = String::new();
     let mut side = String::new();
     let rm = p.module;
-    if let Some(it) = &p.item {
+    if let Some(it) = p.item {
         body.push_str(
-            `<pre class="navi item-decl"><code>${r.decl(it, p.name.as_str())}</code></pre>\n`
+            `<pre class="navi item-decl"><code>${r.decl(&it, p.name.as_str())}</code></pre>\n`
                 .to_string()
                 .as_str(),
         );
@@ -468,7 +469,7 @@ fn item_body(m: &Model, r: &R, p: &Page) -> (String, String) {
                         continue;
                     }
                     let n = v.name.value.clone();
-                    body.push_str(`<section id="variant.${n}" class="variant"><a href="#variant.${n}" class="anchor">§</a><h3 class="code-header">${r.variant(v)}</h3></section>\n`.to_string().as_str());
+                    body.push_str(`<section id="variant.${n}" class="variant"><a href="#variant.${n}" class="anchor">§</a><h3 class="code-header">${r.variant(*v)}</h3></section>\n`.to_string().as_str());
                     let vd = docs_html(
                         m,
                         docs_at(file, v.name.pos).as_str(),
@@ -496,13 +497,13 @@ fn item_body(m: &Model, r: &R, p: &Page) -> (String, String) {
     // Impls (types and primitives), implementors (traits).
     let empty: Vec<ImplRef> = Vec::new();
     let impls = if p.kind == "primitive" {
-        match m.prim_impls.get(&p.name) {
+        match m.r().prim_impls.get(&p.name) {
             Some(v) => v,
             None => &empty,
         }
     } else {
         match p.def {
-            Some(d) => match m.impls.get(&d.id) {
+            Some(d) => match m.r().impls.get(&d.id) {
                 Some(v) => v,
                 None => &empty,
             },
@@ -566,7 +567,13 @@ fn links(names: &Vec<String>, prefix: &str) -> String {
 
 // A trait's associated types and constants, required and provided
 // methods.
-fn trait_items(m: &Model, r: &R, p: &Page, t: &TraitDecl, file: Option<&File>) -> (String, String) {
+fn trait_items(
+    m: Ref<Model>,
+    r: &R,
+    p: Mut<Page>,
+    t: Mut<TraitDecl>,
+    file: Option<Ref<File>>,
+) -> (String, String) {
     let mut body = String::new();
     let mut side = String::new();
     let groups = [
@@ -582,7 +589,7 @@ fn trait_items(m: &Model, r: &R, p: &Page, t: &TraitDecl, file: Option<&File>) -
             if hidden(&x.base().attrs) {
                 continue;
             }
-            let (anchor, head, name) = match (*g, x) {
+            let (anchor, head, name) = match (*g, *x) {
                 (0, Item::TypeAlias(a)) => (`associatedtype.${a.name.value}`.to_string(), {
                     let b = if a.bounds.len() > 0 { `: ${r.bounds(&a.bounds)}`.to_string() } else { String::new() };
                     `<span class="kw">type</span> <a class="associatedtype" href="#associatedtype.${a.name.value}">${escape(a.name.value.as_str())}</a>${b}`.to_string()
@@ -630,7 +637,7 @@ fn trait_items(m: &Model, r: &R, p: &Page, t: &TraitDecl, file: Option<&File>) -
 }
 
 // A type's inherent impls (their pub items) and trait impls.
-fn impls_html(m: &Model, r: &R, p: &Page, impls: &Vec<ImplRef>) -> (String, String) {
+fn impls_html(m: Ref<Model>, r: &R, p: Mut<Page>, impls: &Vec<ImplRef>) -> (String, String) {
     let mut body = String::new();
     let mut side = String::new();
     let mut methods: Vec<String> = Vec::new();
@@ -650,7 +657,7 @@ fn impls_html(m: &Model, r: &R, p: &Page, impls: &Vec<ImplRef>) -> (String, Stri
             },
             None => None,
         };
-        let lk = &ItemLinks {
+        let lk = ItemLinks {
             is_trait,
             trait_page,
         };
@@ -661,7 +668,7 @@ fn impls_html(m: &Model, r: &R, p: &Page, impls: &Vec<ImplRef>) -> (String, Stri
             if !is_trait && x.base().vis != Vis::Pub {
                 continue;
             }
-            let (anchor, head, name) = match x {
+            let (anchor, head, name) = match *x {
                 Item::Fn(f) => (`method.${f.name.value}`.to_string(), r.fn_sig(f, if is_trait { "" } else { "<span class=\"kw\">pub</span> " }, lk.href("method", f.name.value.as_str()), ""), f.name.value.clone()),
                 Item::Const(c) => (`associatedconstant.${c.name.value}`.to_string(), `${if is_trait { "" } else { "<span class=\"kw\">pub</span> " }}<span class="kw">const</span> ${lk.link("constant", "associatedconstant", c.name.value.as_str())}: ${r.ty(c.ty)}`.to_string(), c.name.value.clone()),
                 Item::TypeAlias(a) => (`associatedtype.${a.name.value}`.to_string(), `<span class="kw">type</span> ${lk.link("associatedtype", "associatedtype", a.name.value.as_str())}${match a.ty { Some(t) => ` = ${r.ty(t)}`.to_string(), None => String::new() }}`.to_string(), a.name.value.clone()),
@@ -766,12 +773,12 @@ fn trait_item_docs(ir: &ImplRef, name: &str) -> String {
         Some(d) => d,
         None => return String::new(),
     };
-    if let resolve::Node::Item(Item::Trait(t)) = &td.node {
+    if let resolve::Node::Item(Item::Trait(t)) = td.node {
         for x in t.items.iter() {
             let n = match x {
-                Item::Fn(f) => f.name.value.as_str(),
-                Item::Const(c) => c.name.value.as_str(),
-                Item::TypeAlias(a) => a.name.value.as_str(),
+                Item::Fn(f) => f.r().name.value.as_str(),
+                Item::Const(c) => c.r().name.value.as_str(),
+                Item::TypeAlias(a) => a.r().name.value.as_str(),
                 _ => "",
             };
             if n == name {
@@ -804,21 +811,21 @@ fn json_str(s: &str) -> String {
 
 // SEARCH_INDEX: [name, kind, path of its parent, summary, url] for every
 // page and every inherent method.
-fn search_index(m: &Model) -> String {
+fn search_index(m: Ref<Model>) -> String {
     let mut out = "var SEARCH_INDEX = [\n".to_string();
     for p in m.pages.iter() {
-        let sum = plain_summary(m, p);
-        let parent = parent_path(p);
+        let sum = plain_summary(m, *p);
+        let parent = parent_path(*p);
         out.push_str(`[${json_str(p.name.as_str())},${json_str(p.kind.as_str())},${json_str(if p.parent.is_none() { "" } else { parent.as_str() })},${json_str(sum.as_str())},${json_str(p.url().as_str())}],\n`.to_string().as_str());
         let empty: Vec<ImplRef> = Vec::new();
         let impls = match p.def {
-            Some(d) => match m.impls.get(&d.id) {
+            Some(d) => match m.r().impls.get(&d.id) {
                 Some(v) => v,
                 None => &empty,
             },
             None => {
                 if p.kind == "primitive" {
-                    match m.prim_impls.get(&p.name) {
+                    match m.r().prim_impls.get(&p.name) {
                         Some(v) => v,
                         None => &empty,
                     }
@@ -836,7 +843,7 @@ fn search_index(m: &Model) -> String {
                 continue;
             }
             for x in ir.decl.items.iter() {
-                if let Item::Fn(f) = x {
+                if let Item::Fn(f) = *x {
                     if f.base.vis != Vis::Pub
                         || hidden(&f.base.attrs)
                         || seen.contains_key(&f.name.value)
@@ -849,9 +856,9 @@ fn search_index(m: &Model) -> String {
                 }
             }
         }
-        if let Some(Item::Trait(t)) = &p.item {
+        if let Some(Item::Trait(t)) = p.item {
             for x in t.items.iter() {
-                if let Item::Fn(f) = x {
+                if let Item::Fn(f) = *x {
                     if hidden(&f.base.attrs) {
                         continue;
                     }
@@ -879,11 +886,11 @@ fn search_index(m: &Model) -> String {
     out
 }
 
-fn plain_summary(m: &Model, p: &Page) -> String {
+fn plain_summary(m: Ref<Model>, p: Mut<Page>) -> String {
     let text = if p.kind == "mod" {
         module_docs(p)
     } else {
-        match (&p.item, p.def) {
+        match (p.item, p.def) {
             (Some(it), Some(d)) => docs_at(d.file, it.pos()),
             _ => String::new(),
         }
@@ -927,7 +934,7 @@ fn first_sentence(text: &str) -> String {
     s
 }
 
-fn root_index(m: &Model) -> String {
+fn root_index(m: Ref<Model>) -> String {
     let mut body = "<h1 class=\"title\">Crates</h1>\n<dl class=\"items\">\n".to_string();
     let mut names: Vec<String> = Vec::new();
     for r in m.roots.iter() {
@@ -950,7 +957,7 @@ fn root_index(m: &Model) -> String {
     shell(".", "Crates - navi", first.as_str(), "", body.as_str())
 }
 
-const CSS: &str = r#":root { --bg: #fff; --fg: #000; --side: #f5f5f5; --border: #e0e0e0; --code-bg: #f5f5f5; --link: #3873ad;
+const CSS: &'static str = r#":root { --bg: #fff; --fg: #000; --side: #f5f5f5; --border: #e0e0e0; --code-bg: #f5f5f5; --link: #3873ad;
   --struct: #ad378a; --enum: #ad378a; --trait: #6e4fc9; --fn: #ad7c37; --mod: #3873ad; --type: #ad378a; --constant: #3873ad; --macro: #068000;
   --kw: #8959a8; --string: #718c00; --comment: #8e908c; --number: #c82829; --attr: #c82829; --primitive: #ad378a; }
 * { box-sizing: border-box; }
@@ -1007,7 +1014,7 @@ ul.reexports { list-style: none; padding: 0; }
 }
 "#;
 
-const JS: &str = r#"(function () {
+const JS: &'static str = r#"(function () {
   var input = document.getElementById("search");
   var results = document.getElementById("results");
   var content = document.getElementById("content");
@@ -1061,7 +1068,7 @@ const JS: &str = r#"(function () {
 // impl's to the trait's items (trait_page: the trait's page and the trait).
 struct ItemLinks {
     is_trait: bool,
-    trait_page: Option<(String, &mut Def)>,
+    trait_page: Option<(String, Mut<Def>)>,
 }
 
 impl ItemLinks {
@@ -1091,10 +1098,10 @@ impl ItemLinks {
 }
 
 // Whether the trait's method name has no default body.
-fn trait_requires(td: &Def, name: &str) -> bool {
-    if let resolve::Node::Item(Item::Trait(t)) = &td.node {
+fn trait_requires(td: Mut<Def>, name: &str) -> bool {
+    if let resolve::Node::Item(Item::Trait(t)) = td.node {
         for x in t.items.iter() {
-            if let Item::Fn(f) = x {
+            if let Item::Fn(f) = *x {
                 if f.name.value == name {
                     return f.body.is_none();
                 }

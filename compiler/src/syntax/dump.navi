@@ -2,11 +2,12 @@
 //! check the port against stage0).
 
 use crate::{
+    arena::{Mut, Ref},
     syntax::{ast::*, token::kind_name},
     util,
 };
 
-pub fn dump_file(f: &SourceFile) -> String {
+pub fn dump_file(f: Ref<SourceFile>) -> String {
     let mut d = Dumper { b: String::new() };
     d.w("(file");
     for it in f.items.iter() {
@@ -17,18 +18,18 @@ pub fn dump_file(f: &SourceFile) -> String {
     d.b
 }
 
-pub fn dump_type(t: &Type) -> String {
+pub fn dump_type(t: Ref<Type>) -> String {
     let mut d = Dumper { b: String::new() };
     d.typ(t);
     d.b
 }
 
-pub fn dump_path(p: &Path) -> String {
+pub fn dump_path(p: Ref<Path>) -> String {
     let mut d = Dumper { b: String::new() };
     d.path(p)
 }
 
-pub fn dump_expr(x: &Expr) -> String {
+pub fn dump_expr(x: Ref<Expr>) -> String {
     let mut d = Dumper { b: String::new() };
     d.expr(x);
     d.b
@@ -39,12 +40,12 @@ struct Dumper {
 }
 
 // 'a ('_, 'static).
-fn lt(n: &Name) -> String {
+fn lt(n: Ref<Name>) -> String {
     `'${n.value}`.to_string()
 }
 
 // for<'a, 'b> and a space, if any.
-fn binder(ls: &Vec<&Name>) -> String {
+fn binder(ls: &Vec<Ref<Name>>) -> String {
     if ls.len() == 0 {
         return String::new();
     }
@@ -52,12 +53,12 @@ fn binder(ls: &Vec<&Name>) -> String {
     `for<${parts.join(",")}> `.to_string()
 }
 
-fn lifetimes(ls: &Vec<&Name>) -> String {
+fn lifetimes(ls: &Vec<Ref<Name>>) -> String {
     let parts: Vec<String> = ls.iter().map(|l| lt(*l)).collect();
     parts.join("+")
 }
 
-fn label(n: Option<&Name>) -> String {
+fn label(n: Option<Ref<Name>>) -> String {
     match n {
         Some(l) => ` '${l.value}`.to_string(),
         None => String::new(),
@@ -69,7 +70,7 @@ impl Dumper {
         self.b.push_str(s);
     }
 
-    fn path(&mut self, p: &Path) -> String {
+    fn path(&mut self, p: Ref<Path>) -> String {
         let mut b = String::new();
         if let Some(q) = p.qself {
             b.push_str("<");
@@ -95,7 +96,7 @@ impl Dumper {
         b
     }
 
-    fn generic_args(&mut self, a: &GenericArgs) -> String {
+    fn generic_args(&mut self, a: Ref<GenericArgs>) -> String {
         let mut parts: Vec<String> = Vec::new();
         for l in a.lifetimes.iter() {
             parts.push(lt(*l));
@@ -109,10 +110,10 @@ impl Dumper {
         `<${parts.join(",")}>`.to_string()
     }
 
-    fn bounds(&mut self, bs: &Vec<&Bound>) -> String {
+    fn bounds(&mut self, bs: &Vec<Ref<Bound>>) -> String {
         let mut parts: Vec<String> = Vec::new();
         for b in bs.iter() {
-            match *b {
+            match b.r() {
                 Bound::Trait {
                     binder: bd,
                     maybe,
@@ -127,21 +128,21 @@ impl Dumper {
         parts.join("+")
     }
 
-    fn opt_expr(&mut self, x: Option<&Expr>) {
+    fn opt_expr(&mut self, x: Option<Ref<Expr>>) {
         match x {
             Some(e) => self.expr(e),
             None => self.w("_"),
         }
     }
 
-    fn opt_type(&mut self, t: Option<&Type>) {
+    fn opt_type(&mut self, t: Option<Ref<Type>>) {
         match t {
             Some(x) => self.typ(x),
             None => self.w("_"),
         }
     }
 
-    fn typ(&mut self, t: &Type) {
+    fn typ(&mut self, t: Ref<Type>) {
         match &t.kind {
             TypeKind::Path(p) => {
                 let s = self.path(*p);
@@ -224,7 +225,7 @@ impl Dumper {
         }
     }
 
-    fn list1(&mut self, tag: &str, x: &Expr) {
+    fn list1(&mut self, tag: &str, x: Ref<Expr>) {
         self.w("(");
         self.w(tag);
         self.w(" ");
@@ -232,7 +233,7 @@ impl Dumper {
         self.w(")");
     }
 
-    fn list2(&mut self, tag: &str, x: &Expr, y: &Expr) {
+    fn list2(&mut self, tag: &str, x: Ref<Expr>, y: Ref<Expr>) {
         self.w("(");
         self.w(tag);
         self.w(" ");
@@ -242,7 +243,7 @@ impl Dumper {
         self.w(")");
     }
 
-    fn exprs(&mut self, tag: &str, xs: &Vec<&Expr>) {
+    fn exprs(&mut self, tag: &str, xs: &Vec<Ref<Expr>>) {
         self.w("(");
         self.w(tag);
         for x in xs.iter() {
@@ -252,7 +253,7 @@ impl Dumper {
         self.w(")");
     }
 
-    fn block(&mut self, b: &Block) {
+    fn block(&mut self, b: Mut<Block>) {
         self.w(if b.is_unsafe { "(unsafe" } else { "(block" });
         for s in b.stmts.iter() {
             self.w(" ");
@@ -265,7 +266,7 @@ impl Dumper {
         self.w(")");
     }
 
-    pub fn expr(&mut self, x: &Expr) {
+    pub fn expr(&mut self, x: Ref<Expr>) {
         match &x.kind {
             ExprKind::Lit { value, .. } => self.w(value.as_str()),
             ExprKind::Template { parts, .. } => {
@@ -514,8 +515,8 @@ impl Dumper {
         }
     }
 
-    fn stmt(&mut self, s: &Stmt) {
-        match s {
+    fn stmt(&mut self, s: Ref<Stmt>) {
+        match s.r() {
             Stmt::Let(l) => {
                 self.w("(let ");
                 self.pat(l.pat);
@@ -545,7 +546,7 @@ impl Dumper {
         }
     }
 
-    fn pats(&mut self, tag: &str, ps: &Vec<&Pat>) {
+    fn pats(&mut self, tag: &str, ps: &Vec<Ref<Pat>>) {
         self.w("(");
         self.w(tag);
         for p in ps.iter() {
@@ -555,7 +556,7 @@ impl Dumper {
         self.w(")");
     }
 
-    fn pat(&mut self, p: &Pat) {
+    fn pat(&mut self, p: Ref<Pat>) {
         match &p.kind {
             PatKind::Wild(_) => self.w("_"),
             PatKind::Rest(_) => self.w(".."),
@@ -627,7 +628,7 @@ impl Dumper {
         }
     }
 
-    fn generics(&mut self, g: &Generics) {
+    fn generics(&mut self, g: Mut<Generics>) {
         if g.lifetimes.len() == 0 && g.params.len() == 0 && g.wheres.len() == 0 {
             return;
         }
@@ -668,7 +669,7 @@ impl Dumper {
         self.w(">");
         for wp in g.wheres.iter() {
             self.w(" where ");
-            match *wp {
+            match wp.r() {
                 WherePredicate::Type {
                     binder: bd,
                     ty,
@@ -686,7 +687,7 @@ impl Dumper {
         }
     }
 
-    fn fields(&mut self, kind: &StructKind, fields: &Vec<&Field>) {
+    fn fields(&mut self, kind: &StructKind, fields: &Vec<Ref<Field>>) {
         if *kind == StructKind::Unit {
             return;
         }
@@ -713,7 +714,7 @@ impl Dumper {
         self.w(if *kind == StructKind::Tuple { ")" } else { "}" });
     }
 
-    fn use_tree(&mut self, t: &UseTree) {
+    fn use_tree(&mut self, t: Ref<UseTree>) {
         if let Some(p) = t.prefix {
             let s = self.path(p);
             self.w(s.as_str());

@@ -42,7 +42,7 @@ struct Fun {
 
 // The function (index in funs, by offset) a text offset is in (binary
 // search; -1: none).
-fn fun_of(funs: &Vec<&mut Fun>, off: u64) -> i64 {
+fn fun_of(funs: &Vec<Fun>, off: u64) -> i64 {
     let mut lo = 0;
     let mut hi = funs.len();
     while lo < hi {
@@ -56,7 +56,7 @@ fn fun_of(funs: &Vec<&mut Fun>, off: u64) -> i64 {
     if lo == 0 {
         return -1;
     }
-    let f = funs[lo - 1];
+    let f = &funs[lo - 1];
     if off < f.end || off == f.off {
         (lo - 1) as i64
     } else {
@@ -125,27 +125,27 @@ fn read_uleb(b: &Vec<u8>, at: usize) -> (u64, usize) {
 
 /// Links o into a module.
 pub fn link(o: &Object) -> Result<Vec<u8>, String> {
-    let m = new_wasm(o)?;
+    let mut m = new_wasm(o)?;
     m.lay_out()?;
     m.relocate()?;
     m.stack_maps()?;
-    let out = &mut Vec::new();
+    let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(&[0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
-    m.types_and_imports(out);
-    m.functions(out);
-    m.code_section(out)?;
-    m.data(out);
-    m.names(out);
-    Ok(*out)
+    m.types_and_imports(&mut out);
+    m.functions(&mut out);
+    m.code_section(&mut out)?;
+    m.data(&mut out);
+    m.names(&mut out);
+    Ok(out)
 }
 
 // The linker's state, filled in phase by phase.
-struct Wasm {
-    o: &Object,
+struct Wasm<'a> {
+    o: &'a Object,
     /// TEXT: the functions' code entries.
     code: Vec<u8>,
     /// The defined functions, in text order.
-    funs: Vec<&mut Fun>,
+    funs: Vec<Fun>,
     /// The imports (name#signature), in order of use.
     imports: Vec<String>,
     import_ix: HashMap<String, usize>,
@@ -162,7 +162,7 @@ struct Wasm {
 
 // The functions (in text order) and the imports: the undefined names calls
 // use (name#signature), in order.
-fn new_wasm(o: &Object) -> Result<&mut Wasm, String> {
+fn new_wasm<'a>(o: &'a Object) -> Result<Wasm<'a>, String> {
     let text = o.sects[obj::TEXT].clone();
     let mut by_off: Vec<(u64, u32)> = Vec::new();
     for sy in o.syms.iter() {
@@ -176,7 +176,7 @@ fn new_wasm(o: &Object) -> Result<&mut Wasm, String> {
         by_off.push((sy.off, sy.id));
     }
     by_off.sort();
-    let mut funs: Vec<&mut Fun> = Vec::new();
+    let mut funs: Vec<Fun> = Vec::new();
     let mut fun_at: HashMap<u64, usize> = HashMap::new();
     for (off, id) in by_off.iter() {
         if fun_at.contains_key(off) || *off as usize >= text.len() {
@@ -184,7 +184,7 @@ fn new_wasm(o: &Object) -> Result<&mut Wasm, String> {
         }
         let (size, n) = read_uleb(&text, *off as usize);
         fun_at.insert(*off, funs.len());
-        funs.push(&mut Fun {
+        funs.push(Fun {
             name: o.names[*id as usize].clone(),
             off: *off,
             end: *off + n as u64 + size,
@@ -210,7 +210,7 @@ fn new_wasm(o: &Object) -> Result<&mut Wasm, String> {
         sects.push(o.sects[s].clone());
         s += 1;
     }
-    Ok(&mut Wasm {
+    Ok(Wasm {
         o,
         code: text,
         funs,
@@ -225,7 +225,7 @@ fn new_wasm(o: &Object) -> Result<&mut Wasm, String> {
     })
 }
 
-impl Wasm {
+impl<'a> Wasm<'a> {
     fn nimp(&self) -> u64 {
         self.imports.len() as u64
     }
@@ -265,7 +265,7 @@ impl Wasm {
                     if fi < 0 {
                         return Err(`wasmlink: ${sy.name} is in no function`.to_string());
                     }
-                    let f = self.funs[fi as usize];
+                    let f = &self.funs[fi as usize];
                     ((nimp + fi) << 16) | (sy.off - f.off) as i64
                 }
             } else {
@@ -316,8 +316,7 @@ impl Wasm {
                 let add = get_sleb_n(code.as_slice(), at, 10);
                 put_sleb_n(code, at, v + add, 10);
             } else if r.kind == obj::ABS64 && r.sec != obj::TEXT {
-                let mut b = self.sects[r.sec];
-                set64(&mut b, at, v as u64);
+                set64(&mut self.sects[r.sec], at, v as u64);
             } else {
                 return Err(
                     `wasmlink: unsupported relocation ${r.kind} against ${sname}`.to_string(),
@@ -337,20 +336,21 @@ impl Wasm {
                     ftab_off = sy.off;
                 }
             }
-            let mut dc = self.sects[obj::DATA_CONST];
+            let nimp = self.nimp() as u32;
+            let dc = &mut self.sects[obj::DATA_CONST];
             let t = ftab_off as usize;
-            let n = get32(&dc, t) as usize;
-            set64(&mut dc, t + 8, 0);
+            let n = get32(dc, t) as usize;
+            set64(dc, t + 8, 0);
             let mut i = 0;
             while i < n {
                 let e = t + 24 + 12 * i;
-                let fo = get32(&dc, e) as u64;
+                let fo = get32(dc, e) as u64;
                 let fi = fun_of(&self.funs, fo);
                 if fi < 0 {
                     return Err("wasmlink: a stack map of no function".to_string());
                 }
-                set32(&mut dc, e, ((self.nimp() as u32) + fi as u32) << 16);
-                set32(&mut dc, e + 4, 0x10000);
+                set32(dc, e, (nimp + fi as u32) << 16);
+                set32(dc, e + 4, 0x10000);
                 i += 1;
             }
         }

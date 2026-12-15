@@ -4,14 +4,17 @@
 //! (Range::next's &mut self), so the local they work on is then used only
 //! through its fields and can be split into variables (backend/ssagen).
 
-use crate::mir::{
-    visit::{Rewriter, Visitor},
-    *,
+use crate::{
+    arena::{Mut, alloc_mut},
+    mir::{
+        visit::{Rewriter, Visitor},
+        *,
+    },
 };
 
 /// Forwards f's single-assignment references to fixed places, until none
 /// is left (forwarding one can make another's place fixed: &(*p).f).
-pub fn forward_refs(f: &mut Func) -> bool {
+pub fn forward_refs(f: Mut<Func>) -> bool {
     let mut k = 0;
     while k < 4 && forward_once(f) {
         k += 1;
@@ -19,7 +22,7 @@ pub fn forward_refs(f: &mut Func) -> bool {
     k > 0
 }
 
-fn forward_once(f: &mut Func) -> bool {
+fn forward_once(mut f: Mut<Func>) -> bool {
     let n = f.locals.len();
     let mut defs: Vec<u32> = Vec::new();
     defs.resize(n, 0);
@@ -35,7 +38,7 @@ fn forward_once(f: &mut Func) -> bool {
         bad[i] = true;
         i += 1;
     }
-    let bv = &mut Bad { bad };
+    let mut bv = Bad { bad };
     for b in f.blocks.iter() {
         for st in b.stmts.iter() {
             if let Stmt::Assign { place, rv } = st {
@@ -50,12 +53,12 @@ fn forward_once(f: &mut Func) -> bool {
                 } else {
                     use_place(&mut bv.bad, place);
                 }
-                visit::walk_rvalue(bv, rv);
+                visit::walk_rvalue(&mut bv, rv);
             } else {
-                visit::walk_stmt(bv, st);
+                visit::walk_stmt(&mut bv, st);
             }
         }
-        visit::walk_term(bv, &b.term);
+        visit::walk_term(&mut bv, &b.term);
     }
     let bad = bv.bad;
     // The forwarded locals: one definition, a reference to a whole local
@@ -81,26 +84,26 @@ fn forward_once(f: &mut Func) -> bool {
         }
         i += 1;
     }
-    let fw = &mut Fwd { fwd, tp: tplace };
+    let mut fw = Fwd { fwd, tp: tplace };
     let mut bi = 0;
     while bi < f.blocks.len() {
         let b = f.blocks[bi];
-        if mentions(b, &fwd) {
+        if mentions(b, &fw.fwd) {
             let mut stmts: Vec<Stmt> = Vec::new();
             for st in b.stmts.iter() {
                 // The reference itself is no longer read.
                 if let Stmt::Assign { place, .. } = st {
-                    if place.proj.len() == 0 && fwd[place.local] >= 0 {
+                    if place.proj.len() == 0 && fw.fwd[place.local] >= 0 {
                         continue;
                     }
                 }
-                stmts.push(visit::rewrite_stmt(fw, st));
+                stmts.push(visit::rewrite_stmt(&mut fw, st));
             }
-            f.blocks[bi] = &mut Block {
+            f.blocks[bi] = alloc_mut(Block {
                 stmts,
-                term: visit::rewrite_term(fw, &b.term),
+                term: visit::rewrite_term(&mut fw, &b.term),
                 depth: b.depth,
-            };
+            });
         }
         bi += 1;
     }
@@ -134,12 +137,12 @@ fn place_hit(p: &Place, fwd: &Vec<i64>) -> bool {
 }
 
 // Whether a block uses a forwarded local.
-struct Hit {
-    fwd: &Vec<i64>,
+struct Hit<'a> {
+    fwd: &'a Vec<i64>,
     hit: bool,
 }
 
-impl visit::Visitor for Hit {
+impl<'a> visit::Visitor for Hit<'a> {
     fn place(&mut self, p: &Place, how: visit::Access) {
         if place_hit(p, self.fwd)
             || (how == visit::WRITE && p.proj.len() == 0 && self.fwd[p.local] >= 0)
@@ -149,12 +152,12 @@ impl visit::Visitor for Hit {
     }
 }
 
-fn mentions(b: &Block, fwd: &Vec<i64>) -> bool {
-    let h = &mut Hit { fwd, hit: false };
+fn mentions(b: Mut<Block>, fwd: &Vec<i64>) -> bool {
+    let mut h = Hit { fwd, hit: false };
     for st in b.stmts.iter() {
-        visit::walk_stmt(h, st);
+        visit::walk_stmt(&mut h, st);
     }
-    visit::walk_term(h, &b.term);
+    visit::walk_term(&mut h, &b.term);
     h.hit
 }
 
@@ -180,7 +183,7 @@ impl visit::Rewriter for Fwd {
             return p.clone();
         }
         let mut ps: Vec<Proj> = Vec::new();
-        for pr in self.tp[p.local].unwrap().proj.iter() {
+        for pr in self.tp[p.local].as_ref().unwrap().proj.iter() {
             ps.push(pr.clone());
         }
         let mut i = 1;

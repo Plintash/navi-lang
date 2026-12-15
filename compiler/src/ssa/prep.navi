@@ -2,29 +2,29 @@
 //! moves go at the end of the predecessor), comparisons only a branch reads
 //! fused into it, and constant offsets folded into loads and stores.
 
-use crate::ssa::*;
+use crate::{arena::Mut, ssa::*};
 
 /// Splits the edges from blocks with several successors to blocks with
 /// several predecessors (Go's critical), or with phis: the moves an edge
 /// needs (phis', and the register allocation's shuffles) go at the end of
 /// a plain block.
-pub fn split_critical(f: &mut Func) {
+pub fn split_critical(mut f: Mut<Func>) {
     let n = f.blocks.len();
     let mut bi = 0;
     while bi < n {
-        let b = f.blocks[bi];
+        let mut b = f.blocks[bi];
         bi += 1;
         if b.succs.len() < 2 {
             continue;
         }
         let mut i = 0;
         while i < b.succs.len() {
-            let s = b.succs[i];
+            let mut s = b.succs[i];
             i += 1;
             if s.preds.len() < 2 && !(s.values.len() > 0 && s.values[0].op == OP_PHI) {
                 continue;
             }
-            let e = f.new_block(B_PLAIN);
+            let mut e = f.new_block(B_PLAIN);
             e.pos = b.pos;
             // The edge's place among s's predecessors (the k-th edge from
             // b is the k-th time b appears there).
@@ -56,11 +56,11 @@ pub fn split_critical(f: &mut Func) {
 
 /// Marks comparisons whose only use is their block's branch and moves them
 /// to the end of the block (the branch tests the flags; no register).
-pub fn fuse_compares(f: &mut Func) -> Vec<bool> {
+pub fn fuse_compares(f: Mut<Func>) -> Vec<bool> {
     let mut fused: Vec<bool> = Vec::new();
     fused.resize(f.values.len(), false);
     for bb in f.blocks.iter() {
-        let b = *bb;
+        let mut b = *bb;
         if b.kind != B_IF {
             continue;
         }
@@ -86,10 +86,10 @@ pub fn fuse_compares(f: &mut Func) -> Vec<bool> {
 }
 
 /// Folds OffPtr into the offset (aux_int) of loads and stores.
-pub fn fold_offsets(f: &mut Func) {
+pub fn fold_offsets(f: Mut<Func>) {
     for bb in f.blocks.iter() {
         for vv in bb.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             if v.op != OP_LOAD && v.op != OP_STORE {
                 continue;
             }

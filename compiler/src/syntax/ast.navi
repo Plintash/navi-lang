@@ -5,9 +5,12 @@
 // The encoding of a crate's export data (crate::navih).
 use navi_codec::Codec;
 
-use crate::syntax::{
-    source::{File, NO_POS, Pos},
-    token::{Kind, Token},
+use crate::{
+    arena::{Mut, Ref, alloc},
+    syntax::{
+        source::{File, NO_POS, Pos},
+        token::{Kind, Token},
+    },
 };
 
 static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -33,13 +36,13 @@ pub struct IdGen {
 
 /// The AST of one file.
 pub struct SourceFile {
-    pub file: &File,
-    pub attrs: Vec<&Attr>,
+    pub file: Ref<File>,
+    pub attrs: Vec<Ref<Attr>>,
     pub items: Vec<Item>,
     /// Where it first uses each kind of syntax only ownership semantics has
     /// (a lifetime, async, a move closure, ...) and what: errors in a
     /// program of the old semantics (docs/ownership.md, section 7).
-    pub own_syntax: Vec<(Pos, &str)>,
+    pub own_syntax: Vec<(Pos, &'static str)>,
 }
 
 /// An identifier with its position.
@@ -49,11 +52,11 @@ pub struct Name {
     pub value: String,
 }
 
-pub fn name(pos: Pos, value: &str) -> &Name {
-    &Name {
+pub fn name(pos: Pos, value: &str) -> Ref<Name> {
+    alloc(Name {
         pos,
         value: value.to_string(),
-    }
+    })
 }
 
 /// #[path], #[path(args)] or #[path = value].
@@ -61,12 +64,12 @@ pub fn name(pos: Pos, value: &str) -> &Name {
 pub struct Attr {
     pub hash: Pos,
     pub inner: bool,
-    pub path: &Path,
+    pub path: Ref<Path>,
     pub args: Vec<Token>,
-    pub value: Option<&Expr>,
+    pub value: Option<Ref<Expr>>,
 }
 
-#[derive(Codec, Clone, Debug, PartialEq, Eq)]
+#[derive(Codec, Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Vis {
     Private,
     Pub,
@@ -75,12 +78,12 @@ pub enum Vis {
 }
 
 /// a::b::<T>::c, possibly with a <T as Trait> prefix.
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 0)]
 pub struct Path {
     pub id: u32,
-    pub segments: Vec<&PathSegment>,
-    pub qself: Option<&QSelf>,
+    pub segments: Vec<Ref<PathSegment>>,
+    pub qself: Option<Ref<QSelf>>,
 }
 
 impl Path {
@@ -94,15 +97,15 @@ impl Path {
 
 #[derive(Codec)]
 pub struct PathSegment {
-    pub name: &Name,
-    pub args: Option<&GenericArgs>,
+    pub name: Ref<Name>,
+    pub args: Option<Ref<GenericArgs>>,
 }
 
 #[derive(Codec)]
 pub struct QSelf {
     pub lt: Pos,
-    pub ty: &Type,
-    pub trait_path: Option<&Path>,
+    pub ty: Ref<Type>,
+    pub trait_path: Option<Ref<Path>>,
 }
 
 #[derive(Codec)]
@@ -110,9 +113,9 @@ pub struct GenericArgs {
     pub lt: Pos,
     /// The lifetime arguments ('a, '_, 'static: names without the quote),
     /// written before the others.
-    pub lifetimes: Vec<&Name>,
-    pub args: Vec<&Type>,
-    pub bindings: Vec<&AssocBinding>,
+    pub lifetimes: Vec<Ref<Name>>,
+    pub args: Vec<Ref<Type>>,
+    pub bindings: Vec<Ref<AssocBinding>>,
     /// Written Fn(A, B) -> C: args is the tuple (A, B), bindings Output = C
     /// (lt is the parenthesis).
     pub paren: bool,
@@ -120,36 +123,36 @@ pub struct GenericArgs {
 
 #[derive(Codec)]
 pub struct AssocBinding {
-    pub name: &Name,
-    pub args: Option<&GenericArgs>,
-    pub ty: &Type,
+    pub name: Ref<Name>,
+    pub args: Option<Ref<GenericArgs>>,
+    pub ty: Ref<Type>,
 }
 
 #[derive(Codec)]
 pub struct Generics {
     pub lt: Pos,
     /// The lifetime parameters, written before the others.
-    pub lifetimes: Vec<&LifetimeParam>,
-    pub params: Vec<&GenericParam>,
-    pub wheres: Vec<&WherePredicate>,
+    pub lifetimes: Vec<Ref<LifetimeParam>>,
+    pub params: Vec<Ref<GenericParam>>,
+    pub wheres: Vec<Ref<WherePredicate>>,
 }
 
 /// 'a or 'a: 'b + 'c.
 #[derive(Codec)]
 pub struct LifetimeParam {
-    pub name: &Name,
-    pub bounds: Vec<&Name>,
+    pub name: Ref<Name>,
+    pub bounds: Vec<Ref<Name>>,
 }
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 1)]
 pub struct GenericParam {
     pub id: u32,
-    pub name: &Name,
-    pub bounds: Vec<&Bound>,
-    pub default: Option<&Type>,
+    pub name: Ref<Name>,
+    pub bounds: Vec<Ref<Bound>>,
+    pub default: Option<Ref<Type>>,
     /// The type of a const parameter (const N: usize).
-    pub ty: Option<&Type>,
+    pub ty: Option<Ref<Type>>,
 }
 
 /// A bound of a type parameter, an associated type, a where predicate, a
@@ -158,17 +161,17 @@ pub struct GenericParam {
 pub enum Bound {
     /// Trait, ?Trait (maybe) or for<'a> Trait (binder).
     Trait {
-        binder: Vec<&Name>,
+        binder: Vec<Ref<Name>>,
         maybe: bool,
-        path: &Path,
+        path: Ref<Path>,
     },
     /// 'a.
-    Lifetime(&Name),
+    Lifetime(Ref<Name>),
 }
 
 impl Bound {
     /// The trait of a trait bound.
-    pub fn path(&self) -> Option<&Path> {
+    pub fn path(&self) -> Option<Ref<Path>> {
         match self {
             Bound::Trait { path, .. } => Some(*path),
             Bound::Lifetime(_) => None,
@@ -176,7 +179,7 @@ impl Bound {
     }
 
     /// The trait a type must implement: a trait bound but ?Trait.
-    pub fn required(&self) -> Option<&Path> {
+    pub fn required(&self) -> Option<Ref<Path>> {
         match self {
             Bound::Trait {
                 maybe: false, path, ..
@@ -194,7 +197,7 @@ impl Bound {
 }
 
 /// The traits of bounds (?Trait too), as written.
-pub fn bound_paths(bs: &Vec<&Bound>) -> Vec<&Path> {
+pub fn bound_paths(bs: &Vec<Ref<Bound>>) -> Vec<Ref<Path>> {
     let mut out = Vec::new();
     for b in bs.iter() {
         if let Some(p) = b.path() {
@@ -208,38 +211,41 @@ pub fn bound_paths(bs: &Vec<&Bound>) -> Vec<&Path> {
 pub enum WherePredicate {
     /// for<'a> T: bounds.
     Type {
-        binder: Vec<&Name>,
-        ty: &Type,
-        bounds: Vec<&Bound>,
+        binder: Vec<Ref<Name>>,
+        ty: Ref<Type>,
+        bounds: Vec<Ref<Bound>>,
     },
     /// 'a: 'b + 'c.
-    Lifetime { name: &Name, bounds: Vec<&Name> },
+    Lifetime {
+        name: Ref<Name>,
+        bounds: Vec<Ref<Name>>,
+    },
 }
 
 // --- Items -------------------------------------------------------------------
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 2)]
 pub struct ItemBase {
     pub id: u32,
-    pub attrs: Vec<&Attr>,
+    pub attrs: Vec<Ref<Attr>>,
     pub vis: Vis,
     pub start: Pos,
 }
 
-#[derive(Codec, Clone)]
+#[derive(Codec, Copy, Clone)]
 pub enum Item {
-    Fn(&mut FnDecl),
-    Struct(&mut StructDecl),
-    Enum(&mut EnumDecl),
-    TypeAlias(&mut TypeAlias),
-    Const(&mut ConstDecl),
-    Static(&mut StaticDecl),
-    Impl(&mut ImplDecl),
-    Trait(&mut TraitDecl),
-    Mod(&mut ModDecl),
-    Use(&mut UseDecl),
-    Extern(&mut ExternBlock),
+    Fn(Mut<FnDecl>),
+    Struct(Mut<StructDecl>),
+    Enum(Mut<EnumDecl>),
+    TypeAlias(Mut<TypeAlias>),
+    Const(Mut<ConstDecl>),
+    Static(Mut<StaticDecl>),
+    Impl(Mut<ImplDecl>),
+    Trait(Mut<TraitDecl>),
+    Mod(Mut<ModDecl>),
+    Use(Mut<UseDecl>),
+    Extern(Mut<ExternBlock>),
 }
 
 impl Item {
@@ -269,19 +275,19 @@ impl Item {
 #[derive(Codec)]
 pub struct FnDecl {
     pub base: ItemBase,
-    pub name: &Name,
+    pub name: Ref<Name>,
     pub is_const: bool,
     pub is_async: bool,
     pub is_unsafe: bool,
     pub abi: String,
-    pub generics: &mut Generics,
-    pub self_param: Option<&SelfParam>,
-    pub params: Vec<&Param>,
+    pub generics: Mut<Generics>,
+    pub self_param: Option<Ref<SelfParam>>,
+    pub params: Vec<Ref<Param>>,
     /// A C variadic function (extern "C" fn f(x: i32, ...)).
     pub variadic: bool,
-    pub result: Option<&Type>,
+    pub result: Option<Ref<Type>>,
     #[codec(fn_body)]
-    pub body: Option<&Expr>,
+    pub body: Option<Ref<Expr>>,
     /// The body was left out of a crate's export data (crate::navih): an
     /// empty block stands in for it, as a crate compiled alone needs it no
     /// more.
@@ -294,18 +300,18 @@ pub struct FnDecl {
 pub struct SelfParam {
     pub pos: Pos,
     pub is_ref: bool,
-    pub lifetime: Option<&Name>,
+    pub lifetime: Option<Ref<Name>>,
     pub is_mut: bool,
-    pub ty: Option<&Type>,
+    pub ty: Option<Ref<Type>>,
 }
 
 #[derive(Codec)]
 pub struct Param {
-    pub pat: &Pat,
-    pub ty: Option<&Type>,
+    pub pat: Ref<Pat>,
+    pub ty: Option<Ref<Type>>,
 }
 
-#[derive(Codec, Clone, Debug, PartialEq, Eq)]
+#[derive(Codec, Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StructKind {
     Named,
     Tuple,
@@ -317,76 +323,76 @@ pub struct StructDecl {
     pub base: ItemBase,
     /// union Name { ... } (kind Named).
     pub is_union: bool,
-    pub name: &Name,
-    pub generics: &mut Generics,
+    pub name: Ref<Name>,
+    pub generics: Mut<Generics>,
     pub kind: StructKind,
-    pub fields: Vec<&Field>,
+    pub fields: Vec<Ref<Field>>,
 }
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 3)]
 pub struct Field {
     pub id: u32,
-    pub attrs: Vec<&Attr>,
+    pub attrs: Vec<Ref<Attr>>,
     pub vis: Vis,
-    pub name: Option<&Name>,
-    pub ty: &Type,
+    pub name: Option<Ref<Name>>,
+    pub ty: Ref<Type>,
 }
 
 #[derive(Codec)]
 pub struct EnumDecl {
     pub base: ItemBase,
-    pub name: &Name,
-    pub generics: &mut Generics,
-    pub variants: Vec<&Variant>,
+    pub name: Ref<Name>,
+    pub generics: Mut<Generics>,
+    pub variants: Vec<Ref<Variant>>,
 }
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 4)]
 pub struct Variant {
     pub id: u32,
-    pub attrs: Vec<&Attr>,
-    pub name: &Name,
+    pub attrs: Vec<Ref<Attr>>,
+    pub name: Ref<Name>,
     pub kind: StructKind,
-    pub fields: Vec<&Field>,
-    pub discriminant: Option<&Expr>,
+    pub fields: Vec<Ref<Field>>,
+    pub discriminant: Option<Ref<Expr>>,
 }
 
 #[derive(Codec)]
 pub struct TypeAlias {
     pub base: ItemBase,
-    pub name: &Name,
-    pub generics: &mut Generics,
-    pub bounds: Vec<&Bound>,
-    pub ty: Option<&Type>,
+    pub name: Ref<Name>,
+    pub generics: Mut<Generics>,
+    pub bounds: Vec<Ref<Bound>>,
+    pub ty: Option<Ref<Type>>,
 }
 
 #[derive(Codec)]
 pub struct ConstDecl {
     pub base: ItemBase,
-    pub name: &Name,
-    pub ty: &Type,
-    pub value: Option<&Expr>,
+    pub name: Ref<Name>,
+    pub ty: Ref<Type>,
+    pub value: Option<Ref<Expr>>,
 }
 
 #[derive(Codec)]
 pub struct StaticDecl {
     pub base: ItemBase,
-    pub name: &Name,
+    pub name: Ref<Name>,
     pub is_mut: bool,
-    pub ty: &Type,
-    pub value: Option<&Expr>,
+    pub ty: Ref<Type>,
+    pub value: Option<Ref<Expr>>,
 }
 
 #[derive(Codec)]
 pub struct ImplDecl {
     pub base: ItemBase,
     pub is_unsafe: bool,
-    pub generics: &mut Generics,
+    pub generics: Mut<Generics>,
     /// impl !Trait for T.
     pub negative: bool,
-    pub trait_path: Option<&Path>,
-    pub ty: &Type,
+    pub trait_path: Option<Ref<Path>>,
+    pub ty: Ref<Type>,
     pub items: Vec<Item>,
 }
 
@@ -394,16 +400,16 @@ pub struct ImplDecl {
 pub struct TraitDecl {
     pub base: ItemBase,
     pub is_unsafe: bool,
-    pub name: &Name,
-    pub generics: &mut Generics,
-    pub supers: Vec<&Bound>,
+    pub name: Ref<Name>,
+    pub generics: Mut<Generics>,
+    pub supers: Vec<Ref<Bound>>,
     pub items: Vec<Item>,
 }
 
 #[derive(Codec)]
 pub struct ModDecl {
     pub base: ItemBase,
-    pub name: &Name,
+    pub name: Ref<Name>,
     pub inline: bool,
     pub items: Vec<Item>,
 }
@@ -411,15 +417,15 @@ pub struct ModDecl {
 #[derive(Codec)]
 pub struct UseDecl {
     pub base: ItemBase,
-    pub tree: &UseTree,
+    pub tree: Ref<UseTree>,
 }
 
 #[derive(Codec)]
 pub struct UseTree {
-    pub prefix: Option<&Path>,
-    pub alias: Option<&Name>,
+    pub prefix: Option<Ref<Path>>,
+    pub alias: Option<Ref<Name>>,
     pub glob: bool,
-    pub children: Vec<&UseTree>,
+    pub children: Vec<Ref<UseTree>>,
     pub group: bool,
 }
 
@@ -432,64 +438,64 @@ pub struct ExternBlock {
 
 // --- Types -------------------------------------------------------------------
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 5)]
 pub struct Type {
     pub id: u32,
     pub kind: TypeKind,
 }
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 pub enum TypeKind {
-    Path(&Path),
+    Path(Ref<Path>),
     Ref {
         amp: Pos,
-        lifetime: Option<&Name>,
+        lifetime: Option<Ref<Name>>,
         is_mut: bool,
-        elem: &Type,
+        elem: Ref<Type>,
     },
     Ptr {
         star: Pos,
         is_mut: bool,
-        elem: &Type,
+        elem: Ref<Type>,
     },
     Slice {
         lbrack: Pos,
-        elem: &Type,
+        elem: Ref<Type>,
     },
     Array {
         lbrack: Pos,
-        elem: &Type,
-        len: &Expr,
+        elem: Ref<Type>,
+        len: Ref<Expr>,
     },
     Tuple {
         lparen: Pos,
-        elems: Vec<&Type>,
+        elems: Vec<Ref<Type>>,
     },
     Fn {
         start: Pos,
         /// for<'a> fn(...).
-        binder: Vec<&Name>,
+        binder: Vec<Ref<Name>>,
         abi: String,
-        params: Vec<&Type>,
-        result: Option<&Type>,
+        params: Vec<Ref<Type>>,
+        result: Option<Ref<Type>>,
     },
     Dyn {
         pos: Pos,
-        bounds: Vec<&Bound>,
+        bounds: Vec<Ref<Bound>>,
     },
     Impl {
         pos: Pos,
-        bounds: Vec<&Bound>,
+        bounds: Vec<Ref<Bound>>,
     },
     Never(Pos),
     Infer(Pos),
     /// A const generic argument: a literal, -literal or { expr }.
-    Const(&Expr),
+    Const(Ref<Expr>),
 }
 
-pub fn ty(kind: TypeKind) -> &Type {
-    &Type { id: new_id(), kind }
+pub fn ty(kind: TypeKind) -> Ref<Type> {
+    alloc(Type { id: new_id(), kind })
 }
 
 impl Type {
@@ -513,7 +519,7 @@ impl Type {
 
 // --- Expressions -------------------------------------------------------------
 
-#[derive(Codec, Clone, Debug, PartialEq, Eq)]
+#[derive(Codec, Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LitKind {
     Int,
     Float,
@@ -524,14 +530,14 @@ pub enum LitKind {
     Bool,
 }
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 6)]
 pub struct Expr {
     pub id: u32,
     pub kind: ExprKind,
 }
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 pub enum ExprKind {
     Lit {
         pos: Pos,
@@ -540,156 +546,156 @@ pub enum ExprKind {
     },
     Template {
         pos: Pos,
-        parts: Vec<&TemplatePart>,
+        parts: Vec<Ref<TemplatePart>>,
     },
-    Path(&Path),
+    Path(Ref<Path>),
     Unary {
         op_pos: Pos,
         op: Kind,
-        x: &Expr,
+        x: Ref<Expr>,
     },
     Ref {
         amp: Pos,
         is_mut: bool,
-        x: &Expr,
+        x: Ref<Expr>,
     },
     Binary {
         op: Kind,
         op_pos: Pos,
-        x: &Expr,
-        y: &Expr,
+        x: Ref<Expr>,
+        y: Ref<Expr>,
     },
     Assign {
         op: Kind,
         op_pos: Pos,
-        x: &Expr,
-        y: &Expr,
+        x: Ref<Expr>,
+        y: Ref<Expr>,
     },
     Cast {
-        x: &Expr,
-        ty: &Type,
+        x: Ref<Expr>,
+        ty: Ref<Type>,
     },
     Range {
         op_pos: Pos,
-        lo: Option<&Expr>,
-        hi: Option<&Expr>,
+        lo: Option<Ref<Expr>>,
+        hi: Option<Ref<Expr>>,
         inclusive: bool,
     },
     Call {
-        fun: &Expr,
+        fun: Ref<Expr>,
         lparen: Pos,
-        args: Vec<&Expr>,
+        args: Vec<Ref<Expr>>,
     },
     MethodCall {
-        recv: &Expr,
-        name: &Name,
-        type_args: Option<&GenericArgs>,
-        args: Vec<&Expr>,
+        recv: Ref<Expr>,
+        name: Ref<Name>,
+        type_args: Option<Ref<GenericArgs>>,
+        args: Vec<Ref<Expr>>,
     },
     Field {
-        x: &Expr,
-        name: &Name,
+        x: Ref<Expr>,
+        name: Ref<Name>,
     },
     Index {
-        x: &Expr,
+        x: Ref<Expr>,
         lbrack: Pos,
-        index: &Expr,
+        index: Ref<Expr>,
     },
     Try {
-        x: &Expr,
+        x: Ref<Expr>,
         question: Pos,
     },
     StructLit {
-        path: &Path,
-        fields: Vec<&FieldInit>,
-        base: Option<&Expr>,
+        path: Ref<Path>,
+        fields: Vec<Ref<FieldInit>>,
+        base: Option<Ref<Expr>>,
     },
     Tuple {
         lparen: Pos,
-        elems: Vec<&Expr>,
+        elems: Vec<Ref<Expr>>,
     },
     Paren {
         lparen: Pos,
-        x: &Expr,
+        x: Ref<Expr>,
     },
     Array {
         lbrack: Pos,
-        elems: Vec<&Expr>,
+        elems: Vec<Ref<Expr>>,
     },
     ArrayRepeat {
         lbrack: Pos,
-        value: &Expr,
-        count: &Expr,
+        value: Ref<Expr>,
+        count: Ref<Expr>,
     },
-    Block(&mut Block),
+    Block(Mut<Block>),
     If {
         pos: Pos,
-        cond: &Expr,
-        then: &Expr,
-        els: Option<&Expr>,
+        cond: Ref<Expr>,
+        then: Ref<Expr>,
+        els: Option<Ref<Expr>>,
     },
     Let {
         pos: Pos,
-        pat: &Pat,
-        x: &Expr,
+        pat: Ref<Pat>,
+        x: Ref<Expr>,
     },
     Match {
         pos: Pos,
-        x: &Expr,
-        arms: Vec<&MatchArm>,
+        x: Ref<Expr>,
+        arms: Vec<Ref<MatchArm>>,
     },
     Loop {
-        label: Option<&Name>,
+        label: Option<Ref<Name>>,
         pos: Pos,
-        body: &Expr,
+        body: Ref<Expr>,
     },
     While {
-        label: Option<&Name>,
+        label: Option<Ref<Name>>,
         pos: Pos,
-        cond: &Expr,
-        body: &Expr,
+        cond: Ref<Expr>,
+        body: Ref<Expr>,
     },
     For {
-        label: Option<&Name>,
+        label: Option<Ref<Name>>,
         pos: Pos,
-        pat: &Pat,
-        iter: &Expr,
-        body: &Expr,
+        pat: Ref<Pat>,
+        iter: Ref<Expr>,
+        body: Ref<Expr>,
     },
     Break {
         pos: Pos,
-        label: Option<&Name>,
-        value: Option<&Expr>,
+        label: Option<Ref<Name>>,
+        value: Option<Ref<Expr>>,
     },
     Continue {
         pos: Pos,
-        label: Option<&Name>,
+        label: Option<Ref<Name>>,
     },
     Return {
         pos: Pos,
-        value: Option<&Expr>,
+        value: Option<Ref<Expr>>,
     },
     Closure {
         pos: Pos,
         is_move: bool,
         is_async: bool,
-        params: Vec<&Param>,
-        result: Option<&Type>,
-        body: &Expr,
+        params: Vec<Ref<Param>>,
+        result: Option<Ref<Type>>,
+        body: Ref<Expr>,
     },
     Select {
         pos: Pos,
-        arms: Vec<&SelectArm>,
+        arms: Vec<Ref<SelectArm>>,
     },
     /// async { ... } or async move { ... } (body a block).
     Async {
         pos: Pos,
         is_move: bool,
-        body: &Expr,
+        body: Ref<Expr>,
     },
     /// x.await (pos: await's).
     Await {
-        x: &Expr,
+        x: Ref<Expr>,
         pos: Pos,
     },
     Bad(Pos),
@@ -701,12 +707,12 @@ pub struct Block {
     pub lbrace: Pos,
     pub rbrace: Pos,
     pub is_unsafe: bool,
-    pub stmts: Vec<&Stmt>,
-    pub tail: Option<&Expr>,
+    pub stmts: Vec<Ref<Stmt>>,
+    pub tail: Option<Ref<Expr>>,
 }
 
-pub fn expr(kind: ExprKind) -> &Expr {
-    &Expr { id: new_id(), kind }
+pub fn expr(kind: ExprKind) -> Ref<Expr> {
+    alloc(Expr { id: new_id(), kind })
 }
 
 impl Expr {
@@ -762,7 +768,7 @@ impl Expr {
     }
 
     /// The block of a block expression.
-    pub fn block(&self) -> &mut Block {
+    pub fn block(&self) -> Mut<Block> {
         match &self.kind {
             ExprKind::Block(b) => *b,
             _ => panic("not a block expression"),
@@ -774,52 +780,52 @@ impl Expr {
 #[derive(Codec)]
 pub struct TemplatePart {
     pub text: String,
-    pub x: Option<&Expr>,
+    pub x: Option<Ref<Expr>>,
     pub spec: String,
 }
 
 #[derive(Codec)]
 pub struct FieldInit {
-    pub name: &Name,
-    pub value: &Expr,
+    pub name: Ref<Name>,
+    pub value: Ref<Expr>,
 }
 
 #[derive(Codec)]
 pub struct MatchArm {
-    pub pat: &Pat,
-    pub guard: Option<&Expr>,
-    pub body: &Expr,
+    pub pat: Ref<Pat>,
+    pub guard: Option<Ref<Expr>>,
+    pub body: Ref<Expr>,
 }
 
 #[derive(Codec)]
 pub struct SelectArm {
-    pub pat: Option<&Pat>,
-    pub op: Option<&Expr>,
+    pub pat: Option<Ref<Pat>>,
+    pub op: Option<Ref<Expr>>,
     /// `if cond` (as a match arm's): the case takes part only when cond
     /// holds (as tokio's select! preconditions; all are evaluated first).
-    pub guard: Option<&Expr>,
+    pub guard: Option<Ref<Expr>>,
     pub is_default: bool,
-    pub body: &Expr,
+    pub body: Ref<Expr>,
 }
 
 // --- Statements --------------------------------------------------------------
 
 #[derive(Codec)]
 pub enum Stmt {
-    Let(&LetStmt),
-    Expr { x: &Expr, semi: bool },
+    Let(Ref<LetStmt>),
+    Expr { x: Ref<Expr>, semi: bool },
     Item(Item),
-    Defer { pos: Pos, x: &Expr },
+    Defer { pos: Pos, x: Ref<Expr> },
     Empty(Pos),
 }
 
 #[derive(Codec)]
 pub struct LetStmt {
     pub pos: Pos,
-    pub pat: &Pat,
-    pub ty: Option<&Type>,
-    pub init: Option<&Expr>,
-    pub els: Option<&Expr>,
+    pub pat: Ref<Pat>,
+    pub ty: Option<Ref<Type>>,
+    pub init: Option<Ref<Expr>>,
+    pub els: Option<Ref<Expr>>,
 }
 
 impl Stmt {
@@ -836,14 +842,14 @@ impl Stmt {
 
 // --- Patterns ----------------------------------------------------------------
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 #[codec(kind = 7)]
 pub struct Pat {
     pub id: u32,
     pub kind: PatKind,
 }
 
-#[derive(Codec)]
+#[derive(Codec, Clone)]
 pub enum PatKind {
     Wild(Pos),
     Rest(Pos),
@@ -851,49 +857,49 @@ pub enum PatKind {
     Ident {
         by_ref: bool,
         is_mut: bool,
-        name: &Name,
-        sub: Option<&Pat>,
+        name: Ref<Name>,
+        sub: Option<Ref<Pat>>,
     },
-    Lit(&Expr),
+    Lit(Ref<Expr>),
     Range {
-        lo: Option<&Expr>,
-        hi: Option<&Expr>,
+        lo: Option<Ref<Expr>>,
+        hi: Option<Ref<Expr>>,
         inclusive: bool,
         op_pos: Pos,
     },
-    Path(&Path),
+    Path(Ref<Path>),
     Tuple {
         lparen: Pos,
-        elems: Vec<&Pat>,
+        elems: Vec<Ref<Pat>>,
     },
     TupleStruct {
-        path: &Path,
-        elems: Vec<&Pat>,
+        path: Ref<Path>,
+        elems: Vec<Ref<Pat>>,
     },
     Struct {
-        path: &Path,
-        fields: Vec<&FieldPat>,
+        path: Ref<Path>,
+        fields: Vec<Ref<FieldPat>>,
         rest: bool,
     },
     Slice {
         lbrack: Pos,
-        elems: Vec<&Pat>,
+        elems: Vec<Ref<Pat>>,
     },
     Ref {
         amp: Pos,
-        pat: &Pat,
+        pat: Ref<Pat>,
     },
-    Or(Vec<&Pat>),
+    Or(Vec<Ref<Pat>>),
 }
 
 #[derive(Codec)]
 pub struct FieldPat {
-    pub name: &Name,
-    pub pat: &Pat,
+    pub name: Ref<Name>,
+    pub pat: Ref<Pat>,
 }
 
 /// Whether a condition is a let chain (lets joined by &&).
-pub fn has_let(c: &Expr) -> bool {
+pub fn has_let(c: Ref<Expr>) -> bool {
     match &c.kind {
         ExprKind::Let { .. } => true,
         ExprKind::Binary { op, x, y, .. } => {
@@ -903,8 +909,8 @@ pub fn has_let(c: &Expr) -> bool {
     }
 }
 
-pub fn pat(kind: PatKind) -> &Pat {
-    &Pat { id: new_id(), kind }
+pub fn pat(kind: PatKind) -> Ref<Pat> {
+    alloc(Pat { id: new_id(), kind })
 }
 
 impl Pat {
@@ -930,17 +936,17 @@ impl Pat {
 }
 
 /// A path of one plain segment (struct literal shorthand).
-pub fn simple_path(n: &Name) -> &Path {
+pub fn simple_path(n: Ref<Name>) -> Ref<Path> {
     let mut segs = Vec::new();
-    segs.push(&PathSegment {
+    segs.push(alloc(PathSegment {
         name: n,
         args: None,
-    });
-    &Path {
+    }));
+    alloc(Path {
         id: new_id(),
         segments: segs,
         qself: None,
-    }
+    })
 }
 
 pub fn no_pos() -> Pos {

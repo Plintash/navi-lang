@@ -79,21 +79,22 @@ fn struct_codec(t: &TypeInfo, name: &str, kind: Option<i64>) -> Result<String, E
         en.push_str(`${C}::codec_enc(&self.${fname}, e); `.to_string().as_str());
         de.push_str(`let f_${fname} = <${f.ty().text()} as ${C}>::codec_dec(d); `.to_string().as_str());
     }
-    let make = `let x = &mut ${name} { ${inits.join(", ")} };`.to_string();
     if !has_id {
+        let make = `${name} { ${inits.join(", ")} }`.to_string();
         return Ok(`impl ${C} for ${name} {
     fn codec_enc(&self, e: &mut ${E}) { ${en}}
-    fn codec_dec(d: &mut ${D}) -> ${name} { ${de}${make} *x }
+    fn codec_dec(d: &mut ${D}) -> ${name} { ${de}${make} }
 }`.to_string());
     }
+    let make = `let x = crate::arena::alloc_mut(${name} { ${inits.join(", ")} });`.to_string();
     let list = seen_list(name);
     Ok(`impl ${C} for ${name} {
     fn codec_enc(&self, e: &mut ${E}) {
         if e.again(self.id) { return; }
         ${en}e.done(self.id, ${kind.unwrap()});
     }
-    fn codec_dec(d: &mut ${D}) -> ${name} { *<${name} as ${C}>::codec_dec_ref(d) }
-    fn codec_dec_ref(d: &mut ${D}) -> &mut ${name} {
+    fn codec_dec(d: &mut ${D}) -> ${name} { (*<${name} as ${C}>::codec_dec_ref(d)).clone() }
+    fn codec_dec_ref(d: &mut ${D}) -> crate::arena::Mut<${name}> {
         if let Some(i) = d.again() { return d.seen.${list}[i]; }
         ${de}${make}
         d.seen.${list}.push(x);

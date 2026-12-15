@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     mir::{build::*, *},
     resolve,
     syntax::{
@@ -32,7 +33,7 @@ pub struct CapPath {
     pub local: u32,
     pub fields: Vec<usize>,
     pub mode: CapMode,
-    pub ty: &Type,
+    pub ty: Ref<Type>,
     pub index: usize,
 }
 
@@ -53,7 +54,7 @@ fn is_prefix(a: &Vec<usize>, b: &Vec<usize>) -> bool {
 impl Builder {
     /// The local (resolver id) and fields x names, if it is a path of a
     /// local through struct or tuple fields (no deref).
-    pub fn expr_path(&self, x: &Expr) -> Option<(u32, Vec<usize>)> {
+    pub fn expr_path(&self, x: Ref<Expr>) -> Option<(u32, Vec<usize>)> {
         match &x.kind {
             ExprKind::Paren { x: inner, .. } => self.expr_path(*inner),
             ExprKind::Path(p) => {
@@ -102,7 +103,7 @@ impl Builder {
 
     // The place of local l's path fs here (through this closure's own
     // environment if it captured it).
-    fn path_place(&mut self, l: &resolve::Local, fs: &Vec<usize>) -> Place {
+    fn path_place(&mut self, l: Mut<resolve::Local>, fs: &Vec<usize>) -> Place {
         if self.cap_env.is_some() {
             if let Some(p) = self.capture_place(l.id, fs) {
                 return p;
@@ -119,7 +120,7 @@ impl Builder {
 
     /// The paths closure x captures, merged (a path under another captured
     /// one is that one, captured the strongest way either is).
-    pub fn own_captures(&mut self, x: &Expr) -> Vec<CapPath> {
+    pub fn own_captures(&mut self, x: Ref<Expr>) -> Vec<CapPath> {
         let (body, is_move) = match &x.kind {
             ExprKind::Closure { body, is_move, .. } => (*body, *is_move),
             ExprKind::Async { body, is_move, .. } => (*body, *is_move),
@@ -178,7 +179,7 @@ impl Builder {
 
     // Whether resolver local l is one the closure (inside: it and the
     // closures in it) captures.
-    fn outer_local(&self, x: &Expr, inside: &HashMap<u32, bool>) -> Option<(u32, Vec<usize>)> {
+    fn outer_local(&self, x: Ref<Expr>, inside: &HashMap<u32, bool>) -> Option<(u32, Vec<usize>)> {
         let (l, fs) = self.expr_path(x)?;
         let p = match &self.path_root(x).kind {
             ExprKind::Path(p) => *p,
@@ -192,7 +193,7 @@ impl Builder {
         Some((l, fs))
     }
 
-    fn path_root(&self, x: &Expr) -> &Expr {
+    fn path_root(&self, x: Ref<Expr>) -> Ref<Expr> {
         match &x.kind {
             ExprKind::Paren { x: inner, .. } | ExprKind::Field { x: inner, .. } => {
                 self.path_root(*inner)
@@ -203,7 +204,7 @@ impl Builder {
 
     fn note_capture(
         &mut self,
-        x: &Expr,
+        x: Ref<Expr>,
         mode: CapMode,
         inside: &HashMap<u32, bool>,
         found: &mut Vec<CapPath>,
@@ -232,7 +233,7 @@ impl Builder {
     // reference: read or borrowed; mutably: changed).
     fn cap_walk(
         &mut self,
-        x: &Expr,
+        x: Ref<Expr>,
         mode: CapMode,
         inside: &HashMap<u32, bool>,
         once: bool,
@@ -306,7 +307,7 @@ impl Builder {
                 };
                 self.cap_walk(*recv, m, inside, once, found);
                 // (A &mut passed for a &mut parameter is reborrowed.)
-                let mut params: Vec<&Type> = Vec::new();
+                let mut params: Vec<Ref<Type>> = Vec::new();
                 if let Some(clr) = self.body.callees.get(&x.id) {
                     let cl = *clr;
                     params = self.info.fn_sig_of(cl.def).params.clone();
@@ -405,7 +406,7 @@ impl Builder {
             }
             ExprKind::Block(b) => {
                 for s in b.stmts.iter() {
-                    match *s {
+                    match s.r() {
                         AStmt::Let(l) => {
                             if let Some(i) = l.init {
                                 let m = match &l.pat.kind {
@@ -451,7 +452,7 @@ impl Builder {
                 }
             }
             _ => {
-                let mut kids: Vec<&Expr> = Vec::new();
+                let mut kids: Vec<Ref<Expr>> = Vec::new();
                 children(x, &mut kids);
                 for k in kids.iter() {
                     self.cap_walk(*k, CAP_VALUE, inside, once, found);
@@ -461,9 +462,9 @@ impl Builder {
     }
 
     // The resolver local with id among the paths in x.
-    fn local_by_id(&self, x: &Expr, id: u32) -> Option<&mut resolve::Local> {
-        let paths = self.info.res.paths;
-        let mut out: Option<&mut resolve::Local> = None;
+    fn local_by_id(&self, x: Ref<Expr>, id: u32) -> Option<Mut<resolve::Local>> {
+        let paths = &self.info.res.r().paths;
+        let mut out: Option<Mut<resolve::Local>> = None;
         crate::syntax::walk::inspect_expr(x, |v: crate::syntax::walk::Visit| -> bool {
             if let crate::syntax::walk::Visit::Expr(e) = v {
                 if let ExprKind::Path(p) = &e.kind {
@@ -483,7 +484,7 @@ impl Builder {
 
     /// Lowers closure x of ownership semantics into its own Func and stores
     /// the closure value (its environment: the captures) in dest.
-    pub fn own_closure(&mut self, x: &Expr, dest: Place) {
+    pub fn own_closure(&mut self, x: Ref<Expr>, dest: Place) {
         let (is_async, params, body) = match &x.kind {
             ExprKind::Closure {
                 is_async,
@@ -504,7 +505,7 @@ impl Builder {
             vt
         };
         let caps = self.own_captures(x);
-        let mut env_tys: Vec<&Type> = Vec::new();
+        let mut env_tys: Vec<Ref<Type>> = Vec::new();
         for c in caps.iter() {
             env_tys.push(match c.mode {
                 CAP_VALUE => c.ty,
@@ -514,15 +515,15 @@ impl Builder {
         }
         let env_ty = self.ctx().tuple(env_tys.clone());
         let par = self.ctx().shared();
-        self.info.closure_envs.insert(x.id, env_ty, par);
+        self.info.closure_envs.m().insert(x.id, env_ty, par);
         let name = `${self.fn_.name}::{closure#${self.p.closure_base + self.p.closures.len()}}`
             .to_string();
-        let f = new_func(name, None, self.fn_.owner, self.fn_.file);
+        let mut f = new_func(name, None, self.fn_.owner, self.fn_.file);
         f.closure = true;
         f.closure_id = x.id;
         f.captures = env_tys.clone();
         self.p.closures.push(f);
-        let child = &mut Builder {
+        let mut child = Builder {
             p: self.p,
             info: self.info,
             body: self.body,
@@ -535,8 +536,8 @@ impl Builder {
             ldepth: 0,
             defer_scopes: Vec::new(),
             closure_node: Some(x),
-            closure_caps: self.closure_caps,
-            defer_closures: self.defer_closures,
+            closure_caps: self.closure_caps.clone(),
+            defer_closures: self.defer_closures.clone(),
             or_bound: None,
             own: true,
             drops: Vec::new(),
@@ -606,17 +607,18 @@ impl Builder {
 
     // Lowers an async closure (async [move] |params| body): its closure value
     // holds the captured environment, and calling it returns a coroutine future
-    // (CallRefFuture when lending, CallOnceFuture when by-value or non-lending).
+    // (CallRefFuture when lending, CallOnceFuture when by-value or
+    // non-lending).
     fn own_async_closure(
         &mut self,
-        x: &Expr,
-        params: Vec<&ast::Param>,
-        body: &Expr,
+        x: Ref<Expr>,
+        params: Vec<Ref<ast::Param>>,
+        body: Ref<Expr>,
         dest: Place,
     ) {
         let vt = self.type_of(x);
         let caps = self.own_captures(x);
-        let mut env_tys: Vec<&Type> = Vec::new();
+        let mut env_tys: Vec<Ref<Type>> = Vec::new();
         for c in caps.iter() {
             env_tys.push(match c.mode {
                 CAP_VALUE => c.ty,
@@ -626,28 +628,12 @@ impl Builder {
         }
         let env_ty = self.ctx().tuple(env_tys.clone());
         let par = self.ctx().shared();
-        self.info.closure_envs.insert(x.id, env_ty, par);
+        self.info.closure_envs.m().insert(x.id, env_ty, par);
         let main_wf = if vt.int == 4 {
-            let wf_ref = self.build_async_closure_pair(
-                x,
-                vt,
-                &caps,
-                &env_tys,
-                env_ty,
-                &params,
-                body,
-                true,
-            );
-            let wf_once = self.build_async_closure_pair(
-                x,
-                vt,
-                &caps,
-                &env_tys,
-                env_ty,
-                &params,
-                body,
-                false,
-            );
+            let mut wf_ref =
+                self.build_async_closure_pair(x, vt, &caps, &env_tys, env_ty, &params, body, true);
+            let wf_once =
+                self.build_async_closure_pair(x, vt, &caps, &env_tys, env_ty, &params, body, false);
             wf_ref.async_once = Some(wf_once);
             wf_ref
         } else {
@@ -670,15 +656,15 @@ impl Builder {
     // closure (by_ref = true for CallRefFuture, false for CallOnceFuture).
     fn build_async_closure_pair(
         &mut self,
-        x: &Expr,
-        vt: &Type,
+        x: Ref<Expr>,
+        vt: Ref<Type>,
         caps: &Vec<CapPath>,
-        env_tys: &Vec<&Type>,
-        env_ty: &Type,
-        params: &Vec<&ast::Param>,
-        body: &Expr,
+        env_tys: &Vec<Ref<Type>>,
+        env_ty: Ref<Type>,
+        params: &Vec<Ref<ast::Param>>,
+        body: Ref<Expr>,
         by_ref: bool,
-    ) -> &mut Func {
+    ) -> Mut<Func> {
         let ft = vt.el();
         let out_ty = ft.ret.unwrap();
         let fut_ty = self.ctx().async_closure_fut(vt, by_ref);
@@ -688,29 +674,30 @@ impl Builder {
         } else {
             env_ty
         };
-        let mut cenv_tys: Vec<&Type> = Vec::new();
+        let mut cenv_tys: Vec<Ref<Type>> = Vec::new();
         cenv_tys.push(passed_env_ty);
         for pt in ft.elems.iter() {
             cenv_tys.push(*pt);
         }
         let cenv_ty = self.ctx().tuple(cenv_tys);
         let u32_ = self.ctx().int(types::U32);
-        let mut parts: Vec<&Type> = Vec::new();
+        let mut parts: Vec<Ref<Type>> = Vec::new();
         parts.push(u32_);
         parts.push(cenv_ty);
         let value_ty = self.ctx().tuple(parts.clone());
         let par = self.ctx().shared();
-        self.info.closure_envs.insert(fut_key, value_ty, par);
-        let cname = `${self.fn_.name}::{async_closure#${self.p.closure_base + self.p.closures.len()}}`
-            .to_string();
-        let coro = new_func(cname, None, self.fn_.owner, self.fn_.file);
+        self.info.closure_envs.m().insert(fut_key, value_ty, par);
+        let cname =
+            `${self.fn_.name}::{async_closure#${self.p.closure_base + self.p.closures.len()}}`
+                .to_string();
+        let mut coro = new_func(cname, None, self.fn_.owner, self.fn_.file);
         coro.closure = true;
         coro.coroutine = Some((fut_ty, x.pos(), false));
         coro.closure_id = fut_key;
         coro.captures = parts;
         self.p.closures.push(coro);
         let cx_ty = self.context_ref_type();
-        let child = &mut Builder {
+        let mut child = Builder {
             p: self.p,
             info: self.info,
             body: self.body,
@@ -723,8 +710,8 @@ impl Builder {
             ldepth: 0,
             defer_scopes: Vec::new(),
             closure_node: Some(x),
-            closure_caps: self.closure_caps,
-            defer_closures: self.defer_closures,
+            closure_caps: self.closure_caps.clone(),
+            defer_closures: self.defer_closures.clone(),
             or_bound: None,
             own: true,
             drops: Vec::new(),
@@ -766,7 +753,7 @@ impl Builder {
         };
         let wname = `${self.fn_.name}::{closure#${self.p.closure_base + self.p.closures.len()}}`
             .to_string();
-        let wf = new_func(wname, None, self.fn_.owner, self.fn_.file);
+        let mut wf = new_func(wname, None, self.fn_.owner, self.fn_.file);
         wf.closure = true;
         wf.closure_id = if !by_ref && vt.int == 4 {
             x.id | 0x20000000
@@ -775,7 +762,7 @@ impl Builder {
         };
         wf.captures = env_tys.clone();
         self.p.closures.push(wf);
-        let wb = &mut Builder {
+        let mut wb = Builder {
             p: self.p,
             info: self.info,
             body: self.body,
@@ -788,8 +775,8 @@ impl Builder {
             ldepth: 0,
             defer_scopes: Vec::new(),
             closure_node: Some(x),
-            closure_caps: self.closure_caps,
-            defer_closures: self.defer_closures,
+            closure_caps: self.closure_caps.clone(),
+            defer_closures: self.defer_closures.clone(),
             or_bound: None,
             own: true,
             drops: Vec::new(),
@@ -843,7 +830,7 @@ impl Builder {
 
     /// The captures caps of closure (or async block) x, taken here: by
     /// value, or borrowed.
-    pub fn capture_ops(&mut self, x: &Expr, caps: &Vec<CapPath>) -> Vec<Operand> {
+    pub fn capture_ops(&mut self, x: Ref<Expr>, caps: &Vec<CapPath>) -> Vec<Operand> {
         let mut ops: Vec<Operand> = Vec::new();
         for c in caps.iter() {
             let l = self.local_by_id(x, c.local).unwrap();
@@ -871,7 +858,7 @@ impl Builder {
 }
 
 // The expressions directly in x (for the walk's default).
-fn children(x: &Expr, out: &mut Vec<&Expr>) {
+fn children(x: Ref<Expr>, out: &mut Vec<Ref<Expr>>) {
     let mut first = true;
     crate::syntax::walk::inspect_expr(x, |v: crate::syntax::walk::Visit| -> bool {
         if let crate::syntax::walk::Visit::Expr(e) = v {

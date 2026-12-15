@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     diag::Sink,
     mir::{cfg::*, movecheck::rvalue_operands, nll::Regions, own::place_type, *},
     syntax::source::Pos,
@@ -24,16 +25,16 @@ const MOVE: AccessKind = 4;
 const STORAGE_DEAD: AccessKind = 5;
 const DROP: AccessKind = 6;
 
-struct Checker {
-    info: &mut Info,
-    f: &Func,
-    r: &Regions,
+struct Checker<'a> {
+    info: Mut<Info>,
+    f: Mut<Func>,
+    r: &'a Regions,
     nb: usize,
     // By borrow: the local its reference was put in, and (two-phase)
     // whether it is in use yet.
     dest: Vec<usize>,
     active: Vec<bool>,
-    errs: &mut Sink,
+    errs: Mut<Sink>,
     // (One error a place's local, and a borrow's.)
     reported: HashMap<usize, bool>,
     reported_borrow: HashMap<usize, bool>,
@@ -68,11 +69,11 @@ fn union(a: &mut Vec<u64>, b: &Vec<u64>) -> bool {
 }
 
 /// Checks f's borrows (its regions inferred: r); errors go to errs.
-pub fn check(info: &mut Info, f: &Func, r: &Regions, errs: &mut Sink) {
+pub fn check(info: Mut<Info>, f: Mut<Func>, r: &Regions, errs: Mut<Sink>) {
     if r.borrows.len() == 0 {
         return;
     }
-    let c = &mut Checker {
+    let mut c = Checker {
         info,
         f,
         r,
@@ -97,8 +98,7 @@ pub fn check(info: &mut Info, f: &Func, r: &Regions, errs: &mut Sink) {
         if !c.taken_at.contains_key(&p) {
             c.taken_at.insert(p, Vec::new());
         }
-        let mut v = c.taken_at[&p];
-        v.push(i);
+        c.taken_at.get_mut(&p).unwrap().push(i);
         i += 1;
     }
     c.run();
@@ -148,7 +148,7 @@ fn through_deref(p: &Place) -> bool {
     false
 }
 
-impl Checker {
+impl<'a> Checker<'a> {
     fn words(&self) -> usize {
         (self.nb + 63) / 64
     }
@@ -203,9 +203,10 @@ impl Checker {
         // path ends the local before returning (a call that diverges,
         // panic(s.as_str())): the local ends on the way out by unwinding
         // too (rustc: its drop in the cleanup block).
+        let r = self.r;
         let mut i = 0;
         while i < self.nb {
-            let bw = &self.r.borrows[i];
+            let bw = &r.borrows[i];
             if reach[bw.block]
                 && !self.reported_borrow.contains_key(&i)
                 && !self.reported.contains_key(&bw.place.local)
@@ -405,13 +406,14 @@ impl Checker {
         if self.reported.contains_key(&place.local) {
             return;
         }
+        let r = self.r;
         let mut i = 0;
         while i < self.nb {
-            if i == skip || !has(st, i) || !self.r.holds(self.r.borrows[i].region, p) {
+            if i == skip || !has(st, i) || !r.holds(r.borrows[i].region, p) {
                 i += 1;
                 continue;
             }
-            let b = &self.r.borrows[i];
+            let b = &r.borrows[i];
             if !overlap(&b.place, place) {
                 i += 1;
                 continue;
@@ -445,7 +447,8 @@ impl Checker {
         }
         self.reported_borrow.insert(bi, true);
         self.reported.insert(place.local, true);
-        let b = &self.r.borrows[bi];
+        let r = self.r;
+        let b = &r.borrows[bi];
         let name = self.describe(place);
         let bkind = if b.is_mut { "mutable" } else { "immutable" };
         let mut notes: Vec<(Pos, String)> = Vec::new();
@@ -504,7 +507,8 @@ impl Checker {
     // E0515), or required by what it was passed to ('static, a caller's
     // region: E0597).
     fn report_escape(&mut self, bi: usize) {
-        let b = &self.r.borrows[bi];
+        let r = self.r;
+        let b = &r.borrows[bi];
         let n = self.describe(&local_place(b.place.local));
         if self.flows_to_return(bi) {
             // (A temporary has no name: rustc's "temporary value".)
@@ -741,7 +745,7 @@ impl Checker {
 }
 
 // The inferred region variables in t.
-fn vars_in(t: &Type, out: &mut Vec<usize>) {
+fn vars_in(t: Ref<Type>, out: &mut Vec<usize>) {
     match t.kind {
         types::K_REGION => {
             if t.int == types::R_VAR {

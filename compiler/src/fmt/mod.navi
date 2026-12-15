@@ -32,7 +32,7 @@ pub fn format_source(name: &str, src: String) -> Result<String, String> {
     if errs.len() > 0 {
         return Err(errs.to_string());
     }
-    let toks = lexer::tokenize(f.src.as_str(), Errors::new(f));
+    let toks = lexer::tokenize(f.r().src.as_str(), Errors::new(f));
     let cx = Ctx::new(f, toks);
     let body = cx.items_body(&sf.attrs, &sf.items, 0, f.src.len() as i32, 0, false);
     let mut out = body.trim_start_matches('\n').to_string();
@@ -76,7 +76,7 @@ pub fn fmt_command(a: &crate::cli::FmtArgs) -> i32 {
     let mut stdin = false;
     let mut paths: Vec<String> = Vec::new();
     for p in a.paths.iter() {
-        if p == "-" {
+        if p.as_str() == "-" {
             stdin = true;
         } else {
             paths.push(p.clone());
@@ -178,7 +178,14 @@ pub fn format_file(path: &str, src: String) -> Result<String, String> {
 
 // All of standard input.
 fn read_stdin() -> Result<String, String> {
-    match std::io::read_to_string(std::io::stdin()) {
+    let r = std::task::block_on(async {
+        let mut s = String::new();
+        let mut stdin = std::io::stdin();
+        std::io::AsyncReadExt::read_to_string(&mut stdin, &mut s)
+            .await
+            .map(|_| s)
+    });
+    match r {
         Ok(s) => Ok(s),
         Err(e) => Err(`${e}`.to_string()),
     }
@@ -287,7 +294,7 @@ fn all_files(dir: &str, files: &mut Vec<String>) {
     let mut names: Vec<String> = Vec::new();
     for e in rd {
         if let Ok(e) = e {
-            names.push(e.file_name());
+            names.push(e.file_name().to_string_lossy().into_owned());
         }
     }
     names.sort();
@@ -303,7 +310,7 @@ fn all_files(dir: &str, files: &mut Vec<String>) {
 
 fn collect(path: &str, is_root: bool, files: &mut Vec<String>) {
     for f in files.iter() {
-        if f == path {
+        if f.as_str() == path {
             return;
         }
     }
@@ -328,7 +335,7 @@ fn collect(path: &str, is_root: bool, files: &mut Vec<String>) {
 
 fn collect_mods(items: &Vec<crate::syntax::ast::Item>, dir: &str, files: &mut Vec<String>) {
     for it in items.iter() {
-        if let crate::syntax::ast::Item::Mod(m) = it {
+        if let crate::syntax::ast::Item::Mod(m) = *it {
             let name = m.name.value.as_str();
             if m.inline {
                 collect_mods(&m.items, util::path_join(dir, name).as_str(), files);

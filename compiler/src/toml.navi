@@ -3,13 +3,15 @@
 //! booleans, arrays and inline tables. Floats, dates and multi-line
 //! strings are not supported (navi's files do not use them).
 
+use crate::arena::{Mut, alloc_mut};
+
 /// A TOML value.
 pub enum Value {
     Str(String),
     Int(i64),
     Bool(bool),
     Array(Vec<Value>),
-    Table(&mut Table),
+    Table(Mut<Table>),
 }
 
 /// A table: its keys in order, each with its value and the line it is on.
@@ -22,13 +24,13 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn new() -> &mut Table {
-        &mut Table {
+    pub fn new() -> Mut<Table> {
+        alloc_mut(Table {
             keys: Vec::new(),
             vals: Vec::new(),
             lines: Vec::new(),
             explicit: false,
-        }
+        })
     }
 
     pub fn keys(&self) -> &Vec<String> {
@@ -59,7 +61,7 @@ impl Table {
     }
 
     /// The table at key, if it is one.
-    pub fn table(&self, key: &str) -> Option<&mut Table> {
+    pub fn table(&self, key: &str) -> Option<Mut<Table>> {
         match self.get(key) {
             Some(Value::Table(t)) => Some(*t),
             _ => None,
@@ -82,7 +84,7 @@ impl Table {
 }
 
 /// What a value is, for messages.
-pub fn kind(v: &Value) -> &str {
+pub fn kind(v: &Value) -> &'static str {
     match v {
         Value::Str(_) => "a string",
         Value::Int(_) => "an integer",
@@ -93,13 +95,13 @@ pub fn kind(v: &Value) -> &str {
 }
 
 /// Parses a TOML document; an error is "line N: message".
-pub fn parse(text: &str) -> Result<&mut Table, String> {
-    let p = &mut Parser {
+pub fn parse(text: &str) -> Result<Mut<Table>, String> {
+    let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
         line: 1,
     };
-    let root = Table::new();
+    let mut root = Table::new();
     root.explicit = true;
     let mut cur = root;
     loop {
@@ -141,13 +143,13 @@ pub fn parse(text: &str) -> Result<&mut Table, String> {
 
 // The table [path] defines (a table a dotted key or another header made
 // may be defined once more, as TOML allows).
-fn header_table(root: &mut Table, path: &Vec<String>, line: u32) -> Result<&mut Table, String> {
+fn header_table(root: Mut<Table>, path: &Vec<String>, line: u32) -> Result<Mut<Table>, String> {
     let mut t = root;
     let mut i = 0;
     while i < path.len() {
         let k = path[i].as_str();
         let last = i + 1 == path.len();
-        t = match t.get(k) {
+        t = match t.r().get(k) {
             Some(Value::Table(x)) => {
                 if last && x.explicit {
                     return Err(`line ${line}: table ${path.join(".")} defined twice`.to_string());
@@ -173,14 +175,14 @@ fn header_table(root: &mut Table, path: &Vec<String>, line: u32) -> Result<&mut 
 }
 
 // A new table appended to the array of tables [[path]].
-fn array_table(root: &mut Table, path: &Vec<String>, line: u32) -> Result<&mut Table, String> {
-    let parent = if path.len() > 1 {
+fn array_table(root: Mut<Table>, path: &Vec<String>, line: u32) -> Result<Mut<Table>, String> {
+    let mut parent = if path.len() > 1 {
         header_table_quiet(root, &path[0..path.len() - 1], line)?
     } else {
         root
     };
     let k = path[path.len() - 1].as_str();
-    let n = Table::new();
+    let mut n = Table::new();
     n.explicit = true;
     let mut i = 0;
     while i < parent.keys.len() {
@@ -202,10 +204,10 @@ fn array_table(root: &mut Table, path: &Vec<String>, line: u32) -> Result<&mut T
 }
 
 // The table at path, made if missing, without defining it.
-fn header_table_quiet(root: &mut Table, path: &[String], line: u32) -> Result<&mut Table, String> {
+fn header_table_quiet(root: Mut<Table>, path: &[String], line: u32) -> Result<Mut<Table>, String> {
     let mut t = root;
     for k in path.iter() {
-        t = match t.get(k.as_str()) {
+        t = match t.r().get(k.as_str()) {
             Some(Value::Table(x)) => *x,
             Some(Value::Array(a)) if a.len() > 0 => match &a[a.len() - 1] {
                 Value::Table(x) => *x,
@@ -223,12 +225,12 @@ fn header_table_quiet(root: &mut Table, path: &[String], line: u32) -> Result<&m
 }
 
 // key = v in t (a dotted key makes or extends tables on the way).
-fn insert(t: &mut Table, path: &Vec<String>, v: Value, line: u32) -> Result<(), String> {
+fn insert(t: Mut<Table>, path: &Vec<String>, v: Value, line: u32) -> Result<(), String> {
     let mut cur = t;
     let mut i = 0;
     while i + 1 < path.len() {
         let k = path[i].as_str();
-        cur = match cur.get(k) {
+        cur = match cur.r().get(k) {
             Some(Value::Table(x)) => *x,
             Some(_) => return Err(`line ${line}: ${k} is not a table`.to_string()),
             None => {
@@ -243,20 +245,20 @@ fn insert(t: &mut Table, path: &Vec<String>, v: Value, line: u32) -> Result<(), 
     if cur.get(k).is_some() {
         return Err(`line ${line}: ${path.join(".")} defined twice`.to_string());
     }
-    if let Value::Table(x) = v {
-        x.explicit = true;
+    if let Value::Table(x) = &v {
+        x.m().explicit = true;
     }
     cur.put(k, v, line);
     Ok(())
 }
 
-struct Parser {
-    s: &[u8],
+struct Parser<'a> {
+    s: &'a [u8],
     i: usize,
     line: u32,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn err(&self, msg: &str) -> String {
         `line ${self.line}: ${msg}`.to_string()
     }
@@ -337,7 +339,7 @@ impl Parser {
                 if self.i == start {
                     return Err(self.err("expected a key"));
                 }
-                path.push(String::from_utf8_lossy(&self.s[start..self.i]).to_string());
+                path.push(String::from_utf8_lossy(&self.s[start..self.i]).into_owned());
             }
             self.skip_space();
             if self.i < self.s.len() && self.s[self.i] == b'.' {
@@ -378,7 +380,7 @@ impl Parser {
             }
             self.i += 1;
         }
-        let word = String::from_utf8_lossy(&self.s[start..self.i]).to_string();
+        let word = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
         if word == "true" {
             return Ok(Value::Bool(true));
         }
@@ -477,7 +479,7 @@ impl Parser {
                     if self.i + n > self.s.len() {
                         return Err(self.err("bad \\u escape"));
                     }
-                    let hex = String::from_utf8_lossy(&self.s[self.i..self.i + n]).to_string();
+                    let hex = String::from_utf8_lossy(&self.s[self.i..self.i + n]).into_owned();
                     self.i += n;
                     let ch = match u32::from_str_radix(hex.as_str(), 16) {
                         Ok(v) => match char::from_u32(v) {

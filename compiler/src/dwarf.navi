@@ -4,8 +4,6 @@
 //! linker puts the sections in a __DWARF segment of the executable, where
 //! lldb, atos and dsymutil find them.
 
-use std::collections::HashMap;
-
 use crate::{
     link::{put_cstr, put_uleb, put16, put32, put64, set32},
     obj::Object,
@@ -48,7 +46,7 @@ const FORM_STRING: u64 = 0x08;
 const FORM_SEC_OFFSET: u64 = 0x17;
 
 /// The debug sections for o, whose text section starts at text_addr.
-pub fn sections(o: &Object, text_addr: u64, text_size: u64, comp_dir: &str) -> &mut Sections {
+pub fn sections(o: &Object, text_addr: u64, text_size: u64, comp_dir: &str) -> Sections {
     // .debug_abbrev: 1 = compile unit (with children), 2 = subprogram.
     let mut ab: Vec<u8> = Vec::new();
     put_uleb(&mut ab, 1);
@@ -127,7 +125,7 @@ pub fn sections(o: &Object, text_addr: u64, text_size: u64, comp_dir: &str) -> &
 
     // .debug_line: one sequence over the text section.
     // Object.files is in the order of the files' first lines.
-    let files = o.files;
+    let files = &o.files;
     // Instructions are 4 bytes on arm64, any size on amd64.
     let unit = if o.arch == "amd64" { 1u64 } else { 4u64 };
     let mut ln: Vec<u8> = Vec::new();
@@ -195,7 +193,7 @@ pub fn sections(o: &Object, text_addr: u64, text_size: u64, comp_dir: &str) -> &
     ln.push(1);
     let total = ln.len() as u32 - 4;
     set32(&mut ln, 0, total);
-    &mut Sections {
+    Sections {
         abbrev: ab,
         info,
         line: ln,

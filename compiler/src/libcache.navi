@@ -9,6 +9,7 @@
 use std::{collections::HashMap, io::Read};
 
 use crate::{
+    arena::Mut,
     cache,
     mir::escape::{self, Summary},
     obj::{self, Object},
@@ -169,7 +170,7 @@ fn source_files(dir: &str, out: &mut Vec<String>) {
             Ok(e) => e,
             Err(_) => continue,
         };
-        let name: String = e.file_name();
+        let name: String = e.file_name().to_string_lossy().into_owned();
         if name.starts_with(".") {
             continue;
         }
@@ -202,17 +203,18 @@ pub fn exists(key: &str) -> bool {
 pub fn load(
     key: &str,
 ) -> Option<(
-    &mut Object,
+    Mut<Object>,
     HashMap<String, Summary>,
     HashMap<String, String>,
 )> {
     let p = path(key)?;
     let data = std::fs::read(p.as_str()).ok()?;
-    let r = &mut Reader {
+    let mut reader = Reader {
         b: data,
         at: 0,
         bad: false,
     };
+    let r = &mut reader;
     if r.str() != MAGIC {
         return None;
     }
@@ -237,11 +239,12 @@ pub fn load_summaries(key: &str) -> Option<(HashMap<String, Summary>, HashMap<St
     let mut head = [0u8; 32];
     let hn = MAGIC.len() + 16;
     f.read_exact(&mut head[..hn]).ok()?;
-    let h = &mut Reader {
+    let mut hdr = Reader {
         b: head[..hn].to_vec(),
         at: 0,
         bad: false,
     };
+    let h = &mut hdr;
     if h.str() != MAGIC {
         return None;
     }
@@ -249,11 +252,12 @@ pub fn load_summaries(key: &str) -> Option<(HashMap<String, Summary>, HashMap<St
     let mut data: Vec<u8> = Vec::new();
     data.resize(n, 0);
     f.read_exact(data.as_mut_slice()).ok()?;
-    let r = &mut Reader {
+    let mut rdr = Reader {
         b: data,
         at: 0,
         bad: false,
     };
+    let r = &mut rdr;
     let out = decode_sums(r)?;
     if r.bad || r.at != r.b.len() {
         return None;
@@ -511,9 +515,9 @@ impl Reader {
     }
 }
 
-fn decode(r: &mut Reader) -> Option<&mut Object> {
+fn decode(r: &mut Reader) -> Option<Mut<Object>> {
     let arch = r.str();
-    let o = obj::new_object(arch.as_str());
+    let mut o = obj::new_object(arch.as_str());
     let mut s = 0;
     while s < obj::NUM_SECTIONS {
         o.sects[s] = r.bytes();
@@ -537,8 +541,9 @@ fn decode(r: &mut Reader) -> Option<&mut Object> {
         if id as usize >= o.names.len() || sec >= obj::NUM_SECTIONS {
             return None;
         }
+        let sym_name = o.names[id as usize].clone();
         o.syms.push(obj::Symbol {
-            name: o.names[id as usize].clone(),
+            name: sym_name,
             id,
             sec,
             off,

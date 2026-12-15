@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def},
     syntax::source::Pos,
     types::{body::FnCtx, collect::*, infer::*, lower::*, *},
@@ -12,18 +13,18 @@ use crate::{
 /// A trait bound that must hold: Self: Trait<Args>. With proj set it is a
 /// projection obligation: the projection must normalize to proj.target.
 pub struct Obligation {
-    pub tr: &TraitRef,
+    pub tr: Ref<TraitRef>,
     pub pos: Pos,
-    pub proj: Option<&mut PendingProj>,
+    pub proj: Option<Mut<PendingProj>>,
 }
 
 pub struct PendingProj {
     /// The associated type.
-    pub assoc: &mut Def,
+    pub assoc: Mut<Def>,
     /// The GAT arguments, if any.
-    pub args: Vec<&Type>,
+    pub args: Vec<Ref<Type>>,
     /// The inference variable standing for it.
-    pub target: &Type,
+    pub target: Ref<Type>,
 }
 
 pub type SelKind = u8;
@@ -37,30 +38,30 @@ pub const SEL_ERR: SelKind = 5;
 /// How a trait bound is satisfied.
 pub struct Selection {
     pub kind: SelKind,
-    pub impl_info: Option<&mut ImplInfo>,
+    pub impl_info: Option<Mut<ImplInfo>>,
     /// Impl generic arguments.
-    pub args: Vec<&Type>,
+    pub args: Vec<Ref<Type>>,
     /// The where clause or dyn/opaque bound used.
-    pub pred: Option<&TraitRef>,
-    pub nested: Vec<&TraitRef>,
+    pub pred: Option<Ref<TraitRef>>,
+    pub nested: Vec<Ref<TraitRef>>,
     /// Builtin associated types (Output, Target, Item).
-    pub assoc: HashMap<String, &Type>,
+    pub assoc: HashMap<String, Ref<Type>>,
 }
 
-fn copy_selection(s: &Selection) -> &mut Selection {
-    &mut Selection {
+fn copy_selection(s: Mut<Selection>) -> Mut<Selection> {
+    alloc_mut(Selection {
         kind: s.kind,
         impl_info: s.impl_info,
         args: s.args.clone(),
         pred: s.pred,
         nested: s.nested.clone(),
         assoc: s.assoc.clone(),
-    }
+    })
 }
 
 // Whether tr mentions no inference variable, parameter, projection,
 // opaque or error type.
-fn concrete_trait_ref(tr: &TraitRef) -> bool {
+fn concrete_trait_ref(tr: Ref<TraitRef>) -> bool {
     if tr.bindings.len() > 0 {
         return false;
     }
@@ -75,7 +76,7 @@ fn concrete_trait_ref(tr: &TraitRef) -> bool {
     true
 }
 
-fn concrete_type(t: &Type) -> bool {
+fn concrete_type(t: Ref<Type>) -> bool {
     let m = crate::types::lower::mentions;
     !(m(t, K_INFER, false)
         || m(t, K_PARAM, false)
@@ -85,7 +86,7 @@ fn concrete_type(t: &Type) -> bool {
 }
 
 // The key of a trait ref with at most one argument (and no bindings).
-fn sel_key(tr: &TraitRef) -> (u64, u64) {
+fn sel_key(tr: Ref<TraitRef>) -> (u64, u64) {
     let a = (tr.trait_def().id as u64) << 32 | tr.self_ty.unwrap().id as u64;
     let b = if tr.args.len() == 1 {
         1u64 << 32 | tr.args[0].id as u64
@@ -95,15 +96,15 @@ fn sel_key(tr: &TraitRef) -> (u64, u64) {
     (a, b)
 }
 
-pub fn selection(kind: SelKind) -> &mut Selection {
-    &mut Selection {
+pub fn selection(kind: SelKind) -> Mut<Selection> {
+    alloc_mut(Selection {
         kind,
         impl_info: None,
         args: Vec::new(),
         pred: None,
         nested: Vec::new(),
         assoc: HashMap::new(),
-    }
+    })
 }
 
 pub type SelStatus = u8;
@@ -113,7 +114,7 @@ pub const SEL_AMBIG: SelStatus = 2;
 
 const MAX_SOLVE_DEPTH: i32 = 32;
 
-pub fn trait_ref_has_infer(tr: &TraitRef) -> bool {
+pub fn trait_ref_has_infer(tr: Ref<TraitRef>) -> bool {
     if let Some(s) = tr.self_ty {
         if has_infer(s) {
             return true;
@@ -129,7 +130,7 @@ pub fn trait_ref_has_infer(tr: &TraitRef) -> bool {
 
 // Whether tr mentions a type parameter (a projection of one does not
 // normalize: where clauses decide it).
-fn trait_ref_has_param(tr: &TraitRef) -> bool {
+fn trait_ref_has_param(tr: Ref<TraitRef>) -> bool {
     if let Some(s) = tr.self_ty {
         if crate::types::lower::mentions(s, K_PARAM, false) {
             return true;
@@ -143,13 +144,13 @@ fn trait_ref_has_param(tr: &TraitRef) -> bool {
     false
 }
 
-fn has_proj(t: &Type) -> bool {
+fn has_proj(t: Ref<Type>) -> bool {
     crate::types::lower::mentions(t, K_PROJ, false)
 }
 
 /// Whether an impl for self type it can apply to t, judging by the
 /// outermost type constructor only (a quick filter before unification).
-fn heads_may_match(it: &Type, t: &Type) -> bool {
+fn heads_may_match(it: Ref<Type>, t: Ref<Type>) -> bool {
     let a = it.kind;
     let b = t.kind;
     if a == K_PARAM || a == K_PROJ || a == K_OPAQUE || a == K_INFER || a == K_ERROR {
@@ -176,7 +177,7 @@ impl FnCtx {
     // Whether impl trait ref it may match tr, compared without instantiating
     // (it's own parameters, projections and variables match anything): most
     // impls are rejected without allocating.
-    fn trait_may_match(&self, it: &TraitRef, tr: &TraitRef) -> bool {
+    fn trait_may_match(&self, it: Ref<TraitRef>, tr: Ref<TraitRef>) -> bool {
         if it.args.len() != tr.args.len() {
             return true;
         }
@@ -196,7 +197,7 @@ impl FnCtx {
     }
 
     // The nested types of a and b (of the same kind) may match.
-    fn args_may_match(&self, a: &Type, b: &Type) -> bool {
+    fn args_may_match(&self, a: Ref<Type>, b: Ref<Type>) -> bool {
         match a.kind {
             K_ADT => {
                 if a.d().id != b.d().id || a.args.len() != b.args.len() {
@@ -236,7 +237,7 @@ impl FnCtx {
         }
     }
 
-    fn may_match(&self, a: &Type, b0: &Type) -> bool {
+    fn may_match(&self, a: Ref<Type>, b0: Ref<Type>) -> bool {
         let b = self.inf.shallow(b0);
         let ak = a.kind;
         let bk = b.kind;
@@ -272,7 +273,7 @@ impl FnCtx {
     }
 
     /// Runs match_trait_ref in a probe.
-    pub fn probe_match(&mut self, have: &TraitRef, want: &TraitRef) -> bool {
+    pub fn probe_match(&mut self, have: Ref<TraitRef>, want: Ref<TraitRef>) -> bool {
         let snap = self.snap();
         let ok = self.match_trait_ref(have, want);
         self.undo(snap);
@@ -283,9 +284,9 @@ impl FnCtx {
     /// bound as needed (callers wanting a probe use snapshots).
     pub fn select_trait(
         &mut self,
-        tr: &TraitRef,
+        tr: Ref<TraitRef>,
         depth: i32,
-    ) -> (Option<&mut Selection>, SelStatus) {
+    ) -> (Option<Mut<Selection>>, SelStatus) {
         // A trait ref without variables, parameters or projections selects
         // the same in every body: cached (when nothing was reported). Its
         // variables may already stand for concrete types.
@@ -329,18 +330,18 @@ impl FnCtx {
         if st == SEL_YES && self.c.attempts == before {
             if let Some(s) = sel {
                 if s.kind != SEL_PARAM {
-                    let c = copy_selection(s);
-                    let mut args: Vec<&Type> = Vec::new();
+                    let mut c = copy_selection(s);
+                    let mut args: Vec<Ref<Type>> = Vec::new();
                     for a in s.args.iter() {
                         args.push(self.inf.resolve(*a));
                     }
                     c.args = args;
-                    let mut nested: Vec<&TraitRef> = Vec::new();
+                    let mut nested: Vec<Ref<TraitRef>> = Vec::new();
                     for n in s.nested.iter() {
                         nested.push(self.inf.resolve_trait_ref(*n));
                     }
                     c.nested = nested;
-                    let mut assoc: HashMap<String, &Type> = HashMap::new();
+                    let mut assoc: HashMap<String, Ref<Type>> = HashMap::new();
                     for (n, t) in s.assoc.iter() {
                         assoc.insert(n.clone(), self.inf.resolve(*t));
                     }
@@ -376,9 +377,9 @@ impl FnCtx {
 
     fn select_trait_now(
         &mut self,
-        tr: &TraitRef,
+        tr: Ref<TraitRef>,
         depth: i32,
-    ) -> (Option<&mut Selection>, SelStatus) {
+    ) -> (Option<Mut<Selection>>, SelStatus) {
         if depth > MAX_SOLVE_DEPTH {
             return (None, SEL_AMBIG);
         }
@@ -408,10 +409,10 @@ impl FnCtx {
 
     fn select_trait_inner(
         &mut self,
-        tr: &TraitRef,
-        self_ty: &Type,
+        tr: Ref<TraitRef>,
+        self_ty: Ref<Type>,
         depth: i32,
-    ) -> (Option<&mut Selection>, SelStatus) {
+    ) -> (Option<Mut<Selection>>, SelStatus) {
         if self_ty.kind == K_ERROR || self_ty.kind == K_NEVER {
             // ! never has a value, so any bound on it holds vacuously.
             return (Some(selection(SEL_ERR)), SEL_YES);
@@ -444,12 +445,12 @@ impl FnCtx {
                     Some(n) => {
                         let nt = self.inf.shallow(n);
                         if nt.kind != K_PROJ {
-                            let tr2 = &TraitRef {
+                            let tr2 = alloc(TraitRef {
                                 tdef: tr.tdef,
                                 self_ty: Some(nt),
                                 args: tr.args.clone(),
                                 bindings: tr.bindings.clone(),
-                            };
+                            });
                             return self.select_trait_now(tr2, depth);
                         }
                         self.undo(snap);
@@ -482,7 +483,7 @@ impl FnCtx {
         }
 
         // 1. Where clauses (including supertraits of them).
-        let mut cands: Vec<&TraitRef> = Vec::new();
+        let mut cands: Vec<Ref<TraitRef>> = Vec::new();
         for p in self.preds.clone().iter() {
             if p.trait_def().id != tr.trait_def().id {
                 continue;
@@ -496,7 +497,7 @@ impl FnCtx {
                 return (None, SEL_AMBIG);
             }
             self.match_trait_ref(cands[0], tr);
-            let sel = selection(SEL_PARAM);
+            let mut sel = selection(SEL_PARAM);
             sel.pred = Some(cands[0]);
             return (Some(sel), SEL_YES);
         }
@@ -545,13 +546,13 @@ impl FnCtx {
         // 2. dyn and impl-Trait bounds.
         if self_ty.kind == K_DYN || self_ty.kind == K_OPAQUE {
             for b in self_ty.bounds.iter() {
-                let bound = &TraitRef {
+                let bound = alloc(TraitRef {
                     tdef: Some(b.trait_def()),
                     self_ty: Some(self_ty),
                     args: b.args.clone(),
                     bindings: b.bindings.clone(),
-                };
-                let mut hit: Option<&TraitRef> = None;
+                });
+                let mut hit: Option<Ref<TraitRef>> = None;
                 for s in self.c.supertraits(bound).iter() {
                     if hit.is_none() && s.trait_def().id == tr.trait_def().id {
                         hit = Some(*s);
@@ -560,7 +561,7 @@ impl FnCtx {
                 if let Some(h) = hit {
                     if self.probe_match(h, tr) {
                         self.match_trait_ref(h, tr);
-                        let sel = selection(SEL_DYN);
+                        let mut sel = selection(SEL_DYN);
                         sel.pred = Some(h);
                         return (Some(sel), SEL_YES);
                     }
@@ -589,13 +590,13 @@ impl FnCtx {
                 }
                 for b in ai.bounds.clone().iter() {
                     let nb = subst_trait_ref(self.ctx(), *b, &m, ptr.self_ty);
-                    let bound = &TraitRef {
+                    let bound = alloc(TraitRef {
                         tdef: Some(nb.trait_def()),
                         self_ty: Some(self_ty),
                         args: nb.args.clone(),
                         bindings: nb.bindings.clone(),
-                    };
-                    let mut hit: Option<&TraitRef> = None;
+                    });
+                    let mut hit: Option<Ref<TraitRef>> = None;
                     for s in self.c.supertraits(bound).iter() {
                         if hit.is_none() && s.trait_def().id == tr.trait_def().id {
                             hit = Some(*s);
@@ -604,7 +605,7 @@ impl FnCtx {
                     if let Some(h) = hit {
                         if self.probe_match(h, tr) {
                             self.match_trait_ref(h, tr);
-                            let sel = selection(SEL_PARAM);
+                            let mut sel = selection(SEL_PARAM);
                             sel.pred = Some(h);
                             return (Some(sel), SEL_YES);
                         }
@@ -644,7 +645,7 @@ impl FnCtx {
         self.undo(snap);
 
         // 4. Impls.
-        let mut hits: Vec<&mut Selection> = Vec::new();
+        let mut hits: Vec<Mut<Selection>> = Vec::new();
         for ii in self.info.impls_of_trait(tr.trait_def().id).iter() {
             // (A negative impl says it does not hold.)
             if ii.trait_ref.is_none() || ii.negative {
@@ -692,7 +693,7 @@ impl FnCtx {
 
     // The selection of the only impl that can match tr when nothing else
     // can (no where clause or builtin impl), its bounds unchecked.
-    fn only_impl(&mut self, tr: &TraitRef) -> Option<&mut Selection> {
+    fn only_impl(&mut self, tr: Ref<TraitRef>) -> Option<Mut<Selection>> {
         let self_ty = self.inf.shallow(tr.self_ty.unwrap());
         if self_ty.kind == K_INFER
             || self_ty.kind == K_DYN
@@ -713,7 +714,7 @@ impl FnCtx {
         if b {
             return None;
         }
-        let mut found: Option<&mut ImplInfo> = None;
+        let mut found: Option<Mut<ImplInfo>> = None;
         for ii in self.info.impls_of_trait(tr.trait_def().id).iter() {
             // (A negative impl says it does not hold.)
             if ii.trait_ref.is_none() || ii.negative {
@@ -742,7 +743,7 @@ impl FnCtx {
     }
 
     /// Checks nested obligations in a probe.
-    pub fn nested_hold(&mut self, nested: &Vec<&TraitRef>, depth: i32) -> SelStatus {
+    pub fn nested_hold(&mut self, nested: &Vec<Ref<TraitRef>>, depth: i32) -> SelStatus {
         let mut status = SEL_YES;
         for n in nested.iter() {
             let snap = self.snap();
@@ -759,7 +760,7 @@ impl FnCtx {
     }
 
     /// Unifies a known bound with the wanted trait ref.
-    pub fn match_trait_ref(&mut self, have: &TraitRef, want: &TraitRef) -> bool {
+    pub fn match_trait_ref(&mut self, have: Ref<TraitRef>, want: Ref<TraitRef>) -> bool {
         if have.trait_def().id != want.trait_def().id || have.args.len() != want.args.len() {
             return false;
         }
@@ -778,7 +779,7 @@ impl FnCtx {
 
     /// Creates fresh inference variables for the parameters of g (and its
     /// parents) and returns the substitution.
-    pub fn instantiate(&mut self, g: &Generics) -> (ParamMap, Vec<&Type>) {
+    pub fn instantiate(&mut self, g: Mut<Generics>) -> (ParamMap, Vec<Ref<Type>>) {
         let mut m: ParamMap = HashMap::new();
         let mut vars = Vec::new();
         for p in g.all().iter() {
@@ -796,20 +797,20 @@ impl FnCtx {
 
     /// Tries to use impl ii for tr, returning the selection with its nested
     /// obligations.
-    pub fn match_impl(&mut self, ii: &mut ImplInfo, tr: &TraitRef) -> Option<&mut Selection> {
+    pub fn match_impl(&mut self, ii: Mut<ImplInfo>, tr: Ref<TraitRef>) -> Option<Mut<Selection>> {
         let (m, vars) = self.instantiate(ii.generics);
         let itr0 = subst_trait_ref(self.ctx(), ii.trait_ref.unwrap(), &m, None);
         let ns = self.normalize(itr0.self_ty.unwrap());
-        let itr = &TraitRef {
+        let itr = alloc(TraitRef {
             tdef: Some(itr0.trait_def()),
             self_ty: Some(ns),
             args: itr0.args.clone(),
             bindings: itr0.bindings.clone(),
-        };
+        });
         if !self.match_trait_ref(itr, tr) {
             return None;
         }
-        let sel = selection(SEL_IMPL);
+        let mut sel = selection(SEL_IMPL);
         sel.impl_info = Some(ii);
         sel.args = vars;
         for p in ii.generics.all_preds().iter() {
@@ -823,7 +824,7 @@ impl FnCtx {
     /// that cannot hold. With final set, ambiguity is reported too.
     // tr's self type normalized, if it is a projection that normalizes
     // now (to something not a projection).
-    fn normalize_self_proj(&mut self, tr: &TraitRef) -> Option<&Type> {
+    fn normalize_self_proj(&mut self, tr: Ref<TraitRef>) -> Option<Ref<Type>> {
         let self_ty = self.inf.shallow(tr.self_ty?);
         if self_ty.kind != K_PROJ {
             return None;
@@ -874,8 +875,7 @@ impl FnCtx {
                     eprintln(`  ${st}: ${trait_ref_string(r)} proj=${ob.proj.is_some()}`);
                 }
             }
-            let cur = self.pending;
-            self.pending = Vec::new();
+            let cur = std::mem::replace(&mut self.pending, Vec::new());
             for ob in cur.iter() {
                 if let Some(pj) = ob.proj {
                     let t = match self.normalize_proj_now(pj.assoc, ob.tr, &pj.args) {
@@ -901,22 +901,22 @@ impl FnCtx {
                 // would be again each round, a new variable each time, and
                 // what that adds never settles it).
                 if let Some(nt) = self.normalize_self_proj(ob.tr) {
-                    self.pending.push(&mut Obligation {
-                        tr: &TraitRef {
+                    self.pending.push(alloc_mut(Obligation {
+                        tr: alloc(TraitRef {
                             tdef: ob.tr.tdef,
                             self_ty: Some(nt),
                             args: ob.tr.args.clone(),
                             bindings: ob.tr.bindings.clone(),
-                        },
+                        }),
                         pos: ob.pos,
                         proj: None,
-                    });
+                    }));
                     progress = true;
                     continue;
                 }
                 // Coinductive deduplication for concrete auto-trait obligations
-                // (Send/Sync/Unpin on recursive types through written impls like
-                // Vec<Value>: Sync -> Value: Sync).
+                // (Send/Sync/Unpin on recursive types through written impls
+                // like Vec<Value>: Sync -> Value: Sync).
                 if ob.tr.args.len() == 0 && ob.tr.bindings.len() == 0 {
                     let tn = self.lang_name(ob.tr.trait_def());
                     if tn == "Send" || tn == "Sync" || tn == "Unpin" {
@@ -937,11 +937,11 @@ impl FnCtx {
                     SEL_YES => {
                         let s = sel.unwrap();
                         for n in s.nested.iter() {
-                            self.pending.push(&mut Obligation {
+                            self.pending.push(alloc_mut(Obligation {
                                 tr: *n,
                                 pos: ob.pos,
                                 proj: None,
-                            });
+                            }));
                         }
                         self.apply_bindings(ob.tr, s, ob.pos);
                         progress = true;
@@ -973,24 +973,24 @@ impl FnCtx {
 
     /// Unifies Item = T bindings of a bound with the selected impl's
     /// associated types.
-    pub fn apply_bindings(&mut self, tr: &TraitRef, sel: &mut Selection, pos: Pos) {
+    pub fn apply_bindings(&mut self, tr: Ref<TraitRef>, sel: Mut<Selection>, pos: Pos) {
         for b in tr.bindings.iter() {
-            let base = &TraitRef {
+            let base = alloc(TraitRef {
                 tdef: Some(tr.trait_def()),
                 self_ty: tr.self_ty,
                 args: Vec::new(),
                 bindings: Vec::new(),
-            };
+            });
             let assoc = match self.c.find_assoc_type_in_supers(base, b.name.as_str()) {
                 Some(a) => a,
                 None => continue,
             };
-            let full = &TraitRef {
+            let full = alloc(TraitRef {
                 tdef: Some(tr.trait_def()),
                 self_ty: tr.self_ty,
                 args: tr.args.clone(),
                 bindings: Vec::new(),
-            };
+            });
             let owner = self.c.trait_ref_for(full, assoc.parent.unwrap());
             let gargs = self.normalize_list(&b.args);
             let got = match self.normalize_proj_now(assoc, owner, &gargs) {
@@ -998,15 +998,15 @@ impl FnCtx {
                 None => {
                     let v = self.inf.fresh();
                     let owner2 = self.c.trait_ref_for(full, assoc.parent.unwrap());
-                    self.pending.push(&mut Obligation {
+                    self.pending.push(alloc_mut(Obligation {
                         tr: owner2,
                         pos,
-                        proj: Some(&mut PendingProj {
+                        proj: Some(alloc_mut(PendingProj {
                             assoc,
                             args: gargs,
                             target: v,
-                        }),
-                    });
+                        })),
+                    }));
                     v
                 }
             };
@@ -1024,7 +1024,7 @@ impl FnCtx {
         }
     }
 
-    fn unsatisfied(&mut self, ob: &Obligation) {
+    fn unsatisfied(&mut self, ob: Mut<Obligation>) {
         let d = self.describe_bound(ob.tr);
         // A closure that writes what it captures is FnMut only.
         if let Some(st) = ob.tr.self_ty {
@@ -1051,7 +1051,7 @@ impl FnCtx {
         self.errorf(ob.pos, `the trait bound ${d} is not satisfied`.to_string());
     }
 
-    pub fn describe_bound(&mut self, tr: &TraitRef) -> String {
+    pub fn describe_bound(&mut self, tr: Ref<TraitRef>) -> String {
         let r = self.inf.resolve_trait_ref(tr);
         let s = match r.self_ty {
             Some(x) => self.show(x),
@@ -1061,16 +1061,16 @@ impl FnCtx {
     }
 
     /// Registers an obligation.
-    pub fn require(&mut self, tr: &TraitRef, pos: Pos) {
-        self.pending.push(&mut Obligation {
+    pub fn require(&mut self, tr: Ref<TraitRef>, pos: Pos) {
+        self.pending.push(alloc_mut(Obligation {
             tr,
             pos,
             proj: None,
-        });
+        }));
     }
 
     /// Checks a bound immediately (in a probe), for method lookup.
-    pub fn holds(&mut self, tr: &TraitRef) -> SelStatus {
+    pub fn holds(&mut self, tr: Ref<TraitRef>) -> SelStatus {
         let snap = self.snap();
         let (_, st) = self.select_trait(tr, 0);
         self.undo(snap);
@@ -1079,7 +1079,7 @@ impl FnCtx {
 
     // --- Normalization -------------------------------------------------------
 
-    fn normalize_list(&mut self, ts: &Vec<&Type>) -> Vec<&Type> {
+    fn normalize_list(&mut self, ts: &Vec<Ref<Type>>) -> Vec<Ref<Type>> {
         let mut out = Vec::new();
         for x in ts.iter() {
             out.push(self.normalize(*x));
@@ -1090,7 +1090,7 @@ impl FnCtx {
     /// Replaces projections in t by the types they stand for, where known.
     /// Unknown projections on inference variables become fresh variables
     /// with pending projection obligations.
-    pub fn normalize(&mut self, t: &Type) -> &Type {
+    pub fn normalize(&mut self, t: Ref<Type>) -> Ref<Type> {
         if !has_proj(t) {
             return t;
         }
@@ -1100,27 +1100,27 @@ impl FnCtx {
                 let s = self.normalize(ttr.self_ty.unwrap());
                 let args = self.normalize_list(&ttr.args);
                 let gargs = self.normalize_list(&t.args);
-                let tr = &TraitRef {
+                let tr = alloc(TraitRef {
                     tdef: Some(ttr.trait_def()),
                     self_ty: Some(s),
                     args,
                     bindings: Vec::new(),
-                };
+                });
                 if let Some(r) = self.normalize_proj_now(t.d(), tr, &gargs) {
                     return r;
                 }
                 // Not decidable yet (the self type or a nested bound still has
                 // inference variables): stand in a variable and solve later.
                 let v = self.inf.fresh();
-                self.pending.push(&mut Obligation {
+                self.pending.push(alloc_mut(Obligation {
                     tr,
                     pos: self.cur_pos,
-                    proj: Some(&mut PendingProj {
+                    proj: Some(alloc_mut(PendingProj {
                         assoc: t.d(),
                         args: gargs,
                         target: v,
-                    }),
-                });
+                    })),
+                }));
                 v
             }
             K_REF => {
@@ -1167,7 +1167,7 @@ impl FnCtx {
         }
     }
 
-    pub fn normalize_opt(&mut self, t: Option<&Type>) -> Option<&Type> {
+    pub fn normalize_opt(&mut self, t: Option<Ref<Type>>) -> Option<Ref<Type>> {
         match t {
             Some(x) => Some(self.normalize(x)),
             None => None,
@@ -1179,10 +1179,10 @@ impl FnCtx {
     /// if it is rigid (a parameter without a binding).
     pub fn normalize_proj_now(
         &mut self,
-        assoc: &mut Def,
-        tr: &TraitRef,
-        gat_args: &Vec<&Type>,
-    ) -> Option<&Type> {
+        assoc: Mut<Def>,
+        tr: Ref<TraitRef>,
+        gat_args: &Vec<Ref<Type>>,
+    ) -> Option<Ref<Type>> {
         let self_ty = self.inf.shallow(tr.self_ty.unwrap());
         if self_ty.kind == K_INFER && self.inf.vars[self_ty.var as usize].kind == VAR_GENERAL {
             return None;
@@ -1212,12 +1212,12 @@ impl FnCtx {
                     if b.name != assoc.name || b.args.len() != gat_args.len() {
                         continue;
                     }
-                    let full = &TraitRef {
+                    let full = alloc(TraitRef {
                         tdef: bd.tdef,
                         self_ty: Some(self_ty),
                         args: bd.args.clone(),
                         bindings: bd.bindings.clone(),
-                    };
+                    });
                     let owner = self.c.trait_ref_for(full, parent);
                     if owner.trait_def().id == parent.id {
                         let snap = self.snap();
@@ -1244,14 +1244,11 @@ impl FnCtx {
                 }
                 None => return None,
             }
-        }
-        if st == SEL_NO {
+        } else if st == SEL_NO {
             self.undo(snap);
             let d = self.describe_bound(tr);
-            self.errorf(
-                self.cur_pos,
-                `the trait bound ${d} is not satisfied`.to_string(),
-            );
+            let pos = self.cur_pos;
+            self.errorf(pos, `the trait bound ${d} is not satisfied`.to_string());
             return Some(self.ctx().err);
         }
         let sel = osel.unwrap();
@@ -1293,11 +1290,11 @@ impl FnCtx {
                 if open {
                     let pos = self.cur_pos;
                     for n in sel.nested.iter() {
-                        self.pending.push(&mut Obligation {
+                        self.pending.push(alloc_mut(Obligation {
                             tr: *n,
                             pos,
                             proj: None,
-                        });
+                        }));
                     }
                 }
                 let mut m: ParamMap = HashMap::new();
@@ -1327,11 +1324,11 @@ impl FnCtx {
                 let pos = self.cur_pos;
                 for p in ai.generics.preds.iter() {
                     let req = subst_trait_ref(self.ctx(), p.trait_ref, &m, st_sub);
-                    self.pending.push(&mut Obligation {
+                    self.pending.push(alloc_mut(Obligation {
                         tr: req,
                         pos,
                         proj: None,
-                    });
+                    }));
                 }
                 let st2 = subst(self.ctx(), v, &m, st_sub);
                 return Some(self.normalize(st2));
@@ -1343,7 +1340,7 @@ impl FnCtx {
                 };
             }
             SEL_DYN | SEL_PARAM => {
-                for b in sel.pred.unwrap().bindings.iter() {
+                for b in sel.pred.unwrap().r().bindings.iter() {
                     if b.name == assoc.name && b.args.len() == gat_args.len() {
                         let snap2 = self.snap();
                         if self.inf.unify_all(&b.args, gat_args) {
@@ -1376,7 +1373,7 @@ fn same_type_rhs(name: &str) -> bool {
 
 // Whether tr mentions a closure whose environment is not known yet or an
 // async block (selections of it are not cached).
-fn unsettled_ref(info: &mut Info, tr: &TraitRef) -> bool {
+fn unsettled_ref(info: Mut<Info>, tr: Ref<TraitRef>) -> bool {
     if let Some(t) = tr.self_ty {
         if unsettled(info, t) {
             return true;
@@ -1385,7 +1382,7 @@ fn unsettled_ref(info: &mut Info, tr: &TraitRef) -> bool {
     tr.args.iter().any(|a| unsettled(info, *a))
 }
 
-fn unsettled(info: &mut Info, t: &Type) -> bool {
+fn unsettled(mut info: Mut<Info>, t: Ref<Type>) -> bool {
     if t.kind == K_CLOSURE && !t.is_self {
         return is_coroutine(t) || info.closure_env(t).is_none();
     }

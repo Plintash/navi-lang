@@ -3,39 +3,40 @@
 //! item overflowing onto the lines after the others.
 
 use crate::{
+    arena::Ref,
     fmt::{ctx::*, lists::*},
     syntax::{ast::*, source::Pos},
 };
 
 /// Something a list holds.
-#[derive(Clone)]
+#[derive(Copy, Clone)]
 pub enum Node {
-    E(&Expr),
-    T(&Type),
-    P(&Pat),
-    F(&Field),
-    G(&GenericParam),
+    E(Ref<Expr>),
+    T(Ref<Type>),
+    P(Ref<Pat>),
+    F(Ref<Field>),
+    G(Ref<GenericParam>),
     /// A lifetime parameter ('a: 'b).
-    LP(&LifetimeParam),
+    LP(Ref<LifetimeParam>),
     /// A lifetime argument.
-    L(&Name),
-    B(&AssocBinding),
-    M(&Meta),
+    L(Ref<Name>),
+    B(Ref<AssocBinding>),
+    M(Ref<Meta>),
 }
 
 /// 'a.
-pub fn lifetime(l: &Name) -> String {
+pub fn lifetime(l: Ref<Name>) -> String {
     `'${l.value}`.to_string()
 }
 
 /// 'a + 'b.
-pub fn lifetimes(ls: &Vec<&Name>) -> String {
+pub fn lifetimes(ls: &Vec<Ref<Name>>) -> String {
     let parts: Vec<String> = ls.iter().map(|l| lifetime(*l)).collect();
     parts.join(" + ")
 }
 
 // for<'a, 'b> and a space, if any.
-pub fn binder(ls: &Vec<&Name>) -> String {
+pub fn binder(ls: &Vec<Ref<Name>>) -> String {
     if ls.len() == 0 {
         return String::new();
     }
@@ -106,7 +107,7 @@ impl Ctx {
         }
     }
 
-    pub fn meta(&self, m: &Meta, sh: Shape) -> Option<String> {
+    pub fn meta(&self, m: Ref<Meta>, sh: Shape) -> Option<String> {
         match &m.kind {
             MetaKind::Word | MetaKind::Lit => Some(m.text.clone()),
             MetaKind::NameValue(v) => Some(cat3(m.text.as_str(), " = ", v.as_str())),
@@ -184,7 +185,7 @@ impl Ctx {
         ty
     }
 
-    pub fn generic_param_end(&self, g: &GenericParam) -> Pos {
+    pub fn generic_param_end(&self, g: Ref<GenericParam>) -> Pos {
         if let Some(d) = g.default {
             return self.type_end(d);
         }
@@ -452,9 +453,9 @@ impl Ctx {
     }
 }
 
-struct Ov {
-    items: &Vec<Node>,
-    ident: &str,
+struct Ov<'a> {
+    items: &'a Vec<Node>,
+    ident: &'a str,
     one_line_shape: Shape,
     nested: Shape,
     one_line_width: usize,
@@ -475,7 +476,7 @@ fn is_method_call(n: &Node) -> bool {
     }
 }
 
-fn is_method_call_expr(x: &Expr) -> bool {
+fn is_method_call_expr(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::MethodCall { .. } => true,
         ExprKind::Ref { x, .. }
@@ -539,7 +540,7 @@ pub fn extra_offset(text: &str, sh: &Shape) -> usize {
     }
 }
 
-pub fn is_nested_call(x: &Expr) -> bool {
+pub fn is_nested_call(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Call { .. } => true,
         ExprKind::Ref { x, .. } => is_nested_call(*x),
@@ -550,7 +551,7 @@ pub fn is_nested_call(x: &Expr) -> bool {
     }
 }
 
-pub fn is_simple_expr(x: &Expr) -> bool {
+pub fn is_simple_expr(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Lit { .. } => true,
         ExprKind::Path(p) => {
@@ -569,7 +570,7 @@ pub fn is_simple_expr(x: &Expr) -> bool {
     }
 }
 
-pub fn can_be_overflowed_expr(x: &Expr, len: usize) -> bool {
+pub fn can_be_overflowed_expr(x: Ref<Expr>, len: usize) -> bool {
     match &x.kind {
         ExprKind::Match { .. } => len == 1,
         ExprKind::If { .. }
@@ -591,7 +592,7 @@ pub fn can_be_overflowed_expr(x: &Expr, len: usize) -> bool {
     }
 }
 
-pub fn can_be_overflowed_pat(p: &Pat, len: usize) -> bool {
+pub fn can_be_overflowed_pat(p: Ref<Pat>, len: usize) -> bool {
     match &p.kind {
         PatKind::Path(_)
         | PatKind::Tuple { .. }

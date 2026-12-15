@@ -3,15 +3,18 @@
 //! is <length>:<bytes>, an integer i<decimal>; and a list [ ... ].
 //! Positions are byte offsets in the item's file.
 
-use crate::syntax::{ast::*, print, token};
+use crate::{
+    arena::{Mut, Ref},
+    syntax::{ast::*, print, token},
+};
 
 pub struct Enc {
     pub s: String,
 }
 
 impl Enc {
-    pub fn new() -> &mut Enc {
-        &mut Enc { s: String::new() }
+    pub fn new() -> Enc {
+        Enc { s: String::new() }
     }
 
     pub fn str(&mut self, x: &str) {
@@ -93,7 +96,7 @@ pub fn encode(e: &mut Enc, it: &Item, module: &str, src: &str) {
 }
 
 // [params] where (lifetimes encoded first with kind 2).
-fn generics_of(e: &mut Enc, generics: &Generics) {
+fn generics_of(e: &mut Enc, generics: Mut<Generics>) {
     e.open();
     for lp in generics.lifetimes.iter() {
         e.open();
@@ -138,7 +141,7 @@ pub fn encode_item(e: &mut Enc, it: &Item, module: &str, src: &str) {
     match it {
         Item::Fn(f) => {
             e.int(0);
-            fn_info(e, f, module, src, "");
+            fn_info(e, *f, module, src, "");
         }
         Item::Struct(_) | Item::Enum(_) => {
             e.int(1);
@@ -202,15 +205,15 @@ pub fn encode_item(e: &mut Enc, it: &Item, module: &str, src: &str) {
 }
 
 /// An attribute alone (as attrs encodes a list of them).
-pub fn encode_attr(e: &mut Enc, a: &Attr) {
-    let mut one: Vec<&Attr> = Vec::new();
+pub fn encode_attr(e: &mut Enc, a: Ref<Attr>) {
+    let mut one: Vec<Ref<Attr>> = Vec::new();
     one.push(a);
     attrs(e, &one, "", a.path.pos());
 }
 
 // [name module vis [attrs] generics receiver [params] ret body unsafe
 // owner] (std::macros's Dec::fn_info).
-fn fn_info(e: &mut Enc, f: &FnDecl, module: &str, src: &str, owner: &str) {
+fn fn_info(e: &mut Enc, f: Mut<FnDecl>, module: &str, src: &str, owner: &str) {
     e.open();
     e.str(f.name.value.as_str());
     e.int(f.name.pos as i64);
@@ -270,7 +273,7 @@ fn fn_info(e: &mut Enc, f: &FnDecl, module: &str, src: &str, owner: &str) {
     e.close();
 }
 
-fn vis_text(v: &Vis) -> &str {
+fn vis_text(v: &Vis) -> &'static str {
     match v {
         Vis::Private => "",
         Vis::Pub => "pub",
@@ -283,12 +286,12 @@ fn vis_text(v: &Vis) -> &str {
 // from fsrc).
 fn variant(
     e: &mut Enc,
-    name: &Name,
+    name: Ref<Name>,
     path: &str,
     kind: StructKind,
-    va: &Vec<&Attr>,
+    va: &Vec<Ref<Attr>>,
     discr: &str,
-    fields: &Vec<&Field>,
+    fields: &Vec<Ref<Field>>,
     src: &str,
 ) {
     variant_in(e, name, path, kind, va, discr, fields, src, src);
@@ -296,12 +299,12 @@ fn variant(
 
 fn variant_in(
     e: &mut Enc,
-    name: &Name,
+    name: Ref<Name>,
     path: &str,
     kind: StructKind,
-    va: &Vec<&Attr>,
+    va: &Vec<Ref<Attr>>,
     discr: &str,
-    fields: &Vec<&Field>,
+    fields: &Vec<Ref<Field>>,
     src: &str,
     fsrc: &str,
 ) {
@@ -350,7 +353,7 @@ fn variant_in(
 // A value's tag is "" (none), s (a string, unescaped), i (an integer), b
 // (a bool) or o (anything else, as written). The /// comments above the
 // line of pos (in src, if given) come first as #[doc(text = "...")].
-fn attrs(e: &mut Enc, list: &Vec<&Attr>, src: &str, pos: i32) {
+fn attrs(e: &mut Enc, list: &Vec<Ref<Attr>>, src: &str, pos: i32) {
     e.open();
     if src.len() > 0 {
         let d = crate::util::doc_comment(src, pos as usize);
@@ -383,7 +386,7 @@ fn attrs(e: &mut Enc, list: &Vec<&Attr>, src: &str, pos: i32) {
             if arg.len() == 0 {
                 continue;
             }
-            let key = arg[0].clone();
+            let key = arg[0];
             e.open();
             e.str(key.text);
             e.int(key.pos as i64);
@@ -393,7 +396,7 @@ fn attrs(e: &mut Enc, list: &Vec<&Attr>, src: &str, pos: i32) {
                     e.str("s");
                     e.str(
                         String::from_utf8_lossy(crate::mir::expr::unquote(v[0].text).as_slice())
-                            .as_str(),
+                            .as_ref(),
                     );
                 } else if v.len() == 1 && v[0].kind == token::INT {
                     e.str("i");
@@ -473,7 +476,7 @@ pub fn tokens_text(toks: &[token::Token]) -> String {
 }
 
 // [text pos kind ...] (see std::macros's Dec::type_ref).
-fn type_ref(e: &mut Enc, t: &Type) {
+fn type_ref(e: &mut Enc, t: Ref<Type>) {
     e.open();
     e.str(print::ty(t).as_str());
     e.int(t.pos() as i64);

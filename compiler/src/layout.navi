@@ -3,10 +3,13 @@
 
 use std::collections::HashMap;
 
-use crate::types::{
-    self, Type,
-    collect::Info,
-    lower::{param_map, subst},
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    types::{
+        self, Type,
+        collect::Info,
+        lower::{param_map, subst},
+    },
 };
 
 /// The size of a pointer on all supported targets (64-bit).
@@ -42,8 +45,8 @@ pub struct Layout {
     pub unsized: bool,
 }
 
-fn lay(size: i64, align: i64) -> &mut Layout {
-    &mut Layout {
+fn lay(size: i64, align: i64) -> Mut<Layout> {
+    alloc_mut(Layout {
         size,
         align,
         fields: Vec::new(),
@@ -54,7 +57,7 @@ fn lay(size: i64, align: i64) -> &mut Layout {
         niche_variant: 0,
         ptrs: Vec::new(),
         unsized: false,
-    }
+    })
 }
 
 fn ints(xs: &[i64]) -> Vec<i64> {
@@ -67,21 +70,21 @@ fn ints(xs: &[i64]) -> Vec<i64> {
 
 /// Computes and caches layouts.
 pub struct Computer {
-    pub info: &mut Info,
-    cache: HashMap<u32, &mut Layout>,
-    fields: HashMap<u64, Vec<&Type>>,
+    pub info: Mut<Info>,
+    cache: HashMap<u32, Mut<Layout>>,
+    fields: HashMap<u64, Vec<Ref<Type>>>,
     /// The program has ownership semantics: a fn pointer is its code's
     /// address, a closure value its environment (docs/codegen-own.md).
     own: bool,
 }
 
-pub fn new_computer(info: &mut Info) -> &mut Computer {
-    &mut Computer {
+pub fn new_computer(info: Mut<Info>) -> Mut<Computer> {
+    alloc_mut(Computer {
         info,
         cache: HashMap::new(),
         fields: HashMap::new(),
         own: crate::mir::own::is_owned(info),
-    }
+    })
 }
 
 fn align_to(x: i64, a: i64) -> i64 {
@@ -92,7 +95,7 @@ fn align_to(x: i64, a: i64) -> i64 {
 }
 
 /// Whether a pointer to t is a fat pointer (pointer plus length or vtable).
-pub fn is_fat(t: &Type) -> bool {
+pub fn is_fat(t: Ref<Type>) -> bool {
     t.kind == types::K_STR
         || t.kind == types::K_SLICE
         || t.kind == types::K_DYN
@@ -132,7 +135,7 @@ pub fn int_size(k: types::IntKind) -> i64 {
 
 impl Computer {
     /// The layout of a fully concrete type.
-    pub fn of(&mut self, t: &Type) -> &mut Layout {
+    pub fn of(&mut self, t: Ref<Type>) -> Mut<Layout> {
         if let Some(l) = self.cache.get(&t.id) {
             return *l;
         }
@@ -141,7 +144,7 @@ impl Computer {
         l
     }
 
-    fn compute(&mut self, t: &Type) -> &mut Layout {
+    fn compute(&mut self, t: Ref<Type>) -> Mut<Layout> {
         match t.kind {
             types::K_BOOL => lay(1, 1),
             types::K_CHAR => lay(4, 4),
@@ -160,13 +163,13 @@ impl Computer {
             }
             types::K_NEVER => lay(0, 1),
             types::K_STR | types::K_SLICE | types::K_DYN => {
-                let l = lay(0, 1);
+                let mut l = lay(0, 1);
                 l.unsized = true;
                 l
             }
             types::K_REF | types::K_PTR => {
                 if is_fat(t.el()) {
-                    let l = lay(16, 8);
+                    let mut l = lay(16, 8);
                     l.fields = ints(&[0, 8]);
                     l.ptrs = if t.el().kind == types::K_DYN {
                         ints(&[0, 8])
@@ -175,7 +178,7 @@ impl Computer {
                     };
                     return l;
                 }
-                let l = lay(8, 8);
+                let mut l = lay(8, 8);
                 l.ptrs = ints(&[0]);
                 l
             }
@@ -195,7 +198,7 @@ impl Computer {
                     return lay(8, 8);
                 }
                 // A closure: code pointer and environment pointer.
-                let l = lay(16, 8);
+                let mut l = lay(16, 8);
                 l.fields = ints(&[0, 8]);
                 l.ptrs = ints(&[8]);
                 l
@@ -205,7 +208,7 @@ impl Computer {
             types::K_ARRAY if t.ret.is_none() => {
                 let el = self.of(t.el());
                 let stride = align_to(el.size, el.align);
-                let l = lay(stride * t.len, el.align);
+                let mut l = lay(stride * t.len, el.align);
                 let mut i = 0i64;
                 while i < t.len && el.ptrs.len() > 0 {
                     for p in el.ptrs.iter() {
@@ -225,12 +228,12 @@ impl Computer {
     }
 
     /// Lays out fields in declaration order with natural alignment.
-    fn record(&mut self, fields: &Vec<&Type>) -> &mut Layout {
+    fn record(&mut self, fields: &Vec<Ref<Type>>) -> Mut<Layout> {
         self.record_repr(fields, 0, 0)
     }
 
-    fn record_repr(&mut self, fields: &Vec<&Type>, packed: i64, min_align: i64) -> &mut Layout {
-        let l = lay(0, 1);
+    fn record_repr(&mut self, fields: &Vec<Ref<Type>>, packed: i64, min_align: i64) -> Mut<Layout> {
+        let mut l = lay(0, 1);
         let mut off = 0i64;
         for f in fields.iter() {
             let fl = self.of(*f);
@@ -259,9 +262,9 @@ impl Computer {
     // A tuple whose last n fields share their storage (Ctx::tuple_overlap):
     // the others first, the more aligned first (as rustc orders fields),
     // then those at one offset.
-    fn overlapping(&mut self, fields: &Vec<&Type>, n: usize) -> &mut Layout {
+    fn overlapping(&mut self, fields: &Vec<Ref<Type>>, n: usize) -> Mut<Layout> {
         let m = fields.len() - n;
-        let l = lay(0, 1);
+        let mut l = lay(0, 1);
         let mut offs: Vec<i64> = Vec::new();
         offs.resize(m, 0);
         let mut order: Vec<usize> = Vec::new();
@@ -322,7 +325,7 @@ impl Computer {
 
     /// The field types of an ADT variant (-1 for structs) with the ADT's
     /// arguments substituted.
-    pub fn field_types(&mut self, t: &Type, variant: i64) -> Vec<&Type> {
+    pub fn field_types(&mut self, t: Ref<Type>, variant: i64) -> Vec<Ref<Type>> {
         let key = (t.id as u64) << 32 | (variant + 1) as u64;
         if let Some(v) = self.fields.get(&key) {
             return v.clone();
@@ -332,12 +335,12 @@ impl Computer {
         v
     }
 
-    fn field_types_uncached(&mut self, t: &Type, variant: i64) -> Vec<&Type> {
+    fn field_types_uncached(&mut self, t: Ref<Type>, variant: i64) -> Vec<Ref<Type>> {
         let ai = self.info.adts[&t.d().id];
         let fields = if variant >= 0 {
-            ai.variants[variant as usize].fields
+            &ai.r().variants[variant as usize].fields
         } else {
-            ai.fields
+            &ai.r().fields
         };
         let sub = param_map(Some(ai.generics), &t.args);
         let mut out = Vec::new();
@@ -348,13 +351,13 @@ impl Computer {
         out
     }
 
-    fn adt(&mut self, t: &Type) -> &mut Layout {
+    fn adt(&mut self, t: Ref<Type>) -> Mut<Layout> {
         let ai = self.info.adts[&t.d().id];
-        let repr = ai.repr.clone();
+        let repr = ai.repr;
         if !ai.is_enum {
             let fts = self.field_types(t, -1);
             if ai.is_union {
-                let l = lay(0, 1);
+                let mut l = lay(0, 1);
                 let mut max_size = 0i64;
                 for f in fts.iter() {
                     let fl = self.of(*f);
@@ -388,11 +391,13 @@ impl Computer {
         if n == 0 {
             return lay(0, if repr.align > 1 { repr.align } else { 1 });
         }
-        // Single-variant #[repr(transparent)] enum: layout of its fields (no tag).
+        // Single-variant #[repr(transparent)] enum: layout of its fields (no
+        // tag).
         if repr.transparent && n == 1 {
             let fts = self.field_types(t, 0);
-            let rl = self.record(&fts);
-            rl.variants.push(rl.fields.clone());
+            let mut rl = self.record(&fts);
+            let fs = rl.fields.clone();
+            rl.variants.push(fs);
             rl.fields = Vec::new();
             return rl;
         }
@@ -415,7 +420,7 @@ impl Computer {
                         } else {
                             fl.align
                         };
-                        let l = lay(align_to(fl.size, al), al);
+                        let mut l = lay(align_to(fl.size, al), al);
                         l.tag = TAG_NICHE;
                         l.niche_variant = unit;
                         l.variants.push(Vec::new());
@@ -458,7 +463,7 @@ impl Computer {
             8
         };
         let tag_align = if tag_size == 16 { 8 } else { tag_size };
-        let l = lay(0, tag_align);
+        let mut l = lay(0, tag_align);
         l.tag = TAG_INT;
         l.tag_size = tag_size;
         let mut max_end = tag_size;
@@ -518,7 +523,7 @@ const W_PTR: u8 = 2;
 
 // What the field with layout fl at byte off keeps in word w (W_FREE: none of
 // it).
-fn field_word(off: i64, fl: &Layout, w: i64) -> u8 {
+fn field_word(off: i64, fl: Mut<Layout>, w: i64) -> u8 {
     let lo = w * 8;
     if off + fl.size <= lo || off >= lo + 8 {
         return W_FREE;
@@ -531,7 +536,7 @@ fn field_word(off: i64, fl: &Layout, w: i64) -> u8 {
 
 // Whether a field with layout fl can be at byte off: no word of it a pointer
 // where another variant keeps data, or data where another keeps a pointer.
-fn fits(words: &Vec<u8>, off: i64, fl: &Layout) -> bool {
+fn fits(words: &Vec<u8>, off: i64, fl: Mut<Layout>) -> bool {
     if fl.size == 0 {
         return true;
     }
@@ -549,7 +554,7 @@ fn fits(words: &Vec<u8>, off: i64, fl: &Layout) -> bool {
     true
 }
 
-fn mark(words: &mut Vec<u8>, off: i64, fl: &Layout) {
+fn mark(words: &mut Vec<u8>, off: i64, fl: Mut<Layout>) {
     if fl.size == 0 {
         return;
     }

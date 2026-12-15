@@ -4,6 +4,7 @@
 //! drops elaborated (docs/codegen-own.md).
 
 use crate::{
+    arena::{Mut, Ref},
     diag::Error,
     mir::{build::*, *},
     resolve::Def,
@@ -12,10 +13,10 @@ use crate::{
 
 /// The bodies of a program of ownership semantics, built and checked (those
 /// of std's only with -d checkstd, as their types are), and the errors.
-pub fn check_program(info: &mut Info) -> (Vec<&mut Func>, Vec<Error>) {
-    let p = new_program(info, None, false);
+pub fn check_program(info: Mut<Info>) -> (Vec<Mut<Func>>, Vec<Error>) {
+    let mut p = new_program(info, None, false);
     let defs = info.res.defs.clone();
-    let mut funcs: Vec<&mut Func> = Vec::new();
+    let mut funcs: Vec<Mut<Func>> = Vec::new();
     for d in defs.iter() {
         if !has_body(*d) || info.lazy_std && d.krate.lazy() {
             continue;
@@ -31,7 +32,7 @@ pub fn check_program(info: &mut Info) -> (Vec<&mut Func>, Vec<Error>) {
     let variances = crate::types::variance::compute(info);
     // Each closure's environment (by its expression's id): its value is
     // that, for region inference.
-    let mut envs: std::collections::HashMap<u32, Vec<&Type>> = std::collections::HashMap::new();
+    let mut envs: std::collections::HashMap<u32, Vec<Ref<Type>>> = std::collections::HashMap::new();
     for f in funcs.iter() {
         if f.closure {
             envs.insert(f.closure_id, f.captures.clone());
@@ -41,7 +42,7 @@ pub fn check_program(info: &mut Info) -> (Vec<&mut Func>, Vec<Error>) {
         mark_moves(info, *f);
         let drop_live = crate::mir::movecheck::check(info, *f, sink);
         if let Some(r) = crate::mir::nll::infer(info, *f, &variances, &envs, &drop_live, sink) {
-            crate::mir::borrowck::check(info, *f, r, sink);
+            crate::mir::borrowck::check(info, *f, &r, sink);
         }
         crate::mir::movecheck::elaborate(info, *f);
         crate::mir::repeat::expand(info, *f);
@@ -50,7 +51,7 @@ pub fn check_program(info: &mut Info) -> (Vec<&mut Func>, Vec<Error>) {
 }
 
 /// Whether the program has ownership semantics.
-pub fn is_owned(info: &Info) -> bool {
+pub fn is_owned(info: Mut<Info>) -> bool {
     for c in info.res.crates.iter() {
         if c.is_std {
             return c.ownership;
@@ -60,7 +61,7 @@ pub fn is_owned(info: &Info) -> bool {
 }
 
 // The function whose generic parameters f's types mention.
-fn owner_of(f: &Func) -> Option<&mut Def> {
+fn owner_of(f: Mut<Func>) -> Option<Mut<Def>> {
     match f.owner {
         Some(o) => Some(o),
         None => f.def,
@@ -70,7 +71,7 @@ fn owner_of(f: &Func) -> Option<&mut Def> {
 // The locals holding the address of a constant's static (a constant read
 // is *local): Rust makes a new value at each use of a constant, a copy of
 // its bits here (a constant's value holds no allocation).
-fn const_pointers(f: &Func) -> Vec<bool> {
+fn const_pointers(f: Mut<Func>) -> Vec<bool> {
     let mut out: Vec<bool> = Vec::new();
     for _ in f.locals.iter() {
         out.push(false);
@@ -123,27 +124,29 @@ impl visit::Rewriter for ConstReads {
 
 /// Turns each read of a place whose type is not Copy into a move (the
 /// builder reads places as the old semantics does: copies).
-pub fn mark_moves(info: &mut Info, f: &mut Func) {
+pub fn mark_moves(info: Mut<Info>, mut f: Mut<Func>) {
     mark_moves_of(info, f);
     let consts = const_pointers(f);
     if !consts.iter().any(|x| *x) {
         return;
     }
-    let r = &mut ConstReads { consts };
+    let mut r = ConstReads { consts };
     for b in f.blocks.iter_mut() {
         let mut stmts: Vec<Stmt> = Vec::new();
         for s in b.stmts.iter() {
-            stmts.push(visit::rewrite_stmt(r, s));
+            stmts.push(visit::rewrite_stmt(&mut r, s));
         }
         b.stmts = stmts;
-        b.term = visit::rewrite_term(r, &b.term);
+        b.term = visit::rewrite_term(&mut r, &b.term);
     }
 }
 
-fn mark_moves_of(info: &mut Info, f: &mut Func) {
+fn mark_moves_of(info: Mut<Info>, f: Mut<Func>) {
     reborrow_args(info, f);
     let owner = owner_of(f);
-    for b in f.blocks.iter_mut() {
+    let mut bi = 0;
+    while bi < f.blocks.len() {
+        let mut b = f.blocks[bi];
         let mut stmts: Vec<Stmt> = Vec::new();
         for s in b.stmts.iter() {
             stmts.push(match s {
@@ -159,6 +162,7 @@ fn mark_moves_of(info: &mut Info, f: &mut Func) {
         // place stays usable.
         let mut si = 0;
         while si < stmts.len() {
+            let mut repl: Option<Stmt> = None;
             if let Stmt::Assign {
                 place,
                 rv: Rvalue::Use(Operand::Move(p)),
@@ -169,17 +173,20 @@ fn mark_moves_of(info: &mut Info, f: &mut Func) {
                 if temp && named && p.proj.len() > 0 {
                     if let Some(t) = place_type(info, f, p) {
                         if t.kind == types::K_REF && t.is_mut {
-                            stmts[si] = Stmt::Assign {
+                            repl = Some(Stmt::Assign {
                                 place: place.clone(),
                                 rv: Rvalue::Ref {
                                     is_mut: true,
                                     place: p.deref(),
                                     kind: BK_PLAIN,
                                 },
-                            };
+                            });
                         }
                     }
                 }
+            }
+            if let Some(r) = repl {
+                stmts[si] = r;
             }
             si += 1;
         }
@@ -200,16 +207,17 @@ fn mark_moves_of(info: &mut Info, f: &mut Func) {
             },
             t => t.clone(),
         };
+        bi += 1;
     }
 }
 
 // A &mut passed where the function's parameter is a reference is
 // reborrowed (Rust's reborrow coercion: f(r) is f(&mut *r), r usable
 // after), not moved; one passed as a type parameter's value is moved.
-fn reborrow_args(info: &mut Info, f: &mut Func) {
+fn reborrow_args(info: Mut<Info>, mut f: Mut<Func>) {
     let mut bi = 0;
     while bi < f.blocks.len() {
-        let b = f.blocks[bi];
+        let mut b = f.blocks[bi];
         let mut args = match &b.term {
             Term::Call { fn_op, args, .. } => {
                 let params = declared_params(info, fn_op);
@@ -223,9 +231,8 @@ fn reborrow_args(info: &mut Info, f: &mut Func) {
                     let pt = params[k];
                     // (A temporary is a reference made for the call
                     // already: moved.)
-                    let temp = |p: &Place| p.proj.len() == 0 && f.locals[p.local].name.len() == 0;
                     if let Operand::Copy(p) = &out[k] {
-                        if temp(p) {
+                        if p.proj.len() == 0 && f.locals[p.local].name.len() == 0 {
                             k += 1;
                             continue;
                         }
@@ -240,7 +247,7 @@ fn reborrow_args(info: &mut Info, f: &mut Func) {
                             let t = if pt.is_mut {
                                 t0
                             } else {
-                                info.ctx.reference(false, t0.el())
+                                info.ctx.m().reference(false, t0.el())
                             };
                             let tmp = f.add_local(t, "", b.depth);
                             let pos = f.term_pos_of(bi);
@@ -277,8 +284,8 @@ fn reborrow_args(info: &mut Info, f: &mut Func) {
 
 // The parameter types (self first) of the function item fn_op calls, as
 // declared (none if it is not a function item).
-fn declared_params(info: &mut Info, fn_op: &Operand) -> Vec<&Type> {
-    let mut out: Vec<&Type> = Vec::new();
+fn declared_params(info: Mut<Info>, fn_op: &Operand) -> Vec<Ref<Type>> {
+    let mut out: Vec<Ref<Type>> = Vec::new();
     if fn_op.is_place() {
         return out;
     }
@@ -300,7 +307,7 @@ fn declared_params(info: &mut Info, fn_op: &Operand) -> Vec<&Type> {
     out
 }
 
-fn moves_rvalue(info: &mut Info, f: &Func, owner: Option<&mut Def>, rv: &Rvalue) -> Rvalue {
+fn moves_rvalue(info: Mut<Info>, f: Mut<Func>, owner: Option<Mut<Def>>, rv: &Rvalue) -> Rvalue {
     match rv {
         Rvalue::Use(x) => Rvalue::Use(move_op(info, f, owner, x)),
         Rvalue::Aggregate {
@@ -343,9 +350,9 @@ fn moves_rvalue(info: &mut Info, f: &Func, owner: Option<&mut Def>, rv: &Rvalue)
 }
 
 fn move_ops(
-    info: &mut Info,
-    f: &Func,
-    owner: Option<&mut Def>,
+    info: Mut<Info>,
+    f: Mut<Func>,
+    owner: Option<Mut<Def>>,
     ops: &Vec<Operand>,
 ) -> Vec<Operand> {
     let mut out = Vec::with_capacity(ops.len());
@@ -359,7 +366,7 @@ fn move_ops(
 // Fn or FnMut one is borrowed for the call), as a type parameter's only if
 // it is not bound by Fn or FnMut; a reference to one is not (&mut F is
 // FnMut, as Rust's impls say).
-fn callee_op(info: &mut Info, f: &Func, owner: Option<&mut Def>, o: &Operand) -> Operand {
+fn callee_op(info: Mut<Info>, f: Mut<Func>, owner: Option<Mut<Def>>, o: &Operand) -> Operand {
     if let Operand::Copy(p) = o {
         if let Some(t) = place_type(info, f, p) {
             if t.kind == types::K_CLOSURE && !t.is_self && t.int != 1 && t.int != 5 {
@@ -378,12 +385,12 @@ fn callee_op(info: &mut Info, f: &Func, owner: Option<&mut Def>, o: &Operand) ->
 
 // Whether type parameter t of owner is bound by Fn or FnMut (or a trait
 // they are supertraits of).
-fn called_by_ref(info: &mut Info, owner: Option<&mut Def>, t: &Type) -> bool {
+fn called_by_ref(mut info: Mut<Info>, owner: Option<Mut<Def>>, t: Ref<Type>) -> bool {
     let o = match owner {
         Some(o) => o,
         None => return false,
     };
-    let mut g: Option<&mut types::Generics> = Some(info.generics_of(o));
+    let mut g: Option<Mut<types::Generics>> = Some(info.generics_of(o));
     while let Some(gg) = g {
         for p in gg.preds.iter() {
             let tr = p.trait_ref;
@@ -404,7 +411,7 @@ fn called_by_ref(info: &mut Info, owner: Option<&mut Def>, t: &Type) -> bool {
 }
 
 // o, a move if it reads a place whose type is not Copy.
-fn move_op(info: &mut Info, f: &Func, owner: Option<&mut Def>, o: &Operand) -> Operand {
+fn move_op(mut info: Mut<Info>, f: Mut<Func>, owner: Option<Mut<Def>>, o: &Operand) -> Operand {
     if let Operand::Copy(p) = o {
         if let Some(t) = place_type(info, f, p) {
             if !info.is_copy(owner, t) {
@@ -416,7 +423,7 @@ fn move_op(info: &mut Info, f: &Func, owner: Option<&mut Def>, o: &Operand) -> O
 }
 
 /// The type of place p of f (none if it cannot be told).
-pub fn place_type(info: &mut Info, f: &Func, p: &Place) -> Option<&Type> {
+pub fn place_type(info: Mut<Info>, f: Mut<Func>, p: &Place) -> Option<Ref<Type>> {
     let mut t = f.locals[p.local].ty;
     let mut variant: i64 = -1;
     for pr in p.proj.iter() {

@@ -8,7 +8,7 @@ use crate::{
     obj::{self, Object},
 };
 
-const SECT_NAMES: [&str; 4] = [".text", ".rodata", ".data.rel.ro", ".data"];
+const SECT_NAMES: [&'static str; 4] = [".text", ".rodata", ".data.rel.ro", ".data"];
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -32,8 +32,8 @@ struct Sec {
     offset: u64,
 }
 
-fn sec(name: &str, typ: u32, flags: u64, data: Vec<u8>, align: u64) -> &mut Sec {
-    &mut Sec {
+fn sec(name: &str, typ: u32, flags: u64, data: Vec<u8>, align: u64) -> Sec {
+    Sec {
         name: name.to_string(),
         typ,
         flags,
@@ -82,7 +82,7 @@ fn reloc_type(arch: &str, k: obj::RelocKind) -> Result<(u32, i64), String> {
 /// Encodes o as an ELF64 relocatable object.
 pub fn write(o: &Object) -> Result<Vec<u8>, String> {
     let machine: u16 = if o.arch == "arm64" { 183 } else { 62 }; // EM_AARCH64, EM_X86_64
-    let mut secs: Vec<&mut Sec> = Vec::new();
+    let mut secs: Vec<Sec> = Vec::new();
     secs.push(sec("", 0, 0, Vec::new(), 0));
     let mut s = 0;
     while s < obj::NUM_SECTIONS {
@@ -156,7 +156,7 @@ pub fn write(o: &Object) -> Result<Vec<u8>, String> {
         put64(&mut symtab, 0);
     }
     let symtab_idx = secs.len() as u32;
-    let st = sec(".symtab", SHT_SYMTAB, 0, symtab, 8);
+    let mut st = sec(".symtab", SHT_SYMTAB, 0, symtab, 8);
     st.info = first_global;
     st.entsize = 24;
     st.link = symtab_idx + 1;
@@ -176,15 +176,15 @@ pub fn write(o: &Object) -> Result<Vec<u8>, String> {
             None => return Err(`elf: relocation against unknown symbol ${name}`.to_string()),
         };
         let (typ, addend) = reloc_type(o.arch.as_str(), r.kind)?;
-        let mut b = rela[r.sec];
-        put64(&mut b, r.off as u64);
-        put64(&mut b, (idx as u64) << 32 | typ as u64);
-        put64(&mut b, addend as u64);
+        let b = &mut rela[r.sec];
+        put64(b, r.off as u64);
+        put64(b, (idx as u64) << 32 | typ as u64);
+        put64(b, addend as u64);
     }
     s = 0;
     while s < obj::NUM_SECTIONS {
         if rela[s].len() > 0 {
-            let rs = sec(
+            let mut rs = sec(
                 `.rela${SECT_NAMES[s]}`.to_string().as_str(),
                 SHT_RELA,
                 SHF_INFO_LINK,

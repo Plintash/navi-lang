@@ -2,6 +2,7 @@
 //! resolver's paths and bindings and the type checker's bodies.
 
 use crate::{
+    arena::{self, Mut, alloc_mut},
     lsp::analysis::token_end,
     resolve::{Def, Local},
     syntax::{
@@ -14,10 +15,10 @@ use crate::{
 /// What a name refers to.
 #[derive(Clone)]
 pub enum Target {
-    Def(&mut Def),
-    Local(&mut Local),
+    Def(Mut<Def>),
+    Local(Mut<Local>),
     /// A field of a struct or variant (its definition).
-    Field(&mut Def, String),
+    Field(Mut<Def>, String),
     /// A primitive type.
     Prim(String),
 }
@@ -43,15 +44,15 @@ pub struct Ref {
     /// The name is where the thing is declared.
     pub decl: bool,
     /// The type of the expression or binding, when known.
-    pub ty: Option<&Type>,
+    pub ty: Option<arena::Ref<Type>>,
     /// The function whose body it is in.
-    pub owner: Option<&mut Def>,
+    pub owner: Option<Mut<Def>>,
 }
 
 pub struct FileIndex {
     pub refs: Vec<Ref>,
     /// The bodies of functions: (start, end, function).
-    pub bodies: Vec<(Pos, Pos, &mut Def)>,
+    pub bodies: Vec<(Pos, Pos, Mut<Def>)>,
 }
 
 impl FileIndex {
@@ -68,8 +69,8 @@ impl FileIndex {
     }
 
     /// The function whose body holds off.
-    pub fn body_at(&self, off: Pos) -> Option<&mut Def> {
-        let mut best: Option<&mut Def> = None;
+    pub fn body_at(&self, off: Pos) -> Option<Mut<Def>> {
+        let mut best: Option<Mut<Def>> = None;
         let mut best_len: Pos = -1;
         for b in self.bodies.iter() {
             let (lo, hi, d) = *b;
@@ -83,13 +84,13 @@ impl FileIndex {
 }
 
 /// Indexes a file.
-pub fn index_file(info: &mut Info, sf: &SourceFile) -> &mut FileIndex {
+pub fn index_file(info: Mut<Info>, sf: arena::Ref<SourceFile>) -> Mut<FileIndex> {
     let toks = crate::syntax::lexer::tokenize(
-        sf.file.src.as_str(),
+        sf.file.r().src.as_str(),
         crate::syntax::source::Errors::new(sf.file),
     );
     let fx = crate::fmt::ctx::Ctx::new(sf.file, toks);
-    let mut module: Option<&mut crate::resolve::Module> = None;
+    let mut module: Option<Mut<crate::resolve::Module>> = None;
     for c in info.res.crates.iter() {
         if let Some(r) = c.root {
             if let Some(m) = module_of(r, sf.file.name.as_str()) {
@@ -97,9 +98,9 @@ pub fn index_file(info: &mut Info, sf: &SourceFile) -> &mut FileIndex {
             }
         }
     }
-    let w = &mut W {
+    let mut w = W {
         info,
-        src: sf.file.src.as_str(),
+        src: sf.file.r().src.as_str(),
         file: sf.file,
         fx,
         refs: Vec::new(),
@@ -110,7 +111,7 @@ pub fn index_file(info: &mut Info, sf: &SourceFile) -> &mut FileIndex {
     };
     w.items(&sf.items);
     // The derive macros named in #[derive(...)] (resolve::expand).
-    for u in w.info.res.macro_uses.iter() {
+    for u in info.res.r().macro_uses.iter() {
         if u.file != sf.file.name {
             continue;
         }
@@ -119,30 +120,30 @@ pub fn index_file(info: &mut Info, sf: &SourceFile) -> &mut FileIndex {
         }
     }
     w.refs.sort_by(|a, b| a.lo.cmp(&b.lo));
-    &mut FileIndex {
+    alloc_mut(FileIndex {
         refs: w.refs,
         bodies: w.bodies,
-    }
+    })
 }
 
 struct W {
-    info: &mut Info,
-    src: &str,
-    file: &File,
-    fx: &crate::fmt::ctx::Ctx,
+    info: Mut<Info>,
+    src: &'static str,
+    file: arena::Ref<File>,
+    fx: arena::Ref<crate::fmt::ctx::Ctx>,
     refs: Vec<Ref>,
-    bodies: Vec<(Pos, Pos, &mut Def)>,
-    body: Option<&mut BodyInfo>,
-    owner: Option<&mut Def>,
+    bodies: Vec<(Pos, Pos, Mut<Def>)>,
+    body: Option<Mut<BodyInfo>>,
+    owner: Option<Mut<Def>>,
     /// The module whose items are being walked (for use items).
-    module: Option<&mut crate::resolve::Module>,
+    module: Option<Mut<crate::resolve::Module>>,
 }
 
 /// The module a file holds.
 pub fn module_of(
-    m: &mut crate::resolve::Module,
+    m: Mut<crate::resolve::Module>,
     file: &str,
-) -> Option<&mut crate::resolve::Module> {
+) -> Option<Mut<crate::resolve::Module>> {
     if let Some(f) = m.file {
         if f.name == file && !m.anonymous {
             return Some(m);
@@ -157,7 +158,7 @@ pub fn module_of(
 }
 
 impl W {
-    fn add(&mut self, pos: Pos, target: Target, decl: bool, ty: Option<&Type>) {
+    fn add(&mut self, pos: Pos, target: Target, decl: bool, ty: Option<arena::Ref<Type>>) {
         if pos < 0 || pos as usize >= self.src.len() {
             return;
         }
@@ -172,7 +173,7 @@ impl W {
         });
     }
 
-    fn def_of(&self, id: u32) -> Option<&mut Def> {
+    fn def_of(&self, id: u32) -> Option<Mut<Def>> {
         match self.info.res.def_of.get(&id) {
             Some(d) => Some(*d),
             None => None,
@@ -315,7 +316,7 @@ impl W {
                 self.module = saved;
             }
             Item::Use(u) => {
-                let mut prefix: Vec<&Name> = Vec::new();
+                let mut prefix: Vec<arena::Ref<Name>> = Vec::new();
                 self.use_tree(u.tree, &mut prefix);
             }
             Item::Extern(e) => self.items(&e.items),
@@ -326,7 +327,7 @@ impl W {
 
     // The names of a use tree: what the module's binding for each imported
     // name is, and its parents for the segments before.
-    fn use_tree(&mut self, t: &UseTree, prefix: &mut Vec<&Name>) {
+    fn use_tree(&mut self, t: arena::Ref<UseTree>, prefix: &mut Vec<arena::Ref<Name>>) {
         let n0 = prefix.len();
         if let Some(p) = t.prefix {
             for s in p.segments.iter() {
@@ -343,7 +344,7 @@ impl W {
                 Some(a) => a.value.clone(),
                 None => last.value.clone(),
             };
-            let mut def: Option<&mut Def> = None;
+            let mut def: Option<Mut<Def>> = None;
             if let Some(m) = self.module {
                 let mut b = m.lookup(bound.as_str(), crate::resolve::TYPE_NS);
                 if b.is_none() {
@@ -372,7 +373,7 @@ impl W {
                     if name == "self" || name == "super" || name == "crate" {
                         continue;
                     }
-                    let mut found: Option<&mut Def> = None;
+                    let mut found: Option<Mut<Def>> = None;
                     let mut cur = d.parent;
                     loop {
                         match cur {
@@ -400,18 +401,18 @@ impl W {
     }
 
     // The checked body of d (std's are checked when first asked for).
-    fn body_of(&mut self, d: &mut Def) -> Option<&mut BodyInfo> {
+    fn body_of(&mut self, d: Mut<Def>) -> Option<Mut<BodyInfo>> {
         if let Some(b) = self.info.bodies.get(&d.id) {
             return Some(*b);
         }
         let info = self.info;
-        match std::panic::catch_unwind(|| info.body(d)) {
+        match std::panic::catch_unwind(|| info.m().body(d)) {
             Ok(b) => b,
             Err(_) => None,
         }
     }
 
-    fn fields(&mut self, fields: &Vec<&Field>, owner: Option<&mut Def>) {
+    fn fields(&mut self, fields: &Vec<arena::Ref<Field>>, owner: Option<Mut<Def>>) {
         for f in fields.iter() {
             if let Some(n) = f.name {
                 if let Some(d) = owner {
@@ -422,7 +423,7 @@ impl W {
         }
     }
 
-    fn generics(&mut self, g: &Generics) {
+    fn generics(&mut self, g: Mut<Generics>) {
         for p in g.params.iter() {
             if let Some(d) = self.def_of(p.id) {
                 self.add(p.name.pos, Target::Def(d), true, None);
@@ -440,7 +441,7 @@ impl W {
             }
         }
         for w in g.wheres.iter() {
-            let WherePredicate::Type { ty, bounds, .. } = *w else {
+            let WherePredicate::Type { ty, bounds, .. } = w.r() else {
                 continue;
             };
             self.typ(*ty);
@@ -452,7 +453,7 @@ impl W {
         }
     }
 
-    fn typ(&mut self, t: &crate::syntax::ast::Type) {
+    fn typ(&mut self, t: arena::Ref<crate::syntax::ast::Type>) {
         match &t.kind {
             TypeKind::Path(p) => self.path(*p, None),
             TypeKind::Ref { elem, .. } => self.typ(*elem),
@@ -496,7 +497,7 @@ impl W {
 
     // The segments of a path: the last names what it resolved to, the ones
     // before name its parents; the rest the type checker resolved.
-    fn path(&mut self, p: &Path, x: Option<&Expr>) {
+    fn path(&mut self, p: arena::Ref<Path>, x: Option<arena::Ref<Expr>>) {
         if let Some(q) = p.qself {
             self.typ(q.ty);
             if let Some(tp) = q.trait_path {
@@ -577,7 +578,7 @@ impl W {
             if name == "self" || name == "super" || name == "crate" || name == "Self" {
                 continue;
             }
-            let mut found: Option<&mut Def> = None;
+            let mut found: Option<Mut<Def>> = None;
             let mut cur = d.parent;
             loop {
                 match cur {
@@ -601,7 +602,7 @@ impl W {
         }
     }
 
-    fn expr(&mut self, x: &Expr) {
+    fn expr(&mut self, x: arena::Ref<Expr>) {
         let ty = match self.body {
             Some(b) => match b.types.get(&x.id) {
                 Some(t) => Some(*t),
@@ -707,7 +708,7 @@ impl W {
                     self.expr(f.value);
                 }
                 if let Some(b) = base {
-                    self.expr(b);
+                    self.expr(*b);
                 }
             }
             ExprKind::Tuple { elems, .. } => {
@@ -807,7 +808,7 @@ impl W {
     }
 
     // The struct a field expression's receiver is (through references).
-    fn field_owner(&mut self, recv: &Expr) -> Option<&mut Def> {
+    fn field_owner(&mut self, recv: arena::Ref<Expr>) -> Option<Mut<Def>> {
         let b = self.body?;
         let mut t = *b.types.get(&recv.id)?;
         loop {
@@ -823,9 +824,9 @@ impl W {
         None
     }
 
-    fn block(&mut self, b: &Block) {
+    fn block(&mut self, b: Mut<Block>) {
         for s in b.stmts.iter() {
-            match s {
+            match s.r() {
                 Stmt::Let(l) => {
                     if let Some(i) = l.init {
                         self.expr(i);
@@ -849,7 +850,7 @@ impl W {
         }
     }
 
-    fn pat(&mut self, p: &Pat) {
+    fn pat(&mut self, p: arena::Ref<Pat>) {
         match &p.kind {
             PatKind::Ident { name, sub, .. } => {
                 if let Some(r) = self.info.res.pat_consts.get(&p.id) {

@@ -1,6 +1,7 @@
 //! The parser: recursive descent over the token list.
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     syntax::{
         ast::*,
         lexer::{self, Lexer},
@@ -11,18 +12,18 @@ use crate::{
 };
 
 /// Parses one source file; errors are left in the returned Errors.
-pub fn parse_file(f: &File) -> (&SourceFile, &mut Errors) {
-    let ids = &mut IdGen { next: next_id() };
-    let r = parse_file_ids(f, ids);
+pub fn parse_file(f: Ref<File>) -> (Ref<SourceFile>, Mut<Errors>) {
+    let mut ids = IdGen { next: next_id() };
+    let r = parse_file_ids(f, &mut ids);
     set_next_id(ids.next);
     r
 }
 
 /// Parses one source file numbering its nodes from ids (files may be
 /// parsed on several threads, each with its own range of ids).
-pub fn parse_file_ids(f: &File, ids: &mut IdGen) -> (&SourceFile, &mut Errors) {
+pub fn parse_file_ids(f: Ref<File>, ids: &mut IdGen) -> (Ref<SourceFile>, Mut<Errors>) {
     let errs = Errors::new(f);
-    let toks = lexer::tokenize(f.src.as_str(), errs);
+    let toks = lexer::tokenize(f.r().src.as_str(), errs);
     let mut p = Parser {
         file: f,
         toks,
@@ -37,25 +38,25 @@ pub fn parse_file_ids(f: &File, ids: &mut IdGen) -> (&SourceFile, &mut Errors) {
     let items = p.items(EOF);
     p.errs.diags.sort_by(|a, b| a.pos.cmp(&b.pos));
     (
-        &SourceFile {
+        alloc(SourceFile {
             file: f,
             attrs,
             items,
             own_syntax: p.own_syntax,
-        },
+        }),
         errs,
     )
 }
 
-pub struct Parser {
-    file: &File,
+pub struct Parser<'a> {
+    file: Ref<File>,
     toks: Vec<Token>,
     i: usize,
-    errs: &mut Errors,
+    errs: Mut<Errors>,
     no_struct_lit: bool,
     last_err_pos: Pos,
-    ids: &mut IdGen,
-    own_syntax: Vec<(Pos, &str)>,
+    ids: &'a mut IdGen,
+    own_syntax: Vec<(Pos, &'static str)>,
 }
 
 const PREC_OR_OR: i32 = 1;
@@ -118,43 +119,43 @@ fn is_digit(c: u8) -> bool {
     c >= b'0' && c <= b'9'
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn id(&mut self) -> u32 {
         let i = self.ids.next;
         self.ids.next = i + 1;
         i
     }
 
-    fn mk_expr(&mut self, kind: ExprKind) -> &Expr {
-        &Expr {
+    fn mk_expr(&mut self, kind: ExprKind) -> Ref<Expr> {
+        alloc(Expr {
             id: self.id(),
             kind,
-        }
+        })
     }
-    fn mk_ty(&mut self, kind: TypeKind) -> &Type {
-        &Type {
+    fn mk_ty(&mut self, kind: TypeKind) -> Ref<Type> {
+        alloc(Type {
             id: self.id(),
             kind,
-        }
+        })
     }
-    fn mk_pat(&mut self, kind: PatKind) -> &Pat {
-        &Pat {
+    fn mk_pat(&mut self, kind: PatKind) -> Ref<Pat> {
+        alloc(Pat {
             id: self.id(),
             kind,
-        }
+        })
     }
 
-    fn mk_simple_path(&mut self, n: &Name) -> &Path {
+    fn mk_simple_path(&mut self, n: Ref<Name>) -> Ref<Path> {
         let mut segs = Vec::new();
-        segs.push(&PathSegment {
+        segs.push(alloc(PathSegment {
             name: n,
             args: None,
-        });
-        &Path {
+        }));
+        alloc(Path {
             id: self.id(),
             segments: segs,
             qself: None,
-        }
+        })
     }
 
     fn tok(&self) -> Token {
@@ -201,7 +202,7 @@ impl Parser {
 
     // Notes the first use of a kind of syntax only ownership semantics has
     // (SourceFile::own_syntax).
-    fn own(&mut self, pos: Pos, what: &str) {
+    fn own(&mut self, pos: Pos, what: &'static str) {
         for (_, w) in self.own_syntax.iter() {
             if *w == what {
                 return;
@@ -211,7 +212,7 @@ impl Parser {
     }
 
     // A lifetime ('a: the name without the quote).
-    fn lifetime(&mut self) -> &Name {
+    fn lifetime(&mut self) -> Ref<Name> {
         let t = self.tok();
         if t.kind == LIFETIME {
             self.next();
@@ -224,7 +225,7 @@ impl Parser {
     }
 
     // for<'a, 'b> (after for).
-    fn binder(&mut self) -> Vec<&Name> {
+    fn binder(&mut self) -> Vec<Ref<Name>> {
         let mut out = Vec::new();
         self.expect(LT);
         while self.kind() == LIFETIME {
@@ -307,7 +308,7 @@ impl Parser {
         true
     }
 
-    fn name(&mut self) -> &Name {
+    fn name(&mut self) -> Ref<Name> {
         let t = self.tok();
         if t.kind == IDENT {
             self.next();
@@ -320,7 +321,7 @@ impl Parser {
 
     // --- Attributes ----------------------------------------------------------
 
-    fn inner_attrs(&mut self) -> Vec<&Attr> {
+    fn inner_attrs(&mut self) -> Vec<Ref<Attr>> {
         let mut attrs = Vec::new();
         while self.kind() == POUND && self.peek(1).kind == NOT {
             attrs.push(self.attr(true));
@@ -328,7 +329,7 @@ impl Parser {
         attrs
     }
 
-    fn outer_attrs(&mut self) -> Vec<&Attr> {
+    fn outer_attrs(&mut self) -> Vec<Ref<Attr>> {
         let mut attrs = Vec::new();
         while self.kind() == POUND && self.peek(1).kind == L_BRACKET {
             attrs.push(self.attr(false));
@@ -336,7 +337,7 @@ impl Parser {
         attrs
     }
 
-    fn attr(&mut self, inner: bool) -> &Attr {
+    fn attr(&mut self, inner: bool) -> Ref<Attr> {
         let hash = self.next().pos;
         if inner {
             self.expect(NOT);
@@ -354,13 +355,13 @@ impl Parser {
                     match t.kind {
                         EOF => {
                             self.errorf(t.pos, "unterminated attribute".to_string());
-                            return &Attr {
+                            return alloc(Attr {
                                 hash,
                                 inner,
                                 path,
                                 args,
                                 value,
-                            };
+                            });
                         }
                         L_PAREN | L_BRACKET | L_BRACE => {
                             depth += 1;
@@ -384,13 +385,13 @@ impl Parser {
             _ => {}
         }
         self.expect(R_BRACKET);
-        &Attr {
+        alloc(Attr {
             hash,
             inner,
             path,
             args,
             value,
-        }
+        })
     }
 
     // --- Items ---------------------------------------------------------------
@@ -515,7 +516,7 @@ impl Parser {
                 if n == KW_FN || n == KW_UNSAFE {
                     self.next();
                     let is_unsafe = self.got(KW_UNSAFE);
-                    let f = self.fn_decl(base, "");
+                    let mut f = self.fn_decl(base, "");
                     f.is_const = true;
                     f.is_unsafe = is_unsafe;
                     return Some(Item::Fn(f));
@@ -526,19 +527,19 @@ impl Parser {
                 let n = self.peek(1).kind;
                 if n == KW_FN {
                     self.next();
-                    let f = self.fn_decl(base, "");
+                    let mut f = self.fn_decl(base, "");
                     f.is_unsafe = true;
                     return Some(Item::Fn(f));
                 }
                 if n == KW_IMPL {
                     self.next();
-                    let im = self.impl_decl(base);
+                    let mut im = self.impl_decl(base);
                     im.is_unsafe = true;
                     return Some(Item::Impl(im));
                 }
                 if n == KW_TRAIT {
                     self.next();
-                    let tr = self.trait_decl(base);
+                    let mut tr = self.trait_decl(base);
                     tr.is_unsafe = true;
                     return Some(Item::Trait(tr));
                 }
@@ -549,7 +550,7 @@ impl Parser {
                     let pos = self.next().pos;
                     self.own(pos, "async fn");
                     let is_unsafe = self.got(KW_UNSAFE);
-                    let f = self.fn_decl(base, "");
+                    let mut f = self.fn_decl(base, "");
                     f.is_async = true;
                     f.is_unsafe = is_unsafe;
                     return Some(Item::Fn(f));
@@ -652,7 +653,7 @@ impl Parser {
         abi
     }
 
-    fn fn_decl(&mut self, base: ItemBase, abi: &str) -> &mut FnDecl {
+    fn fn_decl(&mut self, base: ItemBase, abi: &str) -> Mut<FnDecl> {
         self.expect(KW_FN);
         // A keyword for the name (fn select(...)) is reported and skipped:
         // the rest parses as the function it is (left in place, it misparsed
@@ -663,7 +664,7 @@ impl Parser {
             self.next();
         }
         let generics = self.generic_params();
-        let f = &mut FnDecl {
+        let mut f = alloc_mut(FnDecl {
             base,
             name: nm,
             is_const: false,
@@ -677,7 +678,7 @@ impl Parser {
             result: None,
             body: None,
             elided: false,
-        };
+        });
         self.expect(L_PAREN);
         if self.kind() != R_PAREN {
             f.self_param = self.self_param();
@@ -693,10 +694,10 @@ impl Parser {
                     let pt = self.pat_no_top_alt();
                     self.expect(COLON);
                     let t = self.typ();
-                    f.params.push(&Param {
+                    f.params.push(alloc(Param {
                         pat: pt,
                         ty: Some(t),
-                    });
+                    }));
                     if !self.got(COMMA) {
                         break;
                     }
@@ -716,7 +717,7 @@ impl Parser {
         f
     }
 
-    fn self_param(&mut self) -> Option<&SelfParam> {
+    fn self_param(&mut self) -> Option<Ref<SelfParam>> {
         let k = self.kind();
         // self, mut self, then : Type (as self: Pin<&mut Self>).
         if k == KW_SELF_VALUE || (k == KW_MUT && self.peek(1).kind == KW_SELF_VALUE) {
@@ -728,13 +729,13 @@ impl Parser {
                 self.own(t.pos(), "a typed self");
                 ty = Some(t);
             }
-            return Some(&SelfParam {
+            return Some(alloc(SelfParam {
                 pos,
                 is_ref: false,
                 lifetime: None,
                 is_mut,
                 ty,
-            });
+            }));
         }
         // &self, &mut self, &'a self, &'a mut self.
         if k != AND {
@@ -759,22 +760,22 @@ impl Parser {
         if is_mut {
             self.next();
         }
-        Some(&SelfParam {
+        Some(alloc(SelfParam {
             pos: self.next().pos,
             is_ref: true,
             lifetime,
             is_mut,
             ty: None,
-        })
+        }))
     }
 
-    fn generic_params(&mut self) -> &mut Generics {
-        let g = &mut Generics {
+    fn generic_params(&mut self) -> Mut<Generics> {
+        let mut g = alloc_mut(Generics {
             lt: NO_POS,
             lifetimes: Vec::new(),
             params: Vec::new(),
             wheres: Vec::new(),
-        };
+        });
         if self.kind() != LT {
             return g;
         }
@@ -792,7 +793,7 @@ impl Parser {
                 if self.got(COLON) {
                     bounds = self.lifetime_bounds();
                 }
-                g.lifetimes.push(&LifetimeParam { name: nm, bounds });
+                g.lifetimes.push(alloc(LifetimeParam { name: nm, bounds }));
                 if !self.got(COMMA) {
                     break;
                 }
@@ -802,13 +803,13 @@ impl Parser {
                 let nm = self.name();
                 self.expect(COLON);
                 let t = self.typ();
-                g.params.push(&GenericParam {
+                g.params.push(alloc(GenericParam {
                     id: self.id(),
                     name: nm,
                     bounds: Vec::new(),
                     default: None,
                     ty: Some(t),
-                });
+                }));
                 if !self.got(COMMA) {
                     break;
                 }
@@ -823,13 +824,13 @@ impl Parser {
             if self.got(EQ) {
                 default = Some(self.typ());
             }
-            g.params.push(&GenericParam {
+            g.params.push(alloc(GenericParam {
                 id: self.id(),
                 name: nm,
                 bounds,
                 default,
                 ty: None,
-            });
+            }));
             if !self.got(COMMA) {
                 break;
             }
@@ -839,11 +840,11 @@ impl Parser {
     }
 
     // Trait + 'a + ?Sized + for<'b> Fn(&'b T).
-    fn bounds(&mut self) -> Vec<&Bound> {
+    fn bounds(&mut self) -> Vec<Ref<Bound>> {
         let mut bs = Vec::new();
         loop {
             if self.kind() == LIFETIME {
-                bs.push(&Bound::Lifetime(self.lifetime()));
+                bs.push(alloc(Bound::Lifetime(self.lifetime())));
             } else {
                 let mut binder = Vec::new();
                 if self.got(KW_FOR) {
@@ -854,11 +855,11 @@ impl Parser {
                     let q = self.next().pos;
                     self.own(q, "?Trait");
                 }
-                bs.push(&Bound::Trait {
+                bs.push(alloc(Bound::Trait {
                     binder,
                     maybe,
                     path: self.type_path(),
-                });
+                }));
             }
             if !self.got(PLUS) {
                 return bs;
@@ -867,7 +868,7 @@ impl Parser {
     }
 
     // 'a + 'b.
-    fn lifetime_bounds(&mut self) -> Vec<&Name> {
+    fn lifetime_bounds(&mut self) -> Vec<Ref<Name>> {
         let mut out = Vec::new();
         while self.kind() == LIFETIME {
             out.push(self.lifetime());
@@ -878,7 +879,7 @@ impl Parser {
         out
     }
 
-    fn where_clause(&mut self, g: &mut Generics) {
+    fn where_clause(&mut self, mut g: Mut<Generics>) {
         if !self.got(KW_WHERE) {
             return;
         }
@@ -888,7 +889,7 @@ impl Parser {
                 self.expect(COLON);
                 let bounds = self.lifetime_bounds();
                 g.wheres
-                    .push(&WherePredicate::Lifetime { name: nm, bounds });
+                    .push(alloc(WherePredicate::Lifetime { name: nm, bounds }));
             } else {
                 let mut binder = Vec::new();
                 if self.got(KW_FOR) {
@@ -897,11 +898,11 @@ impl Parser {
                 let t = self.typ();
                 self.expect(COLON);
                 let bounds = self.bounds();
-                g.wheres.push(&WherePredicate::Type {
+                g.wheres.push(alloc(WherePredicate::Type {
                     binder,
                     ty: t,
                     bounds,
-                });
+                }));
             }
             if !self.got(COMMA) {
                 break;
@@ -910,7 +911,7 @@ impl Parser {
     }
 
     // struct Name ... or union Name { ... }.
-    fn struct_decl(&mut self, base: ItemBase) -> &mut StructDecl {
+    fn struct_decl(&mut self, base: ItemBase) -> Mut<StructDecl> {
         let is_union = self.kind() == IDENT;
         if is_union {
             let pos = self.next().pos;
@@ -920,14 +921,14 @@ impl Parser {
         }
         let nm = self.name();
         let generics = self.generic_params();
-        let s = &mut StructDecl {
+        let mut s = alloc_mut(StructDecl {
             base,
             is_union,
             name: nm,
             generics,
             kind: StructKind::Named,
             fields: Vec::new(),
-        };
+        });
         let k = self.kind();
         if is_union {
             self.where_clause(s.generics);
@@ -959,7 +960,7 @@ impl Parser {
         s
     }
 
-    fn named_fields(&mut self) -> Vec<&Field> {
+    fn named_fields(&mut self) -> Vec<Ref<Field>> {
         let mut fields = Vec::new();
         self.expect(L_BRACE);
         while self.kind() != R_BRACE && self.kind() != EOF {
@@ -968,13 +969,13 @@ impl Parser {
             let nm = self.name();
             self.expect(COLON);
             let t = self.typ();
-            fields.push(&Field {
+            fields.push(alloc(Field {
                 id: self.id(),
                 attrs,
                 vis,
                 name: Some(nm),
                 ty: t,
-            });
+            }));
             if !self.got(COMMA) {
                 break;
             }
@@ -983,20 +984,20 @@ impl Parser {
         fields
     }
 
-    fn tuple_fields(&mut self) -> Vec<&Field> {
+    fn tuple_fields(&mut self) -> Vec<Ref<Field>> {
         let mut fields = Vec::new();
         self.expect(L_PAREN);
         while self.kind() != R_PAREN && self.kind() != EOF {
             let attrs = self.outer_attrs();
             let vis = self.visibility();
             let t = self.typ();
-            fields.push(&Field {
+            fields.push(alloc(Field {
                 id: self.id(),
                 attrs,
                 vis,
                 name: None,
                 ty: t,
-            });
+            }));
             if !self.got(COMMA) {
                 break;
             }
@@ -1005,16 +1006,16 @@ impl Parser {
         fields
     }
 
-    fn enum_decl(&mut self, base: ItemBase) -> &mut EnumDecl {
+    fn enum_decl(&mut self, base: ItemBase) -> Mut<EnumDecl> {
         self.expect(KW_ENUM);
         let nm = self.name();
         let generics = self.generic_params();
-        let e = &mut EnumDecl {
+        let mut e = alloc_mut(EnumDecl {
             base,
             name: nm,
             generics,
             variants: Vec::new(),
-        };
+        });
         self.where_clause(e.generics);
         self.expect(L_BRACE);
         while self.kind() != R_BRACE && self.kind() != EOF {
@@ -1037,14 +1038,14 @@ impl Parser {
             if self.got(EQ) {
                 disc = Some(self.expr());
             }
-            e.variants.push(&Variant {
+            e.variants.push(alloc(Variant {
                 id: self.id(),
                 attrs,
                 name: vn,
                 kind,
                 fields,
                 discriminant: disc,
-            });
+            }));
             if !self.got(COMMA) {
                 break;
             }
@@ -1053,17 +1054,17 @@ impl Parser {
         e
     }
 
-    fn type_alias(&mut self, base: ItemBase) -> &mut TypeAlias {
+    fn type_alias(&mut self, base: ItemBase) -> Mut<TypeAlias> {
         self.expect(KW_TYPE);
         let nm = self.name();
         let generics = self.generic_params();
-        let t = &mut TypeAlias {
+        let mut t = alloc_mut(TypeAlias {
             base,
             name: nm,
             generics,
             bounds: Vec::new(),
             ty: None,
-        };
+        });
         if self.got(COLON) {
             t.bounds = self.bounds();
         }
@@ -1076,7 +1077,7 @@ impl Parser {
         t
     }
 
-    fn const_decl(&mut self, base: ItemBase) -> &mut ConstDecl {
+    fn const_decl(&mut self, base: ItemBase) -> Mut<ConstDecl> {
         self.expect(KW_CONST);
         let nm = if self.kind() == UNDERSCORE {
             name(self.next().pos, "_")
@@ -1090,15 +1091,15 @@ impl Parser {
             value = Some(self.expr());
         }
         self.expect(SEMI);
-        &mut ConstDecl {
+        alloc_mut(ConstDecl {
             base,
             name: nm,
             ty: t,
             value,
-        }
+        })
     }
 
-    fn static_decl(&mut self, base: ItemBase) -> &mut StaticDecl {
+    fn static_decl(&mut self, base: ItemBase) -> Mut<StaticDecl> {
         self.expect(KW_STATIC);
         let is_mut = self.got(KW_MUT);
         let nm = self.name();
@@ -1107,16 +1108,16 @@ impl Parser {
         self.expect(EQ);
         let v = self.expr();
         self.expect(SEMI);
-        &mut StaticDecl {
+        alloc_mut(StaticDecl {
             base,
             name: nm,
             is_mut,
             ty: t,
             value: Some(v),
-        }
+        })
     }
 
-    fn impl_decl(&mut self, base: ItemBase) -> &mut ImplDecl {
+    fn impl_decl(&mut self, base: ItemBase) -> Mut<ImplDecl> {
         self.expect(KW_IMPL);
         let generics = self.generic_params();
         // impl !Trait for T (not the never type: a trait follows).
@@ -1147,7 +1148,7 @@ impl Parser {
                 "a negative impl is of a trait (impl !Trait for T)".to_string(),
             );
         }
-        let im = &mut ImplDecl {
+        let mut im = alloc_mut(ImplDecl {
             base,
             is_unsafe: false,
             generics,
@@ -1155,7 +1156,7 @@ impl Parser {
             trait_path,
             ty: self_ty,
             items: Vec::new(),
-        };
+        });
         self.where_clause(im.generics);
         self.expect(L_BRACE);
         im.items = self.items(R_BRACE);
@@ -1163,18 +1164,18 @@ impl Parser {
         im
     }
 
-    fn trait_decl(&mut self, base: ItemBase) -> &mut TraitDecl {
+    fn trait_decl(&mut self, base: ItemBase) -> Mut<TraitDecl> {
         self.expect(KW_TRAIT);
         let nm = self.name();
         let generics = self.generic_params();
-        let t = &mut TraitDecl {
+        let mut t = alloc_mut(TraitDecl {
             base,
             is_unsafe: false,
             name: nm,
             generics,
             supers: Vec::new(),
             items: Vec::new(),
-        };
+        });
         if self.got(COLON) {
             t.supers = self.bounds();
         }
@@ -1185,15 +1186,15 @@ impl Parser {
         t
     }
 
-    fn mod_decl(&mut self, base: ItemBase) -> &mut ModDecl {
+    fn mod_decl(&mut self, base: ItemBase) -> Mut<ModDecl> {
         self.expect(KW_MOD);
         let nm = self.name();
-        let m = &mut ModDecl {
+        let mut m = alloc_mut(ModDecl {
             base,
             name: nm,
             inline: false,
             items: Vec::new(),
-        };
+        });
         if self.got(SEMI) {
             return m;
         }
@@ -1208,15 +1209,15 @@ impl Parser {
         m
     }
 
-    fn use_decl(&mut self, base: ItemBase) -> &mut UseDecl {
+    fn use_decl(&mut self, base: ItemBase) -> Mut<UseDecl> {
         self.expect(KW_USE);
         let tree = self.use_tree();
         self.expect(SEMI);
-        &mut UseDecl { base, tree }
+        alloc_mut(UseDecl { base, tree })
     }
 
-    fn use_tree(&mut self) -> &UseTree {
-        let t = &mut UseTree {
+    fn use_tree(&mut self) -> Ref<UseTree> {
+        let mut t = UseTree {
             prefix: None,
             alias: None,
             glob: false,
@@ -1226,26 +1227,26 @@ impl Parser {
         if self.kind() == L_BRACE {
             t.group = true;
             t.children = self.use_group();
-            return t;
+            return alloc(t);
         }
         if self.kind() == STAR {
             self.next();
             t.glob = true;
-            return t;
+            return alloc(t);
         }
         let mut segs = Vec::new();
         if self.kind() == PATH_SEP {
             let at = self.next().pos;
-            segs.push(&PathSegment {
+            segs.push(alloc(PathSegment {
                 name: name(at, ""),
                 args: None,
-            });
+            }));
         }
         loop {
-            segs.push(&PathSegment {
+            segs.push(alloc(PathSegment {
                 name: self.path_name(),
                 args: None,
-            });
+            }));
             if self.kind() != PATH_SEP {
                 break;
             }
@@ -1261,11 +1262,11 @@ impl Parser {
                 break;
             }
         }
-        t.prefix = Some(&Path {
+        t.prefix = Some(alloc(Path {
             id: self.id(),
             segments: segs,
             qself: None,
-        });
+        }));
         if !t.glob && !t.group && self.got(KW_AS) {
             if self.kind() == UNDERSCORE {
                 t.alias = Some(name(self.next().pos, "_"));
@@ -1273,10 +1274,10 @@ impl Parser {
                 t.alias = Some(self.name());
             }
         }
-        t
+        alloc(t)
     }
 
-    fn use_group(&mut self) -> Vec<&UseTree> {
+    fn use_group(&mut self) -> Vec<Ref<UseTree>> {
         let mut children = Vec::new();
         self.expect(L_BRACE);
         while self.kind() != R_BRACE && self.kind() != EOF {
@@ -1289,12 +1290,12 @@ impl Parser {
         children
     }
 
-    fn extern_block(&mut self, base: ItemBase, abi: &str) -> &mut ExternBlock {
-        let b = &mut ExternBlock {
+    fn extern_block(&mut self, base: ItemBase, abi: &str) -> Mut<ExternBlock> {
+        let mut b = alloc_mut(ExternBlock {
             base,
             abi: abi.to_string(),
             items: Vec::new(),
-        };
+        });
         self.expect(L_BRACE);
         while self.kind() != R_BRACE && self.kind() != EOF {
             let attrs = self.outer_attrs();
@@ -1324,19 +1325,19 @@ impl Parser {
                     self.next();
                     let name = self.name();
                     self.expect(SEMI);
-                    b.items.push(Item::Struct(&mut StructDecl {
+                    b.items.push(Item::Struct(alloc_mut(StructDecl {
                         base: ib,
                         is_union: false,
                         name,
-                        generics: &mut Generics {
+                        generics: alloc_mut(Generics {
                             lt: NO_POS,
                             lifetimes: Vec::new(),
                             params: Vec::new(),
                             wheres: Vec::new(),
-                        },
+                        }),
                         kind: StructKind::Unit,
                         fields: Vec::new(),
-                    }));
+                    })));
                 }
                 KW_STATIC => {
                     let st = self.extern_static(ib);
@@ -1375,25 +1376,25 @@ impl Parser {
         b
     }
 
-    fn extern_static(&mut self, base: ItemBase) -> &mut StaticDecl {
+    fn extern_static(&mut self, base: ItemBase) -> Mut<StaticDecl> {
         self.expect(KW_STATIC);
         let is_mut = self.got(KW_MUT);
         let nm = self.name();
         self.expect(COLON);
         let t = self.typ();
         self.expect(SEMI);
-        &mut StaticDecl {
+        alloc_mut(StaticDecl {
             base,
             name: nm,
             is_mut,
             ty: t,
             value: None,
-        }
+        })
     }
 
     // --- Paths ---------------------------------------------------------------
 
-    fn path_name(&mut self) -> &Name {
+    fn path_name(&mut self) -> Ref<Name> {
         let t = self.tok();
         if t.kind == IDENT {
             self.next();
@@ -1412,93 +1413,98 @@ impl Parser {
         name(t.pos, "_")
     }
 
-    fn mod_path(&mut self) -> &Path {
+    fn mod_path(&mut self) -> Ref<Path> {
         let mut segs = Vec::new();
         loop {
-            segs.push(&PathSegment {
+            segs.push(alloc(PathSegment {
                 name: self.path_name(),
                 args: None,
-            });
+            }));
             if !self.got(PATH_SEP) {
-                return &Path {
+                return alloc(Path {
                     id: self.id(),
                     segments: segs,
                     qself: None,
-                };
+                });
             }
         }
     }
 
-    fn type_path(&mut self) -> &Path {
+    fn type_path(&mut self) -> Ref<Path> {
         self.path(false)
     }
-    fn expr_path(&mut self) -> &Path {
+    fn expr_path(&mut self) -> Ref<Path> {
         self.path(true)
     }
 
-    fn path(&mut self, turbofish: bool) -> &Path {
+    fn path(&mut self, turbofish: bool) -> Ref<Path> {
         let mut qself = None;
         if self.kind() == LT {
             qself = Some(self.qself());
             self.expect(PATH_SEP);
         }
-        let mut segs: Vec<&mut PathSegment> = Vec::new();
+        let mut segs: Vec<Ref<PathSegment>> = Vec::new();
         // ::a::b: the root segment, an empty name (printed paths join the
         // segments with ::).
         if qself.is_none() && self.kind() == PATH_SEP {
             let at = self.next().pos;
-            segs.push(&mut PathSegment {
+            segs.push(alloc(PathSegment {
                 name: name(at, ""),
                 args: None,
-            });
+            }));
         }
         loop {
-            let seg = &mut PathSegment {
-                name: self.path_name(),
-                args: None,
-            };
-            segs.push(seg);
+            let seg_name = self.path_name();
+            let mut seg_args = None;
             if !turbofish && self.kind() == LT {
-                seg.args = Some(self.generic_args());
+                seg_args = Some(self.generic_args());
             } else if !turbofish
                 && self.kind() == L_PAREN
-                && (seg.name.value == "Fn"
-                    || seg.name.value == "FnMut"
-                    || seg.name.value == "FnOnce"
-                    || seg.name.value == "AsyncFn"
-                    || seg.name.value == "AsyncFnMut"
-                    || seg.name.value == "AsyncFnOnce")
+                && (seg_name.value == "Fn"
+                    || seg_name.value == "FnMut"
+                    || seg_name.value == "FnOnce"
+                    || seg_name.value == "AsyncFn"
+                    || seg_name.value == "AsyncFnMut"
+                    || seg_name.value == "AsyncFnOnce")
             {
-                seg.args = Some(self.fn_trait_args());
+                seg_args = Some(self.fn_trait_args());
             }
             if self.kind() != PATH_SEP {
+                segs.push(alloc(PathSegment {
+                    name: seg_name,
+                    args: seg_args,
+                }));
                 break;
             }
             if self.peek(1).kind == LT {
                 self.next();
-                seg.args = Some(self.generic_args());
+                seg_args = Some(self.generic_args());
                 if self.kind() != PATH_SEP {
+                    segs.push(alloc(PathSegment {
+                        name: seg_name,
+                        args: seg_args,
+                    }));
                     break;
                 }
             }
+            segs.push(alloc(PathSegment {
+                name: seg_name,
+                args: seg_args,
+            }));
             let n = self.peek(1).kind;
             if !is_path_start(n) || n == LT {
                 break;
             }
             self.next();
         }
-        let mut out: Vec<&PathSegment> = Vec::new();
-        for s in segs.iter() {
-            out.push(*s);
-        }
-        &Path {
+        alloc(Path {
             id: self.id(),
-            segments: out,
+            segments: segs,
             qself,
-        }
+        })
     }
 
-    fn qself(&mut self) -> &QSelf {
+    fn qself(&mut self) -> Ref<QSelf> {
         let lt = self.expect(LT);
         let t = self.typ();
         let mut tp = None;
@@ -1506,16 +1512,16 @@ impl Parser {
             tp = Some(self.type_path());
         }
         self.expect_gt();
-        &QSelf {
+        alloc(QSelf {
             lt,
             ty: t,
             trait_path: tp,
-        }
+        })
     }
 
     // Fn(A, B) -> C: the arguments of Fn<(A, B), Output = C> (Output ()
     // without a result).
-    fn fn_trait_args(&mut self) -> &GenericArgs {
+    fn fn_trait_args(&mut self) -> Ref<GenericArgs> {
         let lparen = self.expect(L_PAREN);
         let mut elems = Vec::new();
         while self.kind() != R_PAREN && self.kind() != EOF {
@@ -1533,7 +1539,7 @@ impl Parser {
                 elems: Vec::new(),
             })
         };
-        let ga = &mut GenericArgs {
+        let mut ga = GenericArgs {
             lt: lparen,
             lifetimes: Vec::new(),
             args: Vec::new(),
@@ -1541,17 +1547,17 @@ impl Parser {
             paren: true,
         };
         ga.args.push(self.mk_ty(TypeKind::Tuple { lparen, elems }));
-        ga.bindings.push(&AssocBinding {
+        ga.bindings.push(alloc(AssocBinding {
             name: name(lparen, "Output"),
             args: None,
             ty: out,
-        });
-        ga
+        }));
+        alloc(ga)
     }
 
-    fn generic_args(&mut self) -> &GenericArgs {
+    fn generic_args(&mut self) -> Ref<GenericArgs> {
         let lt = self.expect(LT);
-        let ga = &mut GenericArgs {
+        let mut ga = GenericArgs {
             lt,
             lifetimes: Vec::new(),
             args: Vec::new(),
@@ -1583,11 +1589,11 @@ impl Parser {
                     };
                     self.expect(EQ);
                     let t = self.typ();
-                    ga.bindings.push(&AssocBinding {
+                    ga.bindings.push(alloc(AssocBinding {
                         name: nm,
                         args,
                         ty: t,
-                    });
+                    }));
                 }
                 INT | MINUS | KW_TRUE | KW_FALSE | CHAR => {
                     // A const argument.
@@ -1607,7 +1613,7 @@ impl Parser {
             }
         }
         self.expect_gt();
-        ga
+        alloc(ga)
     }
 
     // Whether the current tokens start an associated type binding:
@@ -1661,7 +1667,7 @@ impl Parser {
 
     // --- Types ---------------------------------------------------------------
 
-    fn typ(&mut self) -> &Type {
+    fn typ(&mut self) -> Ref<Type> {
         let t = self.tok();
         let k = t.kind;
         match k {
@@ -1785,7 +1791,8 @@ impl Parser {
             _ => {}
         }
         if is_path_begin(k) {
-            return self.mk_ty(TypeKind::Path(self.type_path()));
+            let p = self.type_path();
+            return self.mk_ty(TypeKind::Path(p));
         }
         let d = self.describe(&t);
         self.errorf(t.pos, `expected type, found ${d}`.to_string());
@@ -1793,7 +1800,7 @@ impl Parser {
         self.mk_ty(TypeKind::Infer(t.pos))
     }
 
-    fn fn_type(&mut self, start: Pos, binder: Vec<&Name>, abi: &str) -> &Type {
+    fn fn_type(&mut self, start: Pos, binder: Vec<Ref<Name>>, abi: &str) -> Ref<Type> {
         self.expect(KW_FN);
         self.expect(L_PAREN);
         let mut params = Vec::new();
@@ -1819,15 +1826,15 @@ impl Parser {
 
     // --- Statements and blocks -----------------------------------------------
 
-    fn block(&mut self) -> &Expr {
+    fn block(&mut self) -> Ref<Expr> {
         let lbrace = self.expect(L_BRACE);
-        let b = &mut Block {
+        let mut b = alloc_mut(Block {
             lbrace,
             rbrace: NO_POS,
             is_unsafe: false,
             stmts: Vec::new(),
             tail: None,
-        };
+        });
         let old = self.no_struct_lit;
         self.no_struct_lit = false;
         while self.kind() != R_BRACE && self.kind() != EOF {
@@ -1881,17 +1888,17 @@ impl Parser {
     }
 
     // stmt parses one statement into b; true when it parsed the tail.
-    fn stmt(&mut self, b: &mut Block) -> bool {
+    fn stmt(&mut self, mut b: Mut<Block>) -> bool {
         let k = self.kind();
         match k {
             SEMI => {
                 let p = self.next().pos;
-                b.stmts.push(&Stmt::Empty(p));
+                b.stmts.push(alloc(Stmt::Empty(p)));
                 return false;
             }
             KW_LET => {
                 let s = self.let_stmt();
-                b.stmts.push(&Stmt::Let(s));
+                b.stmts.push(alloc(Stmt::Let(s)));
                 return false;
             }
             KW_DEFER => {
@@ -1903,18 +1910,18 @@ impl Parser {
         }
         if self.is_item_start() && !(k == KW_CONST && self.peek(1).kind == L_BRACE) {
             if let Some(it) = self.item() {
-                b.stmts.push(&Stmt::Item(it));
+                b.stmts.push(alloc(Stmt::Item(it)));
             }
             return false;
         }
         let (x, block_like) = self.expr_stmt_head();
         if self.got(SEMI) {
-            b.stmts.push(&Stmt::Expr { x, semi: true });
+            b.stmts.push(alloc(Stmt::Expr { x, semi: true }));
         } else if self.kind() == R_BRACE {
             b.tail = Some(x);
             return true;
         } else if block_like {
-            b.stmts.push(&Stmt::Expr { x, semi: false });
+            b.stmts.push(alloc(Stmt::Expr { x, semi: false }));
         } else {
             let t = self.tok();
             let d = self.describe(&t);
@@ -1928,7 +1935,7 @@ impl Parser {
         false
     }
 
-    fn expr_stmt_head(&mut self) -> (&Expr, bool) {
+    fn expr_stmt_head(&mut self) -> (Ref<Expr>, bool) {
         if !self.starts_block_like() {
             return (self.expr(), false);
         }
@@ -1955,7 +1962,7 @@ impl Parser {
         false
     }
 
-    fn let_stmt(&mut self) -> &LetStmt {
+    fn let_stmt(&mut self) -> Ref<LetStmt> {
         let pos = self.next().pos;
         let pt = self.pat();
         let mut t = None;
@@ -1972,21 +1979,21 @@ impl Parser {
             }
         }
         self.expect(SEMI);
-        &LetStmt {
+        alloc(LetStmt {
             pos,
             pat: pt,
             ty: t,
             init,
             els,
-        }
+        })
     }
 
-    fn defer_stmt(&mut self) -> &Stmt {
+    fn defer_stmt(&mut self) -> Ref<Stmt> {
         let pos = self.next().pos;
         if self.kind() == L_BRACE {
             let x = self.block();
             self.got(SEMI);
-            return &Stmt::Defer { pos, x };
+            return alloc(Stmt::Defer { pos, x });
         }
         let x = self.expr();
         let ok = match &x.kind {
@@ -2000,16 +2007,16 @@ impl Parser {
             );
         }
         self.expect(SEMI);
-        &Stmt::Defer { pos, x }
+        alloc(Stmt::Defer { pos, x })
     }
 
     // --- Expressions ---------------------------------------------------------
 
-    pub fn expr(&mut self) -> &Expr {
+    pub fn expr(&mut self) -> Ref<Expr> {
         self.assign()
     }
 
-    fn expr_no_struct(&mut self) -> &Expr {
+    fn expr_no_struct(&mut self) -> Ref<Expr> {
         let old = self.no_struct_lit;
         self.no_struct_lit = true;
         let x = self.expr();
@@ -2017,7 +2024,7 @@ impl Parser {
         x
     }
 
-    fn assign(&mut self) -> &Expr {
+    fn assign(&mut self) -> Ref<Expr> {
         let x = self.range_expr();
         if is_assign_op(self.kind()) {
             let t = self.next();
@@ -2027,7 +2034,7 @@ impl Parser {
         x
     }
 
-    fn expr_from(&mut self, x0: &Expr) -> &Expr {
+    fn expr_from(&mut self, x0: Ref<Expr>) -> Ref<Expr> {
         let mut x = self.binary_from(x0, 1);
         let k = self.kind();
         if k == DOT_DOT || k == DOT_DOT_EQ {
@@ -2044,7 +2051,7 @@ impl Parser {
     // An assignment; one to a tuple, array, struct or tuple struct of
     // places destructures as Rust's: (a, b) = e is
     // { let ($d0, $d1) = e; a = $d0; b = $d1; }.
-    fn assign_expr(&mut self, t: &Token, x: &Expr, y: &Expr) -> &Expr {
+    fn assign_expr(&mut self, t: &Token, x: Ref<Expr>, y: Ref<Expr>) -> Ref<Expr> {
         if t.kind != EQ || !is_assignee(x) {
             return self.mk_expr(ExprKind::Assign {
                 op: t.kind,
@@ -2053,22 +2060,22 @@ impl Parser {
                 y,
             });
         }
-        let mut places: Vec<&Expr> = Vec::new();
+        let mut places: Vec<Ref<Expr>> = Vec::new();
         let pat = self.assignee_pat(x, &mut places);
-        let b = &mut Block {
+        let mut b = alloc_mut(Block {
             lbrace: x.pos(),
             rbrace: t.pos,
             is_unsafe: false,
             stmts: Vec::new(),
             tail: None,
-        };
-        b.stmts.push(&Stmt::Let(&LetStmt {
+        });
+        b.stmts.push(alloc(Stmt::Let(alloc(LetStmt {
             pos: x.pos(),
             pat,
             ty: None,
             init: Some(y),
             els: None,
-        }));
+        }))));
         let mut i = 0;
         while i < places.len() {
             let path = self.mk_simple_path(name(t.pos, `$d${i}`.to_string().as_str()));
@@ -2079,15 +2086,15 @@ impl Parser {
                 x: places[i],
                 y: v,
             });
-            b.stmts.push(&Stmt::Expr { x: a, semi: true });
+            b.stmts.push(alloc(Stmt::Expr { x: a, semi: true }));
             i += 1;
         }
         self.mk_expr(ExprKind::Block(b))
     }
 
     // The pattern of an assignee expression; its places go to places.
-    fn assignee_pat(&mut self, x: &Expr, places: &mut Vec<&Expr>) -> &Pat {
-        match &x.kind {
+    fn assignee_pat(&mut self, x: Ref<Expr>, places: &mut Vec<Ref<Expr>>) -> Ref<Pat> {
+        match &x.r().kind {
             ExprKind::Path(p) => {
                 if is_underscore(*p) {
                     return self.mk_pat(PatKind::Wild(p.pos()));
@@ -2152,10 +2159,10 @@ impl Parser {
                 }
                 let mut fs = Vec::new();
                 for f in fields.iter() {
-                    fs.push(&FieldPat {
+                    fs.push(alloc(FieldPat {
                         name: f.name,
                         pat: self.assignee_pat(f.value, places),
-                    });
+                    }));
                 }
                 return self.mk_pat(PatKind::Struct {
                     path: *path,
@@ -2175,7 +2182,7 @@ impl Parser {
         })
     }
 
-    fn range_expr(&mut self) -> &Expr {
+    fn range_expr(&mut self) -> Ref<Expr> {
         let k = self.kind();
         if k == DOT_DOT || k == DOT_DOT_EQ {
             return self.range_from(None);
@@ -2188,7 +2195,7 @@ impl Parser {
         x
     }
 
-    fn range_from(&mut self, lo: Option<&Expr>) -> &Expr {
+    fn range_from(&mut self, lo: Option<Ref<Expr>>) -> Ref<Expr> {
         let t = self.next();
         let inclusive = t.kind == DOT_DOT_EQ;
         let mut hi = None;
@@ -2255,12 +2262,12 @@ impl Parser {
         false
     }
 
-    fn binary(&mut self, min_prec: i32) -> &Expr {
+    fn binary(&mut self, min_prec: i32) -> Ref<Expr> {
         let x = self.unary();
         self.binary_from(x, min_prec)
     }
 
-    fn binary_from(&mut self, x0: &Expr, min_prec: i32) -> &Expr {
+    fn binary_from(&mut self, x0: Ref<Expr>, min_prec: i32) -> Ref<Expr> {
         let mut x = x0;
         loop {
             let t = self.tok();
@@ -2291,7 +2298,7 @@ impl Parser {
         }
     }
 
-    fn unary(&mut self) -> &Expr {
+    fn unary(&mut self) -> Ref<Expr> {
         let t = self.tok();
         let k = t.kind;
         if k == MINUS || k == NOT || k == STAR {
@@ -2317,7 +2324,7 @@ impl Parser {
         self.postfix(p)
     }
 
-    fn postfix(&mut self, x0: &Expr) -> &Expr {
+    fn postfix(&mut self, x0: Ref<Expr>) -> Ref<Expr> {
         let mut x = x0;
         loop {
             let k = self.kind();
@@ -2405,7 +2412,7 @@ impl Parser {
         }
     }
 
-    fn call_args(&mut self) -> Vec<&Expr> {
+    fn call_args(&mut self) -> Vec<Ref<Expr>> {
         self.expect(L_PAREN);
         let old = self.no_struct_lit;
         self.no_struct_lit = false;
@@ -2421,7 +2428,7 @@ impl Parser {
         args
     }
 
-    fn lit(&mut self, t: &Token, kind: LitKind) -> &Expr {
+    fn lit(&mut self, t: &Token, kind: LitKind) -> Ref<Expr> {
         self.next();
         self.mk_expr(ExprKind::Lit {
             pos: t.pos,
@@ -2430,7 +2437,7 @@ impl Parser {
         })
     }
 
-    fn primary(&mut self) -> &Expr {
+    fn primary(&mut self) -> Ref<Expr> {
         let t = self.tok();
         let k = t.kind;
         match k {
@@ -2479,7 +2486,10 @@ impl Parser {
                 if self.kind() != L_BRACE {
                     let tt = self.tok();
                     let d = self.describe(&tt);
-                    self.errorf(tt.pos, `expected '{' or '|' after async, found ${d}`.to_string());
+                    self.errorf(
+                        tt.pos,
+                        `expected '{' or '|' after async, found ${d}`.to_string(),
+                    );
                     return self.mk_expr(ExprKind::Bad(t.pos));
                 }
                 let body = self.block();
@@ -2562,7 +2572,7 @@ impl Parser {
         self.mk_expr(ExprKind::Bad(t.pos))
     }
 
-    fn block_like_expr(&mut self) -> &Expr {
+    fn block_like_expr(&mut self) -> Ref<Expr> {
         let mut label = None;
         if self.kind() == LIFETIME {
             let lt = self.next();
@@ -2584,7 +2594,7 @@ impl Parser {
             KW_UNSAFE => {
                 self.next();
                 let b = self.block();
-                b.block().is_unsafe = true;
+                b.block().m().is_unsafe = true;
                 return b;
             }
             KW_IF => return self.if_expr(),
@@ -2633,7 +2643,7 @@ impl Parser {
     // The condition of if and while: an expression, or a chain of let
     // matches and expressions joined by && (let chains, as Rust 2024): the
     // scrutinee of each let binds tighter than &&.
-    fn cond(&mut self) -> &Expr {
+    fn cond(&mut self) -> Ref<Expr> {
         let old = self.no_struct_lit;
         self.no_struct_lit = true;
         let mut lets = false;
@@ -2657,7 +2667,7 @@ impl Parser {
         x
     }
 
-    fn cond_part(&mut self, lets: &mut bool) -> &Expr {
+    fn cond_part(&mut self, lets: &mut bool) -> Ref<Expr> {
         if self.kind() == KW_LET {
             *lets = true;
             let pos = self.next().pos;
@@ -2669,7 +2679,7 @@ impl Parser {
         self.binary(PREC_AND_AND + 1)
     }
 
-    fn if_expr(&mut self) -> &Expr {
+    fn if_expr(&mut self) -> Ref<Expr> {
         let pos = self.expect(KW_IF);
         let cond = self.cond();
         let then = self.block();
@@ -2689,7 +2699,7 @@ impl Parser {
         })
     }
 
-    fn match_expr(&mut self) -> &Expr {
+    fn match_expr(&mut self) -> Ref<Expr> {
         let pos = self.expect(KW_MATCH);
         let x = self.expr_no_struct();
         self.expect(L_BRACE);
@@ -2705,11 +2715,11 @@ impl Parser {
             }
             self.expect(FAT_ARROW);
             let (body, block_like) = self.expr_stmt_head();
-            arms.push(&MatchArm {
+            arms.push(alloc(MatchArm {
                 pat: pt,
                 guard,
                 body,
-            });
+            }));
             if !self.got(COMMA) && !block_like && self.kind() != R_BRACE {
                 let t = self.tok();
                 let d = self.describe(&t);
@@ -2730,7 +2740,7 @@ impl Parser {
         t.kind == IDENT && t.text == "select" && self.peek(1).kind == L_BRACE && !self.no_struct_lit
     }
 
-    fn select_expr(&mut self) -> &Expr {
+    fn select_expr(&mut self) -> Ref<Expr> {
         let pos = self.next().pos;
         self.expect(L_BRACE);
         let old = self.no_struct_lit;
@@ -2771,13 +2781,13 @@ impl Parser {
             }
             self.expect(FAT_ARROW);
             let (body, block_like) = self.expr_stmt_head();
-            arms.push(&SelectArm {
+            arms.push(alloc(SelectArm {
                 pat: pt,
                 op,
                 guard,
                 is_default,
                 body,
-            });
+            }));
             if !self.got(COMMA) && !block_like && self.kind() != R_BRACE {
                 let t = self.tok();
                 let d = self.describe(&t);
@@ -2802,7 +2812,7 @@ impl Parser {
         false
     }
 
-    fn paren_or_tuple(&mut self) -> &Expr {
+    fn paren_or_tuple(&mut self) -> Ref<Expr> {
         let lp = self.expect(L_PAREN);
         let old = self.no_struct_lit;
         self.no_struct_lit = false;
@@ -2831,7 +2841,7 @@ impl Parser {
         self.mk_expr(ExprKind::Tuple { lparen: lp, elems })
     }
 
-    fn array(&mut self) -> &Expr {
+    fn array(&mut self) -> Ref<Expr> {
         let lb = self.expect(L_BRACKET);
         let old = self.no_struct_lit;
         self.no_struct_lit = false;
@@ -2863,7 +2873,7 @@ impl Parser {
         self.mk_expr(ExprKind::Array { lbrack: lb, elems })
     }
 
-    fn struct_lit(&mut self, path: &Path) -> &Expr {
+    fn struct_lit(&mut self, path: Ref<Path>) -> Ref<Expr> {
         self.expect(L_BRACE);
         let mut fields = Vec::new();
         let mut base = None;
@@ -2893,9 +2903,10 @@ impl Parser {
             let value = if self.got(COLON) {
                 self.expr()
             } else {
-                self.mk_expr(ExprKind::Path(self.mk_simple_path(nm)))
+                let sp = self.mk_simple_path(nm);
+                self.mk_expr(ExprKind::Path(sp))
             };
-            fields.push(&FieldInit { name: nm, value });
+            fields.push(alloc(FieldInit { name: nm, value }));
             if !self.got(COMMA) {
                 break;
             }
@@ -2905,7 +2916,7 @@ impl Parser {
     }
 
     // [async] [move] |params| body.
-    fn closure(&mut self, is_move: bool, is_async: bool) -> &Expr {
+    fn closure(&mut self, is_move: bool, is_async: bool) -> Ref<Expr> {
         let pos = self.pos();
         let mut params = Vec::new();
         if !self.got(OR_OR) {
@@ -2916,7 +2927,7 @@ impl Parser {
                 if self.got(COLON) {
                     t = Some(self.typ());
                 }
-                params.push(&Param { pat: pt, ty: t });
+                params.push(alloc(Param { pat: pt, ty: t }));
                 if !self.got(COMMA) {
                     break;
                 }
@@ -2955,9 +2966,9 @@ impl Parser {
 
     // --- Template strings ----------------------------------------------------
 
-    fn template(&mut self, t: &Token) -> &Expr {
+    fn template(&mut self, t: &Token) -> Ref<Expr> {
         let mut parts = Vec::new();
-        let src = self.file.src.as_str();
+        let src = self.file.r().src.as_str();
         let b = src.as_bytes();
         let mut end = t.end as usize;
         if end > t.pos as usize + 1 && b[end - 1] == b'`' {
@@ -2975,11 +2986,11 @@ impl Parser {
             }
             if c == b'$' && i + 1 < end && b[i + 1] == b'{' {
                 if text.len() > 0 {
-                    parts.push(&TemplatePart {
-                        text: String::from_utf8_lossy(text.as_slice()),
+                    parts.push(alloc(TemplatePart {
+                        text: String::from_utf8_lossy(text.as_slice()).into_owned(),
                         x: None,
                         spec: String::new(),
-                    });
+                    }));
                     text.clear();
                 }
                 let (part, next) = self.template_hole(i);
@@ -2991,11 +3002,11 @@ impl Parser {
             i += 1;
         }
         if text.len() > 0 {
-            parts.push(&TemplatePart {
-                text: String::from_utf8_lossy(text.as_slice()),
+            parts.push(alloc(TemplatePart {
+                text: String::from_utf8_lossy(text.as_slice()).into_owned(),
                 x: None,
                 spec: String::new(),
-            });
+            }));
         }
         self.mk_expr(ExprKind::Template { pos: t.pos, parts })
     }
@@ -3003,14 +3014,14 @@ impl Parser {
     // quote`text ${x} text`: the call quote(&["text", "text"],
     // &[std::macros::ToCode::to_code(&(x))]). The text is code: its
     // escapes stay as written (but \` and \$), and its brackets must match.
-    fn quote(&mut self, tag: &Path, t: &Token) -> &Expr {
+    fn quote(&mut self, tag: Ref<Path>, t: &Token) -> Ref<Expr> {
         let tpl = self.template(t);
         let parts = match &tpl.kind {
             ExprKind::Template { parts, .. } => parts.clone(),
             _ => Vec::new(),
         };
         let mut texts: Vec<String> = Vec::new();
-        let mut values: Vec<&Expr> = Vec::new();
+        let mut values: Vec<Ref<Expr>> = Vec::new();
         let mut cur = String::new();
         for p in parts.iter() {
             match p.x {
@@ -3038,7 +3049,7 @@ impl Parser {
         }
         self.check_quote(t.pos, joined);
         let pos = t.pos;
-        let mut lits: Vec<&Expr> = Vec::new();
+        let mut lits: Vec<Ref<Expr>> = Vec::new();
         for x in texts.iter() {
             lits.push(self.mk_expr(ExprKind::Lit {
                 pos,
@@ -3046,20 +3057,21 @@ impl Parser {
                 value: util::quote(x.as_str()),
             }));
         }
-        let mut codes: Vec<&Expr> = Vec::new();
+        let mut codes: Vec<Ref<Expr>> = Vec::new();
         for x in values.iter() {
-            let mut segs: Vec<&PathSegment> = Vec::new();
+            let mut segs: Vec<Ref<PathSegment>> = Vec::new();
             for n in ["std", "macros", "ToCode", "to_code"].iter() {
-                segs.push(&PathSegment {
+                segs.push(alloc(PathSegment {
                     name: name(x.pos(), *n),
                     args: None,
-                });
+                }));
             }
-            let f = self.mk_expr(ExprKind::Path(&Path {
-                id: self.id(),
+            let pid = self.id();
+            let f = self.mk_expr(ExprKind::Path(alloc(Path {
+                id: pid,
                 segments: segs,
                 qself: None,
-            }));
+            })));
             let r = self.mk_expr(ExprKind::Ref {
                 amp: x.pos(),
                 is_mut: false,
@@ -3105,7 +3117,7 @@ impl Parser {
     fn check_quote(&mut self, pos: Pos, text: String) {
         let f = File::new("quote", text);
         let sub = Errors::new(f);
-        let mut l = Lexer::new(f.src.as_str(), 0, sub);
+        let mut l = Lexer::new(f.r().src.as_str(), 0, sub);
         let mut stack: Vec<Kind> = Vec::new();
         loop {
             let tk = l.next();
@@ -3147,9 +3159,9 @@ impl Parser {
         }
     }
 
-    fn template_hole(&mut self, start: usize) -> (&TemplatePart, usize) {
+    fn template_hole(&mut self, start: usize) -> (Ref<TemplatePart>, usize) {
         let sub = Errors::new(self.file);
-        let mut l = Lexer::new(self.file.src.as_str(), 0, sub);
+        let mut l = Lexer::new(self.file.r().src.as_str(), 0, sub);
         l.off = start + 2;
         let mut toks: Vec<Token> = Vec::new();
         let mut depth = 0;
@@ -3162,11 +3174,11 @@ impl Parser {
                     "unterminated ${ in template string".to_string(),
                 );
                 return (
-                    &TemplatePart {
+                    alloc(TemplatePart {
                         text: String::new(),
                         x: Some(self.mk_expr(ExprKind::Bad(start as Pos))),
                         spec: String::new(),
-                    },
+                    }),
                     self.file.src.len(),
                 );
             }
@@ -3185,18 +3197,18 @@ impl Parser {
                         if colon >= 0 {
                             let c = colon as usize;
                             expr_toks.truncate(c);
-                            spec = self.file.src[toks[c].end as usize..tk.pos as usize]
+                            spec = self.file.r().src[toks[c].end as usize..tk.pos as usize]
                                 .trim()
                                 .to_string();
                             self.check_spec(toks[c].end, spec.as_str());
                         }
                         let x = self.sub_expr(start as Pos, expr_toks, tk.pos);
                         return (
-                            &TemplatePart {
+                            alloc(TemplatePart {
                                 text: String::new(),
                                 x: Some(x),
                                 spec,
-                            },
+                            }),
                             tk.end as usize,
                         );
                     }
@@ -3206,7 +3218,7 @@ impl Parser {
                     if depth == 0 && colon < 0 {
                         // The format spec is text up to the closing brace
                         // (08x is not a number with a suffix).
-                        let src = self.file.src.as_bytes();
+                        let src = self.file.r().src.as_bytes();
                         let mut j = tk.end as usize;
                         while j < src.len() && src[j] != b'}' && src[j] != b'`' {
                             j += 1;
@@ -3217,23 +3229,23 @@ impl Parser {
                                 "unterminated ${ in template string".to_string(),
                             );
                             return (
-                                &TemplatePart {
+                                alloc(TemplatePart {
                                     text: String::new(),
                                     x: Some(self.mk_expr(ExprKind::Bad(start as Pos))),
                                     spec: String::new(),
-                                },
+                                }),
                                 j,
                             );
                         }
-                        let spec = self.file.src[tk.end as usize..j].trim().to_string();
+                        let spec = self.file.r().src[tk.end as usize..j].trim().to_string();
                         self.check_spec(tk.end, spec.as_str());
                         let x = self.sub_expr(start as Pos, toks, tk.pos);
                         return (
-                            &TemplatePart {
+                            alloc(TemplatePart {
                                 text: String::new(),
                                 x: Some(x),
                                 spec,
-                            },
+                            }),
                             j + 1,
                         );
                     }
@@ -3244,7 +3256,7 @@ impl Parser {
         }
     }
 
-    fn sub_expr(&mut self, start: Pos, toks: Vec<Token>, end: Pos) -> &Expr {
+    fn sub_expr(&mut self, start: Pos, toks: Vec<Token>, end: Pos) -> Ref<Expr> {
         if toks.len() == 0 {
             self.errorf(start, "empty ${} in template string".to_string());
             return self.mk_expr(ExprKind::Bad(start));
@@ -3263,18 +3275,24 @@ impl Parser {
             errs: self.errs,
             no_struct_lit: false,
             last_err_pos: 0,
-            ids: self.ids,
+            ids: &mut *self.ids,
             own_syntax: Vec::new(),
         };
         let x = sp.expr();
-        for (p, what) in sp.own_syntax.iter() {
-            self.own(*p, *what);
-        }
-        if sp.kind() != EOF {
+        let err = if sp.kind() != EOF {
             let t = sp.tok();
             let d = sp.describe(&t);
             let p = sp.pos();
-            self.errorf(p, `unexpected ${d} in \${...}`.to_string());
+            Some((p, `unexpected ${d} in \${...}`.to_string()))
+        } else {
+            None
+        };
+        let sp_own = sp.own_syntax;
+        for (p, what) in sp_own.iter() {
+            self.own(*p, *what);
+        }
+        if let Some((p, msg)) = err {
+            self.errorf(p, msg);
         }
         x
     }
@@ -3324,7 +3342,7 @@ impl Parser {
 
     // --- Patterns ------------------------------------------------------------
 
-    fn pat(&mut self) -> &Pat {
+    fn pat(&mut self) -> Ref<Pat> {
         let first = self.pat_no_top_alt();
         if self.kind() != OR {
             return first;
@@ -3337,7 +3355,7 @@ impl Parser {
         self.mk_pat(PatKind::Or(alts))
     }
 
-    fn pat_no_top_alt(&mut self) -> &Pat {
+    fn pat_no_top_alt(&mut self) -> Ref<Pat> {
         let t = self.tok();
         let k = t.kind;
         match k {
@@ -3485,7 +3503,10 @@ impl Parser {
                     return self.mk_pat(PatKind::TupleStruct { path, elems });
                 }
                 L_BRACE => return self.struct_pat(path),
-                DOT_DOT | DOT_DOT_EQ => return self.pat_range(self.mk_expr(ExprKind::Path(path))),
+                DOT_DOT | DOT_DOT_EQ => {
+                    let pe = self.mk_expr(ExprKind::Path(path));
+                    return self.pat_range(pe);
+                }
                 _ => {}
             }
             return self.mk_pat(PatKind::Path(path));
@@ -3498,7 +3519,7 @@ impl Parser {
         self.mk_pat(PatKind::Wild(t.pos))
     }
 
-    fn pat_lit(&mut self) -> &Expr {
+    fn pat_lit(&mut self) -> Ref<Expr> {
         let t = self.tok();
         let k = t.kind;
         if k == MINUS {
@@ -3527,7 +3548,7 @@ impl Parser {
         self.mk_expr(ExprKind::Bad(t.pos))
     }
 
-    fn pat_range(&mut self, lo: &Expr) -> &Pat {
+    fn pat_range(&mut self, lo: Ref<Expr>) -> Ref<Pat> {
         let t = self.next();
         let inclusive = t.kind == DOT_DOT_EQ;
         let k = self.kind();
@@ -3558,14 +3579,15 @@ impl Parser {
         })
     }
 
-    fn pat_range_end(&mut self) -> &Expr {
+    fn pat_range_end(&mut self) -> Ref<Expr> {
         if is_path_begin(self.kind()) {
-            return self.mk_expr(ExprKind::Path(self.expr_path()));
+            let p = self.expr_path();
+            return self.mk_expr(ExprKind::Path(p));
         }
         self.pat_lit()
     }
 
-    fn struct_pat(&mut self, path: &Path) -> &Pat {
+    fn struct_pat(&mut self, path: Ref<Path>) -> Ref<Pat> {
         self.expect(L_BRACE);
         let mut fields = Vec::new();
         let mut rest = false;
@@ -3584,7 +3606,7 @@ impl Parser {
                 }
                 let is_mut = !by_ref || self.got(KW_MUT);
                 let nm = self.name();
-                fields.push(&FieldPat {
+                fields.push(alloc(FieldPat {
                     name: nm,
                     pat: self.mk_pat(PatKind::Ident {
                         by_ref,
@@ -3592,7 +3614,7 @@ impl Parser {
                         name: nm,
                         sub: None,
                     }),
-                });
+                }));
             } else {
                 let t = self.tok();
                 let nm = if t.kind == INT {
@@ -3611,7 +3633,7 @@ impl Parser {
                         sub: None,
                     })
                 };
-                fields.push(&FieldPat { name: nm, pat: fp });
+                fields.push(alloc(FieldPat { name: nm, pat: fp }));
             }
             if !self.got(COMMA) {
                 break;
@@ -3624,7 +3646,7 @@ impl Parser {
 
 /// Whether x is destructured when assigned to (a tuple, array, struct,
 /// tuple struct or _).
-fn is_assignee(x: &Expr) -> bool {
+fn is_assignee(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Tuple { .. } | ExprKind::Array { .. } | ExprKind::StructLit { .. } => true,
         ExprKind::Call { fun, .. } => match &fun.kind {
@@ -3636,7 +3658,7 @@ fn is_assignee(x: &Expr) -> bool {
     }
 }
 
-fn is_underscore(p: &Path) -> bool {
+fn is_underscore(p: Ref<Path>) -> bool {
     p.qself.is_none() && p.segments.len() == 1 && p.segments[0].name.value == "_"
 }
 
@@ -3655,5 +3677,5 @@ fn quote_text(raw: &str) -> String {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(out.as_slice())
+    String::from_utf8_lossy(out.as_slice()).into_owned()
 }

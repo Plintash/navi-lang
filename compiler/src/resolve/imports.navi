@@ -1,6 +1,7 @@
 //! use declarations: resolved to a fixed point.
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     resolve::*,
     syntax::{ast::Name, source::Pos},
 };
@@ -26,7 +27,7 @@ pub fn is_module_keyword(s: &str) -> bool {
 
 /// The module-like scope a resolution names: a module, an enum or a crate
 /// root.
-pub fn module_of_res(res: &Res) -> Option<&mut Module> {
+pub fn module_of_res(res: &Res) -> Option<Mut<Module>> {
     if res.kind == RES_CRATE
         || (res.kind == RES_DEF
             && (res.def.unwrap().kind == DEF_MOD || res.def.unwrap().kind == DEF_ENUM))
@@ -40,11 +41,11 @@ impl Resolver {
     /// Looks a name up in module m as seen from module from.
     pub fn lookup_in(
         &self,
-        m: &Module,
+        m: Mut<Module>,
         name: &str,
         ns: Namespace,
-        from: &Module,
-    ) -> (Option<&mut Binding>, LookupStatus) {
+        from: Mut<Module>,
+    ) -> (Option<Mut<Binding>>, LookupStatus) {
         let key = name.to_string();
         if let Some(b) = m.bindings[ns].get(&key) {
             if !b.vis.accessible_from(from) {
@@ -52,7 +53,7 @@ impl Resolver {
             }
             return (Some(*b), FOUND);
         }
-        let mut hit: Option<&mut Binding> = None;
+        let mut hit: Option<Mut<Binding>> = None;
         let mut saw_private = false;
         if let Some(gs) = m.globs[ns].get(&key) {
             for b in gs.iter() {
@@ -78,8 +79,8 @@ impl Resolver {
     }
 
     // import_scope resolves the first segment of a use path.
-    pub fn import_scope(&self, from: &mut Module, name: &str, ns: Namespace) -> Option<Res> {
-        let mut x: Option<&mut Module> = Some(from);
+    pub fn import_scope(&self, from: Mut<Module>, name: &str, ns: Namespace) -> Option<Res> {
+        let mut x: Option<Mut<Module>> = Some(from);
         while let Some(m) = x {
             let (b, st) = self.lookup_in(m, name, ns, from);
             if st == FOUND {
@@ -109,7 +110,7 @@ impl Resolver {
     /// The root of the crate name names from module from (a dependency, or
     /// the crate itself): what ::name::... starts at, whatever local name
     /// name is.
-    pub fn extern_crate(&self, from: &Module, name: &str) -> Option<&mut Module> {
+    pub fn extern_crate(&self, from: Mut<Module>, name: &str) -> Option<Mut<Module>> {
         if let Some(c) = from.krate.deps.get(&name.to_string()) {
             return c.root;
         }
@@ -122,10 +123,10 @@ impl Resolver {
     /// Resolves segs to a module-like scope.
     pub fn module_path(
         &self,
-        from: &mut Module,
-        segs: &Vec<&Name>,
-    ) -> Result<&mut Module, PathError> {
-        let mut cur: Option<&mut Module> = None;
+        from: Mut<Module>,
+        segs: &Vec<Ref<Name>>,
+    ) -> Result<Mut<Module>, PathError> {
+        let mut cur: Option<Mut<Module>> = None;
         let mut i = 0;
         while i < segs.len() {
             let seg = segs[i];
@@ -251,7 +252,7 @@ impl Resolver {
         self.resolve_import_list(imports, true);
     }
 
-    pub fn resolve_import_list(&mut self, mut imports: Vec<&mut Import>, report_globs: bool) {
+    pub fn resolve_import_list(&mut self, mut imports: Vec<Mut<Import>>, report_globs: bool) {
         let mut changed = true;
         while changed {
             changed = false;
@@ -289,17 +290,17 @@ impl Resolver {
 
     // propagate_glob copies the bindings visible through a glob import into
     // the importing module; true if anything new was added.
-    pub fn propagate_glob(&mut self, imp: &mut Import) -> bool {
+    pub fn propagate_glob(&mut self, mut imp: Mut<Import>) -> bool {
         let src = match self.module_path(imp.module, &imp.segs) {
             Ok(m) => m,
             Err(_) => return false,
         };
         imp.done = true;
-        let dst = imp.module;
+        let mut dst = imp.module;
         let mut added = false;
         let mut ns = 0;
         while ns < NS_COUNT {
-            let mut cands: Vec<(String, &mut Binding)> = Vec::new();
+            let mut cands: Vec<(String, Mut<Binding>)> = Vec::new();
             for (name, b) in src.bindings[ns].iter() {
                 cands.push((name.clone(), *b));
             }
@@ -323,11 +324,11 @@ impl Resolver {
                 if dup {
                     continue;
                 }
-                let nb = &mut Binding {
+                let nb = alloc_mut(Binding {
                     res: b.res.clone(),
-                    vis: imp.vis.clone(),
+                    vis: imp.vis,
                     import: Some(imp),
-                };
+                });
                 if !dst.globs[ns].contains_key(name) {
                     dst.globs[ns].insert(name.clone(), Vec::new());
                 }
@@ -341,9 +342,9 @@ impl Resolver {
 
     // try_single_import resolves a non-glob import if its target is
     // available.
-    fn try_single_import(&mut self, imp: &mut Import) -> bool {
+    fn try_single_import(&mut self, imp: Mut<Import>) -> bool {
         let last = imp.segs[imp.segs.len() - 1];
-        let mut hits: Vec<Option<&mut Binding>> = Vec::new();
+        let mut hits: Vec<Option<Mut<Binding>>> = Vec::new();
         while hits.len() < NS_COUNT {
             hits.push(None);
         }
@@ -351,11 +352,11 @@ impl Resolver {
             // use ::name: the crate.
             match self.extern_crate(imp.module, last.value.as_str()) {
                 Some(m) => {
-                    hits[TYPE_NS] = Some(&mut Binding {
+                    hits[TYPE_NS] = Some(alloc_mut(Binding {
                         res: res_def(m.def.unwrap()),
                         vis: public(),
                         import: None,
-                    })
+                    }))
                 }
                 None => return false,
             }
@@ -365,20 +366,20 @@ impl Resolver {
                     Ok(m) => m,
                     Err(_) => return false,
                 };
-                hits[TYPE_NS] = Some(&mut Binding {
+                hits[TYPE_NS] = Some(alloc_mut(Binding {
                     res: res_def(m.def.unwrap()),
                     vis: public(),
                     import: None,
-                });
+                }));
             } else {
                 let mut ns = 0;
                 while ns < NS_COUNT {
                     if let Some(res) = self.import_scope(imp.module, last.value.as_str(), ns) {
-                        hits[ns] = Some(&mut Binding {
+                        hits[ns] = Some(alloc_mut(Binding {
                             res,
                             vis: public(),
                             import: None,
-                        });
+                        }));
                     }
                     ns += 1;
                 }
@@ -399,6 +400,7 @@ impl Resolver {
                 ns += 1;
             }
         }
+        let mut m = imp.module;
         let mut any = false;
         let mut ns = 0;
         while ns < NS_COUNT {
@@ -406,20 +408,25 @@ impl Resolver {
                 any = true;
                 if imp.name == "_" {
                     if b.res.kind == RES_DEF && b.res.def.unwrap().kind == DEF_TRAIT {
-                        imp.module.underscore_traits.push(b.res.def.unwrap());
+                        m.underscore_traits.push(b.res.def.unwrap());
                     }
-                } else if let Some(old) = imp.module.bindings[ns].get(&imp.name) {
+                } else if let Some(old) = m.r().bindings[ns].get(&imp.name) {
                     if !same_res(&old.res, &b.res) {
-                        self.errorf(Some(imp.file), imp.pos, `the name ${imp.name} is defined multiple times in ${imp.module.path()}`.to_string());
+                        self.errorf(
+                            Some(imp.file),
+                            imp.pos,
+                            `the name ${imp.name} is defined multiple times in ${m.path()}`
+                                .to_string(),
+                        );
                     }
                 } else {
-                    imp.module.bindings[ns].insert(
+                    m.bindings[ns].insert(
                         imp.name.clone(),
-                        &mut Binding {
+                        alloc_mut(Binding {
                             res: b.res.clone(),
-                            vis: imp.vis.clone(),
+                            vis: imp.vis,
                             import: Some(imp),
-                        },
+                        }),
                     );
                 }
             }
@@ -429,7 +436,7 @@ impl Resolver {
     }
 
     // report_import explains why a single import could not be resolved.
-    fn report_import(&mut self, imp: &mut Import) {
+    fn report_import(&mut self, imp: Mut<Import>) {
         let last = imp.segs[imp.segs.len() - 1];
         if imp.segs.len() == 1 {
             self.errorf(

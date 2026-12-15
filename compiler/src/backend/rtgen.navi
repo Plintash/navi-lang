@@ -4,6 +4,7 @@
 //! initializers.
 
 use crate::{
+    arena::Mut,
     backend::{lower::*, machine::*},
     resolve::Def,
 };
@@ -22,7 +23,7 @@ pub fn crate_init_rt_sym(name: &str) -> String {
 
 /// Whether static d is the runtime's (in std::rt): initialized before the
 /// scheduler starts, the others on the main green thread.
-fn early_static(d: &Def) -> bool {
+fn early_static(d: Mut<Def>) -> bool {
     crate::mir::inline::in_runtime(d)
 }
 
@@ -33,7 +34,7 @@ pub fn static_init_sym(sym: &str) -> String {
 
 /// What a crate's initializer calls instead of the initialization of a
 /// static the program does not use (crate::merge).
-pub const INIT_NOP: &str = "_navi_init_nop";
+pub const INIT_NOP: &'static str = "_navi_init_nop";
 
 impl Gen {
     /// The entry point and the scheduler's routines, or the initializers of
@@ -43,7 +44,7 @@ impl Gen {
             self.gen_main_own();
             // The unwinder's routines (D4): catch_unwind's setjmp and
             // longjmp, the jump to a landing pad.
-            let m = self.m;
+            let mut m = self.m;
             m.begin();
             rt.set_jmp();
             self.emit_func("_navi_setjmp", false);
@@ -69,7 +70,8 @@ impl Gen {
     /// start the scheduler, initialize the statics on the main green thread,
     /// call main, exit 0.
     fn gen_main(&mut self) {
-        let m = self.m;
+        let mut m = self.m;
+        let p = self.p;
         m.begin();
         let main = self.p.main.unwrap();
         let mut ret_size = 32i64;
@@ -107,11 +109,11 @@ impl Gen {
         }
         // The runtime's statics (std::rt's) first: the scheduler and the
         // collector use them.
-        for name in self.p.ext_inits.iter() {
+        for name in p.r().ext_inits.iter() {
             m.adr_sym(LOC, &main_loc);
             m.call(&crate_init_rt_sym(name.as_str()));
         }
-        for st in self.p.statics.iter() {
+        for st in p.r().statics.iter() {
             if !early_static(st.def) || st.data.is_some() {
                 continue;
             }
@@ -158,11 +160,11 @@ impl Gen {
         // they may read the arguments, start threads and wait). Those of
         // crates compiled separately first (they come before this one), then
         // this one's.
-        for name in self.p.ext_inits.iter() {
+        for name in p.r().ext_inits.iter() {
             m.adr_sym(LOC, &main_loc);
             m.call(&crate_init_sym(name.as_str()));
         }
-        for st in self.p.statics.iter() {
+        for st in p.r().statics.iter() {
             if early_static(st.def) || st.data.is_some() {
                 continue;
             }
@@ -204,7 +206,8 @@ impl Gen {
     /// runtime beside it: docs/codegen-own.md): set the arguments,
     /// initialize the statics, call main, exit 0.
     fn gen_main_own(&mut self) {
-        let m = self.m;
+        let mut m = self.m;
+        let p = self.p;
         m.begin();
         let main = self.p.main.unwrap();
         let mut ret_size = 32i64;
@@ -228,13 +231,13 @@ impl Gen {
         m.call(&set_args.grp().sym);
         // The statics left to initialize at run time: those of crates
         // compiled separately first, then this one's.
-        for name in self.p.ext_inits.iter() {
+        for name in p.r().ext_inits.iter() {
             m.adr_sym(LOC, &main_loc);
             m.call(&crate_init_rt_sym(name.as_str()));
             m.adr_sym(LOC, &main_loc);
             m.call(&crate_init_sym(name.as_str()));
         }
-        for st in self.p.statics.iter() {
+        for st in p.r().statics.iter() {
             if st.data.is_some() {
                 continue;
             }
@@ -268,7 +271,7 @@ impl Gen {
         // The global allocator's functions std calls by symbol: jumps to
         // the #[global_allocator]'s or std's (as Rust's __rust_alloc).
         for (sym, target) in after.iter() {
-            let m = self.m;
+            let mut m = self.m;
             m.begin();
             m.jump_sym(target);
             self.emit_func(sym.as_str(), true);
@@ -300,7 +303,7 @@ impl Gen {
     fn gen_sched(&mut self, rt: &mut dyn RtRoutines) {
         // (A string or location is named in the function that uses it,
         // as the workers' are: merge gives it its symbol.)
-        let m = self.m;
+        let mut m = self.m;
         let ms = self.p.runtime[&"morestack".to_string()];
         m.begin();
         let rt_loc = self.loc_at("<runtime>", 0, 0);
@@ -383,7 +386,7 @@ impl Gen {
         rt.idle();
         self.emit_func("_navi_idle", false);
         let cb = self.p.runtime[&"js_callback".to_string()];
-        let m = self.m;
+        let mut m = self.m;
         m.begin();
         let loc = self.loc_at("<js>", 0, 0);
         m.prologue(32);
@@ -449,10 +452,11 @@ impl Gen {
     /// program uses the static (calling _navi_init_nop instead), as a
     /// program compiled whole initializes only the statics it uses.
     fn gen_crate_init(&mut self) {
-        let m = self.m;
+        let mut m = self.m;
+        let p = self.p;
         let mut calls: Vec<String> = Vec::new();
         let mut early: Vec<String> = Vec::new();
-        for st in self.p.statics.iter() {
+        for st in p.r().statics.iter() {
             // (Data: nothing to run, docs/staticdata.md.)
             if st.data.is_some() {
                 continue;

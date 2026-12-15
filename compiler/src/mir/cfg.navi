@@ -3,7 +3,7 @@
 //! in a cycle, and strongly connected components of any graph (Tarjan,
 //! also for call graphs).
 
-use crate::mir::*;
+use crate::{arena::Mut, mir::*};
 
 /// The blocks a block's terminator may go to.
 pub fn successors(t: &Term) -> Vec<usize> {
@@ -34,7 +34,7 @@ pub fn successors(t: &Term) -> Vec<usize> {
 }
 
 /// By block: whether it can be reached from the entry.
-pub fn reachable(f: &Func) -> Vec<bool> {
+pub fn reachable(f: Mut<Func>) -> Vec<bool> {
     let n = f.blocks.len();
     let mut seen: Vec<bool> = Vec::new();
     seen.resize(n, false);
@@ -56,7 +56,7 @@ pub fn reachable(f: &Func) -> Vec<bool> {
 }
 
 /// By block: whether it is in a cycle of f.
-pub fn loop_blocks(f: &Func) -> Vec<bool> {
+pub fn loop_blocks(f: Mut<Func>) -> Vec<bool> {
     let mut succ: Vec<Vec<usize>> = Vec::new();
     for b in f.blocks.iter() {
         succ.push(successors(&b.term));
@@ -91,7 +91,7 @@ pub fn cyclic(deps: &Vec<Vec<usize>>) -> Vec<bool> {
 /// index order.
 pub fn components(deps: &Vec<Vec<usize>>) -> Vec<Vec<usize>> {
     let n = deps.len();
-    let t = &mut Tarjan {
+    let mut t = Tarjan {
         index: Vec::new(),
         low: Vec::new(),
         on: Vec::new(),

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     mir::{build::*, expr::*, *},
     resolve::{self, Def},
     syntax::{
@@ -13,14 +14,14 @@ use crate::{
     types::{self, Type},
 };
 
-fn is_plain_rest(p: &Pat) -> bool {
+fn is_plain_rest(p: Ref<Pat>) -> bool {
     match &p.kind {
         PatKind::Rest(_) => true,
         _ => false,
     }
 }
 
-fn is_rest_pat(p: &Pat) -> bool {
+fn is_rest_pat(p: Ref<Pat>) -> bool {
     match &p.kind {
         PatKind::Rest(_) => true,
         PatKind::Ident { sub, .. } => match sub {
@@ -33,7 +34,7 @@ fn is_rest_pat(p: &Pat) -> bool {
 
 impl Builder {
     /// Matches an irrefutable pattern against the value at sp.
-    pub fn bind_pattern(&mut self, p: &Pat, sp: Place) {
+    pub fn bind_pattern(&mut self, p: Ref<Pat>, sp: Place) {
         let fail = self.new_block();
         self.test_pat(p, sp, fail);
         let saved = self.cur;
@@ -46,7 +47,7 @@ impl Builder {
     // semantics (guards), its bindings only for ownership semantics (a
     // test that cannot fail would make a way where a binding moved out
     // before the rest matched).
-    fn bind_matched(&mut self, p: &Pat, sp: Place, next: usize) {
+    fn bind_matched(&mut self, p: Ref<Pat>, sp: Place, next: usize) {
         if self.own {
             self.bind_pattern(p, sp);
         } else {
@@ -54,16 +55,16 @@ impl Builder {
         }
     }
 
-    pub fn let_stmt(&mut self, st: &LetStmt) {
+    pub fn let_stmt(&mut self, st: Ref<LetStmt>) {
         let t = self.body.pats[&st.pat.id];
         let init = match st.init {
             None => {
-                let mut binds: Vec<&mut resolve::Local> = Vec::new();
-                let bindings = self.info.res.bindings;
+                let mut binds: Vec<Mut<resolve::Local>> = Vec::new();
+                let res = self.info.res;
                 walk::inspect_pat(st.pat, |v| {
                     if let Visit::Pat(p) = v {
                         if let PatKind::Ident { .. } = &p.kind {
-                            if let Some(l) = bindings.get(&p.id) {
+                            if let Some(l) = res.bindings.get(&p.id) {
                                 binds.push(*l);
                             }
                         }
@@ -94,11 +95,12 @@ impl Builder {
             self.cur = saved;
             return;
         }
-        if let PatKind::Ident { sub, .. } = &st.pat.kind {
+        if let PatKind::Ident { sub, .. } = &st.pat.r().kind {
             if sub.is_none() && !self.body.ref_bindings.contains_key(&st.pat.id) {
                 if let Some(l) = self.info.res.bindings.get(&st.pat.id) {
+                    let l = *l;
                     let lt = self.body.locals[&l.id];
-                    let dst = self.declare(*l, lt);
+                    let dst = self.declare(l, lt);
                     let dl = dst.local;
                     self.expr_into(init, dst);
                     // (Dropped before the temporaries its value extended.)
@@ -120,7 +122,7 @@ impl Builder {
         self.bind_pattern(st.pat, tmp);
     }
 
-    pub fn match_expr(&mut self, scrut: &Expr, arms: &Vec<&MatchArm>, dest: Place) {
+    pub fn match_expr(&mut self, scrut: Ref<Expr>, arms: &Vec<Ref<MatchArm>>, dest: Place) {
         let mut moves = false;
         for a in arms.iter() {
             if self.pat_moves(a.pat) {
@@ -192,21 +194,22 @@ impl Builder {
     /// Emits code that checks whether the value at sp matches p, binding its
     /// variables, and jumps to fail if not. The current block continues on
     /// success.
-    pub fn test_pat(&mut self, p: &Pat, sp0: Place, fail: usize) {
+    pub fn test_pat(&mut self, p: Ref<Pat>, sp0: Place, fail: usize) {
         if self.cur < 0 {
             return;
         }
         let mut sp = sp0;
         let mut t = self.body.pats[&p.id];
-        match &p.kind {
+        match &p.r().kind {
             PatKind::Wild(_) | PatKind::Rest(_) => return,
             PatKind::Ident { sub, .. } => {
                 if let Some(res) = self.info.res.pat_consts.get(&p.id) {
+                    let def = res.def.unwrap();
                     while t.kind == types::K_REF {
                         sp = sp.deref();
                         t = t.el();
                     }
-                    self.const_test(res.def.unwrap(), sp, t, fail, p.pos());
+                    self.const_test(def, sp, t, fail, p.pos());
                     return;
                 }
                 if let Some(s) = sub {
@@ -217,7 +220,7 @@ impl Builder {
                     None => return,
                 };
                 let lt = self.body.locals[&l.id];
-                let bound = match self.or_bound {
+                let bound = match &self.or_bound {
                     Some(m) => match m.get(&l.id) {
                         Some(pl) => Some(pl.clone()),
                         None => None,
@@ -227,7 +230,7 @@ impl Builder {
                 // (While a guard runs a binding by value is the place it
                 // matches: read, not moved; bound after the guard.)
                 if !self.body.ref_bindings.contains_key(&p.id) {
-                    if let Some(mut m) = self.guard_alias {
+                    if let Some(m) = &mut self.guard_alias {
                         m.insert(l.id, sp);
                         return;
                     }
@@ -260,14 +263,13 @@ impl Builder {
                 // alternative assign them.
                 let outer = self.or_bound.is_some();
                 if !outer {
-                    let mut binds: Vec<&mut resolve::Local> = Vec::new();
-                    let bindings = self.info.res.bindings;
-                    let consts = self.info.res.pat_consts;
+                    let mut binds: Vec<Mut<resolve::Local>> = Vec::new();
+                    let res = self.info.res;
                     walk::inspect_pat(p, |v| {
                         if let Visit::Pat(ip) = v {
                             if let PatKind::Ident { .. } = &ip.kind {
-                                if !consts.contains_key(&ip.id) {
-                                    if let Some(l) = bindings.get(&ip.id) {
+                                if !res.pat_consts.contains_key(&ip.id) {
+                                    if let Some(l) = res.bindings.get(&ip.id) {
                                         binds.push(*l);
                                     }
                                 }
@@ -276,7 +278,6 @@ impl Builder {
                         true
                     });
                     let mut m: HashMap<u32, Place> = HashMap::new();
-                    self.or_bound = Some(m);
                     for l in binds.iter() {
                         if !m.contains_key(&l.id) {
                             let lt = self.body.locals[&l.id];
@@ -284,6 +285,7 @@ impl Builder {
                             m.insert(l.id, pl);
                         }
                     }
+                    self.or_bound = Some(m);
                 }
                 let success = self.new_block();
                 let mut i = 0;
@@ -347,7 +349,7 @@ impl Builder {
             sp = sp.deref();
             t = t.el();
         }
-        match &p.kind {
+        match &p.r().kind {
             PatKind::Range {
                 lo, hi, inclusive, ..
             } => {
@@ -435,13 +437,13 @@ impl Builder {
                     Some(d) => d.kind == resolve::DEF_VARIANT,
                     None => false,
                 };
-                let fields = if is_variant {
+                let fields: &[Mut<types::Field>] = if is_variant {
                     let vi = variant_index(self.info, def.unwrap());
                     self.discr_test(sp.clone(), t, vi, fail);
                     fp = sp.downcast(vi);
-                    ai.variants[vi].fields
+                    ai.r().variants[vi].r().fields.as_slice()
                 } else {
-                    ai.fields
+                    ai.r().fields.as_slice()
                 };
                 for f in fps.iter() {
                     let mut i = 0;
@@ -462,9 +464,9 @@ impl Builder {
         }
     }
 
-    fn variant_by_name(&self, t: &Type, name: &str) -> Option<&mut Def> {
+    fn variant_by_name(&self, t: Ref<Type>, name: &str) -> Option<Mut<Def>> {
         let ai = self.info.adts[&t.d().id];
-        for v in ai.variants.iter_mut() {
+        for v in ai.variants.iter() {
             if v.def.name == name {
                 return Some(v.def);
             }
@@ -479,7 +481,7 @@ impl Builder {
         self.cur = next as i64;
     }
 
-    fn discr_test(&mut self, sp: Place, t: &Type, variant: usize, fail: usize) {
+    fn discr_test(&mut self, sp: Place, t: Ref<Type>, variant: usize, fail: usize) {
         if self.info.adts[&t.d().id].variants.len() == 1 {
             return;
         }
@@ -502,7 +504,7 @@ impl Builder {
     }
 
     /// Compares the value at sp with a unit struct/variant or constant.
-    fn const_test(&mut self, def: &mut Def, sp: Place, t: &Type, fail: usize, pos: Pos) {
+    fn const_test(&mut self, def: Mut<Def>, sp: Place, t: Ref<Type>, fail: usize, pos: Pos) {
         if def.kind == resolve::DEF_STRUCT {
             return;
         }
@@ -516,14 +518,14 @@ impl Builder {
             let sp2 = self.static_place(def);
             self.assign(v.clone(), Rvalue::Use(copy(sp2)));
         } else {
-            let r = &FnRef {
+            let r = alloc(FnRef {
                 def: Some(def),
                 args: Vec::new(),
                 self_ty: None,
                 closure: None,
                 ctor: false,
                 inst: None,
-            };
+            });
             self.call(fn_op(r, None), Vec::new(), v.clone(), pos);
         }
         let b = self.ctx().bool_;
@@ -556,7 +558,7 @@ impl Builder {
 
     /// Matches tuple-like subpatterns (with an optional ..) against the n
     /// fields of the place.
-    fn positional(&mut self, elems: &Vec<&Pat>, sp: Place, n: usize, fail: usize) {
+    fn positional(&mut self, elems: &Vec<Ref<Pat>>, sp: Place, n: usize, fail: usize) {
         let mut rest: i64 = -1;
         let mut i = 0;
         while i < elems.len() {
@@ -587,7 +589,7 @@ impl Builder {
         }
     }
 
-    fn slice_pat(&mut self, elems: &Vec<&Pat>, sp: Place, t: &Type, fail: usize) {
+    fn slice_pat(&mut self, elems: &Vec<Ref<Pat>>, sp: Place, t: Ref<Type>, fail: usize) {
         let usize_ = self.ctx().usize_();
         let mut rest: i64 = -1;
         let mut nfixed = 0;
@@ -647,8 +649,16 @@ impl Builder {
 
     // `name @ ..` in a slice pattern: name is the elements between the
     // fixed ones, a slice from element r of length n - nfixed.
-    fn bind_rest(&mut self, p: &Pat, sp: Place, n: Place, t: &Type, r: usize, nfixed: usize) {
-        let l = match &p.kind {
+    fn bind_rest(
+        &mut self,
+        p: Ref<Pat>,
+        sp: Place,
+        n: Place,
+        t: Ref<Type>,
+        r: usize,
+        nfixed: usize,
+    ) {
+        let l = match &p.r().kind {
             PatKind::Ident { .. } => match self.info.res.bindings.get(&p.id) {
                 Some(l) => *l,
                 None => return,
@@ -656,11 +666,15 @@ impl Builder {
             _ => return,
         };
         let lt = self.body.locals[&l.id];
-        let dst = match self.or_bound {
+        let bound = match &self.or_bound {
             Some(m) => match m.get(&l.id) {
-                Some(pl) => pl.clone(),
-                None => self.declare(l, lt),
+                Some(pl) => Some(pl.clone()),
+                None => None,
             },
+            None => None,
+        };
+        let dst = match bound {
+            Some(pl) => pl,
             None => self.declare(l, lt),
         };
         let el = t.el();
@@ -755,7 +769,7 @@ impl Builder {
 }
 
 // Whether pattern p binds a name.
-fn binds(p: &Pat) -> bool {
+fn binds(p: Ref<Pat>) -> bool {
     let mut found = false;
     walk::inspect_pat(p, |v| {
         if let Visit::Pat(q) = v {

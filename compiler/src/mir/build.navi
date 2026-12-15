@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     mir::{boxing::box_address_taken, *},
     resolve::{self, Def, Local as RLocal, Node},
     syntax::{
@@ -25,15 +26,15 @@ pub struct Ext {
     pub effects: HashMap<String, String>,
     /// Ownership semantics, a test program: the #[test] functions its
     /// entry runs (rt::testing::test_main).
-    pub tests: Vec<&mut Def>,
+    pub tests: Vec<Mut<Def>>,
 }
 
 pub struct Program {
-    pub info: &mut Info,
+    pub info: Mut<Info>,
     /// Crates compiled separately (none: everything is built here).
-    pub ext: Option<&mut Ext>,
+    pub ext: Option<Mut<Ext>>,
     /// Bodiless stand-ins of their functions, by definition id.
-    stubs: HashMap<u32, &mut Func>,
+    stubs: HashMap<u32, Mut<Func>>,
     /// After build_program: each function's escape summary, by symbols::def_id
     /// of its definition (what a crate compiled alone gives its users).
     pub summaries: HashMap<String, crate::mir::escape::Summary>,
@@ -41,20 +42,20 @@ pub struct Program {
     /// functions may block, by symbols::def_id (crate::mir::effects).
     pub effects: HashMap<String, String>,
     /// Functions, methods, consts and statics by definition id.
-    pub funcs: HashMap<u32, &mut Func>,
+    pub funcs: HashMap<u32, Mut<Func>>,
     /// The #[inline] functions of crates compiled separately, built from
     /// the bodies their export data keeps: inlined, never generated (calls
     /// left are to the crate's symbols), as Rust's cross-crate #[inline].
-    pub templates: HashMap<u32, &mut Func>,
+    pub templates: HashMap<u32, Mut<Func>>,
     /// Lang functions used by lowering, found by std path.
-    lang_fns: HashMap<String, &mut Def>,
+    lang_fns: HashMap<String, Mut<Def>>,
     /// The closure bodies created while lowering, in creation order.
-    pub closures: Vec<&mut Func>,
+    pub closures: Vec<Mut<Func>>,
     /// Where the numbers of this Program's closures start (0: a worker's
     /// are numbered within its function).
     pub closure_base: usize,
     /// Generated builtin/derived impl bodies.
-    pub shims: HashMap<String, &mut Func>,
+    pub shims: HashMap<String, Mut<Func>>,
     /// The Send and Sync errors reported for calls on closures (mono's
     /// closure_auto_bounds), by file, position and trait: once each.
     pub auto_errs: HashMap<String, bool>,
@@ -62,13 +63,13 @@ pub struct Program {
     pub escape: bool,
     /// The instances of generic functions (crate::mir::mono), by
     /// definition and type arguments.
-    pub instances: HashMap<String, &mut Func>,
+    pub instances: HashMap<String, Mut<Func>>,
     /// How deep each instance is in a chain of instances made for
     /// instances (by function id).
     pub inst_depth: HashMap<u32, usize>,
     /// While monomorphization runs: the concrete functions (and closures)
     /// first built then, which join the optimizations (crate::mir::mono).
-    pub late: Option<Vec<&mut Func>>,
+    pub late: Option<Vec<Mut<Func>>>,
     /// Set when the optimizations are done: what is built after them
     /// (late_built: the code generator's) skipped them.
     pub optimized: bool,
@@ -77,7 +78,7 @@ pub struct Program {
     pub own: bool,
     /// Ownership semantics, a program: its entry, rt::lang_start::<T>(main)
     /// (made before monomorphization, which instantiates it).
-    pub own_entry: Option<&mut Func>,
+    pub own_entry: Option<Mut<Func>>,
     /// Its bodies are built for code generation: moves marked and drops
     /// elaborated as each is finished (not when they are built to be
     /// checked: crate::mir::own).
@@ -89,7 +90,7 @@ pub struct Program {
 /// arithmetic as calls to std::rt::int128, std::build's calls as constants
 /// and, for the functions escape analysis does not see (made after it, or
 /// with it off), the locals whose address is taken in heap cells.
-pub fn finish_func(p: &mut Program, f: &mut Func) {
+pub fn finish_func(p: Mut<Program>, f: Mut<Func>) {
     if p.own {
         // (Nothing is boxed: values stay where they are.)
         if !p.lower_own {
@@ -117,15 +118,15 @@ pub fn finish_func(p: &mut Program, f: &mut Func) {
 /// of the bodies they can reach (others are still built on first use,
 /// without escape analysis).
 pub fn build_program(
-    info: &mut Info,
-    roots: Option<Vec<&mut Def>>,
-    ext: Option<&mut Ext>,
+    info: Mut<Info>,
+    roots: Option<Vec<Mut<Def>>>,
+    ext: Option<Mut<Ext>>,
     library: bool,
-) -> &mut Program {
+) -> Mut<Program> {
     // (-d noescape: the same pipeline, its conclusions ignored outside the
     // runtime; see the boxing below.)
     let escape = true;
-    let p = new_program(info, ext, escape);
+    let mut p = new_program(info, ext, escape);
     p.lower_own = p.own;
     let defs = info.res.defs.clone();
     match roots {
@@ -142,8 +143,8 @@ pub fn build_program(
 }
 
 /// A program to build bodies into.
-pub fn new_program(info: &mut Info, ext: Option<&mut Ext>, escape: bool) -> &mut Program {
-    let p = &mut Program {
+pub fn new_program(info: Mut<Info>, ext: Option<Mut<Ext>>, escape: bool) -> Mut<Program> {
+    let mut p = alloc_mut(Program {
         info,
         ext,
         stubs: HashMap::new(),
@@ -165,25 +166,25 @@ pub fn new_program(info: &mut Info, ext: Option<&mut Ext>, escape: bool) -> &mut
         own: crate::mir::own::is_owned(info),
         own_entry: None,
         lower_own: false,
-    };
+    });
     p.find_lang_fns();
     p
 }
 
 // build_program after its bodies are built.
 fn build_rest(
-    p: &mut Program,
-    info: &mut Info,
-    defs: Vec<&mut Def>,
+    mut p: Mut<Program>,
+    info: Mut<Info>,
+    defs: Vec<Mut<Def>>,
     escape: bool,
     library: bool,
-) -> &mut Program {
+) -> Mut<Program> {
     crate::driver::phase("mir: build");
     if p.own {
         return build_rest_own(p, defs);
     }
     if escape {
-        let mut all: Vec<&mut Func> = Vec::new();
+        let mut all: Vec<Mut<Func>> = Vec::new();
         for d in defs.iter() {
             if let Some(f) = p.funcs.get(&d.id) {
                 all.push(*f);
@@ -192,8 +193,10 @@ fn build_rest(
         for c in p.closures.iter() {
             all.push(*c);
         }
-        for (_, t) in p.templates.iter() {
-            all.push(*t);
+        let mut tkeys: Vec<u32> = p.templates.keys().map(|k| *k).collect();
+        tkeys.sort();
+        for k in tkeys.iter() {
+            all.push(p.templates[k]);
         }
         // Sizes are measured on cleaned-up bodies (and instances are copies
         // of them).
@@ -214,7 +217,7 @@ fn build_rest(
         // bodies stay templates (crate::mir::mono).
         let mono = !crate::dflags::on("nomono");
         if mono {
-            let mut conc: Vec<&mut Func> = Vec::new();
+            let mut conc: Vec<Mut<Func>> = Vec::new();
             for f in all.iter() {
                 if !crate::mir::mono::is_generic(p, *f) {
                     conc.push(*f);
@@ -284,7 +287,8 @@ fn build_rest(
             && !crate::dflags::on("nocopyprop")
             && !crate::dflags::on("nopre")
         {
-            info.ctx.enter_threads();
+            let mut ctx = info.ctx;
+            ctx.enter_threads();
             let sroa = !crate::dflags::on("nosroa");
             crate::util::par_for(all.len(), 16, |i| {
                 // (Only where closures are made: splitting before escape
@@ -303,7 +307,7 @@ fn build_rest(
                     crate::mir::simplify::simplify(all[i]);
                 }
             });
-            info.ctx.leave_threads();
+            ctx.leave_threads();
         }
         mircheck(&all, "before escape analysis");
         crate::driver::phase("mir: inline");
@@ -314,9 +318,10 @@ fn build_rest(
                 }
             }
         }
-        info.ctx.enter_threads();
+        let mut ctx = info.ctx;
+        ctx.enter_threads();
         // The functions of crates compiled separately, with their summaries.
-        let mut ext_fns: Vec<(&mut Func, crate::mir::escape::Summary)> = Vec::new();
+        let mut ext_fns: Vec<(Mut<Func>, crate::mir::escape::Summary)> = Vec::new();
         if let Some(x) = p.ext {
             for d in defs.iter() {
                 if !p.is_external(*d) {
@@ -330,13 +335,13 @@ fn build_rest(
         // The generic bodies too: the summaries of the impls a dyn or builtin
         // call may reach (the code generator instantiates some of them later,
         // from the templates boxed as their summaries say).
-        let mut esc: Vec<&mut Func> = all.clone();
+        let mut esc: Vec<Mut<Func>> = all.clone();
         if mono {
             let mut seen: HashMap<u32, bool> = HashMap::new();
             for f in all.iter() {
                 seen.insert(f.id, true);
             }
-            let mut more: Vec<&mut Func> = Vec::new();
+            let mut more: Vec<Mut<Func>> = Vec::new();
             for d in defs.iter() {
                 if let Some(f) = p.funcs.get(&d.id) {
                     more.push(*f);
@@ -374,12 +379,16 @@ fn build_rest(
         // to: escape analysis decides those.)
         let noescape = crate::dflags::on("noescape");
         crate::util::par_for(esc.len(), 16, |i| {
-            let all = noescape && !crate::mir::inline::func_in_runtime(esc[i], false);
-            let k = if all { None } else { Some(&keep[&esc[i].id]) };
+            let all_box = noescape && !crate::mir::inline::func_in_runtime(esc[i], false);
+            let k = if all_box {
+                None
+            } else {
+                Some(&keep[&esc[i].id])
+            };
             crate::mir::boxing::box_locals(info.ctx, esc[i], k);
         });
         mircheck(&esc, "boxing");
-        info.ctx.leave_threads();
+        ctx.leave_threads();
         if !crate::dflags::on("noinline") {
             crate::util::par_for(all.len(), 16, |i| {
                 crate::mir::builtin::lower_builtin_calls(info.ctx, all[i]);
@@ -399,10 +408,10 @@ fn build_rest(
         mircheck(&all, "cleanup");
         // Aggregate locals into their fields (nested ones too).
         if !crate::dflags::on("nosroa") {
-            info.ctx.enter_threads();
+            ctx.enter_threads();
             let only = crate::dflags::value("sroaonly");
             crate::util::par_for(all.len(), 16, |i| {
-                if let Some(w) = only {
+                if let Some(w) = &only {
                     let mut hit = false;
                     for part in w.split('+') {
                         if all[i].name.contains(part) {
@@ -418,7 +427,7 @@ fn build_rest(
                     crate::mir::simplify::simplify(all[i]);
                 }
             });
-            info.ctx.leave_threads();
+            ctx.leave_threads();
         }
         mircheck(&all, "sroa");
         // Effects (docs/effects.md): functions that #[forbid] one (after
@@ -442,7 +451,7 @@ fn build_rest(
             let f = all[i];
             let mut bi = 0;
             while bi < f.blocks.len() {
-                let b = f.blocks[bi];
+                let mut b = f.blocks[bi];
                 b.stmts.shrink_to_fit();
                 bi += 1;
             }
@@ -456,11 +465,11 @@ fn build_rest(
 // Ownership semantics: the function the entry calls for program main:
 // std's rt::lang_start::<T>(main), main's result T as an exit status (i32,
 // the function's result), as Rust's.
-fn own_entry(p: &mut Program, main: &mut Def, mf: &mut Func) -> Option<&mut Func> {
-    let ctx = p.info.ctx;
+fn own_entry(p: Mut<Program>, main: Mut<Def>, mf: Mut<Func>) -> Option<Mut<Func>> {
+    let mut ctx = p.info.ctx;
     let ls = resolve::std_item(&p.info.res.crates, "rt::lang_start", resolve::VALUE_NS)?;
     let rt = mf.locals[0].ty;
-    let f = new_func("navi_main".to_string(), None, None, None);
+    let mut f = new_func("navi_main".to_string(), None, None, None);
     let i32_ = ctx.int(types::I32);
     f.add_local(i32_, "", 0);
     let fp = ctx.func(Vec::new(), rt, "");
@@ -483,8 +492,8 @@ fn own_entry(p: &mut Program, main: &mut Def, mf: &mut Func) -> Option<&mut Func
 // build_rest of an ownership program (docs/codegen-own.md): cleaned up and
 // monomorphized; no escape analysis or boxing (values stay in their
 // frames), and none of the optimizations yet.
-fn build_rest_own(p: &mut Program, defs: Vec<&mut Def>) -> &mut Program {
-    let mut all: Vec<&mut Func> = Vec::new();
+fn build_rest_own(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
+    let mut all: Vec<Mut<Func>> = Vec::new();
     for d in defs.iter() {
         if let Some(f) = p.funcs.get(&d.id) {
             all.push(*f);
@@ -493,17 +502,20 @@ fn build_rest_own(p: &mut Program, defs: Vec<&mut Def>) -> &mut Program {
     for c in p.closures.iter() {
         all.push(*c);
     }
-    for (_, t) in p.templates.iter() {
-        all.push(*t);
+    let mut tkeys: Vec<u32> = p.templates.keys().map(|k| *k).collect();
+    tkeys.sort();
+    for k in tkeys.iter() {
+        all.push(p.templates[k]);
     }
     // A program's entry (its main's crate is the last).
-    let crates = p.info.res.crates;
+    let crates = &p.info.r().res.r().crates;
     if crates.len() > 0 {
         let top = crates[crates.len() - 1];
         for d in defs.iter() {
-            if d.kind == resolve::DEF_FN && d.name == "main" && std::ptr::eq(d.krate, top) {
+            if d.kind == resolve::DEF_FN && d.name == "main" && d.krate.is_same(top) {
                 if let Some(mf) = p.funcs.get(&d.id) {
-                    if let Some(e) = own_entry(p, *d, *mf) {
+                    let mf = *mf;
+                    if let Some(e) = own_entry(p, *d, mf) {
                         p.own_entry = Some(e);
                         all.push(e);
                     }
@@ -512,7 +524,7 @@ fn build_rest_own(p: &mut Program, defs: Vec<&mut Def>) -> &mut Program {
         }
     }
     if p.own_entry.is_none() {
-        let tests = match &p.ext {
+        let tests = match p.ext {
             Some(e) => e.tests.clone(),
             None => Vec::new(),
         };
@@ -527,7 +539,7 @@ fn build_rest_own(p: &mut Program, defs: Vec<&mut Def>) -> &mut Program {
         crate::mir::simplify::simplify(all[i]);
     });
     mircheck(&all, "build");
-    let mut conc: Vec<&mut Func> = Vec::new();
+    let mut conc: Vec<Mut<Func>> = Vec::new();
     for f in all.iter() {
         if !crate::mir::mono::is_generic(p, *f) {
             conc.push(*f);
@@ -571,7 +583,7 @@ fn build_rest_own(p: &mut Program, defs: Vec<&mut Def>) -> &mut Program {
 
 // With -d mircheck: what is wrong in funcs after pass, reported
 // (docs/refactor.md D2).
-fn mircheck(funcs: &Vec<&mut Func>, pass: &str) {
+fn mircheck(funcs: &Vec<Mut<Func>>, pass: &str) {
     if !crate::dflags::on("mircheck") {
         return;
     }
@@ -590,7 +602,7 @@ fn mircheck(funcs: &Vec<&mut Func>, pass: &str) {
 }
 
 // Whether f makes a closure value.
-fn makes_closure(f: &Func) -> bool {
+fn makes_closure(f: Mut<Func>) -> bool {
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
             if let Stmt::Assign { rv, .. } = s {
@@ -644,14 +656,14 @@ pub const RUNTIME_ROOTS: [&str; 16] = [
 /// (global_alloc, global_dealloc, ...) calls if the program names an
 /// allocator (#[global_allocator]: resolve::expand makes these), else none
 /// (std's in rt::native).
-pub fn allocator_fn(info: &Info, name: &str) -> Option<&mut Def> {
+pub fn allocator_fn(info: Mut<Info>, name: &str) -> Option<Mut<Def>> {
     if !name.starts_with("global_") {
         return None;
     }
     let want = `__navi_${name}`.to_string();
     for d in info.res.defs.iter() {
         if d.kind == resolve::DEF_FN && d.name == want {
-            if let resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) = &d.node {
+            if let resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) = d.node {
                 if crate::types::collect::has_attr(&fd.base.attrs, "allocator_entry") {
                     return Some(*d);
                 }
@@ -691,16 +703,16 @@ fn escape_on(p: &Program) -> bool {
 
 // Whether an external function's body came with its export data (not left
 // out).
-fn body_kept(d: &Def) -> bool {
-    match &d.node {
+fn body_kept(d: Mut<Def>) -> bool {
+    match d.node {
         Node::Item(Item::Fn(n)) => n.body.is_some() && !n.elided,
         _ => false,
     }
 }
 
 /// Whether d has a body to type-check and lower.
-pub fn has_body(d: &Def) -> bool {
-    match &d.node {
+pub fn has_body(d: Mut<Def>) -> bool {
+    match d.node {
         Node::Item(Item::Fn(n)) => {
             n.body.is_some() && (d.kind == resolve::DEF_FN || d.kind == resolve::DEF_ASSOC_FN)
         }
@@ -712,7 +724,7 @@ pub fn has_body(d: &Def) -> bool {
 
 /// Whether d is a std helper that builtin and derived impls call: most
 /// free functions of std::fmt::rt and these of std::str and std::slice.
-fn shim_helper(d: &Def) -> bool {
+fn shim_helper(d: Mut<Def>) -> bool {
     let p = match d.parent {
         Some(p) => p,
         None => return false,
@@ -756,8 +768,8 @@ impl Program {
     /// functions: through function references (a trait method reaches
     /// every impl's method of that name), statics, closures and dyn
     /// conversions (every impl of the dyn type's traits).
-    fn build_reachable(&mut self, roots: Vec<&mut Def>) {
-        let mut work: Vec<&mut Def> = Vec::new();
+    fn build_reachable(&mut self, roots: Vec<Mut<Def>>) {
+        let mut work: Vec<Mut<Def>> = Vec::new();
         let mut seen: HashMap<u32, bool> = HashMap::new();
         let mut seen_traits: HashMap<u32, bool> = HashMap::new();
         // The runtime functions generated code calls by name (see
@@ -788,7 +800,7 @@ impl Program {
         // threads, then (in order) recorded and scanned for the next level.
         let par = true;
         while work.len() > 0 {
-            let mut level: Vec<&mut Def> = Vec::new();
+            let mut level: Vec<Mut<Def>> = Vec::new();
             let mut template: Vec<bool> = Vec::new();
             for d in work.iter() {
                 if seen.contains_key(&d.id) {
@@ -813,29 +825,31 @@ impl Program {
             if par {
                 self.info.check_lazily(&level);
             }
-            let mut built: Vec<Option<(&mut Func, Vec<&mut Func>)>> = Vec::new();
+            let mut built: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
             for _ in level.iter() {
                 built.push(None);
             }
+            let mut ctx = self.info.ctx;
             if par {
-                self.info.ctx.enter_threads();
+                ctx.enter_threads();
             }
-            let me = self;
+            let me = Mut::from_mut(self);
             crate::util::par_for(level.len(), 4, |i| {
-                let w = me.worker();
+                let mut w = me.r().worker();
                 match w.build(level[i]) {
                     Some(f) => {
-                        built[i] = Some((f, w.closures));
+                        let cs = std::mem::replace(&mut w.closures, Vec::new());
+                        built[i] = Some((f, cs));
                     }
                     None => {}
                 }
             });
             if par {
-                self.info.ctx.leave_threads();
+                ctx.leave_threads();
             }
             let mut i = 0;
             while i < level.len() {
-                if let Some((f, cs)) = built[i] {
+                if let Some((f, cs)) = built[i].take() {
                     if template[i] {
                         // (One with closures is never inlined: dropped, not
                         // to generate its closures here.)
@@ -859,7 +873,7 @@ impl Program {
     /// Whether d is a function of a crate compiled separately that is not
     /// built here: not generic (no instance of it depends on this program),
     /// with a body, outside a trait.
-    pub fn is_external(&mut self, d: &mut Def) -> bool {
+    pub fn is_external(&mut self, d: Mut<Def>) -> bool {
         let x = match self.ext {
             Some(x) => x,
             None => return false,
@@ -878,7 +892,7 @@ impl Program {
                 return false;
             }
         }
-        if let Node::Item(Item::Fn(fd)) = &d.node {
+        if let Node::Item(Item::Fn(fd)) = d.node {
             if crate::types::collect::has_attr(&fd.base.attrs, "intrinsic") {
                 return false;
             }
@@ -895,11 +909,11 @@ impl Program {
 
     /// A bodiless stand-in for external function d (its signature's
     /// parameter count; nothing else is read).
-    pub fn stub(&mut self, d: &mut Def) -> &mut Func {
+    pub fn stub(&mut self, d: Mut<Def>) -> Mut<Func> {
         if let Some(f) = self.stubs.get(&d.id) {
             return *f;
         }
-        let f = new_func(d.name.clone(), Some(d), Some(d), d.file);
+        let mut f = new_func(d.name.clone(), Some(d), Some(d), d.file);
         f.nargs = self.info.fn_sig_of(d).params.len();
         self.stubs.insert(d.id, f);
         f
@@ -907,42 +921,47 @@ impl Program {
 
     // A copy for building one function on a thread: its closures are its
     // own (numbered within the function); the rest is shared, read only.
-    fn worker(&mut self) -> &mut Program {
-        &mut Program {
+    fn worker(&self) -> Mut<Program> {
+        alloc_mut(Program {
             info: self.info,
             ext: self.ext,
-            stubs: self.stubs,
+            stubs: HashMap::new(),
             summaries: HashMap::new(),
             effects: HashMap::new(),
-            funcs: self.funcs,
-            lang_fns: self.lang_fns,
+            funcs: HashMap::new(),
+            lang_fns: self.lang_fns.clone(),
             closures: Vec::new(),
             closure_base: 0,
-            shims: self.shims,
+            shims: HashMap::new(),
             auto_errs: HashMap::new(),
             escape: self.escape,
-            templates: self.templates,
-            instances: self.instances,
-            inst_depth: self.inst_depth,
-            late: self.late,
+            templates: HashMap::new(),
+            instances: HashMap::new(),
+            inst_depth: HashMap::new(),
+            late: None,
             optimized: self.optimized,
-            late_built: self.late_built,
+            late_built: Vec::new(),
             own: self.own,
             own_entry: self.own_entry,
             lower_own: self.lower_own,
-        }
+        })
     }
 
     // The MIR of def's body (not recorded).
-    fn build(&mut self, def: &mut Def) -> Option<&mut Func> {
+    fn build(&mut self, def: Mut<Def>) -> Option<Mut<Func>> {
         let body = match self.info.body(def) {
             Some(b) => b,
             None => return None,
         };
-        Some(new_builder(self, body).build())
+        Some(new_builder(Mut::from_mut(self), body).build())
     }
 
-    fn refs(&mut self, f: &Func, work: &mut Vec<&mut Def>, seen_traits: &mut HashMap<u32, bool>) {
+    fn refs(
+        &mut self,
+        f: Mut<Func>,
+        work: &mut Vec<Mut<Def>>,
+        seen_traits: &mut HashMap<u32, bool>,
+    ) {
         for b in f.blocks.iter() {
             for s in b.stmts.iter() {
                 for o in visit::stmt_operands(s).iter() {
@@ -956,12 +975,12 @@ impl Program {
                         Rvalue::MakeDyn { to, .. } => {
                             let dt = pointee(*to);
                             for bd in dt.bounds.iter() {
-                                let tr = &types::TraitRef {
+                                let tr = alloc(types::TraitRef {
                                     tdef: bd.tdef,
                                     self_ty: Some(dt),
                                     args: bd.args.clone(),
                                     bindings: Vec::new(),
-                                };
+                                });
                                 for st in self.info.supertraits(tr).iter() {
                                     let td = st.trait_def();
                                     if seen_traits.contains_key(&td.id) {
@@ -984,7 +1003,7 @@ impl Program {
         }
     }
 
-    fn op_refs(&mut self, o: &Operand, work: &mut Vec<&mut Def>) {
+    fn op_refs(&mut self, o: &Operand, work: &mut Vec<Mut<Def>>) {
         if o.is_place() {
             return;
         }
@@ -1015,7 +1034,7 @@ impl Program {
         }
         // An intrinsic the backend does not expand calls its native
         // implementation.
-        if let Node::Item(Item::Fn(fd)) = &d.node {
+        if let Node::Item(Item::Fn(fd)) = d.node {
             if crate::types::collect::has_attr(&fd.base.attrs, "intrinsic")
                 && !crate::codegen::is_inline(d.name.as_str())
             {
@@ -1027,7 +1046,7 @@ impl Program {
     }
 
     /// std::rt::native::name, if it exists.
-    fn native_fn(&self, name: &str) -> Option<&mut Def> {
+    fn native_fn(&self, name: &str) -> Option<Mut<Def>> {
         for c in self.info.res.crates.iter() {
             if !c.is_std {
                 continue;
@@ -1050,7 +1069,7 @@ impl Program {
     /// when monomorphization calls them on a concrete type (Program::func),
     /// not every one a program might reach (an empty main reached 1360
     /// functions through Clone::clone, Debug::fmt, Iterator::next ...).
-    fn trait_method_refs(&mut self, m: &mut Def, work: &mut Vec<&mut Def>) {
+    fn trait_method_refs(&mut self, m: Mut<Def>, work: &mut Vec<Mut<Def>>) {
         work.push(m);
         let t = m.parent.unwrap();
         for ii in self.info.impls_of_trait(t.id).iter() {
@@ -1069,14 +1088,14 @@ impl Program {
     /// function's, navih), without closures. Made only when a static's
     /// initializer calls it, not for inlining (which only #[inline] bodies
     /// are: docs/staticdata.md, part 3).
-    pub fn eval_template(&mut self, def: &mut Def) -> Option<&mut Func> {
+    pub fn eval_template(&mut self, def: Mut<Def>) -> Option<Mut<Func>> {
         if let Some(t) = self.templates.get(&def.id) {
             return Some(*t);
         }
         if !self.is_external(def) || !body_kept(def) {
             return None;
         }
-        let w = self.worker();
+        let mut w = self.worker();
         let t = w.build(def)?;
         if w.closures.len() > 0 {
             return None;
@@ -1087,7 +1106,7 @@ impl Program {
     }
 
     /// The MIR of a body, building it on first use.
-    pub fn func(&mut self, def: &mut Def) -> Option<&mut Func> {
+    pub fn func(&mut self, def: Mut<Def>) -> Option<Mut<Func>> {
         if let Some(f) = self.funcs.get(&def.id) {
             return Some(*f);
         }
@@ -1095,19 +1114,20 @@ impl Program {
             // An #[inline] one reached while monomorphizing (a trait method
             // on a concrete type): its template now, as build_reachable
             // makes those it reaches, monomorphized and cleaned up too.
-            if let Some(mut late) = self.late {
-                if !self.templates.contains_key(&def.id)
-                    && escape_on(self)
-                    && crate::mir::inline::inline_hint(def)
-                    && body_kept(def)
-                {
-                    let w = self.worker();
-                    if let Some(t) = w.build(def) {
-                        if w.closures.len() == 0 {
-                            if !crate::dflags::on("noinline") {
-                                crate::mir::simplify::simplify(t);
-                            }
-                            self.templates.insert(def.id, t);
+            if self.late.is_some()
+                && !self.templates.contains_key(&def.id)
+                && escape_on(self)
+                && crate::mir::inline::inline_hint(def)
+                && body_kept(def)
+            {
+                let mut w = self.worker();
+                if let Some(t) = w.build(def) {
+                    if w.closures.len() == 0 {
+                        if !crate::dflags::on("noinline") {
+                            crate::mir::simplify::simplify(t);
+                        }
+                        self.templates.insert(def.id, t);
+                        if let Some(late) = &mut self.late {
                             late.push(t);
                         }
                     }
@@ -1115,7 +1135,7 @@ impl Program {
             }
             return Some(self.stub(def));
         }
-        let w = self.worker();
+        let mut w = self.worker();
         let f = w.build(def)?;
         if self.optimized {
             self.late_built.push(f.name.clone());
@@ -1131,8 +1151,8 @@ impl Program {
             self.closures.push(*c);
         }
         self.funcs.insert(def.id, f);
-        if let Some(mut late) = self.late {
-            if !crate::mir::mono::is_generic(self, f) {
+        if self.late.is_some() && !crate::mir::mono::is_generic(Mut::from_mut(self), f) {
+            if let Some(late) = &mut self.late {
                 late.push(f);
                 for c in w.closures.iter() {
                     late.push(*c);
@@ -1153,7 +1173,7 @@ impl Program {
     }
 
     /// A std function used by lowering.
-    pub fn lang_fn(&self, name: &str) -> Option<&mut Def> {
+    pub fn lang_fn(&self, name: &str) -> Option<Mut<Def>> {
         match self.lang_fns.get(&name.to_string()) {
             Some(d) => Some(*d),
             None => None,
@@ -1161,7 +1181,8 @@ impl Program {
     }
 
     /// A non-generic std type by path.
-    pub fn std_type(&mut self, path: &[&str]) -> &Type {
+    pub fn std_type(&mut self, path: &[&str]) -> Ref<Type> {
+        let mut ctx = self.info.ctx;
         for c in self.info.res.crates.iter() {
             if !c.is_std {
                 continue;
@@ -1171,25 +1192,25 @@ impl Program {
             while i < path.len() {
                 let bd = match m.lookup(path[i], resolve::TYPE_NS) {
                     Some(b) => b,
-                    None => return self.info.ctx.err,
+                    None => return ctx.err,
                 };
                 let d = match bd.res.def {
                     Some(d) => d,
-                    None => return self.info.ctx.err,
+                    None => return ctx.err,
                 };
                 if i == path.len() - 1 {
-                    return self.info.ctx.adt(d, Vec::new());
+                    return ctx.adt(d, Vec::new());
                 }
                 m = d.module.unwrap();
                 i += 1;
             }
         }
-        self.info.ctx.err
+        ctx.err
     }
 }
 
 /// The qualified name of a definition for MIR function names.
-pub fn qual_name(od: Option<&mut Def>) -> String {
+pub fn qual_name(od: Option<Mut<Def>>) -> String {
     let d = match od {
         Some(d) => d,
         None => return "?".to_string(),
@@ -1199,7 +1220,7 @@ pub fn qual_name(od: Option<&mut Def>) -> String {
     // names them) alone.
     if let Some(p) = d.parent {
         if p.kind == resolve::DEF_IMPL {
-            if let Node::Item(Item::Impl(im)) = &p.node {
+            if let Node::Item(Item::Impl(im)) = p.node {
                 let ty = ast_type_name(im.ty);
                 match im.trait_path {
                     Some(tp) => {
@@ -1224,7 +1245,7 @@ pub fn qual_name(od: Option<&mut Def>) -> String {
 
 /// A type as written (for names; an array's length and const arguments
 /// are _).
-pub fn ast_type_name(t: &ast::Type) -> String {
+pub fn ast_type_name(t: Ref<ast::Type>) -> String {
     match &t.kind {
         ast::TypeKind::Path(p) => ast_path_name(*p),
         ast::TypeKind::Ref { is_mut, elem, .. } => {
@@ -1258,7 +1279,7 @@ pub fn ast_type_name(t: &ast::Type) -> String {
 }
 
 /// A path as written, with its generic arguments.
-pub fn ast_path_name(p: &ast::Path) -> String {
+pub fn ast_path_name(p: Ref<ast::Path>) -> String {
     let mut s = String::new();
     if let Some(q) = p.qself {
         s.push_str(&`<${ast_type_name(q.ty)}>`.to_string());
@@ -1293,6 +1314,7 @@ pub struct DropScope {
     pub block: bool,
 }
 
+#[derive(Clone)]
 pub struct LoopScope {
     pub node: u32,
     /// How many blocks with defers were open outside the loop (break and
@@ -1309,10 +1331,10 @@ pub struct LoopScope {
 }
 
 pub struct Builder {
-    pub p: &mut Program,
-    pub info: &mut Info,
-    pub body: &mut BodyInfo,
-    pub fn_: &mut Func,
+    pub p: Mut<Program>,
+    pub info: Mut<Info>,
+    pub body: Mut<BodyInfo>,
+    pub fn_: Mut<Func>,
     /// The current block (-1: unreachable code).
     pub cur: i64,
     /// Resolver locals (by id) -> MIR locals.
@@ -1320,19 +1342,19 @@ pub struct Builder {
     /// For closures: captured local -> index in the environment.
     pub captures: HashMap<u32, usize>,
     pub env_local: usize,
-    pub loops: Vec<&mut LoopScope>,
+    pub loops: Vec<LoopScope>,
     /// How many loops the code being built is in (Local::depth): a loop's
     /// head, condition, pattern and body count, its exit does not.
     pub ldepth: u32,
     /// For each open block, how many defers it has registered.
     pub defer_scopes: Vec<usize>,
     /// The closure being lowered (none for the item body).
-    pub closure_node: Option<&Expr>,
+    pub closure_node: Option<Ref<Expr>>,
     /// For each closure in the body (by expr id), the locals it uses from
     /// outside.
-    pub closure_caps: HashMap<u32, Vec<&mut RLocal>>,
+    pub closure_caps: HashMap<u32, Vec<Mut<RLocal>>>,
     /// The closures standing for `defer { ... }` blocks (by block expr id).
-    pub defer_closures: HashMap<u32, &Expr>,
+    pub defer_closures: HashMap<u32, Ref<Expr>>,
     /// The places of the bindings of the or-pattern being lowered.
     pub or_bound: Option<HashMap<u32, Place>>,
     /// The body is of ownership semantics: values not Copy are moved,
@@ -1364,10 +1386,10 @@ pub struct Builder {
     pub extend_scope: usize,
 }
 
-fn new_builder(p: &mut Program, body: &mut BodyInfo) -> &mut Builder {
+fn new_builder(p: Mut<Program>, body: Mut<BodyInfo>) -> Builder {
     let def = body.owner;
     let f = new_func(qual_name(Some(def)), Some(def), Some(def), def.file);
-    &mut Builder {
+    Builder {
         p,
         info: p.info,
         body,
@@ -1397,11 +1419,11 @@ fn new_builder(p: &mut Program, body: &mut BodyInfo) -> &mut Builder {
 }
 
 impl Builder {
-    pub fn ctx(&mut self) -> &mut types::Ctx {
+    pub fn ctx(&self) -> Mut<types::Ctx> {
         self.info.ctx
     }
 
-    fn build(&mut self) -> &mut Func {
+    fn build(&mut self) -> Mut<Func> {
         let def = self.body.owner;
         self.analyze_captures(&def.node);
         let unit = self.ctx().unit;
@@ -1409,15 +1431,17 @@ impl Builder {
         self.cur = self.new_block() as i64;
         // (The function's scope: its arguments.)
         self.push_scope(true);
-        match &def.node {
+        match def.node {
             Node::Item(Item::Fn(n)) => {
                 let sig = self.info.fns[&def.id];
-                self.fn_.locals[0].ty = self.ret_type(sig);
-                let mut self_arg: Option<(&mut RLocal, usize)> = None;
+                let rt = self.ret_type(sig);
+                self.fn_.locals[0].m().ty = rt;
+                let mut self_arg: Option<(Mut<RLocal>, usize)> = None;
                 if let Some(l) = self.info.res.self_locals.get(&n.base.id) {
+                    let l = *l;
                     if let Some(st) = sig.self_ty {
                         self.fn_.nargs += 1;
-                        self_arg = Some((*l, self.new_local(st, "self")));
+                        self_arg = Some((l, self.new_local(st, "self")));
                     }
                 }
                 let mut arg_locals: Vec<usize> = Vec::new();
@@ -1466,13 +1490,13 @@ impl Builder {
     // (docs/statics.md). Others write the result the entry point gives
     // them, the static (tables: no address made at every store), as an
     // associated constant's body does its caller's.
-    fn static_init(&mut self, def: &mut Def, value: &Expr) {
+    fn static_init(&mut self, def: Mut<Def>, value: Ref<Expr>) {
         let ty = self.info.consts[&def.id].ty;
         let k = def.kind;
         if k != resolve::DEF_STATIC && k != resolve::DEF_CONST && k != resolve::DEF_ASSOC_CONST
             || crate::mir::escape::pointer_free(ty)
         {
-            self.fn_.locals[0].ty = ty;
+            self.fn_.locals[0].m().ty = ty;
             self.expr_into(value, local_place(0));
         } else {
             let place = self.static_place(def);
@@ -1482,7 +1506,7 @@ impl Builder {
 
     /// The declared return type, with opaque types replaced by the hidden
     /// type the body returns.
-    fn ret_type(&mut self, sig: &types::FnSig) -> &Type {
+    fn ret_type(&mut self, sig: Mut<types::FnSig>) -> Ref<Type> {
         match self.info.hidden_of(sig.ret) {
             Some(h) => h,
             None => sig.ret,
@@ -1491,11 +1515,11 @@ impl Builder {
 
     // --- Locals and blocks ---------------------------------------------------
 
-    pub fn new_local(&mut self, t: &Type, name: &str) -> usize {
+    pub fn new_local(&mut self, t: Ref<Type>, name: &str) -> usize {
         self.fn_.add_local(t, name, self.ldepth)
     }
 
-    pub fn temp(&mut self, t: &Type) -> Place {
+    pub fn temp(&mut self, t: Ref<Type>) -> Place {
         let l = self.new_local(t, "");
         self.emit(Stmt::StorageLive(l));
         if self.extend && self.own && self.extend_scope < self.drops.len() {
@@ -1664,11 +1688,10 @@ impl Builder {
         if self.cur < 0 {
             return;
         } // unreachable code
-        let mut stmts = self.fn_.blocks[self.cur as usize].stmts;
-        stmts.push(s);
+        let cur = self.cur as usize;
+        self.fn_.blocks[cur].m().stmts.push(s);
         if self.own {
-            let mut ps = self.fn_.stmt_pos[self.cur as usize];
-            ps.push(self.pos);
+            self.fn_.stmt_pos[cur].push(self.pos);
         }
     }
 
@@ -1680,8 +1703,9 @@ impl Builder {
         if self.cur < 0 {
             return;
         }
-        self.fn_.blocks[self.cur as usize].term = t;
-        self.fn_.term_pos[self.cur as usize] = self.pos;
+        let cur = self.cur as usize;
+        self.fn_.blocks[cur].m().term = t;
+        self.fn_.term_pos[cur] = self.pos;
         self.cur = -1;
     }
 
@@ -1724,24 +1748,24 @@ impl Builder {
 
     /// Makes resolver local l live in argument local idx (escape analysis
     /// and boxing decide whether it moves to a heap cell).
-    pub fn bind_arg(&mut self, l: &RLocal, idx: usize) {
+    pub fn bind_arg(&mut self, l: Mut<RLocal>, idx: usize) {
         self.locals.insert(l.id, idx);
     }
 
     /// Creates the local for a resolver local of type t and returns the
     /// place where its value lives.
-    pub fn declare(&mut self, l: &RLocal, t: &Type) -> Place {
+    pub fn declare(&mut self, l: Mut<RLocal>, t: Ref<Type>) -> Place {
         let idx = self.new_local(t, l.name.as_str());
         self.emit(Stmt::StorageLive(idx));
         self.scope_local(idx, true);
         self.locals.insert(l.id, idx);
-        self.fn_.locals[idx].mutable = l.is_mut;
+        self.fn_.locals[idx].m().mutable = l.is_mut;
         local_place(idx)
     }
 
     /// The place of a resolver local.
-    pub fn local_place_of(&mut self, l: &RLocal) -> Place {
-        if let Some(m) = self.guard_alias {
+    pub fn local_place_of(&mut self, l: Mut<RLocal>) -> Place {
+        if let Some(m) = &self.guard_alias {
             if let Some(p) = m.get(&l.id) {
                 return p.clone();
             }
@@ -1765,7 +1789,7 @@ impl Builder {
     /// An operand with the address of a captured local (for building a
     /// closure environment): the pointer in this closure's own environment,
     /// or the address of the local.
-    pub fn cell_pointer(&mut self, l: &RLocal) -> Operand {
+    pub fn cell_pointer(&mut self, l: Mut<RLocal>) -> Operand {
         if let Some(i) = self.captures.get(&l.id) {
             return copy(local_place(self.env_local).deref().field(*i));
         }
@@ -1784,7 +1808,7 @@ impl Builder {
     }
 
     /// The checked type of an expression.
-    pub fn type_of(&self, x: &Expr) -> &Type {
+    pub fn type_of(&self, x: Ref<Expr>) -> Ref<Type> {
         if let Some(t) = self.body.types.get(&x.id) {
             return *t;
         }
@@ -1800,15 +1824,14 @@ impl Builder {
     fn analyze_captures(&mut self, root: &Node) {
         self.closure_caps = HashMap::new();
         let it = match root {
-            Node::Item(it) => it.clone(),
+            Node::Item(it) => *it,
             _ => return,
         };
-        let mut closures: Vec<&Expr> = Vec::new();
-        self.defer_closures = HashMap::new();
+        let mut closures: Vec<Ref<Expr>> = Vec::new();
+        let mut defer_closures: HashMap<u32, Ref<Expr>> = HashMap::new();
         let unit = self.ctx().unit;
         let fn_unit = self.ctx().func(Vec::new(), unit, "");
-        let mut defer_closures = self.defer_closures;
-        let body = self.body;
+        let mut body = self.body;
         walk::inspect_item(&it, |v| {
             match v {
                 Visit::Expr(x) => {
@@ -1817,7 +1840,7 @@ impl Builder {
                     }
                 }
                 Visit::Stmt(s) => {
-                    if let AStmt::Defer { x, .. } = s {
+                    if let AStmt::Defer { x, .. } = s.r() {
                         if let ExprKind::Block(blk) = &x.kind {
                             // defer { ... } runs the block later, like a
                             // closure.
@@ -1839,6 +1862,7 @@ impl Builder {
             }
             true
         });
+        self.defer_closures = defer_closures;
         for c in closures.iter() {
             let cbody = match &c.kind {
                 ExprKind::Closure { body, .. } => *body,
@@ -1855,14 +1879,14 @@ impl Builder {
                 true
             });
             let mut seen: HashMap<u32, bool> = HashMap::new();
-            let mut caps: Vec<&mut RLocal> = Vec::new();
-            let paths = self.info.res.paths;
+            let mut caps: Vec<Mut<RLocal>> = Vec::new();
+            let res = self.info.res;
             walk::inspect_expr(cbody, |v| {
                 if let Visit::Expr(x) = v {
                     if let ExprKind::Path(p) = &x.kind {
-                        if let Some(res) = paths.get(&p.id) {
-                            if res.kind == resolve::RES_LOCAL {
-                                let l = res.local.unwrap();
+                        if let Some(r) = res.paths.get(&p.id) {
+                            if r.kind == resolve::RES_LOCAL {
+                                let l = r.local.unwrap();
                                 if !inside.contains_key(&l.fn_node.id())
                                     && !seen.contains_key(&l.id)
                                 {

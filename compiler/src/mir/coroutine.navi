@@ -33,6 +33,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     mir::{build::*, visit::Rewriter, *},
     resolve,
     syntax::{
@@ -56,7 +57,7 @@ pub const STATE_SUSPENDED: i64 = 3;
 impl Builder {
     /// async { body } into dest: the body built as a function of its own,
     /// the value the state and the captures.
-    pub fn own_async(&mut self, x: &Expr, dest: Place) {
+    pub fn own_async(&mut self, x: Ref<Expr>, dest: Place) {
         let (body, at) = match &x.kind {
             ExprKind::Async { body, pos, .. } => (*body, *pos),
             _ => panic("not an async block"),
@@ -69,7 +70,7 @@ impl Builder {
         let vt = self.type_of(x);
         let out_ty = vt.el().ret.unwrap();
         let caps = self.own_captures(x);
-        let mut env_tys: Vec<&Type> = Vec::new();
+        let mut env_tys: Vec<Ref<Type>> = Vec::new();
         for c in caps.iter() {
             env_tys.push(match c.mode {
                 crate::mir::ownclosure::CAP_VALUE => c.ty,
@@ -81,22 +82,22 @@ impl Builder {
         let u32_ = self.ctx().int(types::U32);
         // (The value as built; transform adds what lives across
         // suspensions.)
-        let mut parts: Vec<&Type> = Vec::new();
+        let mut parts: Vec<Ref<Type>> = Vec::new();
         parts.push(u32_);
         parts.push(env_ty);
         let par = self.ctx().shared();
         let value_ty = self.ctx().tuple(parts.clone());
-        self.info.closure_envs.insert(x.id, value_ty, par);
+        self.info.closure_envs.m().insert(x.id, value_ty, par);
         let name =
             `${self.fn_.name}::{async#${self.p.closure_base + self.p.closures.len()}}`.to_string();
-        let f = new_func(name, None, self.fn_.owner, self.fn_.file);
+        let mut f = new_func(name, None, self.fn_.owner, self.fn_.file);
         f.closure = true;
         f.coroutine = Some((vt, at, is_fn));
         f.closure_id = x.id;
         f.captures = parts;
         self.p.closures.push(f);
         let cx_ty = self.context_ref_type();
-        let child = &mut Builder {
+        let mut child = Builder {
             p: self.p,
             info: self.info,
             body: self.body,
@@ -109,8 +110,8 @@ impl Builder {
             ldepth: 0,
             defer_scopes: Vec::new(),
             closure_node: Some(x),
-            closure_caps: self.closure_caps,
-            defer_closures: self.defer_closures,
+            closure_caps: self.closure_caps.clone(),
+            defer_closures: self.defer_closures.clone(),
             or_bound: None,
             own: true,
             drops: Vec::new(),
@@ -162,7 +163,7 @@ impl Builder {
     }
 
     // &mut Context.
-    pub fn context_ref_type(&mut self) -> &Type {
+    pub fn context_ref_type(&mut self) -> Ref<Type> {
         let c = self.info.lang_def("Context").unwrap();
         let ct = self.ctx().adt(c, Vec::new());
         self.ctx().reference(true, ct)
@@ -170,7 +171,7 @@ impl Builder {
 
     /// aw (x.await) into dest, in an async block's body (see the module's
     /// comment).
-    pub fn await_expr(&mut self, aw: &Expr, x: &Expr, pos: Pos, dest: Place) {
+    pub fn await_expr(&mut self, aw: Ref<Expr>, x: Ref<Expr>, pos: Pos, dest: Place) {
         let cx = match self.async_cx {
             Some(c) => c,
             // (Not in an async block: an error already.)
@@ -182,12 +183,12 @@ impl Builder {
         let ft = self.type_of(x);
         let out_ty = self.type_of(aw);
         let into_def = self.info.lang_def("IntoFuture").unwrap();
-        let tr = &TraitRef {
+        let tr = alloc(TraitRef {
             tdef: Some(into_def),
             self_ty: Some(ft),
             args: Vec::new(),
             bindings: Vec::new(),
-        };
+        });
         let pr = self
             .ctx()
             .proj(self.assoc_type("IntoFuture", "IntoFuture"), tr);
@@ -300,7 +301,7 @@ impl Builder {
 /// Whether d is std's pin::pin (Rust's pin!): made by the builder
 /// (Builder::pin_call), its argument's temporary extended as a borrowed
 /// one's.
-pub fn is_pin_fn(d: &resolve::Def) -> bool {
+pub fn is_pin_fn(d: Mut<resolve::Def>) -> bool {
     if !d.krate.is_std || d.name != "pin" {
         return false;
     }
@@ -316,7 +317,7 @@ impl Builder {
     /// pin::pin(arg) (x) into dest: arg's value in a temporary (extended as
     /// an extending &'s operand: Builder::extending), and a Pin of a &mut
     /// to it.
-    pub fn pin_call(&mut self, x: &Expr, arg: &Expr, dest: Place) {
+    pub fn pin_call(&mut self, x: Ref<Expr>, arg: Ref<Expr>, dest: Place) {
         let vt = self.type_of(arg);
         let tmp = if self.own && self.extend_refs.contains(&x.id) {
             self.extend = true;
@@ -344,14 +345,15 @@ impl Builder {
 }
 
 // Poll<t>.
-fn poll_type(info: &mut Info, t: &Type) -> &Type {
+fn poll_type(mut info: Mut<Info>, t: Ref<Type>) -> Ref<Type> {
     let mut args = Vec::new();
     args.push(t);
-    info.ctx.adt(info.lang_def("Poll").unwrap(), args)
+    let poll = info.lang_def("Poll").unwrap();
+    info.ctx.adt(poll, args)
 }
 
 // The index of Poll's variant name.
-fn poll_variant(info: &Info, name: &str) -> usize {
+fn poll_variant(info: Mut<Info>, name: &str) -> usize {
     let ai = info.adts[&info.lang_def("Poll").unwrap().id];
     let mut i = 0;
     while i < ai.variants.len() {
@@ -438,27 +440,27 @@ impl crate::mir::visit::Visitor for Uses {
 }
 
 fn stmt_uses(s: &Stmt) -> Uses {
-    let u = &mut Uses {
+    let mut u = Uses {
         used: Vec::new(),
         killed: Vec::new(),
         borrowed: Vec::new(),
     };
-    crate::mir::visit::walk_stmt(u, s);
-    *u
+    crate::mir::visit::walk_stmt(&mut u, s);
+    u
 }
 
 fn term_uses(t: &Term) -> Uses {
-    let u = &mut Uses {
+    let mut u = Uses {
         used: Vec::new(),
         killed: Vec::new(),
         borrowed: Vec::new(),
     };
-    crate::mir::visit::walk_term(u, t);
-    *u
+    crate::mir::visit::walk_term(&mut u, t);
+    u
 }
 
 // What the landing pad of block b uses (its places and flags).
-fn unwind_uses(f: &Func, b: usize) -> Vec<usize> {
+fn unwind_uses(f: Mut<Func>, b: usize) -> Vec<usize> {
     let mut out = Vec::new();
     for u in f.unwinds.iter() {
         if u.block == b {
@@ -479,7 +481,7 @@ fn unwind_uses(f: &Func, b: usize) -> Vec<usize> {
 }
 
 // Block b's transfer backwards: live (going out) made what lives going in.
-fn live_through(f: &Func, b: usize, live: &mut Bits) {
+fn live_through(f: Mut<Func>, b: usize, live: &mut Bits) {
     let blk = f.blocks[b];
     for l in unwind_uses(f, b).iter() {
         set(live, *l);
@@ -507,7 +509,7 @@ fn live_through(f: &Func, b: usize, live: &mut Bits) {
 // By suspension, by local: whether it must live in the future there (see
 // the module's comment): live after it, or borrowed (and not dead since)
 // at it.
-fn saved_locals(f: &Func, yields: &Vec<(usize, usize)>) -> Vec<Vec<bool>> {
+fn saved_locals(f: Mut<Func>, yields: &Vec<(usize, usize)>) -> Vec<Vec<bool>> {
     let n = f.locals.len();
     let nb = f.blocks.len();
     let mut preds: Vec<Vec<usize>> = Vec::new();
@@ -587,7 +589,7 @@ fn saved_locals(f: &Func, yields: &Vec<(usize, usize)>) -> Vec<Vec<bool>> {
 // none) whose storage may be needed at once, which therefore cannot share
 // it: as rustc's MaybeRequiresStorage, a local needs it from a write or a
 // borrow on until it is moved out whole, dropped or dead.
-fn storage_conflicts(f: &Func, var: &Vec<i64>) -> Vec<(usize, usize)> {
+fn storage_conflicts(f: Mut<Func>, var: &Vec<i64>) -> Vec<(usize, usize)> {
     let n = f.locals.len();
     let nb = f.blocks.len();
     let mut preds: Vec<Vec<usize>> = Vec::new();
@@ -640,27 +642,27 @@ fn storage_conflicts(f: &Func, var: &Vec<i64>) -> Vec<(usize, usize)> {
             }
             let blk = f.blocks[b];
             for s in blk.stmts.iter() {
-                let su = &mut StorageUses {
+                let mut su = StorageUses {
                     gen: Vec::new(),
                     kill: Vec::new(),
                 };
                 match s {
                     Stmt::StorageDead(l) => su.kill.push(*l),
-                    _ => crate::mir::visit::walk_stmt(su, s),
+                    _ => crate::mir::visit::walk_stmt(&mut su, s),
                 }
-                storage_step(&mut st, su, var, last, &mut seen, &mut out);
+                storage_step(&mut st, &su, var, last, &mut seen, &mut out);
             }
-            let su = &mut StorageUses {
+            let mut su = StorageUses {
                 gen: Vec::new(),
                 kill: Vec::new(),
             };
-            crate::mir::visit::walk_term(su, &blk.term);
+            crate::mir::visit::walk_term(&mut su, &blk.term);
             if let Term::Drop { place, .. } = &blk.term {
                 if place.proj.len() == 0 {
                     su.kill.push(place.local);
                 }
             }
-            storage_step(&mut st, su, var, last, &mut seen, &mut out);
+            storage_step(&mut st, &su, var, last, &mut seen, &mut out);
             if union(&mut outs[b], &st) {
                 changed = true;
             }
@@ -750,7 +752,7 @@ fn note_conflict(
     }
 }
 
-fn borrows_through(f: &Func, b: usize, st: &mut Bits) {
+fn borrows_through(f: Mut<Func>, b: usize, st: &mut Bits) {
     let blk = f.blocks[b];
     for s in blk.stmts.iter() {
         match s {
@@ -870,10 +872,10 @@ impl Rewriter for Saver {
 // Statements of block b: each place indexed by a local that lives in the
 // future gets it from a local of its own read just before (an index is a
 // local).
-fn split_indexes(f: &mut Func, slot: &Vec<i64>, usize_: &Type) {
+fn split_indexes(mut f: Mut<Func>, slot: &Vec<i64>, usize_: Ref<Type>) {
     let mut b = 0;
     while b < f.blocks.len() {
-        let blk = f.blocks[b];
+        let mut blk = f.blocks[b];
         let mut out: Vec<Stmt> = Vec::new();
         let mut pos: Vec<Pos> = Vec::new();
         let mut changed = false;
@@ -882,11 +884,11 @@ fn split_indexes(f: &mut Func, slot: &Vec<i64>, usize_: &Type) {
             let is_term = i == blk.stmts.len();
             let mut idx: Vec<usize> = Vec::new();
             {
-                let v = &mut IndexUses { out: Vec::new() };
+                let mut v = IndexUses { out: Vec::new() };
                 if is_term {
-                    crate::mir::visit::walk_term(v, &blk.term);
+                    crate::mir::visit::walk_term(&mut v, &blk.term);
                 } else {
-                    crate::mir::visit::walk_stmt(v, &blk.stmts[i]);
+                    crate::mir::visit::walk_stmt(&mut v, &blk.stmts[i]);
                 }
                 for l in v.out.iter() {
                     if slot[*l] >= 0 && !idx.contains(l) {
@@ -910,14 +912,14 @@ fn split_indexes(f: &mut Func, slot: &Vec<i64>, usize_: &Type) {
                 map.insert(*l, t);
                 changed = true;
             }
-            let rw = &mut Reindex { map };
+            let mut rw = Reindex { map };
             if is_term {
                 if rw.map.len() > 0 {
-                    blk.term = crate::mir::visit::rewrite_term(rw, &blk.term);
+                    blk.term = crate::mir::visit::rewrite_term(&mut rw, &blk.term);
                 }
             } else {
                 out.push(if rw.map.len() > 0 {
-                    crate::mir::visit::rewrite_stmt(rw, &blk.stmts[i])
+                    crate::mir::visit::rewrite_stmt(&mut rw, &blk.stmts[i])
                 } else {
                     blk.stmts[i].clone()
                 });
@@ -950,11 +952,11 @@ impl crate::mir::visit::Visitor for IndexUses {
 /// Ownership semantics, after drop elaboration: makes async block f's body
 /// its future's poll function, and the function dropping the future
 /// (f.coroutine_drop; see the module's comment).
-pub fn transform(p: &mut Program, f: &mut Func) {
+pub fn transform(p: Mut<Program>, mut f: Mut<Func>) {
     let (vt, at, is_fn) = f.coroutine.unwrap();
     let what = if is_fn { "`async fn`" } else { "`async block`" };
     let info = p.info;
-    let ctx = info.ctx;
+    let mut ctx = info.ctx;
     let bool_ = ctx.bool_;
     // The landing pads, on the locals (those living in the future are
     // dropped in it).
@@ -962,17 +964,19 @@ pub fn transform(p: &mut Program, f: &mut Func) {
     f.unwinds = crate::mir::movecheck::plan_unwinds(info, f);
     f.fill_pos();
     // The entry's block moves, for the dispatch on the state.
-    let entry = f.add_block(f.blocks[0].stmts.clone(), f.blocks[0].term.clone(), 0);
+    let stmts0 = f.blocks[0].stmts.clone();
+    let term0 = f.blocks[0].term.clone();
+    let entry = f.add_block(stmts0, term0, 0);
     f.stmt_pos[entry] = f.stmt_pos[0].clone();
     f.term_pos[entry] = f.term_pos[0];
     f.blocks[0].stmts = Vec::new();
     f.blocks[0].term = Term::Unreachable;
     f.stmt_pos[0] = Vec::new();
     {
-        let rt = &mut Retarget { from: 0, to: entry };
+        let mut rt = Retarget { from: 0, to: entry };
         let mut b = 1;
         while b < f.blocks.len() {
-            f.blocks[b].term = crate::mir::visit::rewrite_term(rt, &f.blocks[b].term);
+            f.blocks[b].term = crate::mir::visit::rewrite_term(&mut rt, &f.blocks[b].term);
             b += 1;
         }
         for u in f.unwinds.iter_mut() {
@@ -996,7 +1000,7 @@ pub fn transform(p: &mut Program, f: &mut Func) {
                 if c.kind == C_FN {
                     if let Some(r) = c.fn_ref {
                         if let Some(d) = r.def {
-                            if std::ptr::eq(d, yd) && *target >= 0 {
+                            if d.is_same(yd) && *target >= 0 {
                                 yields.push((b, *target as usize));
                             }
                         }
@@ -1078,7 +1082,7 @@ pub fn transform(p: &mut Program, f: &mut Func) {
     slot.resize(n, -1);
     let mut sub: Vec<i64> = Vec::new();
     sub.resize(n, -1);
-    let mut tys: Vec<&Type> = Vec::new();
+    let mut tys: Vec<Ref<Type>> = Vec::new();
     tys.push(st_ty);
     tys.push(f.locals[1].ty);
     slot[1] = 1;
@@ -1091,7 +1095,7 @@ pub fn transform(p: &mut Program, f: &mut Func) {
         l += 1;
     }
     let prefix = tys.len();
-    let mut vtys: Vec<Vec<&Type>> = Vec::new();
+    let mut vtys: Vec<Vec<Ref<Type>>> = Vec::new();
     vtys.resize(yields.len(), Vec::new());
     l = 3;
     while l < n {
@@ -1142,9 +1146,10 @@ pub fn transform(p: &mut Program, f: &mut Func) {
         }
     }
     info.closure_envs
+        .m()
         .insert(f.closure_id, value_ty, ctx.shared());
     // (Suspensions are not points that panic.)
-    let mut keep: Vec<&mut Unwind> = Vec::new();
+    let mut keep: Vec<Mut<Unwind>> = Vec::new();
     for u in f.unwinds.iter() {
         if !yields.iter().any(|y| y.0 == u.block) {
             keep.push(*u);
@@ -1156,16 +1161,18 @@ pub fn transform(p: &mut Program, f: &mut Func) {
     let mut bp = Vec::new();
     bp.push(proj(P_FIELD));
     bp.push(proj(P_DEREF));
-    let sv = &mut Saver {
+    let mut sv = Saver {
         slot: slot.clone(),
         sub: sub.clone(),
         base: Place { local: 1, proj: bp },
     };
-    rewrite_all(f, sv, true);
+    rewrite_all(f, &mut sv, true);
     // A landing pad's flags living in the future: read into locals before
     // the point.
-    for u in f.unwinds.iter_mut() {
-        let blk = f.blocks[u.block];
+    let mut ui = 0;
+    while ui < f.unwinds.len() {
+        let mut u = f.unwinds[ui];
+        let mut blk = f.blocks[u.block];
         let n = blk.stmts.len();
         let at = if n > 0 && stmt_panics(&blk.stmts[n - 1]) {
             n - 1
@@ -1193,6 +1200,7 @@ pub fn transform(p: &mut Program, f: &mut Func) {
             }
             di += 1;
         }
+        ui += 1;
     }
     let poll_ty = poll_type(info, out_ty);
     let state = sv.slot_place(0);
@@ -1202,7 +1210,7 @@ pub fn transform(p: &mut Program, f: &mut Func) {
     while b < f.blocks.len() {
         if let Term::Return = f.blocks[b].term {
             if b != 0 {
-                let blk = f.blocks[b];
+                let mut blk = f.blocks[b];
                 blk.stmts.push(Stmt::Assign {
                     place: state.clone(),
                     rv: Rvalue::Use(int_const(C_INT, STATE_RETURNED, st_ty)),
@@ -1221,7 +1229,7 @@ pub fn transform(p: &mut Program, f: &mut Func) {
     let pending = poll_variant(info, "Pending");
     let mut k = 0;
     while k < yields.len() {
-        let blk = f.blocks[yields[k].0];
+        let mut blk = f.blocks[yields[k].0];
         blk.stmts.push(Stmt::Assign {
             place: state.clone(),
             rv: Rvalue::Use(int_const(C_INT, STATE_SUSPENDED + k as i64, st_ty)),
@@ -1281,7 +1289,7 @@ pub fn transform(p: &mut Program, f: &mut Func) {
 
 // The type of the state of a future with n suspensions: u8 while it fits,
 // as rustc's.
-fn state_type(ctx: &mut types::Ctx, n: usize) -> &Type {
+fn state_type(ctx: Mut<types::Ctx>, n: usize) -> Ref<Type> {
     if n + (STATE_SUSPENDED as usize) <= 256 {
         ctx.int(types::U8)
     } else {
@@ -1291,10 +1299,10 @@ fn state_type(ctx: &mut types::Ctx, n: usize) -> &Type {
 
 // Each statement, terminator and landing pad of f rewritten by rw (saving:
 // the StorageLive and StorageDead of what lives in the future go).
-fn rewrite_all<R: Rewriter>(f: &mut Func, rw: &mut R, saving: bool) {
+fn rewrite_all<R: Rewriter>(mut f: Mut<Func>, rw: &mut R, saving: bool) {
     let mut b = 0;
     while b < f.blocks.len() {
-        let blk = f.blocks[b];
+        let mut blk = f.blocks[b];
         let mut out: Vec<Stmt> = Vec::new();
         let mut pos: Vec<Pos> = Vec::new();
         let mut i = 0;
@@ -1324,7 +1332,7 @@ fn rewrite_all<R: Rewriter>(f: &mut Func, rw: &mut R, saving: bool) {
             ds.push(UnwindDrop {
                 place: rw.place(&d.place),
                 flag: d.flag,
-                glue: d.glue,
+                glue: d.glue.clone(),
             });
         }
         u.drops = ds;
@@ -1332,7 +1340,7 @@ fn rewrite_all<R: Rewriter>(f: &mut Func, rw: &mut R, saving: bool) {
 }
 
 // A block making the state poisoned and going to target.
-fn resume_block(f: &mut Func, state: &Place, target: usize, st_ty: &Type) -> usize {
+fn resume_block(mut f: Mut<Func>, state: &Place, target: usize, st_ty: Ref<Type>) -> usize {
     let mut stmts = Vec::new();
     stmts.push(Stmt::Assign {
         place: state.clone(),
@@ -1342,7 +1350,7 @@ fn resume_block(f: &mut Func, state: &Place, target: usize, st_ty: &Type) -> usi
 }
 
 // A block panicking with msg (at: the async block).
-fn panic_block(f: &mut Func, msg: &str, at: Pos, bool_: &Type) -> usize {
+fn panic_block(mut f: Mut<Func>, msg: &str, at: Pos, bool_: Ref<Type>) -> usize {
     let dead = f.add_block(Vec::new(), Term::Unreachable, 0);
     f.add_block(
         Vec::new(),
@@ -1361,17 +1369,17 @@ fn panic_block(f: &mut Func, msg: &str, at: Pos, bool_: &Type) -> usize {
 // state, its environment (not started) or what a suspension's landing pad
 // drops (pads, on the locals; slot: where they live in the future).
 fn drop_func(
-    p: &mut Program,
-    f: &Func,
-    vt: &Type,
+    mut p: Mut<Program>,
+    f: Mut<Func>,
+    vt: Ref<Type>,
     slot: &Vec<i64>,
     sub: &Vec<i64>,
     pads: &Vec<Vec<UnwindDrop>>,
-) -> &mut Func {
-    let ctx = p.info.ctx;
+) -> Mut<Func> {
+    let mut ctx = p.info.ctx;
     let st_ty = state_type(ctx, pads.len());
     let bool_ = ctx.bool_;
-    let d = new_func(`${f.name}::{drop}`.to_string(), None, f.owner, f.file);
+    let mut d = new_func(`${f.name}::{drop}`.to_string(), None, f.owner, f.file);
     d.closure = true;
     d.closure_id = f.closure_id;
     d.add_local(ctx.unit, "", 0);
@@ -1379,7 +1387,7 @@ fn drop_func(
     d.nargs = 1;
     let mut bp = Vec::new();
     bp.push(proj(P_DEREF));
-    let sv = &mut Saver {
+    let mut sv = Saver {
         slot: slot.clone(),
         sub: sub.clone(),
         base: Place { local: 1, proj: bp },

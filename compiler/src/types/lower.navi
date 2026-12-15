@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Crate, Def, Node},
     syntax::{
         ast,
@@ -15,40 +16,41 @@ use crate::{
 /// The context for lowering type syntax.
 /// Env values are copied (shallowly) when passed: copies share the
 /// impl_arg/impl_ret lists, like the Go pointers they stand for.
+#[derive(Copy, Clone)]
 pub struct Env {
-    pub file: Option<&File>,
-    pub krate: &mut Crate,
-    pub gen: &mut Generics,
+    pub file: Option<Ref<File>>,
+    pub krate: Mut<Crate>,
+    pub gen: Mut<Generics>,
     /// What Self means here (impl self type, trait Self, or none).
-    pub self_ty: Option<&Type>,
+    pub self_ty: Option<Ref<Type>>,
     /// The trait an impl implements, for Self::Name in trait impls.
-    pub impl_trait: Option<&TraitRef>,
+    pub impl_trait: Option<Ref<TraitRef>>,
     /// For trait items: the trait, so that Self::Name finds its assoc types.
-    pub trait_owner: Option<&mut Def>,
+    pub trait_owner: Option<Mut<Def>>,
     /// The generics syntax in scope (innermost last), used to find the
     /// bounds of a parameter for T::Name shorthand.
-    pub ast_gen: Vec<Option<&mut ast::Generics>>,
+    pub ast_gen: Mut<Vec<Option<Mut<ast::Generics>>>>,
     /// Where impl Trait is allowed and what it becomes.
-    pub fn_def: Option<&mut Def>,
-    pub impl_arg: Option<Vec<&mut TypeParam>>,
-    pub impl_ret: Option<Vec<&Type>>,
-    pub impl_note: String,
+    pub fn_def: Option<Mut<Def>>,
+    pub impl_arg: Option<Mut<Vec<Mut<TypeParam>>>>,
+    pub impl_ret: Option<Mut<Vec<Ref<Type>>>>,
+    pub impl_note: &'static str,
     /// In a function body: its inference table, a `_` anywhere in a type
     /// becoming a fresh variable (`Vec<_>`, `(i32, _)`). None in an item's
     /// signature, where `_` is an error (as Rust's).
-    pub holes: Option<&mut Infer>,
+    pub holes: Option<Mut<Infer>>,
     /// Whether the lowered type has regions and what a lifetime not
     /// written is (RM_*; docs/ownership.md, B3): RM_NONE, the type checker's
     /// and old semantics', makes none.
     pub regions: u8,
     /// The for<...> binders around (innermost first).
-    pub binders: Option<&mut Binder>,
+    pub binders: Option<Mut<Binder>>,
     /// The regions met so far in a function's parameters (with the binder
     /// level each was made at), for the elision of its result's.
-    pub seen: Option<&mut Vec<(&Type, i32)>>,
+    pub seen: Option<Mut<Vec<(Ref<Type>, i32)>>>,
     /// RM_OUTPUT: what a lifetime not written is (and its binder level);
     /// None: an error.
-    pub elided: Option<(&Type, i32)>,
+    pub elided: Option<(Ref<Type>, i32)>,
 }
 
 /// No regions.
@@ -74,10 +76,10 @@ pub struct Binder {
     pub anon: i32,
     /// How many binders are around it, it included.
     pub level: i32,
-    pub outer: Option<&mut Binder>,
+    pub outer: Option<Mut<Binder>>,
 }
 
-pub fn new_env(file: Option<&File>, krate: &mut Crate, gen: &mut Generics) -> Env {
+pub fn new_env(file: Option<Ref<File>>, krate: Mut<Crate>, gen: Mut<Generics>) -> Env {
     Env {
         file,
         krate,
@@ -85,11 +87,11 @@ pub fn new_env(file: Option<&File>, krate: &mut Crate, gen: &mut Generics) -> En
         self_ty: None,
         impl_trait: None,
         trait_owner: None,
-        ast_gen: Vec::new(),
+        ast_gen: alloc_mut(Vec::new()),
         fn_def: None,
         impl_arg: None,
         impl_ret: None,
-        impl_note: String::new(),
+        impl_note: "",
         holes: None,
         regions: RM_NONE,
         binders: None,
@@ -116,12 +118,12 @@ impl Env {
             Some(b) => b.level + 1,
             None => 1,
         };
-        n.binders = Some(&mut Binder {
+        n.binders = Some(alloc_mut(Binder {
             names,
             anon: 0,
             level,
             outer: self.binders,
-        });
+        }));
         n
     }
 
@@ -134,29 +136,29 @@ impl Env {
     }
 
     /// A copy where impl Trait is not allowed (with the reason).
-    pub fn no_impl(self, note: &str) -> Env {
+    pub fn no_impl(self, note: &'static str) -> Env {
         let mut n = self;
         n.impl_arg = None;
         n.impl_ret = None;
-        n.impl_note = note.to_string();
+        n.impl_note = note;
         n
     }
 }
 
 /// A predicate of trait reference tr (lowered in e: with regions, kept as
 /// rtrait_ref with ownership semantics).
-pub fn new_pred(e: Env, tr: &TraitRef) -> &Pred {
-    &Pred {
+pub fn new_pred(e: Env, tr: Ref<TraitRef>) -> Ref<Pred> {
+    alloc(Pred {
         trait_ref: erase_trait_ref(tr),
         rtrait_ref: if e.krate.ownership { Some(tr) } else { None },
-    }
+    })
 }
 
-pub fn plural(n: usize) -> &str {
+pub fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-pub fn pad_err(ctx: &Ctx, n: usize) -> Vec<&Type> {
+pub fn pad_err(ctx: Mut<Ctx>, n: usize) -> Vec<Ref<Type>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < n {
@@ -167,11 +169,11 @@ pub fn pad_err(ctx: &Ctx, n: usize) -> Vec<&Type> {
 }
 
 /// A substitution of type parameters (keyed by definition id).
-pub type ParamMap = HashMap<u32, &Type>;
+pub type ParamMap = HashMap<u32, Ref<Type>>;
 
 /// Maps the parameters of g to args (region arguments, first, to its
 /// lifetime parameters).
-pub fn param_map(g: Option<&mut Generics>, args: &Vec<&Type>) -> ParamMap {
+pub fn param_map(g: Option<Mut<Generics>>, args: &Vec<Ref<Type>>) -> ParamMap {
     let mut m: ParamMap = HashMap::new();
     if let Some(gen) = g {
         let mut r = 0;
@@ -192,7 +194,12 @@ pub fn param_map(g: Option<&mut Generics>, args: &Vec<&Type>) -> ParamMap {
 
 /// Replaces type parameters in t according to m, and the Self parameter of
 /// traits by self_ty (when present).
-pub fn subst(ctx: &mut Ctx, t: &Type, m: &ParamMap, self_ty: Option<&Type>) -> &Type {
+pub fn subst(
+    mut ctx: Mut<Ctx>,
+    t: Ref<Type>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+) -> Ref<Type> {
     if m.len() == 0 && self_ty.is_none() {
         return t;
     }
@@ -282,11 +289,11 @@ pub fn subst(ctx: &mut Ctx, t: &Type, m: &ParamMap, self_ty: Option<&Type>) -> &
 }
 
 pub fn subst_list(
-    ctx: &mut Ctx,
-    ts: &Vec<&Type>,
+    ctx: Mut<Ctx>,
+    ts: &Vec<Ref<Type>>,
     m: &ParamMap,
-    self_ty: Option<&Type>,
-) -> Vec<&Type> {
+    self_ty: Option<Ref<Type>>,
+) -> Vec<Ref<Type>> {
     let mut out = Vec::new();
     for x in ts.iter() {
         out.push(subst(ctx, *x, m, self_ty));
@@ -295,11 +302,11 @@ pub fn subst_list(
 }
 
 fn subst_bounds(
-    ctx: &mut Ctx,
-    bs: &Vec<&TraitRef>,
+    ctx: Mut<Ctx>,
+    bs: &Vec<Ref<TraitRef>>,
     m: &ParamMap,
-    self_ty: Option<&Type>,
-) -> Vec<&TraitRef> {
+    self_ty: Option<Ref<Type>>,
+) -> Vec<Ref<TraitRef>> {
     let mut out = Vec::new();
     for b in bs.iter() {
         out.push(subst_trait_ref(ctx, *b, m, self_ty));
@@ -308,11 +315,11 @@ fn subst_bounds(
 }
 
 pub fn subst_opt(
-    ctx: &mut Ctx,
-    t: Option<&Type>,
+    ctx: Mut<Ctx>,
+    t: Option<Ref<Type>>,
     m: &ParamMap,
-    self_ty: Option<&Type>,
-) -> Option<&Type> {
+    self_ty: Option<Ref<Type>>,
+) -> Option<Ref<Type>> {
     match t {
         Some(x) => Some(subst(ctx, x, m, self_ty)),
         None => None,
@@ -321,11 +328,11 @@ pub fn subst_opt(
 
 /// Substitutes inside a trait reference.
 pub fn subst_trait_ref(
-    ctx: &mut Ctx,
-    tr: &TraitRef,
+    ctx: Mut<Ctx>,
+    tr: Ref<TraitRef>,
     m: &ParamMap,
-    self_ty: Option<&Type>,
-) -> &TraitRef {
+    self_ty: Option<Ref<Type>>,
+) -> Ref<TraitRef> {
     let s = subst_opt(ctx, tr.self_ty, m, self_ty);
     let args = subst_list(ctx, &tr.args, m, self_ty);
     let mut bindings = Vec::new();
@@ -336,12 +343,12 @@ pub fn subst_trait_ref(
             ty: subst(ctx, b.ty, m, self_ty),
         });
     }
-    &TraitRef {
+    alloc(TraitRef {
         tdef: Some(tr.trait_def()),
         self_ty: s,
         args,
         bindings,
-    }
+    })
 }
 
 /// t rebuilt with f applied at every type in it, outermost first: where f
@@ -349,7 +356,11 @@ pub fn subst_trait_ref(
 /// parts are folded. (The one structural walk that rebuilds: every kind of
 /// type, trait references' arguments and bindings included. subst keeps
 /// its own copy: it is called very often.)
-fn fold_type_dyn(ctx: &mut Ctx, t: &Type, f: &mut dyn FnMut(&Type) -> Option<&Type>) -> &Type {
+fn fold_type_dyn(
+    mut ctx: Mut<Ctx>,
+    t: Ref<Type>,
+    f: &mut dyn FnMut(Ref<Type>) -> Option<Ref<Type>>,
+) -> Ref<Type> {
     if let Some(r) = f(t) {
         return r;
     }
@@ -424,10 +435,10 @@ fn fold_type_dyn(ctx: &mut Ctx, t: &Type, f: &mut dyn FnMut(&Type) -> Option<&Ty
 }
 
 fn fold_list(
-    ctx: &mut Ctx,
-    ts: &Vec<&Type>,
-    f: &mut dyn FnMut(&Type) -> Option<&Type>,
-) -> Vec<&Type> {
+    ctx: Mut<Ctx>,
+    ts: &Vec<Ref<Type>>,
+    f: &mut dyn FnMut(Ref<Type>) -> Option<Ref<Type>>,
+) -> Vec<Ref<Type>> {
     let mut out = Vec::with_capacity(ts.len());
     for x in ts.iter() {
         out.push(fold_type_dyn(ctx, *x, f));
@@ -436,10 +447,10 @@ fn fold_list(
 }
 
 fn fold_bounds(
-    ctx: &mut Ctx,
-    bs: &Vec<&TraitRef>,
-    f: &mut dyn FnMut(&Type) -> Option<&Type>,
-) -> Vec<&TraitRef> {
+    ctx: Mut<Ctx>,
+    bs: &Vec<Ref<TraitRef>>,
+    f: &mut dyn FnMut(Ref<Type>) -> Option<Ref<Type>>,
+) -> Vec<Ref<TraitRef>> {
     let mut out = Vec::with_capacity(bs.len());
     for b in bs.iter() {
         out.push(fold_trait_ref_dyn(ctx, *b, f));
@@ -449,10 +460,10 @@ fn fold_bounds(
 
 /// fold_type inside a trait reference (its Self, arguments and bindings).
 fn fold_trait_ref_dyn(
-    ctx: &mut Ctx,
-    tr: &TraitRef,
-    f: &mut dyn FnMut(&Type) -> Option<&Type>,
-) -> &TraitRef {
+    ctx: Mut<Ctx>,
+    tr: Ref<TraitRef>,
+    f: &mut dyn FnMut(Ref<Type>) -> Option<Ref<Type>>,
+) -> Ref<TraitRef> {
     let s = match tr.self_ty {
         Some(x) => Some(fold_type_dyn(ctx, x, f)),
         None => None,
@@ -466,22 +477,22 @@ fn fold_trait_ref_dyn(
             ty: fold_type_dyn(ctx, b.ty, f),
         });
     }
-    &TraitRef {
+    alloc(TraitRef {
         tdef: Some(tr.trait_def()),
         self_ty: s,
         args,
         bindings,
-    }
+    })
 }
 
 /// Reports whether t contains the Self parameter of a trait.
-pub fn mentions_self(t: &Type) -> bool {
+pub fn mentions_self(t: Ref<Type>) -> bool {
     mentions(t, K_PARAM, true)
 }
 
 /// Whether t (or a type nested in it) has kind k (and, for K_PARAM with
 /// self_only, is Self). Called very often: no closure, no allocation.
-pub fn mentions(t: &Type, k: Kind, self_only: bool) -> bool {
+pub fn mentions(t: Ref<Type>, k: Kind, self_only: bool) -> bool {
     if t.kind == k && (!self_only || t.is_self) {
         return true;
     }
@@ -533,7 +544,7 @@ pub fn mentions(t: &Type, k: Kind, self_only: bool) -> bool {
     }
 }
 
-fn mentions_any(ts: &Vec<&Type>, k: Kind, self_only: bool) -> bool {
+fn mentions_any(ts: &Vec<Ref<Type>>, k: Kind, self_only: bool) -> bool {
     for t in ts.iter() {
         if mentions(*t, k, self_only) {
             return true;
@@ -543,7 +554,7 @@ fn mentions_any(ts: &Vec<&Type>, k: Kind, self_only: bool) -> bool {
 }
 
 // visit, f called through a reference.
-fn visit_dyn(t: &Type, f: &mut dyn FnMut(&Type)) {
+fn visit_dyn(t: Ref<Type>, f: &mut dyn FnMut(Ref<Type>)) {
     f(t);
     match t.kind {
         K_REF | K_PTR | K_SLICE => visit_dyn(t.el(), f),
@@ -609,14 +620,14 @@ fn visit_dyn(t: &Type, f: &mut dyn FnMut(&Type)) {
 }
 
 // Whether trait d says Self: 'static (trait Any: 'static).
-fn static_trait(d: Option<&mut resolve::Def>) -> bool {
+fn static_trait(d: Option<Mut<resolve::Def>>) -> bool {
     let d = match d {
         Some(d) => d,
         None => return false,
     };
-    if let resolve::Node::Item(ast::Item::Trait(t)) = &d.node {
+    if let resolve::Node::Item(ast::Item::Trait(t)) = d.node {
         for b in t.supers.iter() {
-            if let ast::Bound::Lifetime(l) = *b {
+            if let ast::Bound::Lifetime(l) = b.r() {
                 if l.value == "static" {
                     return true;
                 }
@@ -628,7 +639,7 @@ fn static_trait(d: Option<&mut resolve::Def>) -> bool {
 
 impl Collector {
     /// Converts type syntax into a Type.
-    pub fn lower_type(&mut self, e: Env, t: &ast::Type) -> &Type {
+    pub fn lower_type(&mut self, e: Env, t: Ref<ast::Type>) -> Ref<Type> {
         match &t.kind {
             TypeKind::Path(p) => self.lower_path_type(e, *p),
             TypeKind::Ref {
@@ -696,11 +707,11 @@ impl Collector {
                 // elision rules among them.
                 let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
                 let inner = e.no_impl("function pointer types").bind(names);
-                let mut seen: Vec<(&Type, i32)> = Vec::new();
+                let seen: Mut<Vec<(Ref<Type>, i32)>> = alloc_mut(Vec::new());
                 let mut pe = inner;
                 if inner.regions != RM_NONE {
                     pe.regions = RM_BOUND;
-                    pe.seen = Some(&mut seen);
+                    pe.seen = Some(seen);
                 }
                 let mut ps = Vec::new();
                 for p in params.iter() {
@@ -708,7 +719,7 @@ impl Collector {
                 }
                 let ret = match result {
                     Some(r) => {
-                        let re = self.output_env(inner, &seen, None);
+                        let re = self.output_env(inner, seen.r(), None);
                         self.lower_type(re, *r)
                     }
                     None => self.ctx().unit,
@@ -729,7 +740,7 @@ impl Collector {
                 self.ctx().const_val(n)
             }
             TypeKind::Infer(pos) => {
-                if let Some(inf) = e.holes {
+                if let Some(mut inf) = e.holes {
                     return inf.fresh();
                 }
                 self.errorf(
@@ -748,13 +759,13 @@ impl Collector {
         &mut self,
         e: Env,
         pos: Pos,
-        bounds: &Vec<&ast::Bound>,
-        outer: Option<&Type>,
-    ) -> &Type {
+        bounds: &Vec<Ref<ast::Bound>>,
+        outer: Option<Ref<Type>>,
+    ) -> Ref<Type> {
         let mut bs = Vec::new();
-        let mut region: Option<&Type> = None;
+        let mut region: Option<Ref<Type>> = None;
         for b in bounds.iter() {
-            match *b {
+            match b.r() {
                 ast::Bound::Trait {
                     binder,
                     maybe: false,
@@ -799,7 +810,12 @@ impl Collector {
 
     /// The region of a lifetime written (l) or left out (None, or '_), as
     /// e.regions says; None with no regions. pos: where it is (or would be).
-    pub fn lower_region(&mut self, e: Env, l: Option<&ast::Name>, pos: Pos) -> Option<&Type> {
+    pub fn lower_region(
+        &mut self,
+        e: Env,
+        l: Option<Ref<ast::Name>>,
+        pos: Pos,
+    ) -> Option<Ref<Type>> {
         if e.regions == RM_NONE {
             return None;
         }
@@ -822,7 +838,7 @@ impl Collector {
     // A lifetime by name: bound by a binder around (de Bruijn), else a
     // parameter of the item or its parents. (resolve reported the
     // undeclared.)
-    fn named_region(&mut self, e: Env, n: &ast::Name) -> Option<&Type> {
+    fn named_region(&mut self, e: Env, n: Ref<ast::Name>) -> Option<Ref<Type>> {
         let mut depth = 0;
         let mut b = e.binders;
         while let Some(bd) = b {
@@ -849,7 +865,7 @@ impl Collector {
     }
 
     // A lifetime left out (or written '_: underscore).
-    fn elided_region(&mut self, e: Env, underscore: bool, pos: Pos) -> Option<&Type> {
+    fn elided_region(&mut self, mut e: Env, underscore: bool, pos: Pos) -> Option<Ref<Type>> {
         match e.regions {
             RM_FRESH => {
                 // A new anonymous parameter, named by number as rustc's
@@ -877,7 +893,7 @@ impl Collector {
                 Some(self.ctx().region_param(d))
             }
             RM_BOUND => match e.binders {
-                Some(b) => {
+                Some(mut b) => {
                     let i = b.names.len() as i32 + b.anon;
                     b.anon += 1;
                     Some(self.ctx().region_bound(0, i))
@@ -919,8 +935,8 @@ impl Collector {
     pub fn output_env(
         &mut self,
         e: Env,
-        seen: &Vec<(&Type, i32)>,
-        self_region: Option<(&Type, i32)>,
+        seen: &Vec<(Ref<Type>, i32)>,
+        self_region: Option<(Ref<Type>, i32)>,
     ) -> Env {
         let mut re = e;
         if e.regions == RM_NONE {
@@ -941,14 +957,14 @@ impl Collector {
         re
     }
 
-    pub fn lower_opt_type(&mut self, e: Env, t: Option<&ast::Type>) -> &Type {
+    pub fn lower_opt_type(&mut self, e: Env, t: Option<Ref<ast::Type>>) -> Ref<Type> {
         match t {
             Some(x) => self.lower_type(e, x),
             None => self.ctx().unit,
         }
     }
 
-    fn lower_impl_trait(&mut self, e: Env, t: &ast::Type) -> &Type {
+    fn lower_impl_trait(&mut self, mut e: Env, t: Ref<ast::Type>) -> Ref<Type> {
         let bounds = match &t.kind {
             TypeKind::Impl { bounds, .. } => bounds.clone(),
             _ => Vec::new(),
@@ -963,11 +979,11 @@ impl Collector {
                 e.file,
                 t.pos(),
             );
-            let p = &mut TypeParam {
+            let p = alloc_mut(TypeParam {
                 def,
                 ty: self.ctx().param(def),
                 default: None,
-            };
+            });
             list.push(p);
             self.sealed("param_owner");
             self.param_owner.insert(def.id, e.gen);
@@ -976,24 +992,25 @@ impl Collector {
                     binder,
                     maybe: false,
                     path,
-                } = *b
-                else {
+                } = b.r() else {
                     continue;
                 };
                 let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
                 if let Some(tr) = self.lower_trait_ref(e.bind(names), *path, Some(p.ty)) {
-                    e.gen.preds.push(new_pred(e, tr));
+                    let pred = new_pred(e, tr);
+                    e.gen.preds.push(pred);
                 }
             }
             // (Ownership semantics: Sized unless ?Sized, as a named one.)
-            let relaxed = bounds.iter().any(|b| match *b {
+            let relaxed = bounds.iter().any(|b| match b.r() {
                 ast::Bound::Trait { maybe: true, .. } => true,
                 _ => false,
             });
             if e.krate.ownership && !relaxed {
                 if let Some(sized) = self.info.lang_def("Sized") {
                     let tr = trait_ref(sized, Some(p.ty), Vec::new());
-                    e.gen.preds.push(new_pred(e, tr));
+                    let pred = new_pred(e, tr);
+                    e.gen.preds.push(pred);
                 }
             }
             return p.ty;
@@ -1005,8 +1022,7 @@ impl Collector {
                     binder,
                     maybe: false,
                     path,
-                } = *b
-                else {
+                } = b.r() else {
                     continue;
                 };
                 let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
@@ -1020,7 +1036,7 @@ impl Collector {
             // The opaque type carries the function's generic parameters
             // (calls substitute them), and for a trait method Self first:
             // each impl's method decides the type (see Info::hidden_of).
-            let mut args: Vec<&Type> = Vec::new();
+            let mut args: Vec<Ref<Type>> = Vec::new();
             if in_trait {
                 if let Some(s) = e.self_ty {
                     args.push(s);
@@ -1034,9 +1050,9 @@ impl Collector {
             return o;
         }
         let place = if e.impl_note.len() == 0 {
-            "this position".to_string()
+            "this position"
         } else {
-            e.impl_note.clone()
+            e.impl_note
         };
         self.errorf(
             e.file,
@@ -1048,7 +1064,7 @@ impl Collector {
     }
 
     /// Lowers a named type.
-    fn lower_path_type(&mut self, e: Env, p: &ast::Path) -> &Type {
+    fn lower_path_type(&mut self, e: Env, p: Ref<ast::Path>) -> Ref<Type> {
         let res = match self.info.res.paths.get(&p.id) {
             Some(r) => r.clone(),
             None => return self.ctx().err,
@@ -1061,7 +1077,7 @@ impl Collector {
             return self.lower_qualified(e, p);
         }
         let last = p.segments[p.segments.len() - 1 - res.rest.len()];
-        let base: &Type = match res.kind {
+        let base: Ref<Type> = match res.kind {
             resolve::RES_PRIM => {
                 let b = self.prim(res.prim.as_str());
                 if let Some(a) = last.args {
@@ -1141,7 +1157,7 @@ impl Collector {
     }
 
     /// Lowers <T as Trait>::Name.
-    fn lower_qualified(&mut self, e: Env, p: &ast::Path) -> &Type {
+    fn lower_qualified(&mut self, e: Env, p: Ref<ast::Path>) -> Ref<Type> {
         if p.segments.len() != 1 {
             self.errorf(
                 e.file,
@@ -1194,12 +1210,18 @@ impl Collector {
 
     /// Resolves Base::Name where Base is a type parameter or Self: the
     /// trait is found among the bounds of the parameter.
-    fn assoc_shorthand(&mut self, e: Env, base: &Type, seg: &ast::PathSegment, pos: Pos) -> &Type {
+    fn assoc_shorthand(
+        &mut self,
+        e: Env,
+        base: Ref<Type>,
+        seg: Ref<ast::PathSegment>,
+        pos: Pos,
+    ) -> Ref<Type> {
         let name = seg.name.value.clone();
         if base.kind == K_ERROR {
             return base;
         }
-        let mut candidates: Vec<&TraitRef> = Vec::new();
+        let mut candidates: Vec<Ref<TraitRef>> = Vec::new();
         if base.kind == K_PARAM && base.is_self {
             // Self inside a trait: the trait itself (and its supertraits).
             candidates.push(self.self_trait_ref(base.d()));
@@ -1216,7 +1238,7 @@ impl Collector {
             );
             return self.ctx().err;
         }
-        let mut hits: Vec<(&mut Def, &TraitRef)> = Vec::new();
+        let mut hits: Vec<(Mut<Def>, Ref<TraitRef>)> = Vec::new();
         let mut seen: HashMap<u32, bool> = HashMap::new();
         for tr in candidates.iter() {
             for sup in self.supertraits(*tr).iter() {
@@ -1255,7 +1277,7 @@ impl Collector {
 
     /// The trait bounds of a type parameter declared in the generics syntax
     /// in scope (bounds on the parameter and where clauses).
-    fn param_bounds(&mut self, e: Env, param: &Type) -> Vec<&TraitRef> {
+    fn param_bounds(&mut self, e: Env, param: Ref<Type>) -> Vec<Ref<TraitRef>> {
         let mut out = Vec::new();
         for og in e.ast_gen.iter() {
             let g = match *og {
@@ -1281,8 +1303,7 @@ impl Collector {
                     ty: wty,
                     bounds: wbounds,
                     ..
-                } = *wp
-                else {
+                } = wp.r() else {
                     continue;
                 };
                 let pp = match &wty.kind {
@@ -1318,9 +1339,9 @@ impl Collector {
     pub fn lower_trait_ref_quiet(
         &mut self,
         e: Env,
-        p: &ast::Path,
-        self_ty: Option<&Type>,
-    ) -> Option<&TraitRef> {
+        p: Ref<ast::Path>,
+        self_ty: Option<Ref<Type>>,
+    ) -> Option<Ref<TraitRef>> {
         self.quiet += 1;
         let r = self.lower_trait_ref(e, p, self_ty);
         self.quiet -= 1;
@@ -1332,9 +1353,9 @@ impl Collector {
     pub fn lower_trait_ref(
         &mut self,
         e: Env,
-        p: &ast::Path,
-        self_ty: Option<&Type>,
-    ) -> Option<&TraitRef> {
+        p: Ref<ast::Path>,
+        self_ty: Option<Ref<Type>>,
+    ) -> Option<Ref<TraitRef>> {
         let res = match self.info.res.paths.get(&p.id) {
             Some(r) => r.clone(),
             None => return None,
@@ -1357,11 +1378,11 @@ impl Collector {
             Some(ga) => ga.paren,
             None => false,
         };
-        let mut seen: Vec<(&Type, i32)> = Vec::new();
+        let seen: Mut<Vec<(Ref<Type>, i32)>> = alloc_mut(Vec::new());
         let mut ae = e;
         if paren && e.regions != RM_NONE && e.binders.is_some() {
             ae.regions = RM_BOUND;
-            ae.seen = Some(&mut seen);
+            ae.seen = Some(seen);
         }
         let args = self.lower_generic_args(
             ae,
@@ -1372,20 +1393,21 @@ impl Collector {
             p.pos(),
         );
         let be = if paren && ae.regions == RM_BOUND {
-            self.output_env(e, &seen, None)
+            self.output_env(e, seen.r(), None)
         } else {
             e
         };
-        let tr = &mut TraitRef {
+        let mut tr = alloc_mut(TraitRef {
             tdef: Some(trait_def),
             self_ty,
             args,
             bindings: Vec::new(),
-        };
+        });
         if let Some(ga) = last.args {
             for b in ga.bindings.iter() {
                 let ty = self.lower_type(be.no_impl("associated type bindings"), b.ty);
-                let assoc = match self.find_assoc_type_in_supers(tr, b.name.value.as_str()) {
+                let assoc = match self.find_assoc_type_in_supers(tr.as_ref(), b.name.value.as_str())
+                {
                     Some(a) => a,
                     None => {
                         self.errorf(
@@ -1413,7 +1435,7 @@ impl Collector {
                 });
             }
         }
-        Some(tr)
+        Some(tr.as_ref())
     }
 
     /// Lowers the generic arguments for an item with generics g, filling in
@@ -1421,22 +1443,22 @@ impl Collector {
     pub fn lower_generic_args(
         &mut self,
         e: Env,
-        d: &mut Def,
-        g: Option<&mut Generics>,
-        args: Option<&ast::GenericArgs>,
-        self_ty: Option<&Type>,
+        d: Mut<Def>,
+        g: Option<Mut<Generics>>,
+        args: Option<Ref<ast::GenericArgs>>,
+        self_ty: Option<Ref<Type>>,
         pos: Pos,
-    ) -> Vec<&Type> {
+    ) -> Vec<Ref<Type>> {
         let nl = match g {
             Some(x) => x.lifetimes.len(),
             None => 0,
         };
         let regions = self.region_args(e, d, nl, args, pos);
-        let params: Vec<&mut TypeParam> = match g {
+        let params: Vec<Mut<TypeParam>> = match g {
             Some(x) => x.params.clone(),
             None => Vec::new(),
         };
-        let mut given: Vec<&Type> = Vec::new();
+        let mut given: Vec<Ref<Type>> = Vec::new();
         if let Some(ga) = args {
             // (impl Trait is allowed nested in them where it is allowed
             // at all, as Rust's: Vec<impl Display> as a parameter or a
@@ -1457,7 +1479,7 @@ impl Collector {
             self.errorf(e.file, pos, `${kind} ${d.name} takes ${params.len()} generic argument${plural(params.len())} but ${given.len()} were supplied`.to_string());
             return pad_err(self.ctx(), params.len());
         }
-        let mut out: Vec<&Type> = regions;
+        let mut out: Vec<Ref<Type>> = regions;
         let mut m: ParamMap = HashMap::new();
         let mut i = 0;
         while i < params.len() {
@@ -1495,16 +1517,16 @@ impl Collector {
     fn region_args(
         &mut self,
         e: Env,
-        d: &Def,
+        d: Mut<Def>,
         nl: usize,
-        args: Option<&ast::GenericArgs>,
+        args: Option<Ref<ast::GenericArgs>>,
         pos: Pos,
-    ) -> Vec<&Type> {
-        let mut out: Vec<&Type> = Vec::new();
+    ) -> Vec<Ref<Type>> {
+        let mut out: Vec<Ref<Type>> = Vec::new();
         if !e.krate.ownership {
             return out;
         }
-        let written: Vec<&ast::Name> = match args {
+        let written: Vec<Ref<ast::Name>> = match args {
             Some(ga) => ga.lifetimes.clone(),
             None => Vec::new(),
         };
@@ -1539,10 +1561,10 @@ impl Collector {
     /// known).
     pub fn assoc_const_len(
         &mut self,
-        x: &ast::Expr,
-        self_ty: Option<&Type>,
-        preds: &Vec<&TraitRef>,
-    ) -> Option<&Type> {
+        x: Ref<ast::Expr>,
+        self_ty: Option<Ref<Type>>,
+        preds: &Vec<Ref<TraitRef>>,
+    ) -> Option<Ref<Type>> {
         let p = match &x.kind {
             ast::ExprKind::Path(p) => *p,
             ast::ExprKind::Block(b) => {
@@ -1553,7 +1575,7 @@ impl Collector {
             }
             _ => return None,
         };
-        let r = self.info.res.paths.get(&p.id)?;
+        let r = self.info.res.paths.get(&p.id)?.clone();
         if r.rest.len() != 1 {
             return None;
         }
@@ -1587,8 +1609,8 @@ impl Collector {
     }
 
     // The trait bounds in scope of an item signature (with supertraits).
-    fn env_preds(&mut self, e: Env) -> Vec<&TraitRef> {
-        let mut ps: Vec<&TraitRef> = Vec::new();
+    fn env_preds(&mut self, e: Env) -> Vec<Ref<TraitRef>> {
+        let mut ps: Vec<Ref<TraitRef>> = Vec::new();
         for p in e.gen.all_preds().iter() {
             ps.push(p.trait_ref);
         }
@@ -1601,7 +1623,7 @@ impl Collector {
         self.elaborate(&ps)
     }
 
-    pub fn const_param_expr(&self, x: &ast::Expr) -> Option<&mut Def> {
+    pub fn const_param_expr(&self, x: Ref<ast::Expr>) -> Option<Mut<Def>> {
         match &x.kind {
             ast::ExprKind::Path(p) => {
                 let r = self.info.res.paths.get(&p.id)?;
@@ -1622,8 +1644,8 @@ impl Collector {
 
     /// The value type of a const generic parameter (an integer, bool or
     /// char type).
-    pub fn const_param_type(&self, d: &Def) -> &Type {
-        if let Node::Param(gp) = &d.node {
+    pub fn const_param_type(&self, d: Mut<Def>) -> Ref<Type> {
+        if let Node::Param(gp) = d.node {
             if let Some(t) = gp.ty {
                 if let TypeKind::Path(p) = &t.kind {
                     if p.segments.len() == 1 {
@@ -1635,7 +1657,7 @@ impl Collector {
         self.info.ctx.usize_()
     }
 
-    pub fn prim(&self, name: &str) -> &Type {
+    pub fn prim(&self, name: &str) -> Ref<Type> {
         let ctx = self.info.ctx;
         match name {
             "bool" => return ctx.bool_,
@@ -1658,19 +1680,23 @@ impl Collector {
 
 /// fold_type_dyn with f called through a reference (one copy of the fold
 /// for every closure).
-pub fn fold_type<F: FnMut(&Type) -> Option<&Type>>(ctx: &mut Ctx, t: &Type, mut f: F) -> &Type {
+pub fn fold_type<F: FnMut(Ref<Type>) -> Option<Ref<Type>>>(
+    ctx: Mut<Ctx>,
+    t: Ref<Type>,
+    mut f: F,
+) -> Ref<Type> {
     fold_type_dyn(ctx, t, &mut f)
 }
 
-pub fn fold_trait_ref<F: FnMut(&Type) -> Option<&Type>>(
-    ctx: &mut Ctx,
-    tr: &TraitRef,
+pub fn fold_trait_ref<F: FnMut(Ref<Type>) -> Option<Ref<Type>>>(
+    ctx: Mut<Ctx>,
+    tr: Ref<TraitRef>,
     mut f: F,
-) -> &TraitRef {
+) -> Ref<TraitRef> {
     fold_trait_ref_dyn(ctx, tr, &mut f)
 }
 
 /// Calls f for t and every type nested in it.
-pub fn visit<F: FnMut(&Type)>(t: &Type, mut f: F) {
+pub fn visit<F: FnMut(Ref<Type>)>(t: Ref<Type>, mut f: F) {
     visit_dyn(t, &mut f)
 }

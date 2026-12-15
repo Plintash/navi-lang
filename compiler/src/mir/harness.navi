@@ -3,6 +3,7 @@
 //! std::rt::testing.
 
 use crate::{
+    arena::{Mut, Ref},
     mir::{build::Program, *},
     resolve::{self, Def},
     syntax::token::{EQ, IDENT, STRING},
@@ -10,7 +11,7 @@ use crate::{
 };
 
 /// The test's path within its crate (tests::lex_num).
-pub fn test_name(d: &Def) -> String {
+pub fn test_name(d: Mut<Def>) -> String {
     let mut name = d.name.clone();
     let mut x = d.parent;
     while let Some(p) = x {
@@ -25,9 +26,9 @@ pub fn test_name(d: &Def) -> String {
 /// What a test must do, for the runner: "" to return, "panic:" to panic,
 /// "panic:text" to panic with a message containing text (#[should_panic],
 /// #[should_panic(expected = "text")], as Rust's).
-pub fn panic_spec(d: &Def) -> Result<String, String> {
-    let fd = match &d.node {
-        resolve::Node::Item(crate::syntax::ast::Item::Fn(f)) => *f,
+pub fn panic_spec(d: Mut<Def>) -> Result<String, String> {
+    let fd = match d.node {
+        resolve::Node::Item(crate::syntax::ast::Item::Fn(f)) => f,
         _ => return Ok(String::new()),
     };
     for a in fd.base.attrs.iter() {
@@ -44,7 +45,8 @@ pub fn panic_spec(d: &Def) -> Result<String, String> {
             && t[1].kind == EQ
             && t[2].kind == STRING
         {
-            let text = String::from_utf8_lossy(crate::mir::expr::unquote(t[2].text).as_slice());
+            let text = String::from_utf8_lossy(crate::mir::expr::unquote(t[2].text).as_slice())
+                .into_owned();
             return Ok(`panic:${text}`.to_string());
         }
         return Err(`malformed #[should_panic]: expected #[should_panic] or #[should_panic(expected = "...")]`.to_string());
@@ -54,9 +56,9 @@ pub fn panic_spec(d: &Def) -> Result<String, String> {
 
 /// Whether the test is not run unless asked for (#[ignore], #[ignore =
 /// "reason"], as Rust's): its reason ("" for none).
-pub fn ignore_spec(d: &Def) -> Result<Option<String>, String> {
-    let fd = match &d.node {
-        resolve::Node::Item(crate::syntax::ast::Item::Fn(f)) => *f,
+pub fn ignore_spec(d: Mut<Def>) -> Result<Option<String>, String> {
+    let fd = match d.node {
+        resolve::Node::Item(crate::syntax::ast::Item::Fn(f)) => f,
         _ => return Ok(None),
     };
     for a in fd.base.attrs.iter() {
@@ -68,9 +70,12 @@ pub fn ignore_spec(d: &Def) -> Result<Option<String>, String> {
             Some(v) => {
                 if let crate::syntax::ast::ExprKind::Lit { kind, value, .. } = &v.kind {
                     if *kind == crate::syntax::ast::LitKind::Str {
-                        return Ok(Some(String::from_utf8_lossy(
-                            crate::mir::expr::unquote(value.as_str()).as_slice(),
-                        )));
+                        return Ok(Some(
+                            String::from_utf8_lossy(
+                                crate::mir::expr::unquote(value.as_str()).as_slice(),
+                            )
+                            .into_owned(),
+                        ));
                     }
                 }
             }
@@ -83,7 +88,7 @@ pub fn ignore_spec(d: &Def) -> Result<Option<String>, String> {
 
 /// What the runner is told of a test: its panic_spec, after "ignore:" and
 /// the reason and a NUL if it is ignored (ignore_spec).
-pub fn test_spec(d: &Def) -> String {
+pub fn test_spec(d: Mut<Def>) -> String {
     let p = match panic_spec(d) {
         Ok(s) => s,
         Err(_) => String::new(),
@@ -95,7 +100,7 @@ pub fn test_spec(d: &Def) -> String {
 }
 
 /// A std function by path (the last segment in the value namespace).
-fn std_fn(p: &Program, path: &[&str]) -> &mut Def {
+fn std_fn(p: Mut<Program>, path: &[&str]) -> Mut<Def> {
     for c in p.info.res.crates.iter() {
         if !c.is_std {
             continue;
@@ -124,19 +129,19 @@ fn std_fn(p: &Program, path: &[&str]) -> &mut Def {
 }
 
 struct Harness {
-    f: &mut Func,
+    f: Mut<Func>,
     stmts: Vec<Stmt>,
 }
 
 impl Harness {
-    fn local(&mut self, ty: &Type, boxed: bool) -> usize {
+    fn local(&mut self, ty: Ref<Type>, boxed: bool) -> usize {
         let l = self.f.add_local(ty, "", 0);
-        self.f.locals[l].boxed = boxed;
+        self.f.locals[l].m().boxed = boxed;
         l
     }
 
     /// A &[elem] local holding ops (in a heap array, as templates do).
-    fn slice(&mut self, ctx: &mut types::Ctx, elem: &Type, ops: Vec<Operand>) -> Operand {
+    fn slice(&mut self, mut ctx: Mut<types::Ctx>, elem: Ref<Type>, ops: Vec<Operand>) -> Operand {
         let n = ops.len() as i64;
         let arr_ty = ctx.array(elem, n);
         let cell_ty = ctx.reference(true, arr_ty);
@@ -166,7 +171,12 @@ impl Harness {
 
 impl Harness {
     /// A &[elem] of ops, an array in the frame (ownership semantics).
-    fn frame_slice(&mut self, ctx: &mut types::Ctx, elem: &Type, ops: Vec<Operand>) -> Operand {
+    fn frame_slice(
+        &mut self,
+        mut ctx: Mut<types::Ctx>,
+        elem: Ref<Type>,
+        ops: Vec<Operand>,
+    ) -> Operand {
         let n = ops.len() as i64;
         let arr_ty = ctx.array(elem, n);
         let arr = self.local(arr_ty, false);
@@ -199,27 +209,30 @@ impl Harness {
     }
 }
 
-fn str_op(ctx: &mut types::Ctx, s: &str) -> Operand {
-    let t = ctx.reference(false, ctx.str_);
-    let c = cnst(C_STR, Some(t));
+fn str_op(mut ctx: Mut<types::Ctx>, s: &str) -> Operand {
+    let str_ = ctx.str_;
+    let t = ctx.reference(false, str_);
+    let mut c = cnst(C_STR, Some(t));
     c.bytes = s.as_bytes().to_vec();
-    const_op(c)
+    const_op(c.as_ref())
 }
 
 /// Builds the entry: run_tests(names, tests, panics) (see panic_spec), or
 /// for benchmarks
 /// run_benches(names, plain, bench_names, with_bencher) where with_bencher
 /// are the functions taking &mut Bencher.
-pub fn harness(p: &mut Program, fns: &Vec<&mut Def>, bench: bool) -> &mut Func {
-    let ctx = p.info.ctx;
+pub fn harness(mut p: Mut<Program>, fns: &Vec<Mut<Def>>, bench: bool) -> Mut<Func> {
+    let mut ctx = p.info.ctx;
     let f = new_func("navi_harness".to_string(), None, None, None);
-    let h = &mut Harness {
+    let mut h = Harness {
         f,
         stmts: Vec::new(),
     };
-    h.local(ctx.unit, false);
-    let ref_str = ctx.reference(false, ctx.str_);
-    let plain_ty = ctx.func(Vec::new(), ctx.unit, "");
+    let unit = ctx.unit;
+    h.local(unit, false);
+    let str_ = ctx.str_;
+    let ref_str = ctx.reference(false, str_);
+    let plain_ty = ctx.func(Vec::new(), unit, "");
     let mut names: Vec<Operand> = Vec::new();
     let mut plain: Vec<Operand> = Vec::new();
     let mut panics: Vec<Operand> = Vec::new();
@@ -228,7 +241,7 @@ pub fn harness(p: &mut Program, fns: &Vec<&mut Def>, bench: bool) -> &mut Func {
     let bencher = p.std_type(&["bench", "Bencher"]);
     let mut bps = Vec::new();
     bps.push(ctx.reference(true, bencher));
-    let with_b_ty = ctx.func(bps, ctx.unit, "");
+    let with_b_ty = ctx.func(bps, unit, "");
     for d in fns.iter() {
         let n = test_name(*d);
         if p.info.fn_sig_of(*d).params.len() == 0 {
@@ -267,21 +280,24 @@ pub fn harness(p: &mut Program, fns: &Vec<&mut Def>, bench: bool) -> &mut Func {
 /// Ownership semantics, a test program's entry (before monomorphization,
 /// as rt::lang_start's): rt::testing::test_main(names, tests, specs), its
 /// result the exit status. The slices are of arrays in its frame.
-pub fn own_test_entry(p: &mut Program, fns: &Vec<&mut Def>) -> Option<&mut Func> {
-    let ctx = p.info.ctx;
+pub fn own_test_entry(p: Mut<Program>, fns: &Vec<Mut<Def>>) -> Option<Mut<Func>> {
+    let mut ctx = p.info.ctx;
     let tm = resolve::std_item(
         &p.info.res.crates,
         "rt::testing::test_main",
         resolve::VALUE_NS,
     )?;
     let f = new_func("navi_main".to_string(), None, None, None);
-    let h = &mut Harness {
+    let mut h = Harness {
         f,
         stmts: Vec::new(),
     };
-    h.local(ctx.int(types::I32), false);
-    let ref_str = ctx.reference(false, ctx.str_);
-    let fn_ty = ctx.func(Vec::new(), ctx.unit, "");
+    let i32_ = ctx.int(types::I32);
+    h.local(i32_, false);
+    let str_ = ctx.str_;
+    let ref_str = ctx.reference(false, str_);
+    let unit = ctx.unit;
+    let fn_ty = ctx.func(Vec::new(), unit, "");
     let mut names: Vec<Operand> = Vec::new();
     let mut tests: Vec<Operand> = Vec::new();
     let mut specs: Vec<Operand> = Vec::new();
@@ -309,9 +325,9 @@ pub fn own_test_entry(p: &mut Program, fns: &Vec<&mut Def>) -> Option<&mut Func>
 /// The entry of a js-wasm32 library (docs/wasm-bindgen.md):
 /// std::js::lib_main(), which runs its start functions and waits for JS to
 /// call its exports.
-pub fn lib_entry(p: &mut Program) -> &mut Func {
+pub fn lib_entry(p: Mut<Program>) -> Mut<Func> {
     let ctx = p.info.ctx;
-    let f = new_func("navi_lib_main".to_string(), None, None, None);
+    let mut f = new_func("navi_lib_main".to_string(), None, None, None);
     f.add_local(ctx.unit, "", 0);
     let call = Term::Call {
         fn_op: fn_op(

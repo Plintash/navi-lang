@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     mir::{build::Program, inline::concrete, visit::Rewriter, *},
     resolve::{self, Def},
     types::{
@@ -33,7 +34,7 @@ const MAX_DEPTH: usize = 128;
 
 /// How deep f is in a chain of instances made for instances (0: not an
 /// instance).
-pub fn depth_of(p: &mut Program, f: &Func) -> usize {
+pub fn depth_of(p: Mut<Program>, f: Mut<Func>) -> usize {
     match p.inst_depth.get(&f.id) {
         Some(d) => *d,
         None => 0,
@@ -42,7 +43,7 @@ pub fn depth_of(p: &mut Program, f: &Func) -> usize {
 
 /// Whether f's body has type parameters or Self in it: a generic
 /// function's, a trait's default method's, or a closure of one.
-pub fn is_generic(p: &mut Program, f: &Func) -> bool {
+pub fn is_generic(p: Mut<Program>, f: Mut<Func>) -> bool {
     if f.mono || f.shim {
         return false;
     }
@@ -53,18 +54,18 @@ pub fn is_generic(p: &mut Program, f: &Func) -> bool {
     generic_def(p, d)
 }
 
-fn in_trait(d: &Def) -> bool {
+fn in_trait(d: Mut<Def>) -> bool {
     match d.parent {
         Some(p) => p.kind == resolve::DEF_TRAIT,
         None => false,
     }
 }
 
-fn generic_def(p: &mut Program, d: &mut Def) -> bool {
-    in_trait(d) || p.info.generics_of(d).all().len() > 0
+fn generic_def(p: Mut<Program>, d: Mut<Def>) -> bool {
+    in_trait(d) || p.info.m().generics_of(d).all().len() > 0
 }
 
-fn special(d: &Def) -> bool {
+fn special(d: Mut<Def>) -> bool {
     if d.kind == resolve::DEF_EXTERN_FN {
         return true;
     }
@@ -76,7 +77,7 @@ fn special(d: &Def) -> bool {
     }
 }
 
-fn inst_key(d: &Def, args: &Vec<&Type>, self_ty: Option<&Type>) -> String {
+fn inst_key(d: Mut<Def>, args: &Vec<Ref<Type>>, self_ty: Option<Ref<Type>>) -> String {
     let mut b = `${d.id}<`.to_string();
     for a in args.iter() {
         b.push_str(`${a.id},`.to_string().as_str());
@@ -89,11 +90,11 @@ fn inst_key(d: &Def, args: &Vec<&Type>, self_ty: Option<&Type>) -> String {
 
 /// The instance of d for args made already.
 pub fn find(
-    p: &mut Program,
-    d: &mut Def,
-    args: &Vec<&Type>,
-    self_ty: Option<&Type>,
-) -> Option<&mut Func> {
+    p: Mut<Program>,
+    d: Mut<Def>,
+    args: &Vec<Ref<Type>>,
+    self_ty: Option<Ref<Type>>,
+) -> Option<Mut<Func>> {
     if p.instances.len() == 0 {
         return None;
     }
@@ -108,13 +109,13 @@ pub fn find(
 /// made the first time (its closures added to made); none for a function
 /// that is not generic, or has no body here.
 pub fn instance(
-    p: &mut Program,
-    d: &mut Def,
-    args: &Vec<&Type>,
-    self_ty: Option<&Type>,
-    made: &mut Vec<&mut Func>,
+    mut p: Mut<Program>,
+    d: Mut<Def>,
+    args: &Vec<Ref<Type>>,
+    self_ty: Option<Ref<Type>>,
+    made: &mut Vec<Mut<Func>>,
     depth: usize,
-) -> Option<&mut Func> {
+) -> Option<Mut<Func>> {
     if !generic_def(p, d) || special(d) || p.is_external(d) {
         return None;
     }
@@ -130,7 +131,7 @@ pub fn instance(
         if !p.inst_depth.contains_key(&0xffffffff) {
             // (Reported once.)
             p.inst_depth.insert(0xffffffff, 0);
-            if let Some(col) = p.info.c {
+            if let Some(mut col) = p.info.c {
                 col.errorf(
                     d.file,
                     d.pos,
@@ -145,7 +146,7 @@ pub fn instance(
         p.late_built.push(`${d.name} (an instance)`.to_string());
     }
     let mut m: ParamMap = HashMap::new();
-    let all = p.info.generics_of(d).all();
+    let all = p.info.m().generics_of(d).all();
     let mut i = 0;
     while i < all.len() && i < args.len() {
         m.insert(all[i].def.id, args[i]);
@@ -177,8 +178,8 @@ pub fn instance(
 
 /// Instantiates what the concrete functions in funcs call, transitively;
 /// returns the instances (and their closures) made.
-pub fn monomorphize(p: &mut Program, funcs: &Vec<&mut Func>) -> Vec<&mut Func> {
-    let m = &mut Mono {
+pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func>> {
+    let mut m = Mono {
         p,
         lay: crate::layout::new_computer(p.info),
         work: Vec::new(),
@@ -188,22 +189,24 @@ pub fn monomorphize(p: &mut Program, funcs: &Vec<&mut Func>) -> Vec<&mut Func> {
     for f in funcs.iter() {
         m.work.push((*f, 0));
     }
-    let mut late: Vec<&mut Func> = Vec::new();
-    p.late = Some(late);
+    p.late = Some(Vec::new());
     loop {
         while let Some((f, depth)) = m.work.pop() {
             m.func(f, depth);
         }
         // Concrete functions built only now (what a shim or a vtable
         // calls): they go through the optimizations too.
-        if late.len() == 0 {
+        let taken: Vec<Mut<Func>> = match &mut p.late {
+            Some(v) => std::mem::take(v),
+            None => Vec::new(),
+        };
+        if taken.len() == 0 {
             break;
         }
-        for f in late.iter() {
+        for f in taken.iter() {
             m.out.push(*f);
             m.work.push((*f, 0));
         }
-        late.clear();
     }
     p.late = None;
     m.out
@@ -221,13 +224,13 @@ fn fn_const(o: &Operand) -> bool {
 
 // A statement or terminator with its function constants naming the
 // instances they run.
-struct Instances {
-    m: &mut Mono,
+struct Instances<'a> {
+    m: &'a mut Mono,
     depth: usize,
     changed: bool,
 }
 
-impl visit::Rewriter for Instances {
+impl<'a> visit::Rewriter for Instances<'a> {
     fn operand(&mut self, o: &Operand) -> Operand {
         match self.m.op(o, self.depth) {
             Some(n) => {
@@ -240,29 +243,30 @@ impl visit::Rewriter for Instances {
 }
 
 struct Mono {
-    p: &mut Program,
-    lay: &mut crate::layout::Computer,
-    work: Vec<(&mut Func, usize)>,
-    out: Vec<&mut Func>,
-    made: Vec<&mut Func>,
+    p: Mut<Program>,
+    lay: Mut<crate::layout::Computer>,
+    work: Vec<(Mut<Func>, usize)>,
+    out: Vec<Mut<Func>>,
+    made: Vec<Mut<Func>>,
 }
 
 impl Mono {
-    fn func(&mut self, f: &mut Func, depth: usize) {
+    fn func(&mut self, f: Mut<Func>, depth: usize) {
         if self.p.own {
             self.closure_auto_bounds(f);
             own_split_checks(f);
             self.own_unwinds(f, depth);
             self.own_drops(f, depth);
         }
-        for b in f.blocks.iter_mut() {
+        let mut bi = 0;
+        while bi < f.blocks.len() {
+            let mut b = f.blocks[bi];
             let mut si = 0;
             while si < b.stmts.len() {
-                let s = &b.stmts[si];
                 // A static or const a body built while monomorphizing names:
                 // its initializer now, so that it is optimized too (as those
                 // build_reachable reaches).
-                for o in visit::stmt_operands(s).iter() {
+                for o in visit::stmt_operands(&b.stmts[si]).iter() {
                     if !o.is_place() {
                         let c = o.constant();
                         if c.kind == C_STATIC && c.fn_ref.is_none() {
@@ -272,40 +276,49 @@ impl Mono {
                         }
                     }
                 }
-                if visit::stmt_operands(s).iter().any(|o| fn_const(o)) {
-                    let rw = &mut Instances {
-                        m: self,
+                if visit::stmt_operands(&b.stmts[si])
+                    .iter()
+                    .any(|o| fn_const(o))
+                {
+                    let mut rw = Instances {
+                        m: &mut *self,
                         depth,
                         changed: false,
                     };
-                    let ns = visit::rewrite_stmt(rw, s);
+                    let ns = visit::rewrite_stmt(&mut rw, &b.stmts[si]);
                     if rw.changed {
                         b.stmts[si] = ns;
                     }
                 }
-                if let Stmt::Assign { rv, .. } = s {
-                    if let Rvalue::MakeDyn {
-                        concrete: t, to, ..
-                    } = rv
-                    {
-                        if concrete(*t) {
-                            self.vtable(*t, pointee(*to), depth);
-                        }
+                let make_dyn = match &b.stmts[si] {
+                    Stmt::Assign {
+                        rv:
+                            Rvalue::MakeDyn {
+                                concrete: t, to, ..
+                            },
+                        ..
+                    } => Some((*t, *to)),
+                    _ => None,
+                };
+                if let Some((t, to)) = make_dyn {
+                    if concrete(t) {
+                        self.vtable(t, pointee(to), depth);
                     }
                 }
                 si += 1;
             }
             if visit::term_operands(&b.term).iter().any(|o| fn_const(o)) {
-                let rw = &mut Instances {
-                    m: self,
+                let mut rw = Instances {
+                    m: &mut *self,
                     depth,
                     changed: false,
                 };
-                let nt = visit::rewrite_term(rw, &b.term);
+                let nt = visit::rewrite_term(&mut rw, &b.term);
                 if rw.changed {
                     b.term = nt;
                 }
             }
+            bi += 1;
         }
         if self.p.own {
             self.own_reify(f);
@@ -323,10 +336,10 @@ impl Mono {
     // FnOnce::call_once(f, (args..)) when the call moves f, else
     // Fn::call(&f, (args..)), or FnMut::call_mut(&mut f, (args..)) if it
     // is not Fn.
-    fn own_fn_trait_calls(&mut self, f: &mut Func, depth: usize) {
+    fn own_fn_trait_calls(&mut self, mut f: Mut<Func>, depth: usize) {
         let mut bi = 0;
         while bi < f.blocks.len() {
-            let b = f.blocks[bi];
+            let mut b = f.blocks[bi];
             bi += 1;
             let (fop, args) = match &b.term {
                 Term::Call { fn_op, args, .. } => {
@@ -345,8 +358,8 @@ impl Mono {
             if t.kind != crate::types::K_ADT {
                 continue;
             }
-            let ctx = self.p.info.ctx;
-            let mut ats: Vec<&Type> = Vec::new();
+            let mut ctx = self.p.info.ctx;
+            let mut ats: Vec<Ref<Type>> = Vec::new();
             for a in args.iter() {
                 if let Some(at) = self.op_type(f, a) {
                     ats.push(at);
@@ -356,7 +369,7 @@ impl Mono {
                 continue;
             }
             let tt = ctx.tuple(ats);
-            let mut targs: Vec<&Type> = Vec::new();
+            let mut targs: Vec<Ref<Type>> = Vec::new();
             targs.push(tt);
             let (m, recv) = if fop.is_move() {
                 (
@@ -366,7 +379,7 @@ impl Mono {
             } else {
                 let call = self.p.info.trait_item("Fn", "call");
                 let is_fn = match call {
-                    Some(c) => self.p.info.resolve_method(c, t, &targs).is_some(),
+                    Some(c) => self.p.info.m().resolve_method(c, t, &targs).is_some(),
                     None => false,
                 };
                 let (m, is_mut) = if is_fn {
@@ -395,26 +408,29 @@ impl Mono {
                 place: local_place(tup),
                 rv: aggregate(AGG_TUPLE, tt, 0, args.clone()),
             });
-            let c = cnst(C_FN, None);
+            let mut c = cnst(C_FN, None);
             c.fn_ref = Some(fn_ref(m, targs, Some(t)));
-            let op0 = const_op(c);
+            let op0 = const_op(c.as_ref());
             let op = match self.op(&op0, depth) {
                 Some(o) => o,
                 None => op0,
             };
-            if let Term::Call {
-                dest, target, pos, ..
-            } = &b.term
-            {
+            let call_info = match &b.term {
+                Term::Call {
+                    dest, target, pos, ..
+                } => Some((dest.clone(), *target, *pos)),
+                _ => None,
+            };
+            if let Some((dest, target, pos)) = call_info {
                 let mut cargs: Vec<Operand> = Vec::new();
                 cargs.push(recv);
                 cargs.push(Operand::Move(local_place(tup)));
                 b.term = Term::Call {
                     fn_op: op,
                     args: cargs,
-                    dest: dest.clone(),
-                    target: *target,
-                    pos: *pos,
+                    dest,
+                    target,
+                    pos,
                 };
             }
         }
@@ -426,11 +442,11 @@ impl Mono {
     // closure it calls (crate::mir::devirt) as if it were made here.
     // (Only closures small enough to be copied: one left a call would be
     // generated again with this function.)
-    fn known_closures(&mut self, f: &mut Func, depth: usize) {
+    fn known_closures(&mut self, mut f: Mut<Func>, depth: usize) {
         let mut bi = 0;
         let mut dropped = false;
         while bi < f.blocks.len() {
-            let b = f.blocks[bi];
+            let mut b = f.blocks[bi];
             bi += 1;
             let (fp, moved) = match &b.term {
                 Term::Call { fn_op, .. } => {
@@ -451,7 +467,7 @@ impl Mono {
             if t.is_self {
                 // A function item: called directly.
                 let n = t.len as usize;
-                let mut args: Vec<&Type> = Vec::new();
+                let mut args: Vec<Ref<Type>> = Vec::new();
                 let mut i = 0;
                 while i < n {
                     args.push(t.args[i]);
@@ -462,27 +478,30 @@ impl Mono {
                 } else {
                     None
                 };
-                let c = cnst(C_FN, Some(t.el()));
+                let mut c = cnst(C_FN, Some(t.el()));
                 c.fn_ref = Some(fn_ref(t.d(), args, st));
-                let op0 = const_op(c);
+                let op0 = const_op(c.as_ref());
                 let op = match self.op(&op0, depth) {
                     Some(o) => o,
                     None => op0,
                 };
-                if let Term::Call {
-                    args,
-                    dest,
-                    target,
-                    pos,
-                    ..
-                } = &b.term
-                {
+                let call_info = match &b.term {
+                    Term::Call {
+                        args,
+                        dest,
+                        target,
+                        pos,
+                        ..
+                    } => Some((args.clone(), dest.clone(), *target, *pos)),
+                    _ => None,
+                };
+                if let Some((args, dest, target, pos)) = call_info {
                     b.term = Term::Call {
                         fn_op: op,
-                        args: args.clone(),
-                        dest: dest.clone(),
-                        target: *target,
-                        pos: *pos,
+                        args,
+                        dest,
+                        target,
+                        pos,
                     };
                 }
                 continue;
@@ -500,8 +519,8 @@ impl Mono {
             if !crate::mir::inline::closure_inlinable(cf) {
                 continue;
             }
-            let ctx = self.p.info.ctx;
-            let mut tys: Vec<&Type> = Vec::new();
+            let mut ctx = self.p.info.ctx;
+            let mut tys: Vec<Ref<Type>> = Vec::new();
             tys.push(ctx.usize_());
             for c in cf.captures.iter() {
                 tys.push(*c);
@@ -531,20 +550,23 @@ impl Mono {
                     closure: Some(cf),
                 },
             });
-            if let Term::Call {
-                args,
-                dest,
-                target,
-                pos,
-                ..
-            } = &b.term
-            {
+            let call_info = match &b.term {
+                Term::Call {
+                    args,
+                    dest,
+                    target,
+                    pos,
+                    ..
+                } => Some((args.clone(), dest.clone(), *target, *pos)),
+                _ => None,
+            };
+            if let Some((args, dest, target, pos)) = call_info {
                 b.term = Term::Call {
                     fn_op: copy(local_place(cv)),
-                    args: args.clone(),
-                    dest: dest.clone(),
-                    target: *target,
-                    pos: *pos,
+                    args,
+                    dest,
+                    target,
+                    pos,
                 };
             }
         }
@@ -559,11 +581,11 @@ impl Mono {
     // dyn_receiver) passes the pointer inside (its data the method's
     // receiver, its vtable the method's), as the code generator passes a
     // &dyn.
-    fn dyn_receivers(&mut self, f: &mut Func) {
-        let info = self.p.info;
+    fn dyn_receivers(&mut self, f: Mut<Func>) {
+        let mut info = self.p.info;
         let mut bi = 0;
         while bi < f.blocks.len() {
-            let b = f.blocks[bi];
+            let mut b = f.blocks[bi];
             bi += 1;
             let (fn_op, args, dest, target, pos) = match &b.term {
                 Term::Call {
@@ -572,7 +594,7 @@ impl Mono {
                     dest,
                     target,
                     pos,
-                } => (fn_op, args, dest, *target, *pos),
+                } => (fn_op.clone(), args.clone(), dest.clone(), *target, *pos),
                 _ => continue,
             };
             if fn_op.is_place() || fn_op.constant().kind != C_FN || args.len() == 0 {
@@ -622,12 +644,12 @@ impl Mono {
                 local: p.local,
                 proj: ps,
             };
-            let mut nargs = args.clone();
-            nargs[0] = args[0].with_place(p);
+            let mut nargs = args;
+            nargs[0] = nargs[0].with_place(p);
             b.term = Term::Call {
-                fn_op: fn_op.clone(),
+                fn_op,
                 args: nargs,
-                dest: dest.clone(),
+                dest,
                 target,
                 pos,
             };
@@ -638,8 +660,8 @@ impl Mono {
     // closures and async blocks, checked now that what each holds is known
     // (the type checker took them to have them: types::builtin's
     // auto_parts); an error at the call for one that does not.
-    fn closure_auto_bounds(&mut self, f: &Func) {
-        let info = self.p.info;
+    fn closure_auto_bounds(&mut self, f: Mut<Func>) {
+        let mut info = self.p.info;
         let host = match f.def {
             Some(d) => d,
             None => match f.owner {
@@ -682,7 +704,7 @@ impl Mono {
                 m.insert(all[i].def.id, r.args[i]);
                 i += 1;
             }
-            let mut gg: Option<&Generics> = Some(g);
+            let mut gg: Option<Mut<Generics>> = Some(g);
             while let Some(gen) = gg {
                 for pr in gen.preds.iter() {
                     let td = pr.trait_ref.trait_def();
@@ -733,14 +755,11 @@ impl Mono {
                     } else {
                         "cannot be shared between threads safely"
                     };
-                    if let Some(col) = info.c {
+                    if let Some(mut col) = info.c {
                         col.errorf(file, at, `${subject} ${what}${why}`.to_string());
                     }
                 }
-                gg = match gen.parent {
-                    Some(p) => Some(p),
-                    None => None,
-                };
+                gg = gen.parent;
             }
         }
     }
@@ -748,7 +767,7 @@ impl Mono {
     // Ownership semantics: f's landing pads (what unwinding through each
     // call, drop and assertion drops: movecheck::plan_unwinds), each drop
     // with its glue; before f's drops become calls.
-    fn own_unwinds(&mut self, f: &mut Func, depth: usize) {
+    fn own_unwinds(&mut self, mut f: Mut<Func>, depth: usize) {
         // (Drop glue has its own, made with it: shims::glue_unwind.)
         if f.unwinds.len() == 0 {
             f.unwinds = crate::mir::movecheck::plan_unwinds(self.p.info, f);
@@ -759,7 +778,7 @@ impl Mono {
         };
         let mut ui = 0;
         while ui < f.unwinds.len() {
-            let u = f.unwinds[ui];
+            let mut u = f.unwinds[ui];
             ui += 1;
             let mut k = 0;
             while k < u.drops.len() {
@@ -781,18 +800,18 @@ impl Mono {
                     self.out.push(g);
                     self.work.push((g, depth));
                 }
-                let mut targs: Vec<&Type> = Vec::new();
+                let mut targs: Vec<Ref<Type>> = Vec::new();
                 targs.push(t);
-                let c = cnst(C_FN, None);
-                c.fn_ref = Some(&FnRef {
+                let mut c = cnst(C_FN, None);
+                c.fn_ref = Some(alloc(FnRef {
                     def: Some(d),
                     args: targs,
                     self_ty: None,
                     closure: None,
                     ctor: false,
                     inst: Some(g),
-                });
-                u.drops[k].glue = Some(const_op(c));
+                }));
+                u.drops[k].glue = Some(const_op(c.as_ref()));
                 k += 1;
             }
         }
@@ -801,11 +820,11 @@ impl Mono {
     // Ownership semantics: each drop of a value with something to drop
     // becomes a call of its glue (std::ptr::drop_in_place::<T>, made by
     // shims::drop_glue); one of a value without is a jump.
-    fn own_drops(&mut self, f: &mut Func, depth: usize) {
-        let ctx = self.p.info.ctx;
+    fn own_drops(&mut self, mut f: Mut<Func>, depth: usize) {
+        let mut ctx = self.p.info.ctx;
         let mut bi = 0;
         while bi < f.blocks.len() {
-            let b = f.blocks[bi];
+            let mut b = f.blocks[bi];
             if self.own_intrinsic(f, bi) {
                 bi += 1;
                 continue;
@@ -828,7 +847,7 @@ impl Mono {
                 bi += 1;
                 continue;
             }
-            if !self.p.info.needs_drop(None, t) {
+            if !self.p.info.m().needs_drop(None, t) {
                 b.term = Term::Goto(target);
                 bi += 1;
                 continue;
@@ -855,11 +874,11 @@ impl Mono {
                     continue;
                 }
             };
-            let c = cnst(C_FN, None);
-            let mut targs: Vec<&Type> = Vec::new();
+            let mut c = cnst(C_FN, None);
+            let mut targs: Vec<Ref<Type>> = Vec::new();
             targs.push(t);
             c.fn_ref = Some(fn_ref(d, targs, None));
-            let op0 = const_op(c);
+            let op0 = const_op(c.as_ref());
             let op = match self.op(&op0, depth) {
                 Some(o) => o,
                 None => op0,
@@ -882,8 +901,8 @@ impl Mono {
     // Ownership semantics: a call ending block bi of f of the intrinsics
     // ptr_read, ptr_write or forget becomes what it does, plain MIR (*p
     // read, *p written without a drop, nothing); whether it was one.
-    fn own_intrinsic(&mut self, f: &mut Func, bi: usize) -> bool {
-        let b = f.blocks[bi];
+    fn own_intrinsic(&mut self, mut f: Mut<Func>, bi: usize) -> bool {
+        let mut b = f.blocks[bi];
         let (fn_op, args, dest, target) = match &b.term {
             Term::Call {
                 fn_op,
@@ -891,7 +910,7 @@ impl Mono {
                 dest,
                 target,
                 ..
-            } => (fn_op, args, dest.clone(), *target),
+            } => (fn_op.clone(), args.clone(), dest.clone(), *target),
             _ => return false,
         };
         if fn_op.is_place() || target < 0 {
@@ -921,12 +940,13 @@ impl Mono {
             if r.args.len() != 1 {
                 return false;
             }
-            let ctx = self.p.info.ctx;
-            let c = cnst(C_STR, Some(ctx.reference(false, ctx.str_)));
+            let mut ctx = self.p.info.ctx;
+            let str_ty = ctx.str_;
+            let mut c = cnst(C_STR, Some(ctx.reference(false, str_ty)));
             c.bytes = `${r.args[0]}`.to_string().as_bytes().to_vec();
             stmts.push(Stmt::Assign {
                 place: dest.clone(),
-                rv: Rvalue::Use(const_op(c)),
+                rv: Rvalue::Use(const_op(c.as_ref())),
             });
         }
         if name != "forget" && name != "uninit" && name != "type_name" {
@@ -969,7 +989,7 @@ impl Mono {
     }
 
     // The type of operand o of f (none if it cannot be told).
-    fn op_type(&mut self, f: &Func, o: &Operand) -> Option<&Type> {
+    fn op_type(&mut self, f: Mut<Func>, o: &Operand) -> Option<Ref<Type>> {
         if o.is_place() {
             return self.place_type(f, o.place());
         }
@@ -978,43 +998,49 @@ impl Mono {
 
     // Ownership semantics: a closure made as a fn pointer (it captures
     // nothing) is its reify thunk's address.
-    fn own_reify(&mut self, f: &mut Func) {
-        for b in f.blocks.iter_mut() {
+    fn own_reify(&mut self, f: Mut<Func>) {
+        let mut bi = 0;
+        while bi < f.blocks.len() {
+            let mut b = f.blocks[bi];
             let mut si = 0;
             while si < b.stmts.len() {
-                if let Stmt::Assign {
-                    place,
-                    rv:
-                        Rvalue::Aggregate {
-                            closure: Some(cf), ..
-                        },
-                } = &b.stmts[si]
-                {
-                    let dt = self.place_type(f, place);
+                let hit = match &b.stmts[si] {
+                    Stmt::Assign {
+                        place,
+                        rv:
+                            Rvalue::Aggregate {
+                                closure: Some(cf), ..
+                            },
+                    } => Some((place.clone(), *cf)),
+                    _ => None,
+                };
+                if let Some((place, cf)) = hit {
+                    let dt = self.place_type(f, &place);
                     if dt.map(|t| t.kind == crate::types::K_FN).unwrap_or(false) {
-                        let th = self.p.reify_thunk(*cf);
-                        let c = cnst(C_FN, dt);
-                        c.fn_ref = Some(&FnRef {
+                        let th = self.p.reify_thunk(cf);
+                        let mut c = cnst(C_FN, dt);
+                        c.fn_ref = Some(alloc(FnRef {
                             def: cf.owner,
                             args: Vec::new(),
                             self_ty: None,
                             closure: None,
                             ctor: false,
                             inst: Some(th),
-                        });
+                        }));
                         b.stmts[si] = Stmt::Assign {
-                            place: place.clone(),
-                            rv: Rvalue::Use(const_op(c)),
+                            place,
+                            rv: Rvalue::Use(const_op(c.as_ref())),
                         };
                     }
                 }
                 si += 1;
             }
+            bi += 1;
         }
     }
 
     // The type of place p of f (none if it cannot be told).
-    fn place_type(&mut self, f: &Func, p: &Place) -> Option<&Type> {
+    fn place_type(&mut self, f: Mut<Func>, p: &Place) -> Option<Ref<Type>> {
         let mut t = f.locals[p.local].ty;
         let mut variant: i64 = -1;
         for pr in p.proj.iter() {
@@ -1039,7 +1065,7 @@ impl Mono {
                     t = fs[pr.field];
                 } else if k == crate::types::K_CLOSURE {
                     // (A closure's fields: its environment's.)
-                    let e = self.p.info.closure_env(t)?;
+                    let e = self.p.info.m().closure_env(t)?;
                     if pr.field >= e.elems.len() {
                         return None;
                     }
@@ -1057,19 +1083,19 @@ impl Mono {
                 t = t.el();
             }
         }
-        Some(self.p.info.reveal_all(t))
+        Some(self.p.info.m().reveal_all(t))
     }
 
     // The closure (a function) of a closure's own type: in the instance of
     // the function it is in (or that function) made already.
-    fn closure_of(&mut self, t: &Type, depth: usize) -> Option<&mut Func> {
+    fn closure_of(&mut self, t: Ref<Type>, depth: usize) -> Option<Mut<Func>> {
         let d = t.d();
         // (The host's instance, made now if this is the first to need it:
         // a value of its closure's type may come first, a drop glue's, an
         // async block's future dropped where it was awaited.)
         let host = if generic_def(self.p, d) {
             let mut args = t.args.clone();
-            let mut st: Option<&Type> = None;
+            let mut st: Option<Ref<Type>> = None;
             if in_trait(d) {
                 st = args.pop();
             }
@@ -1109,10 +1135,11 @@ impl Mono {
             return None;
         }
         let d = r.def?;
-        let info = self.p.info;
-        let mut args: Vec<&Type> = Vec::new();
+        let mut info = self.p.info;
+        let mut args: Vec<Ref<Type>> = Vec::new();
         for a in r.args.iter() {
-            let x = info.reveal_all(info.normalize(None, *a));
+            let norm = info.normalize(None, *a);
+            let x = info.reveal_all(norm);
             if !concrete(x) {
                 return None;
             }
@@ -1142,14 +1169,14 @@ impl Mono {
                 }
                 return Some(with_ref(
                     c,
-                    &FnRef {
+                    alloc(FnRef {
                         def: Some(d),
                         args,
                         self_ty: None,
                         closure: None,
                         ctor: false,
                         inst: Some(g),
-                    },
+                    }),
                 ));
             }
             return self.native(c, d, args, depth);
@@ -1158,9 +1185,10 @@ impl Mono {
             return None;
         }
         let mut def = d;
-        let mut st: Option<&Type> = None;
+        let mut st: Option<Ref<Type>> = None;
         if in_trait(d) {
-            let s = info.reveal_all(info.normalize(None, r.self_ty?));
+            let norm = info.normalize(None, r.self_ty?);
+            let s = info.reveal_all(norm);
             if !concrete(s) {
                 return None;
             }
@@ -1179,7 +1207,7 @@ impl Mono {
             args = res.args.clone();
             st = res.self_ty;
         }
-        if !generic_def(self.p, def) && std::ptr::eq(def, d) {
+        if !generic_def(self.p, def) && def.is_same(d) {
             // (Built now if a body built while monomorphizing is the first
             // to call it: an #[inline] one's template, an associated
             // const's initializer.)
@@ -1196,11 +1224,11 @@ impl Mono {
     // optimizations and is monomorphized in turn).
     fn shim(
         &mut self,
-        c: &Const,
+        c: Ref<Const>,
         trait_name: &str,
-        d: &mut Def,
-        self_ty: &Type,
-        args: Vec<&Type>,
+        d: Mut<Def>,
+        self_ty: Ref<Type>,
+        args: Vec<Ref<Type>>,
     ) -> Operand {
         let key = crate::mir::shims::shim_key(trait_name, d, self_ty, &args);
         let fresh = !self.p.shims.contains_key(&key);
@@ -1211,20 +1239,20 @@ impl Mono {
         }
         with_ref(
             c,
-            &FnRef {
+            alloc(FnRef {
                 def: Some(d),
                 args,
                 self_ty: Some(self_ty),
                 closure: None,
                 ctor: false,
                 inst: Some(g),
-            },
+            }),
         )
     }
 
     // A struct or variant constructor used as a function value: its thunk.
-    fn ctor_value(&mut self, c: &Const, d: &mut Def, args: Vec<&Type>) -> Option<Operand> {
-        let ctx = self.p.info.ctx;
+    fn ctor_value(&mut self, c: Ref<Const>, d: Mut<Def>, args: Vec<Ref<Type>>) -> Option<Operand> {
+        let mut ctx = self.p.info.ctx;
         let adt = if d.kind == resolve::DEF_VARIANT {
             ctx.adt(d.parent.unwrap(), args.clone())
         } else {
@@ -1238,14 +1266,14 @@ impl Mono {
         }
         Some(with_ref(
             c,
-            &FnRef {
+            alloc(FnRef {
                 def: Some(d),
                 args,
                 self_ty: None,
                 closure: None,
                 ctor: true,
                 inst: Some(g),
-            },
+            }),
         ))
     }
 
@@ -1253,9 +1281,9 @@ impl Mono {
     // in std::rt::native (its instance, for a generic one).
     fn native(
         &mut self,
-        c: &Const,
-        d: &mut Def,
-        args: Vec<&Type>,
+        c: Ref<Const>,
+        d: Mut<Def>,
+        args: Vec<Ref<Type>>,
         depth: usize,
     ) -> Option<Operand> {
         if crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::INLINE) {
@@ -1274,24 +1302,24 @@ impl Mono {
     // generic function, made the first time.
     fn call_of(
         &mut self,
-        c: &Const,
-        d: &mut Def,
-        args: Vec<&Type>,
-        st: Option<&Type>,
+        c: Ref<Const>,
+        d: Mut<Def>,
+        args: Vec<Ref<Type>>,
+        st: Option<Ref<Type>>,
         depth: usize,
     ) -> Option<Operand> {
         if !generic_def(self.p, d) {
             self.p.func(d)?;
             return Some(with_ref(
                 c,
-                &FnRef {
+                alloc(FnRef {
                     def: Some(d),
                     args,
                     self_ty: None,
                     closure: None,
                     ctor: false,
                     inst: None,
-                },
+                }),
             ));
         }
         let sty = if in_trait(d) { st } else { None };
@@ -1309,20 +1337,20 @@ impl Mono {
         }
         Some(with_ref(
             c,
-            &FnRef {
+            alloc(FnRef {
                 def: Some(d),
                 args,
                 self_ty: sty,
                 closure: None,
                 ctor: false,
                 inst: Some(g),
-            },
+            }),
         ))
     }
 
     // A value of concrete type t made into dyn_ty: the methods of its vtable
     // (the code generator finds them made).
-    fn vtable(&mut self, t: &Type, dyn_ty: &Type, depth: usize) {
+    fn vtable(&mut self, t: Ref<Type>, dyn_ty: Ref<Type>, depth: usize) {
         let info = self.p.info;
         // (Ownership semantics: the vtable's drop glue.)
         if self.p.own {
@@ -1335,23 +1363,23 @@ impl Mono {
             }
         }
         for (m, targs) in dyn_methods_args(info, dyn_ty).iter() {
-            let r = &FnRef {
+            let r = alloc(FnRef {
                 def: Some(*m),
                 args: targs.clone(),
                 self_ty: Some(t),
                 closure: None,
                 ctor: false,
                 inst: None,
-            };
-            let k = cnst(C_FN, None);
+            });
+            let mut k = cnst(C_FN, None);
             k.fn_ref = Some(r);
-            self.op(&const_op(k), depth);
+            self.op(&const_op(k.as_ref()), depth);
         }
     }
 }
 
 /// The dyn-callable methods of a dyn type's traits, in vtable order.
-pub fn dyn_methods(info: &mut crate::types::collect::Info, dyn_ty: &Type) -> Vec<&mut Def> {
+pub fn dyn_methods(info: Mut<Info>, dyn_ty: Ref<Type>) -> Vec<Mut<Def>> {
     let mut out = Vec::new();
     for (m, _) in dyn_methods_args(info, dyn_ty).iter() {
         out.push(*m);
@@ -1361,18 +1389,15 @@ pub fn dyn_methods(info: &mut crate::types::collect::Info, dyn_ty: &Type) -> Vec
 
 /// dyn_methods with each one's trait's arguments (dyn Fn(i32)'s call:
 /// (i32,)).
-pub fn dyn_methods_args(
-    info: &mut crate::types::collect::Info,
-    dyn_ty: &Type,
-) -> Vec<(&mut Def, Vec<&Type>)> {
+pub fn dyn_methods_args(mut info: Mut<Info>, dyn_ty: Ref<Type>) -> Vec<(Mut<Def>, Vec<Ref<Type>>)> {
     let mut out = Vec::new();
     for b in dyn_ty.bounds.iter() {
-        let tr = &crate::types::TraitRef {
+        let tr = alloc(crate::types::TraitRef {
             tdef: b.tdef,
             self_ty: Some(dyn_ty),
             args: b.args.clone(),
             bindings: Vec::new(),
-        };
+        });
         for s in info.supertraits(tr).iter() {
             for m in info.trait_methods(s.trait_def()).iter() {
                 if info.dyn_callable(*m) {
@@ -1385,16 +1410,16 @@ pub fn dyn_methods_args(
 }
 
 // std::rt::native's function named name.
-fn native_def_path(p: &mut Program, path: &str) -> Option<&mut Def> {
+fn native_def_path(p: Mut<Program>, path: &str) -> Option<Mut<Def>> {
     resolve::std_item(&p.info.res.crates, path, resolve::VALUE_NS)
 }
 
-fn native_def(p: &mut Program, name: &str) -> Option<&mut Def> {
+fn native_def(p: Mut<Program>, name: &str) -> Option<Mut<Def>> {
     let path = `rt::native::${name}`.to_string();
     resolve::std_item(&p.info.res.crates, path.as_str(), resolve::VALUE_NS)
 }
 
-fn fn_has_attr(d: &Def, name: &str) -> bool {
+fn fn_has_attr(d: Mut<Def>, name: &str) -> bool {
     match &d.node {
         resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) => has_attr(&fd.base.attrs, name),
         _ => false,
@@ -1404,11 +1429,11 @@ fn fn_has_attr(d: &Def, name: &str) -> bool {
 // Function constant c naming r instead.
 // c naming r instead (a function constant, or an associated constant's
 // read: C_STATIC, its static_def kept).
-fn with_ref(c: &Const, r: &FnRef) -> Operand {
-    let n = cnst(c.kind, c.ty);
+fn with_ref(c: Ref<Const>, r: Ref<FnRef>) -> Operand {
+    let mut n = cnst(c.kind, c.ty);
     n.static_def = c.static_def;
     n.fn_ref = Some(r);
-    const_op(n)
+    const_op(n.as_ref())
 }
 
 // The closure of expression id that f (or a closure in it) makes.
@@ -1420,51 +1445,54 @@ fn with_ref(c: &Const, r: &FnRef) -> Operand {
 // environment by reference is dropped after it, a block of its own: true
 // then, for own_drops to make it a call.)
 fn own_closure_call(
-    p: &mut Program,
-    f: &mut Func,
+    p: Mut<Program>,
+    mut f: Mut<Func>,
     bi: usize,
     fp: &Place,
-    t: &Type,
-    cf: &mut Func,
+    t: Ref<Type>,
+    cf: Mut<Func>,
     moved: bool,
 ) -> bool {
     let host = match cf.owner {
         Some(o) => o,
         None => return false,
     };
-    let b = f.blocks[bi];
+    let mut b = f.blocks[bi];
     // An async block's future polled (Future::poll's shim: the Pin and the
     // Context) or dropped (its drop glue: &mut to it): its poll function or
     // the function dropping it (crate::mir::coroutine).
     if cf.coroutine.is_some() {
-        if let Term::Call {
-            args,
-            dest,
-            target,
-            pos,
-            ..
-        } = &b.term
-        {
+        let call_info = match &b.term {
+            Term::Call {
+                args,
+                dest,
+                target,
+                pos,
+                ..
+            } => Some((args.clone(), dest.clone(), *target, *pos)),
+            _ => None,
+        };
+        if let Some((args, dest, target, pos)) = call_info {
             let callee = if args.len() == 1 {
                 cf.coroutine_drop.unwrap()
             } else {
                 cf
             };
-            let c = cnst(C_FN, None);
-            c.fn_ref = Some(&FnRef {
+            let mut c = cnst(C_FN, None);
+            c.fn_ref = Some(alloc(FnRef {
                 def: Some(host),
                 args: Vec::new(),
                 self_ty: None,
                 closure: None,
                 ctor: false,
                 inst: Some(callee),
-            });
+            }));
             b.term = Term::Call {
-                fn_op: const_op(c),
-                args: args.clone(),
-                dest: dest.clone(),
-                target: *target,
-                pos: *pos,
+                fn_op: const_op(c.as_ref()),
+                args,
+                dest,
+                target,
+                pos,
             };
         }
         return false;
@@ -1479,7 +1507,7 @@ fn own_closure_call(
     };
     let pt = cf.locals[1].ty;
     let env = if pt.kind == crate::types::K_REF {
-        let rt = p.info.ctx.reference(pt.is_mut, t);
+        let rt = p.info.ctx.m().reference(pt.is_mut, t);
         let r = f.add_local(rt, "", b.depth);
         b.stmts.push(Stmt::Assign {
             place: local_place(r),
@@ -1498,29 +1526,32 @@ fn own_closure_call(
     } else {
         Operand::Move(fp.clone())
     };
-    if let Term::Call {
-        args,
-        dest,
-        target,
-        pos,
-        ..
-    } = &b.term
-    {
+    let call_info = match &b.term {
+        Term::Call {
+            args,
+            dest,
+            target,
+            pos,
+            ..
+        } => Some((args.clone(), dest.clone(), *target, *pos)),
+        _ => None,
+    };
+    if let Some((args, dest, target, pos)) = call_info {
         let mut all: Vec<Operand> = Vec::new();
         all.push(env);
         for a in args.iter() {
             all.push(a.clone());
         }
-        let c = cnst(C_FN, Some(t.el()));
-        c.fn_ref = Some(&FnRef {
+        let mut c = cnst(C_FN, Some(t.el()));
+        c.fn_ref = Some(alloc(FnRef {
             def: Some(host),
             args: Vec::new(),
             self_ty: None,
             closure: None,
             ctor: false,
             inst: Some(cf),
-        });
-        let mut tgt = *target;
+        }));
+        let mut tgt = target;
         let mut dropped = false;
         if moved && pt.kind == crate::types::K_REF && tgt >= 0 {
             let tp = f.term_pos_of(bi);
@@ -1538,11 +1569,11 @@ fn own_closure_call(
             dropped = true;
         }
         b.term = Term::Call {
-            fn_op: const_op(c),
+            fn_op: const_op(c.as_ref()),
             args: all,
-            dest: dest.clone(),
+            dest,
             target: tgt,
-            pos: *pos,
+            pos,
         };
         return dropped;
     }
@@ -1552,11 +1583,11 @@ fn own_closure_call(
 // Ownership semantics: each statement that may panic (checked arithmetic)
 // ends its block (the rest goes on in a new one), so that it is a point
 // with a landing pad of its own (movecheck::plan_unwinds).
-pub fn own_split_checks(f: &mut Func) {
+pub fn own_split_checks(mut f: Mut<Func>) {
     f.fill_pos();
     let mut b = 0;
     while b < f.blocks.len() {
-        let blk = f.blocks[b];
+        let mut blk = f.blocks[b];
         let mut i = 0;
         while i < blk.stmts.len() {
             if stmt_panics(&blk.stmts[i]) {
@@ -1586,7 +1617,7 @@ pub fn own_split_checks(f: &mut Func) {
     }
 }
 
-fn closure_in(f: &Func, id: u32) -> Option<&mut Func> {
+fn closure_in(f: Mut<Func>, id: u32) -> Option<Mut<Func>> {
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
             if let Stmt::Assign { rv, .. } = s {
@@ -1616,7 +1647,7 @@ fn closure_in(f: &Func, id: u32) -> Option<&mut Func> {
 
 // Whether t has a closure's or async block's own type in it (or may have:
 // impl Trait).
-fn has_closure(t: &Type) -> bool {
+fn has_closure(t: Ref<Type>) -> bool {
     if t.kind == crate::types::K_CLOSURE && !t.is_self || t.kind == crate::types::K_OPAQUE {
         return true;
     }
@@ -1629,7 +1660,7 @@ fn has_closure(t: &Type) -> bool {
 }
 
 // Whether t has the own type of a closure or async block made in host.
-fn has_closure_of(t: &Type, host: &Def) -> bool {
+fn has_closure_of(t: Ref<Type>, host: Mut<Def>) -> bool {
     if t.kind == crate::types::K_CLOSURE && !t.is_self && t.d().id == host.id {
         return true;
     }
@@ -1644,7 +1675,7 @@ fn has_closure_of(t: &Type, host: &Def) -> bool {
 
 // Whether ADT t has a written impl (or negative one) of auto trait td: its
 // parts say nothing then.
-fn auto_written(info: &mut Info, t: &Type, td: &Def) -> bool {
+fn auto_written(info: Mut<Info>, t: Ref<Type>, td: Mut<Def>) -> bool {
     for ii in info.impls_of_trait(td.id).iter() {
         let st = ii.self_ty;
         if st.kind == crate::types::K_ADT && st.d().id == t.d().id {
@@ -1656,11 +1687,11 @@ fn auto_written(info: &mut Info, t: &Type, td: &Def) -> bool {
 
 // The innermost part of t (through what closures and async blocks hold, and
 // structure) that does not have auto trait td: what to name in the error.
-fn auto_culprit(info: &mut Info, t: &Type, td: &mut Def) -> Option<&Type> {
+fn auto_culprit(mut info: Mut<Info>, t: Ref<Type>, td: Mut<Def>) -> Option<Ref<Type>> {
     if info.implements(t, td) {
         return None;
     }
-    let mut parts: Vec<&Type> = Vec::new();
+    let mut parts: Vec<Ref<Type>> = Vec::new();
     if t.kind == crate::types::K_CLOSURE && !t.is_self {
         if let Some(e) = info.closure_env(t) {
             for x in e.elems.iter() {

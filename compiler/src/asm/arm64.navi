@@ -286,7 +286,7 @@ impl Asm {
 }
 
 pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
-    let a = &mut Asm {
+    let mut a = Asm {
         labels: HashMap::new(),
         func: String::new(),
         errs: Vec::new(),
@@ -329,7 +329,7 @@ pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
             i += 1;
             continue;
         }
-        code.push(encode(a, s, offs[i]));
+        code.push(encode(&mut a, s, offs[i]));
         i += 1;
     }
     if a.errs.len() > 0 {
@@ -511,7 +511,7 @@ fn base_only(s: &str) -> Result<u32, String> {
 }
 
 // What an instruction group's function says of an instruction not in it.
-const UNKNOWN: &str = "unknown instruction";
+const UNKNOWN: &'static str = "unknown instruction";
 
 // The instruction, by its group.
 fn inst(a: &mut Asm, s: &Stmt, pc: i64) -> Result<u32, String> {

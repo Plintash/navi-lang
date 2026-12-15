@@ -1,6 +1,7 @@
 //! #[cfg(...)] evaluation.
 
 use crate::{
+    arena::Ref,
     resolve::{Config, Resolver},
     syntax::{ast::Attr, source::File, token::*},
     util,
@@ -9,7 +10,7 @@ use crate::{
 impl Resolver {
     /// Evaluates every #[cfg] in attrs; malformed predicates are reported
     /// and count as false.
-    pub fn cfg_enabled(&mut self, file: &File, attrs: &Vec<&Attr>) -> bool {
+    pub fn cfg_enabled(&mut self, file: Ref<File>, attrs: &Vec<Ref<Attr>>) -> bool {
         let (ok, bad, err) = eval_cfg(&self.cfg, attrs);
         if err.len() > 0 {
             self.errorf(
@@ -21,14 +22,14 @@ impl Resolver {
         ok
     }
 
-    pub fn cfg_enabled_quiet(&self, attrs: &Vec<&Attr>) -> bool {
+    pub fn cfg_enabled_quiet(&self, attrs: &Vec<Ref<Attr>>) -> bool {
         let (ok, _, _) = eval_cfg(&self.cfg, attrs);
         ok
     }
 
     /// cfg_enabled_quiet for an item in scope s's crate (cfg(test) holds in
     /// one crate only).
-    pub fn cfg_in(&self, s: &crate::resolve::body::Scope, attrs: &Vec<&Attr>) -> bool {
+    pub fn cfg_in(&self, s: &crate::resolve::body::Scope, attrs: &Vec<Ref<Attr>>) -> bool {
         if attrs.len() == 0 {
             return true;
         }
@@ -40,7 +41,7 @@ impl Resolver {
 }
 
 // Returns (enabled, position of a bad attribute, error message).
-fn eval_cfg(cfg: &Config, attrs: &Vec<&Attr>) -> (bool, i32, String) {
+fn eval_cfg(cfg: &Config, attrs: &Vec<Ref<Attr>>) -> (bool, i32, String) {
     for a in attrs.iter() {
         // #[test] and #[bench] items are compiled for tests only, as
         // cfg(test) (as Rust's): they may use dev-dependencies.
@@ -60,7 +61,7 @@ fn eval_cfg(cfg: &Config, attrs: &Vec<&Attr>) -> (bool, i32, String) {
             i: 0,
             err: String::new(),
         };
-        let mut ok = p.pred(cfg);
+        let ok = p.pred(cfg);
         if p.err.len() == 0 && p.i != p.toks.len() {
             p.err = `unexpected ${tok_text(&p.toks[p.i])}`.to_string();
         }
@@ -70,7 +71,6 @@ fn eval_cfg(cfg: &Config, attrs: &Vec<&Attr>) -> (bool, i32, String) {
         if !ok {
             return (false, 0, String::new());
         }
-        ok = true;
     }
     (true, 0, String::new())
 }
@@ -83,13 +83,13 @@ fn tok_text(t: &Token) -> String {
     }
 }
 
-struct CfgParser {
-    toks: &Vec<Token>,
+struct CfgParser<'a> {
+    toks: &'a Vec<Token>,
     i: usize,
     err: String,
 }
 
-impl CfgParser {
+impl<'a> CfgParser<'a> {
     fn fail(&mut self, msg: String) -> bool {
         if self.err.len() == 0 {
             self.err = msg;

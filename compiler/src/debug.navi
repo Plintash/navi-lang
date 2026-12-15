@@ -1,11 +1,13 @@
 //! Debugging dumps that mirror stage0's (to check the port).
 
 use crate::{
+    arena::{Mut, Ref},
     driver,
     resolve::{self, Def, Res},
+    syntax::{ast::*, source::File},
 };
 
-fn def_pos(d: Option<&mut Def>) -> String {
+fn def_pos(d: Option<Mut<Def>>) -> String {
     match d {
         None => "<nil>".to_string(),
         Some(def) => match def.file {
@@ -68,33 +70,31 @@ pub fn resolve_dump(args: &Vec<String>) -> i32 {
     0
 }
 
-fn resolve_lines(info: &mut resolve::Info, lines: &mut Vec<String>) {
-    for c in info.crates.iter() {
-        for sf in c.files.iter() {
+fn resolve_lines(info: Mut<resolve::Info>, lines: &mut Vec<String>) {
+    for c in info.r().crates.iter() {
+        for sf in c.r().files.iter() {
             let mut w = Walker {
                 info,
                 file: sf.file,
-                lines,
+                lines: &mut *lines,
             };
-            for it in sf.items.iter() {
+            for it in sf.r().items.iter() {
                 w.item(it);
             }
         }
     }
 }
 
-use crate::syntax::{ast::*, source::File};
-
 // Walker visits the paths and identifier patterns of a file (the same
 // nodes stage0's syntax.Inspect reaches).
-struct Walker {
-    info: &mut resolve::Info,
-    file: &File,
-    lines: &mut Vec<String>,
+struct Walker<'a> {
+    info: Mut<resolve::Info>,
+    file: Ref<File>,
+    lines: &'a mut Vec<String>,
 }
 
-impl Walker {
-    fn path(&mut self, p: &Path) {
+impl<'a> Walker<'a> {
+    fn path(&mut self, p: Ref<Path>) {
         if let Some(r) = self.info.paths.get(&p.id) {
             let pos = self.file.position(p.pos());
             self.lines.push(`${pos}: path ${desc(r)}`.to_string());
@@ -105,19 +105,19 @@ impl Walker {
                 self.path(tp);
             }
         }
-        for s in p.segments.iter() {
+        for s in p.r().segments.iter() {
             if let Some(a) = s.args {
-                for t in a.args.iter() {
+                for t in a.r().args.iter() {
                     self.ty(*t);
                 }
-                for b in a.bindings.iter() {
+                for b in a.r().bindings.iter() {
                     self.ty(b.ty);
                 }
             }
         }
     }
 
-    fn bounds(&mut self, bs: &Vec<&Bound>) {
+    fn bounds(&mut self, bs: &Vec<Ref<Bound>>) {
         for b in bs.iter() {
             if let Some(p) = b.path() {
                 self.path(p);
@@ -125,23 +125,23 @@ impl Walker {
         }
     }
 
-    fn generics(&mut self, g: &Generics) {
-        for p in g.params.iter() {
-            self.bounds(&p.bounds);
+    fn generics(&mut self, g: Mut<Generics>) {
+        for p in g.r().params.iter() {
+            self.bounds(&p.r().bounds);
             if let Some(d) = p.default {
                 self.ty(d);
             }
         }
-        for w in g.wheres.iter() {
-            if let WherePredicate::Type { ty, bounds, .. } = *w {
+        for w in g.r().wheres.iter() {
+            if let WherePredicate::Type { ty, bounds, .. } = w.r() {
                 self.ty(*ty);
                 self.bounds(bounds);
             }
         }
     }
 
-    fn ty(&mut self, t: &Type) {
-        match &t.kind {
+    fn ty(&mut self, t: Ref<Type>) {
+        match &t.r().kind {
             TypeKind::Path(p) => self.path(*p),
             TypeKind::Ref { elem, .. }
             | TypeKind::Ptr { elem, .. }
@@ -168,14 +168,14 @@ impl Walker {
         }
     }
 
-    fn opt(&mut self, x: Option<&Expr>) {
+    fn opt(&mut self, x: Option<Ref<Expr>>) {
         if let Some(e) = x {
             self.expr(e);
         }
     }
 
-    fn expr(&mut self, x: &Expr) {
-        match &x.kind {
+    fn expr(&mut self, x: Ref<Expr>) {
+        match &x.r().kind {
             ExprKind::Template { parts, .. } => {
                 for p in parts.iter() {
                     self.opt(p.x);
@@ -215,10 +215,10 @@ impl Walker {
             } => {
                 self.expr(*recv);
                 if let Some(ta) = type_args {
-                    for t in ta.args.iter() {
+                    for t in ta.r().args.iter() {
                         self.ty(*t);
                     }
-                    for b in ta.bindings.iter() {
+                    for b in ta.r().bindings.iter() {
                         self.ty(b.ty);
                     }
                 }
@@ -310,9 +310,9 @@ impl Walker {
         }
     }
 
-    fn block(&mut self, b: &Block) {
-        for s in b.stmts.iter() {
-            match *s {
+    fn block(&mut self, b: Mut<Block>) {
+        for s in b.r().stmts.iter() {
+            match s.r() {
                 Stmt::Let(l) => {
                     self.pat(l.pat);
                     if let Some(t) = l.ty {
@@ -330,11 +330,9 @@ impl Walker {
         self.opt(b.tail);
     }
 
-    fn pat(&mut self, p: &Pat) {
-        match &p.kind {
-            PatKind::Ident {
-                is_mut, name, sub, ..
-            } => {
+    fn pat(&mut self, p: Ref<Pat>) {
+        match &p.r().kind {
+            PatKind::Ident { sub, .. } => {
                 let pos = self.file.position(p.pos());
                 if let Some(l) = self.info.bindings.get(&p.id) {
                     self.lines
@@ -388,7 +386,7 @@ impl Walker {
         match it {
             Item::Fn(f) => {
                 self.generics(f.generics);
-                for p in f.params.iter() {
+                for p in f.r().params.iter() {
                     self.pat(p.pat);
                     if let Some(t) = p.ty {
                         self.ty(t);
@@ -401,14 +399,14 @@ impl Walker {
             }
             Item::Struct(s) => {
                 self.generics(s.generics);
-                for f in s.fields.iter() {
+                for f in s.r().fields.iter() {
                     self.ty(f.ty);
                 }
             }
             Item::Enum(e) => {
                 self.generics(e.generics);
-                for v in e.variants.iter() {
-                    for f in v.fields.iter() {
+                for v in e.r().variants.iter() {
+                    for f in v.r().fields.iter() {
                         self.ty(f.ty);
                     }
                     self.opt(v.discriminant);
@@ -416,7 +414,7 @@ impl Walker {
             }
             Item::TypeAlias(t) => {
                 self.generics(t.generics);
-                self.bounds(&t.bounds);
+                self.bounds(&t.r().bounds);
                 if let Some(x) = t.ty {
                     self.ty(x);
                 }
@@ -435,25 +433,25 @@ impl Walker {
                     self.path(tp);
                 }
                 self.ty(im.ty);
-                for i in im.items.iter() {
+                for i in im.r().items.iter() {
                     self.item(i);
                 }
             }
             Item::Trait(t) => {
                 self.generics(t.generics);
-                self.bounds(&t.supers);
-                for i in t.items.iter() {
+                self.bounds(&t.r().supers);
+                for i in t.r().items.iter() {
                     self.item(i);
                 }
             }
             Item::Mod(m) => {
-                for i in m.items.iter() {
+                for i in m.r().items.iter() {
                     self.item(i);
                 }
             }
             Item::Use(_) => {}
             Item::Extern(e) => {
-                for i in e.items.iter() {
+                for i in e.r().items.iter() {
                     self.item(i);
                 }
             }
@@ -551,7 +549,7 @@ pub fn mir_dump(args: &Vec<String>) -> i32 {
 /// (crate::navih) with every body kept must dump as parsed; then the sizes
 /// and decoding time with the bodies a user never builds left out.
 pub fn navih_check(_args: &Vec<String>) -> i32 {
-    let mut specs: Vec<&resolve::CrateSpec> = Vec::new();
+    let mut specs: Vec<Ref<resolve::CrateSpec>> = Vec::new();
     specs.push(driver::std_crate());
     let (info, _) = driver::check_specs(driver::host_config(), &specs);
     let c = info.res.crates[0];

@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     mir::{cfg::components, *},
     resolve::{self, Def, Node},
     syntax::ast::Item,
@@ -47,7 +48,7 @@ pub struct Summary {
 
 /// A summary's parts (to store it: crate::libcache).
 pub fn summary_parts(s: &Summary) -> (Vec<u8>, Vec<(u8, u8, u8, u8)>) {
-    (s.esc, s.pairs)
+    (s.esc.clone(), s.pairs.clone())
 }
 
 /// The summary of the parts summary_parts gave.
@@ -90,8 +91,8 @@ struct Graph {
     h: usize,
 }
 
-fn new_graph(nlocals: usize) -> &mut Graph {
-    let g = &mut Graph {
+fn new_graph(nlocals: usize) -> Graph {
+    let mut g = Graph {
         parent: Vec::new(),
         pt: Vec::new(),
         escaped: Vec::new(),
@@ -194,13 +195,13 @@ impl Graph {
     }
 }
 
-fn first_param(f: &Func) -> usize {
+fn first_param(f: Mut<Func>) -> usize {
     if f.closure { 2 } else { 1 }
 }
 
 // How many argument chains f's summary has: its parameters, and a
 // closure's environment (chain 0).
-fn chain_args(f: &Func) -> usize {
+fn chain_args(f: Mut<Func>) -> usize {
     if f.closure {
         f.nargs
     } else {
@@ -237,7 +238,7 @@ fn intrinsic_summary(name: &str, nargs: usize) -> Option<Summary> {
 /// reference's, pointer's, array's or slice's element's (&str, &[T]), to
 /// three levels; -1 where any type may be (a type parameter). Impls do not
 /// overlap, so a call can only reach impls whose heads meet its own.
-pub(crate) fn head(t: &Type) -> Vec<i64> {
+pub(crate) fn head(t: Ref<Type>) -> Vec<i64> {
     let mut out: Vec<i64> = Vec::new();
     let mut x = t;
     while out.len() < 3 {
@@ -281,21 +282,23 @@ pub(crate) fn heads_meet(i: &Vec<i64>, c: &Vec<i64>) -> bool {
     true
 }
 
-struct Escape {
+struct Shared {
+    by_def: HashMap<u32, Mut<Func>>,
+    impls: HashMap<String, Vec<(Mut<Func>, Vec<i64>)>>,
+    /// Functions whose summary is given, not computed (select_summary).
+    fixed: HashMap<u32, Summary>,
+    debug: String,
+}
+
+struct Escape<'a> {
     summaries: HashMap<u32, Summary>,
     /// The summaries of finished functions, read under this (a worker's
     /// summaries are its own).
-    shared: Option<HashMap<u32, Summary>>,
-    by_def: HashMap<u32, &mut Func>,
-    impls: HashMap<String, Vec<(&mut Func, Vec<i64>)>>,
+    shared: Option<&'a HashMap<u32, Summary>>,
+    ctx: &'a Shared,
     changed: bool,
-    debug: String,
     /// The functions whose summaries the graph being built used.
     used: Vec<u32>,
-    /// Per function id, the functions whose graphs use its summary.
-    users: HashMap<u32, Vec<u32>>,
-    /// Functions whose summary is given, not computed (select_summary).
-    fixed: HashMap<u32, Summary>,
 }
 
 fn unknown_summary(nargs: usize) -> Summary {
@@ -323,22 +326,7 @@ fn merge(s: &mut Summary, t: Summary) {
     }
 }
 
-impl Escape {
-    // A worker's copy: its own summaries over the finished ones.
-    fn copy(&mut self) -> &mut Escape {
-        &mut Escape {
-            summaries: HashMap::new(),
-            shared: Some(self.summaries),
-            by_def: self.by_def,
-            impls: self.impls,
-            changed: false,
-            used: Vec::new(),
-            users: self.users,
-            fixed: self.fixed,
-            debug: self.debug.clone(),
-        }
-    }
-
+impl<'a> Escape<'a> {
     /// The summary of a call through fn_op with nargs arguments (None:
     /// unknown callee).
     fn callee(&mut self, fn_op: &Operand, nargs: usize) -> Option<Summary> {
@@ -371,7 +359,7 @@ impl Escape {
             return Some(s);
         }
         let d = r.def?;
-        if let Some(s) = self.fixed.get(&d.id) {
+        if let Some(s) = self.ctx.fixed.get(&d.id) {
             if s.esc.len() == nargs + 1 {
                 return Some(s.clone());
             }
@@ -418,21 +406,23 @@ impl Escape {
             }
             return Some(s);
         }
-        match self.by_def.get(&d.id) {
-            Some(f) => Some(self.summary_of(*f, nargs)),
+        let found = self.ctx.by_def.get(&d.id).map(|f| *f);
+        match found {
+            Some(f) => Some(self.summary_of(f, nargs)),
             None => None,
         }
     }
 
     // Merges into s the summaries of key's impls a call with self type t
     // may reach.
-    fn merge_for(&mut self, key: &String, t: &Type, nargs: usize, s: &mut Summary) {
+    fn merge_for(&mut self, key: &String, t: Ref<Type>, nargs: usize, s: &mut Summary) {
         let h = head(t);
         if h[0] < 0 {
             self.merge_all(key, nargs, s);
             return;
         }
-        if let Some(fs) = self.impls.get(key) {
+        let ctx = self.ctx;
+        if let Some(fs) = ctx.impls.get(key) {
             for (f, fh) in fs.iter() {
                 if heads_meet(fh, &h) {
                     merge(s, self.summary_of(*f, nargs));
@@ -442,14 +432,15 @@ impl Escape {
     }
 
     fn merge_all(&mut self, key: &String, nargs: usize, s: &mut Summary) {
-        if let Some(fs) = self.impls.get(key) {
+        let ctx = self.ctx;
+        if let Some(fs) = ctx.impls.get(key) {
             for (f, _) in fs.iter() {
                 merge(s, self.summary_of(*f, nargs));
             }
         }
     }
 
-    fn summary_of(&mut self, f: &Func, nargs: usize) -> Summary {
+    fn summary_of(&mut self, f: Mut<Func>, nargs: usize) -> Summary {
         self.used.push(f.id);
         let found = match self.summaries.get(&f.id) {
             Some(s) => Some(s.clone()),
@@ -474,14 +465,14 @@ impl Escape {
     }
 
     /// Builds the points-to graph of f.
-    fn graph(&mut self, f: &Func) -> &mut Graph {
+    fn graph(&mut self, f: Mut<Func>) -> Graph {
         let n = f.locals.len();
-        let g = new_graph(n);
+        let mut g = new_graph(n);
         for b in f.blocks.iter() {
             for s in b.stmts.iter() {
                 match s {
                     Stmt::Assign { place, rv } => {
-                        let dl = loc(g, place);
+                        let dl = loc(&mut g, place);
                         let dv = g.deref(dl);
                         match rv {
                             // A pointer made from an integer points to
@@ -495,15 +486,15 @@ impl Escape {
                             Rvalue::Use(x)
                             | Rvalue::Cast { x, .. }
                             | Rvalue::Unsize { x, .. }
-                            | Rvalue::MakeDyn { x, .. } => flow(g, dv, x),
+                            | Rvalue::MakeDyn { x, .. } => flow(&mut g, dv, x),
                             Rvalue::Ref { place: p, .. } => {
-                                let l = loc(g, p);
+                                let l = loc(&mut g, p);
                                 g.join(dv, l);
                             }
                             Rvalue::Bin { op, x, y, .. } => {
                                 if *op == OFFSET {
-                                    flow(g, dv, x);
-                                    flow(g, dv, y);
+                                    flow(&mut g, dv, x);
+                                    flow(&mut g, dv, y);
                                 }
                             }
                             Rvalue::Aggregate { ops, closure, .. } => {
@@ -514,19 +505,19 @@ impl Escape {
                                     // here (callers of the value do not
                                     // know the body).
                                     for o in ops.iter() {
-                                        flow(g, dv, o);
+                                        flow(&mut g, dv, o);
                                     }
                                     let s = self.summary_of(*cf, chain_args(*cf));
                                     let d = env_escape(&s);
                                     if d > 0 && ops.len() == 1 && ops[0].is_place() {
-                                        let l = loc(g, ops[0].place());
+                                        let l = loc(&mut g, ops[0].place());
                                         let x = g.level(l, d);
                                         let h = g.h;
                                         g.join(x, h);
                                     }
                                 } else {
                                     for o in ops.iter() {
-                                        flow(g, dv, o);
+                                        flow(&mut g, dv, o);
                                     }
                                 }
                             }
@@ -544,7 +535,7 @@ impl Escape {
                         // where it was made).
                         let _ = fn_op;
                         for a in args.iter() {
-                            escape_op(g, a);
+                            escape_op(&mut g, a);
                         }
                     }
                     _ => {}
@@ -554,7 +545,7 @@ impl Escape {
                 fn_op, args, dest, ..
             } = &b.term
             {
-                if self.debug.len() > 0 && f.name.contains(self.debug.as_str()) {
+                if self.ctx.debug.len() > 0 && f.name.contains(self.ctx.debug.as_str()) {
                     let sm = match self.callee(fn_op, args.len()) {
                         Some(s) => `${s.esc:?}`.to_string(),
                         None => "unknown".to_string(),
@@ -564,9 +555,9 @@ impl Escape {
                 match self.callee(fn_op, args.len()) {
                     None => {
                         for a in args.iter() {
-                            escape_op(g, a);
+                            escape_op(&mut g, a);
                         }
-                        let dl = loc(g, dest);
+                        let dl = loc(&mut g, dest);
                         let dv = g.deref(dl);
                         let h = g.h;
                         g.join(dv, h);
@@ -583,9 +574,9 @@ impl Escape {
                                     t.pairs.push(*p);
                                 }
                             }
-                            apply(g, &t, args, dest);
+                            apply(&mut g, &t, args, dest);
                         } else {
-                            apply(g, &s, args, dest);
+                            apply(&mut g, &s, args, dest);
                         }
                     }
                 }
@@ -596,8 +587,8 @@ impl Escape {
 
     /// Recomputes the summary of f (a closure's: chain 0 is its
     /// environment's).
-    fn summarize(&mut self, f: &Func) {
-        let g = self.graph(f);
+    fn summarize(&mut self, f: Mut<Func>) {
+        let mut g = self.graph(f);
         let mut roots: Vec<usize> = Vec::new();
         let mut i = if f.closure { 1 } else { first_param(f) };
         while i <= f.nargs {
@@ -706,8 +697,8 @@ impl Escape {
     }
 
     /// The locals of f whose address may stay in the frame.
-    fn keep(&mut self, f: &Func) -> Vec<bool> {
-        let g = self.graph(f);
+    fn keep(&mut self, f: Mut<Func>) -> Vec<bool> {
+        let mut g = self.graph(f);
         let n = f.locals.len();
         // Memory f does not own: reachable from what its parameters, closure
         // environment and result point to.
@@ -841,7 +832,7 @@ fn env_escape(s: &Summary) -> usize {
 /// Applies a callee summary at a call.
 /// Whether values of t hold no pointers (scalars, and tuples and arrays of
 /// them).
-pub(crate) fn pointer_free(t: &Type) -> bool {
+pub(crate) fn pointer_free(t: Ref<Type>) -> bool {
     let k = t.kind;
     if k == types::K_INT
         || k == types::K_FLOAT
@@ -923,18 +914,13 @@ fn select_summary() -> Summary {
 /// and implement traits as the program's own. Returns what each function
 /// keeps in its frame and each function's summary.
 pub fn analyze_program(
-    info: &Info,
-    funcs: &Vec<&mut Func>,
-    ext: &Vec<(&mut Func, Summary)>,
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
+    ext: &Vec<(Mut<Func>, Summary)>,
 ) -> (HashMap<u32, Vec<bool>>, HashMap<u32, Summary>) {
-    let e = &mut Escape {
-        summaries: HashMap::new(),
-        shared: None,
+    let mut shared = Shared {
         by_def: HashMap::new(),
         impls: HashMap::new(),
-        changed: true,
-        used: Vec::new(),
-        users: HashMap::new(),
         fixed: HashMap::new(),
         debug: match crate::dflags::value("escdebug") {
             Some(v) => {
@@ -947,6 +933,7 @@ pub fn analyze_program(
             None => String::new(),
         },
     };
+    let mut summaries: HashMap<u32, Summary> = HashMap::new();
     for path in [
         "rt::lang::select_cases",
         "rt::lang::select_wait",
@@ -956,28 +943,27 @@ pub fn analyze_program(
     .iter()
     {
         if let Some(d) = resolve::std_item(&info.res.crates, *path, resolve::VALUE_NS) {
-            e.fixed.insert(d.id, select_summary());
+            shared.fixed.insert(d.id, select_summary());
         }
     }
-    let mut known: Vec<&mut Func> = funcs.clone();
+    let mut known: Vec<Mut<Func>> = funcs.clone();
     for (f, sm) in ext.iter() {
         known.push(*f);
-        e.summaries.insert(f.id, sm.clone());
+        summaries.insert(f.id, sm.clone());
     }
     for f in known.iter() {
         // A builtin impl's method (crate::mir::shims), for the self type.
         if let Some((m, t)) = f.shim_for {
             let key = `${m.parent.unwrap().id}.${m.name}`.to_string();
-            if !e.impls.contains_key(&key) {
-                e.impls.insert(key.clone(), Vec::new());
+            if !shared.impls.contains_key(&key) {
+                shared.impls.insert(key.clone(), Vec::new());
             }
-            let mut list = e.impls[&key];
-            list.push((*f, head(t)));
+            shared.impls.get_mut(&key).unwrap().push((*f, head(t)));
         }
         if let Some(d) = f.def {
             // (Instances are called as such: FnRef::inst.)
             if !f.mono {
-                e.by_def.insert(d.id, *f);
+                shared.by_def.insert(d.id, *f);
             }
             if let Some(p) = d.parent {
                 // Trait impl methods and trait default bodies.
@@ -997,11 +983,10 @@ pub fn analyze_program(
                 }
                 if trait_id >= 0 {
                     let key = `${trait_id}.${d.name}`.to_string();
-                    if !e.impls.contains_key(&key) {
-                        e.impls.insert(key.clone(), Vec::new());
+                    if !shared.impls.contains_key(&key) {
+                        shared.impls.insert(key.clone(), Vec::new());
                     }
-                    let mut list = e.impls[&key];
-                    list.push((*f, h));
+                    shared.impls.get_mut(&key).unwrap().push((*f, h));
                 }
             }
         }
@@ -1025,7 +1010,13 @@ pub fn analyze_program(
         deps.push(Vec::new());
     }
     crate::util::par_for(n, 16, |i| {
-        let w = e.copy();
+        let mut w = Escape {
+            summaries: HashMap::new(),
+            shared: Some(&summaries),
+            ctx: &shared,
+            changed: false,
+            used: Vec::new(),
+        };
         w.graph(funcs[i]);
         let mut ds: Vec<usize> = Vec::new();
         for u in w.used.iter() {
@@ -1067,8 +1058,7 @@ pub fn analyze_program(
         while levels.len() <= d {
             levels.push(Vec::new());
         }
-        let mut lv = levels[d];
-        lv.push(ci);
+        levels[d].push(ci);
         ci += 1;
     }
     for lv in levels.iter() {
@@ -1077,8 +1067,14 @@ pub fn analyze_program(
             out.push(HashMap::new());
         }
         crate::util::par_for(lv.len(), 4, |k| {
-            let w = e.copy();
-            let members = sccs[lv[k]];
+            let mut w = Escape {
+                summaries: HashMap::new(),
+                shared: Some(&summaries),
+                ctx: &shared,
+                changed: false,
+                used: Vec::new(),
+            };
+            let members = &sccs[lv[k]];
             let recursive = members.len() > 1 || deps[members[0]].contains(&members[0]);
             let mut rounds = 0;
             loop {
@@ -1104,7 +1100,7 @@ pub fn analyze_program(
         });
         for o in out.iter() {
             for (id, sm) in o.iter() {
-                e.summaries.insert(*id, sm.clone());
+                summaries.insert(*id, sm.clone());
             }
         }
     }
@@ -1115,27 +1111,30 @@ pub fn analyze_program(
         ks.push(Vec::new());
     }
     crate::util::par_for(funcs.len(), 16, |i| {
-        let w = &mut Escape {
-            summaries: e.summaries,
-            shared: None,
-            by_def: e.by_def,
-            impls: e.impls,
+        let mut w = Escape {
+            summaries: HashMap::new(),
+            shared: Some(&summaries),
+            ctx: &shared,
             changed: false,
             used: Vec::new(),
-            users: e.users,
-            fixed: e.fixed,
-            debug: e.debug.clone(),
         };
         ks[i] = w.keep(funcs[i]);
     });
     let mut keep: HashMap<u32, Vec<bool>> = HashMap::new();
     let debug = crate::dflags::on("escdebug");
     let mut fi = 0;
-    for f in funcs.iter() {
-        let k = ks[fi];
+    for k in ks {
+        let f = funcs[fi];
         fi += 1;
         if debug {
-            let s = e.summary_of(*f, chain_args(*f));
+            let mut w = Escape {
+                summaries: HashMap::new(),
+                shared: Some(&summaries),
+                ctx: &shared,
+                changed: false,
+                used: Vec::new(),
+            };
+            let s = w.summary_of(f, chain_args(f));
             let mut boxed = String::new();
             let mut i = 0;
             while i < k.len() {
@@ -1148,5 +1147,5 @@ pub fn analyze_program(
         }
         keep.insert(f.id, k);
     }
-    (keep, e.summaries)
+    (keep, summaries)
 }

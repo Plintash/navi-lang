@@ -1,6 +1,7 @@
 //! Method chains: a.b().c?.d (rustfmt's chains.rs, block indent style).
 
 use crate::{
+    arena::Ref,
     fmt::{ctx::*, overflow::*},
     syntax::{ast::*, source::Pos},
 };
@@ -8,15 +9,15 @@ use crate::{
 /// A link of a chain: its root (an expression of another kind), a method
 /// call or a field, and the ?s after it.
 struct Link {
-    x: &Expr,
+    x: Ref<Expr>,
     root: bool,
     tries: usize,
 }
 
 impl Ctx {
-    pub fn chain(&self, x: &Expr, sh: Shape) -> Option<String> {
+    pub fn chain(&self, x: Ref<Expr>, sh: Shape) -> Option<String> {
         // Outermost first.
-        let mut subs: Vec<&Expr> = Vec::new();
+        let mut subs: Vec<Ref<Expr>> = Vec::new();
         let mut cur = x;
         loop {
             subs.push(cur);
@@ -271,7 +272,7 @@ fn push_tries(out: &mut String, n: usize) {
 }
 
 /// Whether x's rewrite r ends as a block does (rustfmt's is_block_expr).
-pub fn is_block_expr(x: &Expr, r: &str) -> bool {
+pub fn is_block_expr(x: Ref<Expr>, r: &str) -> bool {
     match &x.kind {
         ExprKind::Call { .. }
         | ExprKind::MethodCall { .. }

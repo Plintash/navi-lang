@@ -1,9 +1,14 @@
 //! Signature collection: computes item signatures on demand and caches
 //! them, then runs the item-level checks and the body checker.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{Condvar, Mutex},
+};
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     diag::Sink,
     resolve::{self, Crate, Def, Module, Node, Visibility},
     syntax::{
@@ -17,121 +22,153 @@ use crate::{
 /// The key of inherent impls in impls_of.
 pub const INHERENT: u32 = 0xFFFFFFFF;
 
+/// A re-entrant lock held while threads share Info (see query.navi).
+pub struct QLock {
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+impl QLock {
+    pub fn new() -> Ref<QLock> {
+        alloc(QLock {
+            state: Mutex::new((0, 0)),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn lock(&self) {
+        let me = std::thread::current().id().as_u64() as usize;
+        let mut g = self.state.lock().unwrap();
+        while g.0 != 0 && g.0 != me {
+            g = self.cv.wait(g).unwrap();
+        }
+        g.0 = me;
+        g.1 += 1;
+    }
+
+    pub fn unlock(&self) {
+        let mut g = self.state.lock().unwrap();
+        if g.1 == 0 {
+            return;
+        }
+        g.1 -= 1;
+        if g.1 == 0 {
+            g.0 = 0;
+            self.cv.notify_one();
+        }
+    }
+}
+
 /// The results of type collection and type checking.
 pub struct Info {
-    pub ctx: &mut Ctx,
-    pub res: &mut resolve::Info,
-    pub adts: HashMap<u32, &mut AdtInfo>,
-    pub fns: HashMap<u32, &mut FnSig>,
-    pub traits: HashMap<u32, &mut TraitInfo>,
-    pub impls: HashMap<u32, &mut ImplInfo>,
-    pub assoc: HashMap<u32, &mut AssocTypeInfo>,
-    pub consts: HashMap<u32, &mut ConstInfo>,
-    pub aliases: HashMap<u32, &mut AliasInfo>,
+    pub ctx: Mut<Ctx>,
+    pub res: Mut<resolve::Info>,
+    pub adts: HashMap<u32, Mut<AdtInfo>>,
+    pub fns: HashMap<u32, Mut<FnSig>>,
+    pub traits: HashMap<u32, Mut<TraitInfo>>,
+    pub impls: HashMap<u32, Mut<ImplInfo>>,
+    pub assoc: HashMap<u32, Mut<AssocTypeInfo>>,
+    pub consts: HashMap<u32, Mut<ConstInfo>>,
+    pub aliases: HashMap<u32, Mut<AliasInfo>>,
     /// Impls by the trait they implement (INHERENT: inherent impls).
-    pub impls_of: HashMap<u32, Vec<&mut ImplInfo>>,
+    pub impls_of: HashMap<u32, Vec<Mut<ImplInfo>>>,
     /// Well-known std items by name (Option, Iterator, Deref, ...).
-    pub lang: HashMap<String, &mut Def>,
+    pub lang: HashMap<String, Mut<Def>>,
     /// The type-checked bodies of functions, consts and statics.
-    pub bodies: HashMap<u32, &mut BodyInfo>,
+    pub bodies: HashMap<u32, Mut<BodyInfo>>,
     /// The concrete type each opaque return type stands for (by type id).
-    pub hidden: HashMap<u32, &Type>,
-    pub c: Option<&mut Collector>,
+    pub hidden: HashMap<u32, Ref<Type>>,
+    pub c: Option<Mut<Collector>>,
     /// std bodies are type-checked on first use (Info::body) instead of
     /// all at once: a program uses a small part of std.
     pub lazy_std: bool,
     /// Memoized queries of later phases (see query.navi).
-    pub norm_cache: &mut Cache<u64, &Type>,
-    pub deref_cache: &mut Cache<u64, Option<&Type>>,
+    pub norm_cache: Mut<Cache<u64, Ref<Type>>>,
+    pub deref_cache: Mut<Cache<u64, Option<Ref<Type>>>>,
     /// Whether a type is Copy where (ownership semantics: MIR moves the
     /// rest).
-    pub copy_cache: &mut Cache<u64, bool>,
+    pub copy_cache: Mut<Cache<u64, bool>>,
     /// Ownership semantics: each closure's environment (by its
     /// expression's id), a tuple of what it captures in the types of the
     /// function it is in (crate::mir::ownclosure makes it; a closure value
     /// is its environment: Info::closure_env).
-    pub closure_envs: &mut Cache<u32, &Type>,
-    pub method_cache: &mut Cache<String, Option<&mut crate::types::query::Instance>>,
+    pub closure_envs: Mut<Cache<u32, Ref<Type>>>,
+    pub method_cache: Mut<Cache<String, Option<Mut<crate::types::query::Instance>>>>,
     /// While threads build MIR (ctx.shared()), the queries that check bodies
     /// lazily or fill caches hold this lock (re-entered by its owner).
-    pub qlock: &Mutex,
-    // The thread holding qlock (its id; 0: none), one atomic word: a thread
-    // that sees its own id there holds the lock (an Option<ThreadId> read
-    // while the next owner wrote it could show the old id with the new tag).
-    pub qowner: &std::sync::atomic::AtomicUsize,
-    pub qdepth: usize,
+    pub qlock: Ref<QLock>,
     /// Held by constant evaluation (any copy of the Collector: the consts
     /// cache is shared).
-    pub clock: &Mutex,
+    pub clock: Ref<Mutex<()>>,
     /// Selections of trait refs without variables, parameters or
     /// projections (the same in every body), by trait_key.
-    pub sel_cache: &mut Cache<String, &mut crate::types::solve::Selection>,
-    pub sel_cache_n: &mut Cache<(u64, u64), &mut crate::types::solve::Selection>,
+    pub sel_cache: Mut<Cache<String, Mut<crate::types::solve::Selection>>>,
+    pub sel_cache_n: Mut<Cache<(u64, u64), Mut<crate::types::solve::Selection>>>,
 }
 
 /// A memo table threads share (while ctx.shared()): 16 shards, each a map with
 /// its own lock, chosen by the key's hash.
 pub struct Cache<K, V> {
-    maps: Vec<HashMap<K, V>>,
-    locks: Vec<&Mutex>,
+    shards: Vec<Mutex<HashMap<K, V>>>,
 }
 
-pub fn new_cache<K: std::hash::Hash + Eq, V>() -> &mut Cache<K, V> {
-    let mut maps: Vec<HashMap<K, V>> = Vec::new();
-    let mut locks: Vec<&Mutex> = Vec::new();
+pub fn new_cache<K: Hash + Eq, V>() -> Mut<Cache<K, V>> {
+    let mut shards: Vec<Mutex<HashMap<K, V>>> = Vec::new();
     let mut i = 0;
     while i < 16 {
-        maps.push(HashMap::new());
-        locks.push(&Mutex::new());
+        shards.push(Mutex::new(HashMap::new()));
         i += 1;
     }
-    &mut Cache { maps, locks }
+    alloc_mut(Cache { shards })
 }
 
-impl<K: std::hash::Hash + Eq, V> Cache<K, V> {
+impl<K: Hash + Eq, V: Copy> Cache<K, V> {
     fn shard(&self, k: &K) -> usize {
-        (std::hash::hash_one(k) >> 11) as usize & 15
+        let mut h = DefaultHasher::new();
+        k.hash(&mut h);
+        (h.finish() >> 11) as usize & 15
     }
 
     pub fn get(&mut self, k: &K, par: bool) -> Option<V> {
         let i = self.shard(k);
         if par {
-            self.locks[i].lock();
+            let g = self.shards[i].lock().unwrap();
+            match g.get(k) {
+                Some(v) => Some(*v),
+                None => None,
+            }
+        } else {
+            let m = self.shards[i].get_mut().unwrap();
+            match m.get(k) {
+                Some(v) => Some(*v),
+                None => None,
+            }
         }
-        let r = match self.maps[i].get(k) {
-            Some(v) => Some(*v),
-            None => None,
-        };
-        if par {
-            self.locks[i].unlock();
-        }
-        r
     }
 
     pub fn insert(&mut self, k: K, v: V, par: bool) {
         let i = self.shard(&k);
         if par {
-            self.locks[i].lock();
-        }
-        let mut m = self.maps[i];
-        m.insert(k, v);
-        if par {
-            self.locks[i].unlock();
+            let mut g = self.shards[i].lock().unwrap();
+            g.insert(k, v);
+        } else {
+            let m = self.shards[i].get_mut().unwrap();
+            m.insert(k, v);
         }
     }
 }
 
 impl Info {
-    pub fn lang_def(&self, name: &str) -> Option<&mut Def> {
+    pub fn lang_def(&self, name: &str) -> Option<Mut<Def>> {
         match self.lang.get(&name.to_string()) {
             Some(d) => Some(*d),
             None => None,
         }
     }
-    pub fn impls_of_trait(&self, id: u32) -> Vec<&mut ImplInfo> {
+    pub fn impls_of_trait(&self, id: u32) -> Vec<Mut<ImplInfo>> {
         // Shared (read only; complete before bodies are checked).
         match self.impls_of.get(&id) {
-            Some(v) => *v,
+            Some(v) => v.clone(),
             None => Vec::new(),
         }
     }
@@ -139,28 +176,28 @@ impl Info {
 
 /// Computes item signatures on demand and caches them.
 pub struct Collector {
-    pub info: &mut Info,
-    pub errs: &mut Sink,
+    pub info: Mut<Info>,
+    pub errs: Mut<Sink>,
     /// >0 while lowering speculatively; errors are dropped.
     pub quiet: i32,
-    pub children: HashMap<u32, Vec<&mut Def>>,
-    pub gens: HashMap<u32, &mut Generics>,
-    pub impl_self: HashMap<u32, &Type>,
+    pub children: Mut<HashMap<u32, Vec<Mut<Def>>>>,
+    pub gens: Mut<HashMap<u32, Mut<Generics>>>,
+    pub impl_self: Mut<HashMap<u32, Ref<Type>>>,
     /// An impl's self type with regions (ownership semantics).
-    pub impl_rself: HashMap<u32, &Type>,
-    pub busy: HashMap<u32, bool>,
-    pub consts: HashMap<u32, i64>,
-    pub lang_of: HashMap<u32, String>,
+    pub impl_rself: Mut<HashMap<u32, Ref<Type>>>,
+    pub busy: Mut<HashMap<u32, bool>>,
+    pub consts: Mut<HashMap<u32, i64>>,
+    pub lang_of: Mut<HashMap<u32, String>>,
     /// The generics declaring each type parameter (by parameter def id).
-    pub param_owner: HashMap<u32, &mut Generics>,
+    pub param_owner: Mut<HashMap<u32, Mut<Generics>>>,
     /// Inherent impls by impl_key of the self type.
-    pub inherent: Option<HashMap<String, Vec<&mut ImplInfo>>>,
+    pub inherent: Option<HashMap<String, Vec<Mut<ImplInfo>>>>,
     next_synth: u32,
     /// A worker checking bodies on its own thread (see check_bodies): the
     /// bodies and hidden types it finds wait in these lists.
     pub(crate) worker: bool,
-    pub(crate) new_bodies: Vec<(u32, &mut BodyInfo)>,
-    pub(crate) new_hidden: Vec<(u32, &Type)>,
+    pub(crate) new_bodies: Vec<(u32, Mut<BodyInfo>)>,
+    pub(crate) new_hidden: Vec<(u32, Ref<Type>)>,
     // Constant evaluations under way (info.clock held while above 0).
     pub(crate) const_depth: i32,
     /// Errors reported, quiet or not (a selection that reported one is not
@@ -172,8 +209,8 @@ impl Collector {
     /// A copy for a worker thread: the caches are shared (they are complete
     /// before bodies are checked, and read only), the errors and results
     /// are its own.
-    pub fn worker(&mut self) -> &mut Collector {
-        &mut Collector {
+    pub fn worker(&mut self) -> Mut<Collector> {
+        alloc_mut(Collector {
             info: self.info,
             errs: Sink::new(),
             quiet: 0,
@@ -185,17 +222,17 @@ impl Collector {
             consts: self.consts,
             lang_of: self.lang_of,
             param_owner: self.param_owner,
-            inherent: self.inherent,
+            inherent: self.inherent.clone(),
             next_synth: self.next_synth,
             worker: true,
             new_bodies: Vec::new(),
             new_hidden: Vec::new(),
             const_depth: 0,
             attempts: 0,
-        }
+        })
     }
 
-    pub fn set_body(&mut self, id: u32, b: &mut BodyInfo) {
+    pub fn set_body(&mut self, id: u32, b: Mut<BodyInfo>) {
         if self.worker {
             self.new_bodies.push((id, b));
         } else {
@@ -203,7 +240,7 @@ impl Collector {
         }
     }
 
-    pub fn set_hidden(&mut self, id: u32, t: &Type) {
+    pub fn set_hidden(&mut self, id: u32, t: Ref<Type>) {
         if self.worker {
             self.new_hidden.push((id, t));
         } else {
@@ -211,7 +248,7 @@ impl Collector {
         }
     }
 
-    pub fn errorf(&mut self, f: Option<&File>, pos: Pos, msg: String) {
+    pub fn errorf(&mut self, f: Option<Ref<File>>, pos: Pos, msg: String) {
         self.attempts += 1;
         if self.quiet > 0 {
             return;
@@ -220,14 +257,14 @@ impl Collector {
     }
 
     /// A warning.
-    pub fn warnf(&mut self, f: Option<&File>, pos: Pos, msg: String) {
+    pub fn warnf(&mut self, f: Option<Ref<File>>, pos: Pos, msg: String) {
         if self.quiet > 0 {
             return;
         }
         self.errs.warnf(f, pos, msg);
     }
 
-    pub fn ctx(&mut self) -> &mut Ctx {
+    pub fn ctx(&mut self) -> Mut<Ctx> {
         self.info.ctx
     }
 
@@ -237,12 +274,12 @@ impl Collector {
         &mut self,
         kind: resolve::DefKind,
         name: &str,
-        krate: &mut Crate,
-        file: Option<&File>,
+        krate: Mut<Crate>,
+        file: Option<Ref<File>>,
         pos: Pos,
-    ) -> &mut Def {
+    ) -> Mut<Def> {
         self.next_synth += 1;
-        &mut Def {
+        alloc_mut(Def {
             id: 0x40000000 + self.next_synth,
             kind,
             name: name.to_string(),
@@ -256,7 +293,7 @@ impl Collector {
             ctor: false,
             nonblocking: false,
             link: String::new(),
-        }
+        })
     }
 
     /// Checks that a signature table (what) is not written while threads
@@ -269,14 +306,14 @@ impl Collector {
         }
     }
 
-    pub fn lang_name(&self, d: &Def) -> String {
+    pub fn lang_name(&self, d: Mut<Def>) -> String {
         match self.lang_of.get(&d.id) {
             Some(s) => s.clone(),
             None => String::new(),
         }
     }
 
-    pub fn children_of(&self, d: &Def) -> Vec<&mut Def> {
+    pub fn children_of(&self, d: Mut<Def>) -> Vec<Mut<Def>> {
         match self.children.get(&d.id) {
             Some(v) => v.clone(),
             None => Vec::new(),
@@ -286,8 +323,8 @@ impl Collector {
 
 /// Computes the signatures of every item in the resolved crates and runs
 /// the item-level and body checks.
-pub fn collect(res: &mut resolve::Info, errs: &mut Sink) -> &mut Info {
-    let info = &mut Info {
+pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
+    let mut info = alloc_mut(Info {
         ctx: new_ctx(),
         res,
         adts: HashMap::new(),
@@ -308,25 +345,23 @@ pub fn collect(res: &mut resolve::Info, errs: &mut Sink) -> &mut Info {
         copy_cache: new_cache(),
         closure_envs: new_cache(),
         method_cache: new_cache(),
-        qlock: &Mutex::new(),
-        qowner: &std::sync::atomic::AtomicUsize::new(0),
-        qdepth: 0,
-        clock: &Mutex::new(),
+        qlock: QLock::new(),
+        clock: alloc(Mutex::new(())),
         sel_cache: new_cache(),
         sel_cache_n: new_cache(),
-    };
-    let c = &mut Collector {
+    });
+    let mut c = alloc_mut(Collector {
         info,
         errs,
         quiet: 0,
-        children: HashMap::new(),
-        gens: HashMap::new(),
-        impl_self: HashMap::new(),
-        impl_rself: HashMap::new(),
-        busy: HashMap::new(),
-        consts: HashMap::new(),
-        lang_of: HashMap::new(),
-        param_owner: HashMap::new(),
+        children: alloc_mut(HashMap::new()),
+        gens: alloc_mut(HashMap::new()),
+        impl_self: alloc_mut(HashMap::new()),
+        impl_rself: alloc_mut(HashMap::new()),
+        busy: alloc_mut(HashMap::new()),
+        consts: alloc_mut(HashMap::new()),
+        lang_of: alloc_mut(HashMap::new()),
+        param_owner: alloc_mut(HashMap::new()),
         inherent: None,
         next_synth: 0,
         worker: false,
@@ -334,7 +369,7 @@ pub fn collect(res: &mut resolve::Info, errs: &mut Sink) -> &mut Info {
         new_hidden: Vec::new(),
         const_depth: 0,
         attempts: 0,
-    };
+    });
     info.c = Some(c);
     let defs = res.defs.clone();
     for d in defs.iter() {
@@ -346,8 +381,7 @@ pub fn collect(res: &mut resolve::Info, errs: &mut Sink) -> &mut Info {
             if !c.children.contains_key(&pid) {
                 c.children.insert(pid, Vec::new());
             }
-            let mut list = c.children[&pid];
-            list.push(*d);
+            c.children.get_mut(&pid).unwrap().push(*d);
         }
     }
     c.find_lang();
@@ -391,7 +425,7 @@ pub fn collect(res: &mut resolve::Info, errs: &mut Sink) -> &mut Info {
 }
 
 /// The std path of lang item name ("" if it is none).
-pub fn lang_path(name: &str) -> &str {
+pub fn lang_path(name: &str) -> &'static str {
     for entry in LANG_PATHS.iter() {
         if let Some((n, path)) = entry.split_once('=') {
             if n == name {
@@ -402,7 +436,7 @@ pub fn lang_path(name: &str) -> &str {
     ""
 }
 
-const LANG_PATHS: [&str; 84] = [
+const LANG_PATHS: [&'static str; 84] = [
     "Future=future::Future",
     "IntoFuture=future::IntoFuture",
     "Poll=task::Poll",
@@ -491,9 +525,9 @@ const LANG_PATHS: [&str; 84] = [
 ];
 
 // Whether type parameter gp says ?Sized (on itself or in a where clause).
-fn relaxed(c: &Collector, ag: &ast::Generics, gp: &ast::GenericParam) -> bool {
+fn relaxed(c: &Collector, ag: Mut<ast::Generics>, gp: Ref<ast::GenericParam>) -> bool {
     for b in gp.bounds.iter() {
-        if let ast::Bound::Trait { maybe: true, .. } = *b {
+        if let ast::Bound::Trait { maybe: true, .. } = b.r() {
             return true;
         }
     }
@@ -502,7 +536,7 @@ fn relaxed(c: &Collector, ag: &ast::Generics, gp: &ast::GenericParam) -> bool {
         None => return false,
     };
     for wp in ag.wheres.iter() {
-        let ast::WherePredicate::Type { ty, bounds, .. } = *wp else {
+        let ast::WherePredicate::Type { ty, bounds, .. } = wp.r() else {
             continue;
         };
         let ast::TypeKind::Path(p) = &ty.kind else { continue };
@@ -516,7 +550,7 @@ fn relaxed(c: &Collector, ag: &ast::Generics, gp: &ast::GenericParam) -> bool {
             continue;
         }
         for b in bounds.iter() {
-            if let ast::Bound::Trait { maybe: true, .. } = *b {
+            if let ast::Bound::Trait { maybe: true, .. } = b.r() {
                 return true;
             }
         }
@@ -525,7 +559,7 @@ fn relaxed(c: &Collector, ag: &ast::Generics, gp: &ast::GenericParam) -> bool {
 }
 
 /// The generics syntax of an item node.
-pub fn item_generics(n: Node) -> Option<&mut ast::Generics> {
+pub fn item_generics(n: Node) -> Option<Mut<ast::Generics>> {
     match n {
         Node::Item(it) => match it {
             Item::Fn(x) => Some(x.generics),
@@ -540,13 +574,13 @@ pub fn item_generics(n: Node) -> Option<&mut ast::Generics> {
     }
 }
 
-pub fn is_assoc(d: &Def) -> bool {
+pub fn is_assoc(d: Mut<Def>) -> bool {
     d.kind == resolve::DEF_ASSOC_FN
         || d.kind == resolve::DEF_ASSOC_CONST
         || d.kind == resolve::DEF_ASSOC_TYPE
 }
 
-pub fn has_attr(attrs: &Vec<&ast::Attr>, name: &str) -> bool {
+pub fn has_attr(attrs: &Vec<Ref<ast::Attr>>, name: &str) -> bool {
     for a in attrs.iter() {
         if a.path.segments.len() == 1 && a.path.segments[0].name.value == name {
             return true;
@@ -555,16 +589,16 @@ pub fn has_attr(attrs: &Vec<&ast::Attr>, name: &str) -> bool {
     false
 }
 
-pub fn fn_decl(d: &Def) -> &mut ast::FnDecl {
-    match &d.node {
-        Node::Item(Item::Fn(f)) => *f,
+pub fn fn_decl(d: Mut<Def>) -> Mut<ast::FnDecl> {
+    match d.node {
+        Node::Item(Item::Fn(f)) => f,
         _ => panic("not a function"),
     }
 }
 
-pub fn impl_decl(d: &Def) -> &mut ast::ImplDecl {
-    match &d.node {
-        Node::Item(Item::Impl(x)) => *x,
+pub fn impl_decl(d: Mut<Def>) -> Mut<ast::ImplDecl> {
+    match d.node {
+        Node::Item(Item::Impl(x)) => x,
         _ => panic("not an impl"),
     }
 }
@@ -574,7 +608,7 @@ pub fn itoa(i: usize) -> String {
 }
 
 impl Collector {
-    fn collect_def(&mut self, d: &mut Def) {
+    fn collect_def(&mut self, d: Mut<Def>) {
         let k = d.kind;
         match k {
             resolve::DEF_STRUCT | resolve::DEF_ENUM => {
@@ -627,7 +661,7 @@ impl Collector {
     // --- Environments and generics -------------------------------------------
 
     /// The lowering environment inside item d.
-    pub fn env_for(&mut self, d: &mut Def) -> Env {
+    pub fn env_for(&mut self, d: Mut<Def>) -> Env {
         let gen = self.generics_of(d);
         let mut e = new_env(d.file, d.krate, gen);
         let owner = if is_assoc(d) { d.parent.unwrap() } else { d };
@@ -635,26 +669,26 @@ impl Collector {
             resolve::DEF_TRAIT => {
                 e.trait_owner = Some(owner);
                 e.self_ty = Some(self.ctx().self_param(owner));
-                e.ast_gen.push(item_generics(owner.node.clone()));
+                e.ast_gen.push(item_generics(owner.node));
             }
             resolve::DEF_IMPL => {
                 e.self_ty = Some(self.impl_self_type(owner));
-                e.ast_gen.push(item_generics(owner.node.clone()));
+                e.ast_gen.push(item_generics(owner.node));
                 let ii = self.impl_info(owner);
                 e.impl_trait = ii.trait_ref;
             }
             _ => {}
         }
         if d.id != owner.id {
-            e.ast_gen.push(item_generics(d.node.clone()));
+            e.ast_gen.push(item_generics(d.node));
         } else if owner.kind != resolve::DEF_TRAIT && owner.kind != resolve::DEF_IMPL {
-            e.ast_gen.push(item_generics(d.node.clone()));
+            e.ast_gen.push(item_generics(d.node));
         }
         e
     }
 
     /// The generics of an item (with parent generics for associated items).
-    pub fn generics_of(&mut self, d: &mut Def) -> &mut Generics {
+    pub fn generics_of(&mut self, d: Mut<Def>) -> Mut<Generics> {
         if let Some(g) = self.gens.get(&d.id) {
             return *g;
         }
@@ -663,20 +697,20 @@ impl Collector {
         } else {
             None
         };
-        let g = &mut Generics {
+        let mut g = alloc_mut(Generics {
             parent,
             params: Vec::new(),
             preds: Vec::new(),
             self_trait: None,
             lifetimes: Vec::new(),
             outlives: Vec::new(),
-        };
+        });
         if d.kind == resolve::DEF_TRAIT {
             g.self_trait = Some(d);
         }
         self.sealed("gens");
         self.gens.insert(d.id, g);
-        let ag = match item_generics(d.node.clone()) {
+        let ag = match item_generics(d.node) {
             Some(x) => x,
             None => return g,
         };
@@ -697,17 +731,17 @@ impl Collector {
                 Some(p) => *p,
                 None => continue,
             };
-            let tp = &mut TypeParam {
+            let tp = alloc_mut(TypeParam {
                 def: pd,
                 ty: self.ctx().param(pd),
                 default: None,
-            };
+            });
             self.sealed("param_owner");
             self.param_owner.insert(pd.id, g);
             g.params.push(tp);
         }
         let mut e = new_env(d.file, d.krate, g);
-        e.impl_note = "generic bounds".to_string();
+        e.impl_note = "generic bounds";
         let own = d.krate.ownership;
         if d.kind == resolve::DEF_TRAIT {
             e.trait_owner = Some(d);
@@ -717,12 +751,12 @@ impl Collector {
             let p = d.parent.unwrap();
             e.trait_owner = Some(p);
             e.self_ty = Some(self.ctx().self_param(p));
-            e.ast_gen.push(item_generics(p.node.clone()));
+            e.ast_gen.push(item_generics(p.node));
             e.ast_gen.push(Some(ag));
         } else if is_assoc(d) && d.parent.unwrap().kind == resolve::DEF_IMPL {
             let p = d.parent.unwrap();
             e.self_ty = Some(self.impl_self_type(p));
-            e.ast_gen.push(item_generics(p.node.clone()));
+            e.ast_gen.push(item_generics(p.node));
             e.ast_gen.push(Some(ag));
         } else {
             e.ast_gen.push(Some(ag));
@@ -740,7 +774,8 @@ impl Collector {
                     if d.kind == resolve::DEF_FN || is_assoc(d) || d.kind == resolve::DEF_IMPL {
                         self.errorf(d.file, gp.name.pos, "default type parameters are only allowed on structs, enums, type aliases and traits".to_string());
                     }
-                    g.params[i].default = Some(self.lower_type(e, dt));
+                    let lowered = self.lower_type(e, dt);
+                    g.params[i].default = Some(lowered);
                 }
             }
             i += 1;
@@ -772,7 +807,7 @@ impl Collector {
             }
         }
         for wp in ag.wheres.iter() {
-            match *wp {
+            match wp.r() {
                 ast::WherePredicate::Type { binder, ty, bounds } => {
                     let names: Vec<String> = binder.iter().map(|n| n.value.clone()).collect();
                     let self_ty = self.lower_type(pe.bind(names.clone()), *ty);
@@ -795,14 +830,14 @@ impl Collector {
     fn lower_bounds(
         &mut self,
         pe: Env,
-        g: &mut Generics,
-        bounds: &Vec<&ast::Bound>,
+        mut g: Mut<Generics>,
+        bounds: &Vec<Ref<ast::Bound>>,
         names: Vec<String>,
-        self_ty: &Type,
-        ty: Option<&ast::Type>,
+        self_ty: Ref<Type>,
+        ty: Option<Ref<ast::Type>>,
     ) {
         for b in bounds.iter() {
-            match *b {
+            match b.r() {
                 ast::Bound::Trait {
                     binder,
                     maybe: false,
@@ -828,10 +863,10 @@ impl Collector {
                 }
                 ast::Bound::Lifetime(l) => {
                     if let Some(r) = self.lower_region(pe, Some(*l), l.pos) {
-                        g.outlives.push(&Outlives {
+                        g.outlives.push(alloc(Outlives {
                             ty: self_ty,
                             bound: r,
-                        });
+                        }));
                     }
                 }
                 _ => {}
@@ -840,17 +875,28 @@ impl Collector {
     }
 
     // 'a: 'b (ownership semantics).
-    fn outlives_region(&mut self, pe: Env, g: &mut Generics, a: &ast::Name, b: &ast::Name) {
+    fn outlives_region(
+        &mut self,
+        pe: Env,
+        mut g: Mut<Generics>,
+        a: Ref<ast::Name>,
+        b: Ref<ast::Name>,
+    ) {
         let ra = self.lower_region(pe, Some(a), a.pos);
         let rb = self.lower_region(pe, Some(b), b.pos);
         if let (Some(x), Some(y)) = (ra, rb) {
-            g.outlives.push(&Outlives { ty: x, bound: y });
+            g.outlives.push(alloc(Outlives { ty: x, bound: y }));
         }
     }
 
     /// The lowering of a declaration's type t as mode says (RM_*): the type
     /// the checker uses, and with ownership semantics the one with regions.
-    pub fn lower_decl(&mut self, e: Env, t: &ast::Type, mode: u8) -> (&Type, Option<&Type>) {
+    pub fn lower_decl(
+        &mut self,
+        e: Env,
+        t: Ref<ast::Type>,
+        mode: u8,
+    ) -> (Ref<Type>, Option<Ref<Type>>) {
         if !e.krate.ownership {
             return (self.lower_type(e, t), None);
         }
@@ -859,23 +905,23 @@ impl Collector {
     }
 
     /// `Self: Trait<P1, ...>` inside trait d.
-    pub fn self_trait_ref(&mut self, trait_def: &mut Def) -> &TraitRef {
+    pub fn self_trait_ref(&mut self, trait_def: Mut<Def>) -> Ref<TraitRef> {
         let s = self.ctx().self_param(trait_def);
         let mut args = Vec::new();
         for p in self.generics_of(trait_def).params.iter() {
             args.push(p.ty);
         }
-        &TraitRef {
+        alloc(TraitRef {
             tdef: Some(trait_def),
             self_ty: Some(s),
             args,
             bindings: Vec::new(),
-        }
+        })
     }
 
     /// tr and, recursively, each supertrait with parameters substituted
     /// (each trait once, in preorder).
-    pub fn supertraits(&mut self, tr: &TraitRef) -> Vec<&TraitRef> {
+    pub fn supertraits(&mut self, tr: Ref<TraitRef>) -> Vec<Ref<TraitRef>> {
         let mut seen: HashMap<u32, bool> = HashMap::new();
         let mut out = Vec::new();
         self.walk_supers(tr, &mut seen, &mut out);
@@ -884,9 +930,9 @@ impl Collector {
 
     fn walk_supers(
         &mut self,
-        t: &TraitRef,
+        t: Ref<TraitRef>,
         seen: &mut HashMap<u32, bool>,
-        out: &mut Vec<&TraitRef>,
+        out: &mut Vec<Ref<TraitRef>>,
     ) {
         if seen.contains_key(&t.trait_def().id) {
             return;
@@ -905,7 +951,7 @@ impl Collector {
     }
 
     /// The supertrait reference of tr naming trait def.
-    pub fn trait_ref_for(&mut self, tr: &TraitRef, def: &Def) -> &TraitRef {
+    pub fn trait_ref_for(&mut self, tr: Ref<TraitRef>, def: Mut<Def>) -> Ref<TraitRef> {
         for t in self.supertraits(tr).iter() {
             if t.trait_def().id == def.id {
                 return *t;
@@ -914,7 +960,7 @@ impl Collector {
         tr
     }
 
-    pub fn find_own_assoc_type(&self, trait_def: &Def, name: &str) -> Option<&mut Def> {
+    pub fn find_own_assoc_type(&self, trait_def: Mut<Def>, name: &str) -> Option<Mut<Def>> {
         for ch in self.children_of(trait_def).iter() {
             if ch.kind == resolve::DEF_ASSOC_TYPE && ch.name == name {
                 return Some(*ch);
@@ -924,18 +970,18 @@ impl Collector {
     }
 
     /// Finds an associated type in a trait or its supertraits.
-    pub fn find_assoc_type(&mut self, trait_def: &mut Def, name: &str) -> Option<&mut Def> {
+    pub fn find_assoc_type(&mut self, trait_def: Mut<Def>, name: &str) -> Option<Mut<Def>> {
         let s = self.ctx().self_param(trait_def);
-        let tr = &TraitRef {
+        let tr = alloc(TraitRef {
             tdef: Some(trait_def),
             self_ty: Some(s),
             args: Vec::new(),
             bindings: Vec::new(),
-        };
+        });
         self.find_assoc_type_in_supers(tr, name)
     }
 
-    pub fn find_assoc_type_in_supers(&mut self, tr: &TraitRef, name: &str) -> Option<&mut Def> {
+    pub fn find_assoc_type_in_supers(&mut self, tr: Ref<TraitRef>, name: &str) -> Option<Mut<Def>> {
         for t in self.supertraits(tr).iter() {
             if let Some(a) = self.find_own_assoc_type(t.trait_def(), name) {
                 return Some(a);
@@ -946,23 +992,24 @@ impl Collector {
 
     // --- Signatures ----------------------------------------------------------
 
-    pub fn adt(&mut self, d: &mut Def) -> &mut AdtInfo {
+    pub fn adt(&mut self, d: Mut<Def>) -> Mut<AdtInfo> {
         if let Some(ai) = self.info.adts.get(&d.id) {
             return *ai;
         }
         let g = self.generics_of(d);
         let is_enum = d.kind == resolve::DEF_ENUM;
-        let is_union = match &d.node {
+        let is_union = match d.node {
             Node::Item(Item::Struct(n)) => n.is_union,
             _ => false,
         };
-        let attrs = match &d.node {
-            Node::Item(Item::Struct(n)) => &n.base.attrs,
-            Node::Item(Item::Enum(n)) => &n.base.attrs,
-            _ => &Vec::new(),
+        let empty_attrs: Vec<Ref<ast::Attr>> = Vec::new();
+        let attrs = match d.node {
+            Node::Item(Item::Struct(n)) => &n.r().base.attrs,
+            Node::Item(Item::Enum(n)) => &n.r().base.attrs,
+            _ => &empty_attrs,
         };
         let repr = self.parse_repr(d, attrs, is_enum, is_union);
-        let ai = &mut AdtInfo {
+        let mut ai = alloc_mut(AdtInfo {
             def: d,
             generics: g,
             is_enum,
@@ -971,14 +1018,14 @@ impl Collector {
             kind: ast::StructKind::Named,
             fields: Vec::new(),
             variants: Vec::new(),
-        };
+        });
         self.sealed("adts");
         self.info.adts.insert(d.id, ai);
         let mut e = self.env_for(d);
-        e.impl_note = "field types".to_string();
-        match &d.node {
+        e.impl_note = "field types";
+        match d.node {
             Node::Item(Item::Struct(n)) => {
-                ai.kind = n.kind.clone();
+                ai.kind = n.kind;
                 ai.fields = self.lower_fields(e, d, &n.fields);
                 // (A newtype of an unsized type: unsized itself, its
                 // references fat: crate::layout::is_fat.)
@@ -995,12 +1042,12 @@ impl Collector {
                     for f in fields.iter_mut() {
                         f.vis = resolve::public();
                     }
-                    let vi = &mut VariantInfo {
+                    let mut vi = alloc_mut(VariantInfo {
                         def: vd,
-                        kind: v.kind.clone(),
+                        kind: v.kind,
                         fields,
                         discr: 0,
-                    };
+                    });
                     if let Some(dx) = v.discriminant {
                         let (val, ok) = self.eval_const(d.file, dx);
                         if ok {
@@ -1063,8 +1110,8 @@ impl Collector {
     // Parses and validates #[repr(...)] attributes on a struct, union or enum.
     fn parse_repr(
         &mut self,
-        d: &Def,
-        attrs: &Vec<&ast::Attr>,
+        d: Mut<Def>,
+        attrs: &Vec<Ref<ast::Attr>>,
         is_enum: bool,
         is_union: bool,
     ) -> Repr {
@@ -1129,7 +1176,11 @@ impl Collector {
                     }
                     "Rust" => {
                         if has_arg {
-                            self.errorf(d.file, pos, "#[repr(Rust)] takes no arguments".to_string());
+                            self.errorf(
+                                d.file,
+                                pos,
+                                "#[repr(Rust)] takes no arguments".to_string(),
+                            );
                         }
                         has_rust = true;
                     }
@@ -1189,11 +1240,7 @@ impl Collector {
                         }
                     }
                     "i128" | "u128" => {
-                        self.errorf(
-                            d.file,
-                            pos,
-                            `#[repr(${name})] is not supported`.to_string(),
-                        );
+                        self.errorf(d.file, pos, `#[repr(${name})] is not supported`.to_string());
                     }
                     "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
                     | "usize" => {
@@ -1267,7 +1314,7 @@ impl Collector {
         r
     }
 
-    fn lower_fields(&mut self, e: Env, d: &mut Def, fs: &Vec<&ast::Field>) -> Vec<&mut Field> {
+    fn lower_fields(&mut self, e: Env, d: Mut<Def>, fs: &Vec<Ref<ast::Field>>) -> Vec<Mut<Field>> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < fs.len() {
@@ -1277,21 +1324,21 @@ impl Collector {
                 Some(n) => (n.value.clone(), n.pos),
                 None => (itoa(i), f.ty.pos()),
             };
-            out.push(&mut Field {
+            out.push(alloc_mut(Field {
                 name,
                 ty,
                 vis: self.field_vis(d, f),
                 pos,
                 rty,
-            });
+            }));
             i += 1;
         }
         out
     }
 
     /// The visibility of a struct field (variant fields are public).
-    fn field_vis(&self, adt: &Def, f: &ast::Field) -> Visibility {
-        let m: Option<&mut Module> = match adt.parent {
+    fn field_vis(&self, adt: Mut<Def>, f: Ref<ast::Field>) -> Visibility {
+        let m: Option<Mut<Module>> = match adt.parent {
             Some(p) => p.module,
             None => None,
         };
@@ -1316,27 +1363,27 @@ impl Collector {
         Visibility { restricted: m }
     }
 
-    pub fn trait_info(&mut self, d: &mut Def) -> Option<&mut TraitInfo> {
+    pub fn trait_info(&mut self, d: Mut<Def>) -> Option<Mut<TraitInfo>> {
         if let Some(ti) = self.info.traits.get(&d.id) {
             return Some(*ti);
         }
-        let n = match &d.node {
-            Node::Item(Item::Trait(n)) => *n,
+        let n = match d.node {
+            Node::Item(Item::Trait(n)) => n,
             _ => return None,
         };
         let g = self.generics_of(d);
-        let ti = &mut TraitInfo {
+        let mut ti = alloc_mut(TraitInfo {
             def: d,
             generics: g,
             supers: Vec::new(),
             rsupers: Vec::new(),
             items: HashMap::new(),
             order: Vec::new(),
-        };
+        });
         self.sealed("traits");
         self.info.traits.insert(d.id, ti);
         let mut e = self.env_for(d);
-        e.impl_note = "supertraits".to_string();
+        e.impl_note = "supertraits";
         let se = e.with_regions(RM_ERROR);
         for s in n.supers.iter() {
             let Some(sp) = s.required() else { continue };
@@ -1370,7 +1417,7 @@ impl Collector {
         Some(ti)
     }
 
-    pub fn impl_self_type(&mut self, d: &mut Def) -> &Type {
+    pub fn impl_self_type(&mut self, d: Mut<Def>) -> Ref<Type> {
         if let Some(t) = self.impl_self.get(&d.id) {
             return *t;
         }
@@ -1380,7 +1427,7 @@ impl Collector {
         let n = impl_decl(d);
         let g = self.generics_of(d);
         let mut e = new_env(d.file, d.krate, g);
-        e.impl_note = "impl headers".to_string();
+        e.impl_note = "impl headers";
         e.ast_gen.push(Some(n.generics));
         let (t, rt) = self.lower_decl(e, n.ty, RM_FRESH);
         self.sealed("impl_self");
@@ -1392,7 +1439,7 @@ impl Collector {
     }
 
     /// An impl's self type with regions (ownership semantics).
-    pub fn impl_rself_type(&mut self, d: &mut Def) -> Option<&Type> {
+    pub fn impl_rself_type(&mut self, d: Mut<Def>) -> Option<Ref<Type>> {
         if !d.krate.ownership {
             return None;
         }
@@ -1400,14 +1447,14 @@ impl Collector {
         self.impl_rself.get(&d.id).map(|t| *t)
     }
 
-    pub fn impl_info(&mut self, d: &mut Def) -> &mut ImplInfo {
+    pub fn impl_info(&mut self, d: Mut<Def>) -> Mut<ImplInfo> {
         if let Some(ii) = self.info.impls.get(&d.id) {
             return *ii;
         }
         let n = impl_decl(d);
         let g = self.generics_of(d);
         let err = self.ctx().err;
-        let ii = &mut ImplInfo {
+        let mut ii = alloc_mut(ImplInfo {
             def: d,
             generics: g,
             trait_ref: None,
@@ -1416,7 +1463,7 @@ impl Collector {
             rself_ty: None,
             negative: n.negative,
             items: HashMap::new(),
-        };
+        });
         self.sealed("impls");
         self.info.impls.insert(d.id, ii);
         ii.self_ty = self.impl_self_type(d);
@@ -1424,16 +1471,18 @@ impl Collector {
         let key = match n.trait_path {
             Some(tp) => {
                 let mut e = new_env(d.file, d.krate, g);
-                e.impl_note = "impl headers".to_string();
+                e.impl_note = "impl headers";
                 e.ast_gen.push(Some(n.generics));
                 if let Some(rs) = ii.rself_ty {
-                    ii.rtrait_ref = self.lower_trait_ref(e.with_regions(RM_FRESH), tp, Some(rs));
-                    ii.trait_ref = match ii.rtrait_ref {
+                    let rtr = self.lower_trait_ref(e.with_regions(RM_FRESH), tp, Some(rs));
+                    ii.rtrait_ref = rtr;
+                    ii.trait_ref = match rtr {
                         Some(r) => Some(erase_trait_ref(r)),
                         None => None,
                     };
                 } else {
-                    ii.trait_ref = self.lower_trait_ref(e, tp, Some(ii.self_ty));
+                    let st = ii.self_ty;
+                    ii.trait_ref = self.lower_trait_ref(e, tp, Some(st));
                 }
                 match ii.trait_ref {
                     Some(tr) => tr.trait_def().id,
@@ -1447,8 +1496,7 @@ impl Collector {
                 self.sealed("impls_of");
                 self.info.impls_of.insert(key, Vec::new());
             }
-            let mut list = self.info.impls_of[&key];
-            list.push(ii);
+            self.info.impls_of.get_mut(&key).unwrap().push(ii);
         }
         for ch in self.children_of(d).iter() {
             if ii.items.contains_key(&ch.name) {
@@ -1464,7 +1512,7 @@ impl Collector {
         ii
     }
 
-    pub fn alias(&mut self, d: &mut Def) -> Option<&mut AliasInfo> {
+    pub fn alias(&mut self, d: Mut<Def>) -> Option<Mut<AliasInfo>> {
         if let Some(ai) = self.info.aliases.get(&d.id) {
             return Some(*ai);
         }
@@ -1478,13 +1526,13 @@ impl Collector {
         }
         self.sealed("busy");
         self.busy.insert(d.id, true);
-        let n = match &d.node {
-            Node::Item(Item::TypeAlias(n)) => *n,
+        let n = match d.node {
+            Node::Item(Item::TypeAlias(n)) => n,
             _ => panic("not a type alias"),
         };
         let g = self.generics_of(d);
         let mut e = self.env_for(d);
-        e.impl_note = "type aliases".to_string();
+        e.impl_note = "type aliases";
         let (ty, rty) = match n.ty {
             None => {
                 self.errorf(
@@ -1496,26 +1544,26 @@ impl Collector {
             }
             Some(t) => self.lower_decl(e, t, RM_ERROR),
         };
-        let ai = &mut AliasInfo {
+        let ai = alloc_mut(AliasInfo {
             def: d,
             generics: g,
             ty,
             rty,
-        };
+        });
         self.sealed("aliases");
         self.info.aliases.insert(d.id, ai);
         self.busy.remove(&d.id);
         Some(ai)
     }
 
-    pub fn fn_sig(&mut self, d: &mut Def) -> &mut FnSig {
+    pub fn fn_sig(&mut self, d: Mut<Def>) -> Mut<FnSig> {
         if let Some(fs) = self.info.fns.get(&d.id) {
             return *fs;
         }
         let n = fn_decl(d);
         let g = self.generics_of(d);
         let unit = self.ctx().unit;
-        let fs = &mut FnSig {
+        let mut fs = alloc_mut(FnSig {
             def: d,
             generics: g,
             self_ty: None,
@@ -1528,7 +1576,7 @@ impl Collector {
             opaques: Vec::new(),
             variadic: n.variadic,
             rsig: None,
-        };
+        });
         if d.kind == resolve::DEF_EXTERN_FN {
             fs.abi = "C".to_string();
         }
@@ -1542,12 +1590,12 @@ impl Collector {
         }
         // Parameters: a lifetime left out is a new parameter; the result's
         // follow the elision rules (ownership semantics).
-        let mut seen: Vec<(&Type, i32)> = Vec::new();
+        let seen: Mut<Vec<(Ref<Type>, i32)>> = alloc_mut(Vec::new());
         let mut arg_env = e.with_regions(RM_FRESH);
         if own {
-            arg_env.seen = Some(&mut seen);
+            arg_env.seen = Some(seen);
         }
-        let mut self_region: Option<(&Type, i32)> = None;
+        let mut self_region: Option<(Ref<Type>, i32)> = None;
         if let Some(sp) = n.self_param {
             if let Some(t) = sp.ty {
                 fs.self_ty = Some(self.lower_type(arg_env, t));
@@ -1563,10 +1611,10 @@ impl Collector {
                 });
             }
         }
-        arg_env.impl_arg = Some(g.params);
+        arg_env.impl_arg = Some(Mut::from_mut(&mut g.m().params));
         if fs.abi == "C" {
             arg_env.impl_arg = None;
-            arg_env.impl_note = "extern \"C\" functions".to_string();
+            arg_env.impl_note = "extern \"C\" functions";
         }
         for p in n.params.iter() {
             let t = match p.ty {
@@ -1575,28 +1623,32 @@ impl Collector {
             };
             fs.params.push(t);
         }
-        let mut ret_env = self.output_env(e.with_regions(RM_FRESH), &seen, self_region);
-        ret_env.impl_ret = Some(fs.opaques);
+        let mut ret_env = self.output_env(e.with_regions(RM_FRESH), seen.r(), self_region);
+        ret_env.impl_ret = Some(Mut::from_mut(&mut fs.m().opaques));
         if fs.abi == "C" {
             ret_env.impl_ret = None;
-            ret_env.impl_note = "extern functions".to_string();
+            ret_env.impl_note = "extern functions";
         }
         fs.ret = match n.result {
             Some(r) => self.lower_type(ret_env, r),
             None => unit,
         };
         if own {
-            fs.rsig = Some(&RegionSig {
+            let rsig = alloc(RegionSig {
                 self_ty: fs.self_ty,
                 params: fs.params.clone(),
                 ret: fs.ret,
             });
-            fs.self_ty = match fs.self_ty {
+            fs.rsig = Some(rsig);
+            let est = match fs.self_ty {
                 Some(s) => Some(erased(s)),
                 None => None,
             };
-            fs.params = erase_list(&fs.params);
-            fs.ret = erased(fs.ret);
+            fs.self_ty = est;
+            let ep = erase_list(&fs.params);
+            fs.params = ep;
+            let er = erased(fs.ret);
+            fs.ret = er;
         }
         let in_trait =
             d.kind == resolve::DEF_ASSOC_FN && d.parent.unwrap().kind == resolve::DEF_TRAIT;
@@ -1629,17 +1681,17 @@ impl Collector {
             );
         }
         if !fs.has_body && d.kind != resolve::DEF_EXTERN_FN && !in_trait {
-            let attrs = n.base.attrs;
-            if !has_attr(&attrs, "intrinsic") && !has_attr(&attrs, "asm") {
+            let attrs = &n.r().base.attrs;
+            if !has_attr(attrs, "intrinsic") && !has_attr(attrs, "asm") {
                 self.errorf(d.file, d.pos, `function ${d.name} has no body`.to_string());
-            } else if has_attr(&attrs, "intrinsic") && !d.krate.is_std {
+            } else if has_attr(attrs, "intrinsic") && !d.krate.is_std {
                 self.errorf(
                     d.file,
                     d.pos,
                     "#[intrinsic] functions can only be declared in std".to_string(),
                 );
             }
-            if has_attr(&attrs, "asm") && n.generics.params.len() > 0 {
+            if has_attr(attrs, "asm") && n.generics.params.len() > 0 {
                 self.errorf(
                     d.file,
                     d.pos,
@@ -1650,37 +1702,37 @@ impl Collector {
         fs
     }
 
-    pub fn assoc_type(&mut self, d: &mut Def) -> &mut AssocTypeInfo {
+    pub fn assoc_type(&mut self, d: Mut<Def>) -> Mut<AssocTypeInfo> {
         if let Some(ai) = self.info.assoc.get(&d.id) {
             return *ai;
         }
-        let n = match &d.node {
-            Node::Item(Item::TypeAlias(n)) => *n,
+        let n = match d.node {
+            Node::Item(Item::TypeAlias(n)) => n,
             _ => panic("not an associated type"),
         };
-        let g = self.generics_of(d);
-        let ai = &mut AssocTypeInfo {
+        let mut g = self.generics_of(d);
+        let mut ai = alloc_mut(AssocTypeInfo {
             def: d,
             generics: g,
             bounds: Vec::new(),
             value: None,
             rvalue: None,
-        };
+        });
         self.sealed("assoc");
         self.info.assoc.insert(d.id, ai);
         let mut e = self.env_for(d);
-        e.impl_note = "associated types".to_string();
+        e.impl_note = "associated types";
         let parent = d.parent.unwrap();
         if parent.kind == resolve::DEF_TRAIT {
             let str_ = self.self_trait_ref(parent);
-            let mut own_args: Vec<&Type> = Vec::new();
+            let mut own_args: Vec<Ref<Type>> = Vec::new();
             for p in g.params.iter() {
                 own_args.push(p.ty);
             }
             let self_ty = self.ctx().proj_args(d, str_, own_args.clone());
             let mut rself_ty = self_ty;
             if d.krate.ownership && g.lifetimes.len() > 0 {
-                let mut rargs: Vec<&Type> = Vec::new();
+                let mut rargs: Vec<Ref<Type>> = Vec::new();
                 for l in g.lifetimes.iter() {
                     rargs.push(self.ctx().region_param(*l));
                 }
@@ -1692,7 +1744,7 @@ impl Collector {
             let pe = e.with_regions(RM_ERROR);
             let mut maybe = false;
             for b in n.bounds.iter() {
-                match *b {
+                match b.r() {
                     ast::Bound::Trait { maybe: true, .. } => {
                         maybe = true;
                     }
@@ -1709,10 +1761,10 @@ impl Collector {
                     }
                     ast::Bound::Lifetime(l) => {
                         if let Some(r) = self.lower_region(pe, Some(*l), l.pos) {
-                            g.outlives.push(&Outlives {
+                            g.outlives.push(alloc(Outlives {
                                 ty: rself_ty,
                                 bound: r,
-                            });
+                            }));
                         }
                     }
                 }
@@ -1748,22 +1800,22 @@ impl Collector {
         ai
     }
 
-    pub fn const_info(&mut self, d: &mut Def) -> &mut ConstInfo {
+    pub fn const_info(&mut self, d: Mut<Def>) -> Mut<ConstInfo> {
         if let Some(ci) = self.info.consts.get(&d.id) {
             return *ci;
         }
         let err = self.ctx().err;
-        let ci = &mut ConstInfo {
+        let mut ci = alloc_mut(ConstInfo {
             def: d,
             ty: err,
             is_mut: false,
             rty: None,
-        };
+        });
         self.sealed("consts");
         self.info.consts.insert(d.id, ci);
         let mut e = self.env_for(d);
-        e.impl_note = "constants and statics".to_string();
-        match &d.node {
+        e.impl_note = "constants and statics";
+        match d.node {
             Node::Item(Item::Const(n)) => {
                 let (t, rt) = self.lower_decl(e, n.ty, RM_STATIC);
                 ci.ty = t;

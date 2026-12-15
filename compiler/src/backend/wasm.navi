@@ -24,6 +24,7 @@
 //!   callee-saved registers).
 
 use crate::{
+    arena::{Mut, alloc_mut},
     backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RtRoutines},
     obj::{self, Reloc},
 };
@@ -106,7 +107,7 @@ struct Blk {
 }
 
 pub struct Wasm {
-    blks: Vec<&mut Blk>,
+    blks: Vec<Blk>,
     labels: Vec<i64>,
     calls: Vec<u64>,
     // Blocks entered from elsewhere but calls' returns (the dispatch's).
@@ -115,15 +116,15 @@ pub struct Wasm {
     err: String,
 }
 
-pub fn new_machine() -> &mut Wasm {
-    &mut Wasm {
+pub fn new_machine() -> Mut<Wasm> {
+    alloc_mut(Wasm {
         blks: Vec::new(),
         labels: Vec::new(),
         calls: Vec::new(),
         entries: Vec::new(),
         tag: 0,
         err: String::new(),
-    }
+    })
 }
 
 // A function that could not be compiled.
@@ -256,7 +257,8 @@ fn local_type(i: u32) -> u8 {
 
 impl Wasm {
     fn b(&mut self) -> &mut Blk {
-        self.blks[self.blks.len() - 1]
+        let n = self.blks.len();
+        &mut self.blks[n - 1]
     }
 
     fn op(&mut self, x: u8) {
@@ -264,17 +266,17 @@ impl Wasm {
     }
 
     fn u(&mut self, v: u64) {
-        let mut c = self.b().code;
-        uleb(&mut c, v);
+        let b = self.b();
+        uleb(&mut b.code, v);
     }
 
     fn s(&mut self, v: i64) {
-        let mut c = self.b().code;
-        sleb(&mut c, v);
+        let b = self.b();
+        sleb(&mut b.code, v);
     }
 
     fn new_block(&mut self) {
-        self.blks.push(&mut Blk {
+        self.blks.push(Blk {
             code: Vec::new(),
             relocs: Vec::new(),
             fixes: Vec::new(),
@@ -576,7 +578,7 @@ impl Wasm {
         self.op(0x41); // i32.const the entry block
         self.reloc(obj::WASM_CALL, sym, 5, 0);
         self.op(0x10); // call the function
-        let mut c = self.b().code;
+        let c = &mut self.b().code;
         let at = c.len();
         let mut i = 0;
         while i < 5 {
@@ -981,7 +983,7 @@ impl Machine for Wasm {
                     t -= 1;
                 }
             }
-            let b = self.blks[i];
+            let b = &mut self.blks[i];
             for f in b.fixes.iter() {
                 let (at, kind, v) = *f;
                 if kind == FIX_BLOCK {
@@ -1044,8 +1046,7 @@ impl Machine for Wasm {
             }
             i += 1;
         }
-        let calls = self.calls;
-        self.calls = Vec::new();
+        let calls = std::mem::replace(&mut self.calls, Vec::new());
         Code {
             code,
             relocs,
@@ -1668,7 +1669,7 @@ impl Machine for Wasm {
         let mut sig = String::new();
         let mut i = 0;
         while i < args.len() {
-            let a = args[i];
+            let a = &args[i];
             let o = self.gaddr(G_SP, 8 * i as i64);
             if a.float {
                 if a.f64 {
@@ -1699,7 +1700,7 @@ impl Machine for Wasm {
         let name = `${sym}#${sig}`.to_string();
         self.reloc(obj::WASM_IMPORT, &name, 5, 0);
         // (A padded unsigned field: its last byte without the continuation.)
-        let mut c = self.b().code;
+        let c = &mut self.b().code;
         let n = c.len();
         c[n - 1] = 0;
         let mut j = n - 5;

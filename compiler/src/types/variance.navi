@@ -6,7 +6,10 @@
 
 use std::collections::HashMap;
 
-use crate::types::{collect::Info, *};
+use crate::{
+    arena::{Mut, Ref},
+    types::{collect::Info, *},
+};
 
 pub type Variance = u8;
 /// Not used (any relation holds).
@@ -48,7 +51,7 @@ pub fn join(a: Variance, b: Variance) -> Variance {
 
 /// The variances of every struct and enum (by def id): their lifetime
 /// parameters', then their type parameters'.
-pub fn compute(info: &mut Info) -> HashMap<u32, Vec<Variance>> {
+pub fn compute(info: Mut<Info>) -> HashMap<u32, Vec<Variance>> {
     let mut out: HashMap<u32, Vec<Variance>> = HashMap::new();
     // Each parameter's place in its type's list.
     let mut index: HashMap<u32, (u32, usize)> = HashMap::new();
@@ -89,7 +92,7 @@ pub fn compute(info: &mut Info) -> HashMap<u32, Vec<Variance>> {
                 out.insert(*id, v);
                 continue;
             }
-            let mut fields: Vec<&Type> = Vec::new();
+            let mut fields: Vec<Ref<Type>> = Vec::new();
             for f in ai.fields.iter() {
                 fields.push(f.rty.unwrap_or(f.ty));
             }
@@ -111,8 +114,8 @@ pub fn compute(info: &mut Info) -> HashMap<u32, Vec<Variance>> {
 // Notes the uses in t (of variance v) of the parameters in index; whether
 // a variance changed.
 fn walk(
-    info: &mut Info,
-    t: &Type,
+    info: Mut<Info>,
+    t: Ref<Type>,
     v: Variance,
     index: &HashMap<u32, (u32, usize)>,
     out: &mut HashMap<u32, Vec<Variance>>,
@@ -216,8 +219,8 @@ fn walk(
 }
 
 fn walk_trait_ref(
-    info: &mut Info,
-    tr: &TraitRef,
+    info: Mut<Info>,
+    tr: Ref<TraitRef>,
     v: Variance,
     index: &HashMap<u32, (u32, usize)>,
     out: &mut HashMap<u32, Vec<Variance>>,

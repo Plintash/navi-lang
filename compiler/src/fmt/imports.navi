@@ -2,6 +2,7 @@
 //! imports.rs and reorder.rs, 2024 style: version sorting).
 
 use crate::{
+    arena::{Mut, Ref},
     fmt::{ctx::*, items::vis_str, lists::*},
     syntax::ast::*,
 };
@@ -24,7 +25,7 @@ pub struct UseKey {
 }
 
 impl Ctx {
-    pub fn use_key(&self, t: &UseTree) -> UseKey {
+    pub fn use_key(&self, t: Ref<UseTree>) -> UseKey {
         let mut segs = Vec::new();
         if let Some(p) = t.prefix {
             let n = p.segments.len();
@@ -85,7 +86,7 @@ impl Ctx {
         }
     }
 
-    pub fn use_item(&self, u: &UseDecl, indent: usize) -> Option<String> {
+    pub fn use_item(&self, u: Mut<UseDecl>, indent: usize) -> Option<String> {
         let lo = u.base.start;
         let hi = self.item_close(self.use_end(u.tree));
         if self.has_comment(lo, hi) {
@@ -121,7 +122,7 @@ pub fn import_group(k: &UseKey) -> i32 {
     }
     match &k.segs[0] {
         Seg::Ident(n, _) => {
-            if n == "std" || n == "core" || n == "alloc" {
+            if n.as_str() == "std" || n.as_str() == "core" || n.as_str() == "alloc" {
                 0
             } else {
                 1
@@ -455,7 +456,7 @@ pub fn normalize(k: UseKey) -> UseKey {
     match &last {
         Seg::Slf(None) => {
             if segs.len() > 0 {
-                segs.push(last);
+                segs.push(Seg::Slf(None));
                 return UseKey { segs };
             }
         }

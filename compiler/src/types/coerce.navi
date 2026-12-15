@@ -1,6 +1,7 @@
 //! Implicit conversions, autoderef and branch type joins.
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     syntax::{ast::Expr, source::Pos},
     types::{body::*, infer::*, solve::*, *},
 };
@@ -9,16 +10,18 @@ impl FnCtx {
     /// Checks that a value of type got (produced by x) can be used where
     /// want is expected, recording implicit conversions; it reports a
     /// mismatch at pos otherwise.
-    pub fn coerce_to(&mut self, x: &Expr, got: &Type, want: &Type, pos: Pos) -> bool {
+    pub fn coerce_to(&mut self, x: Ref<Expr>, got: Ref<Type>, want: Ref<Type>, pos: Pos) -> bool {
         if self.coerce(Some(x), got, want) {
             return true;
         }
         let g = self.inf.shallow(got);
         let w = self.inf.shallow(want);
         if g.kind == K_CLOSURE && !g.is_self && w.kind == K_FN && w.abi.len() == 0 {
-            if let Some(true) = self.closure_caps.get(&(g.len as u32)) {
-                self.errorf(pos, crate::types::expr::CAPTURING_FN.to_string());
-                return false;
+            if let Some(c) = self.closure_caps.get(&(g.len as u32)) {
+                if *c {
+                    self.errorf(pos, crate::types::expr::CAPTURING_FN.to_string());
+                    return false;
+                }
             }
         }
         self.mismatch(pos, want, got);
@@ -28,7 +31,7 @@ impl FnCtx {
     // Whether dyn g coerces to dyn w by leaving out auto traits (dyn Error
     // + Send + Sync to dyn Error: the same vtable), as Rust's: each of w's
     // traits is one of g's, and g's others are auto traits.
-    fn drops_auto_traits(&mut self, g: &Type, w: &Type) -> bool {
+    fn drops_auto_traits(&mut self, g: Ref<Type>, w: Ref<Type>) -> bool {
         let snap = self.inf.snapshot();
         let mut used: Vec<bool> = Vec::new();
         for _ in g.bounds.iter() {
@@ -75,7 +78,7 @@ impl FnCtx {
         true
     }
 
-    fn is_auto_trait(&mut self, d: &crate::resolve::Def) -> bool {
+    fn is_auto_trait(&mut self, d: Mut<crate::resolve::Def>) -> bool {
         d.krate.is_std
             && (d.name == "Send" || d.name == "Sync" || d.name == "Unpin")
             && d.kind == crate::resolve::DEF_TRAIT
@@ -84,11 +87,11 @@ impl FnCtx {
     /// The implicit conversions: ! to any type, &mut T to &T, &[T; N] to
     /// &[T], &T to &dyn Trait, deref coercion (&String to &str) and &T to
     /// *const T.
-    pub fn coerce(&mut self, x: Option<&Expr>, got: &Type, want: &Type) -> bool {
+    pub fn coerce(&mut self, x: Option<Ref<Expr>>, got: Ref<Type>, want: Ref<Type>) -> bool {
         let g = self.inf.shallow(got);
         let w = self.inf.shallow(want);
         if g.kind == K_NEVER && w.kind == K_INFER {
-            self.inf.vars[w.var as usize].diverging = true;
+            self.inf.vars[w.var as usize].m().diverging = true;
         }
         if g.kind == K_NEVER || g.kind == K_ERROR || w.kind == K_ERROR {
             return true;
@@ -138,15 +141,15 @@ impl FnCtx {
                     None => 0,
                 };
                 for b in we.bounds.iter() {
-                    let tr = &TraitRef {
+                    let tr = alloc(TraitRef {
                         tdef: Some(b.trait_def()),
                         self_ty: Some(ge),
                         args: b.args.clone(),
                         bindings: b.bindings.clone(),
-                    };
+                    });
                     self.require(tr, pos);
                 }
-                self.adjust(x).to_dyn = Some(w);
+                self.adjust(x).m().to_dyn = Some(w);
                 return true;
             }
         }
@@ -162,7 +165,7 @@ impl FnCtx {
                 }
                 if ge.kind == K_ARRAY && we.kind == K_SLICE && self.inf.try_unify(ge.el(), we.el())
                 {
-                    self.adjust(x).unsize = true;
+                    self.adjust(x).m().unsize = true;
                     return true;
                 }
                 // (As in Rust, only a sized value goes behind a dyn: &str
@@ -173,15 +176,15 @@ impl FnCtx {
                         None => 0,
                     };
                     for b in we.bounds.iter() {
-                        let tr = &TraitRef {
+                        let tr = alloc(TraitRef {
                             tdef: Some(b.trait_def()),
                             self_ty: Some(ge),
                             args: b.args.clone(),
                             bindings: b.bindings.clone(),
-                        };
+                        });
                         self.require(tr, pos);
                     }
-                    self.adjust(x).to_dyn = Some(w);
+                    self.adjust(x).m().to_dyn = Some(w);
                     return true;
                 }
                 if we.kind != K_INFER {
@@ -189,7 +192,7 @@ impl FnCtx {
                     let mut i = 1;
                     while i < steps.len() {
                         if self.inf.try_unify(steps[i], we) {
-                            let a = self.adjust(x);
+                            let mut a = self.adjust(x);
                             a.derefs = (i + 1) as i32; // through the reference, then i derefs
                             a.autoref = if w.is_mut { 2 } else { 1 };
                             return true;
@@ -211,7 +214,7 @@ impl FnCtx {
     }
 
     /// The adjustment record of x (created on first use).
-    pub fn adjust(&mut self, x: Option<&Expr>) -> &mut Adjust {
+    pub fn adjust(&mut self, x: Option<Ref<Expr>>) -> Mut<Adjust> {
         let e = match x {
             Some(e) => e,
             None => return new_adjust(),
@@ -224,20 +227,20 @@ impl FnCtx {
         a
     }
 
-    pub fn adjust_of(&mut self, x: &Expr) -> &mut Adjust {
+    pub fn adjust_of(&mut self, x: Ref<Expr>) -> Mut<Adjust> {
         self.adjust(Some(x))
     }
 
     /// t followed by the types reached by dereferencing it: through
     /// references (raw pointers are not followed) and Deref impls.
-    pub fn autoderef(&mut self, t: &Type, is_mut: bool) -> Vec<&Type> {
+    pub fn autoderef(&mut self, t: Ref<Type>, is_mut: bool) -> Vec<Ref<Type>> {
         let mut steps = Vec::new();
         steps.push(t);
         let mut cur = t;
         let mut i = 0;
         while i < 16 {
             let c = self.inf.shallow(cur);
-            let next: Option<&Type> = if c.kind == K_REF {
+            let next: Option<Ref<Type>> = if c.kind == K_REF {
                 Some(c.el())
             } else if c.kind == K_INFER || c.kind == K_ERROR || c.kind == K_NEVER {
                 None
@@ -257,19 +260,19 @@ impl FnCtx {
     }
 
     /// <t as Deref>::Target if t implements Deref.
-    pub fn overloaded_deref(&mut self, t: &Type) -> Option<&Type> {
+    pub fn overloaded_deref(&mut self, t: Ref<Type>) -> Option<Ref<Type>> {
         let deref = self.lang("Deref")?;
-        let tr = &TraitRef {
+        let tr = alloc(TraitRef {
             tdef: Some(deref),
             self_ty: Some(t),
             args: Vec::new(),
             bindings: Vec::new(),
-        };
+        });
         if self.holds(tr) != SEL_YES {
             return None;
         }
         let target = self.c.find_own_assoc_type(deref, "Target")?;
-        let empty: Vec<&Type> = Vec::new();
+        let empty: Vec<Ref<Type>> = Vec::new();
         let r = self.normalize_proj_now(target, tr, &empty)?;
         if r.kind == K_ERROR {
             return None;
@@ -278,7 +281,7 @@ impl FnCtx {
     }
 
     /// The common type of two branches (if/else, match arms).
-    pub fn lub(&mut self, x: Option<&Expr>, a: &Type, b: &Type, pos: Pos) -> &Type {
+    pub fn lub(&mut self, x: Option<Ref<Expr>>, a: Ref<Type>, b: Ref<Type>, pos: Pos) -> Ref<Type> {
         let sa = self.inf.shallow(a);
         let sb = self.inf.shallow(b);
         if sa.kind == K_NEVER {

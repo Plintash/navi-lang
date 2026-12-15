@@ -3,6 +3,7 @@
 //! (RtRoutines).
 
 use crate::{
+    arena::{Mut, alloc_mut},
     backend::machine::{self as lm, CArg, Code, Label as LLabel, Machine, RT_ABI, RtRoutines},
     enc::arm64 as e,
     obj::{self, Reloc},
@@ -56,8 +57,8 @@ pub struct Asm {
     long: bool,
 }
 
-fn new_asm() -> &mut Asm {
-    &mut Asm {
+fn new_asm() -> Mut<Asm> {
+    alloc_mut(Asm {
         code: Vec::new(),
         labels: Vec::new(),
         fixups: Vec::new(),
@@ -65,7 +66,7 @@ fn new_asm() -> &mut Asm {
         calls: Vec::new(),
         tag: 0,
         long: false,
-    }
+    })
 }
 
 // log2 of an access size (1, 2, 4 or 8 bytes).
@@ -510,7 +511,7 @@ impl Asm {
             sec: obj::TEXT,
             off: (4 * self.code.len()) as u32,
             kind,
-            sym: *sym,
+            sym: sym.clone(),
         });
     }
 
@@ -584,7 +585,7 @@ impl Asm {
 
 /// The Machine for AArch64.
 pub struct Arm64 {
-    a: &mut Asm,
+    a: Mut<Asm>,
     /// The ARMv8.1 atomics (casal, ldaddal; every Apple chip has them);
     /// else, if lse_flag names the word saying whether the CPU has them
     /// (set_lse_flag), either as it says, else load-exclusive/store-
@@ -599,14 +600,14 @@ pub struct Arm64 {
     frame: i64,
 }
 
-pub fn new_machine(lse: bool, apple: bool) -> &mut Arm64 {
-    &mut Arm64 {
+pub fn new_machine(lse: bool, apple: bool) -> Mut<Arm64> {
+    alloc_mut(Arm64 {
         a: new_asm(),
         lse,
         lse_flag: String::new(),
         apple,
         frame: -1,
-    }
+    })
 }
 
 impl Arm64 {
@@ -724,10 +725,8 @@ impl Machine for Arm64 {
             };
         }
         // Handed over: begin starts the next function's list.
-        let relocs = self.a.relocs;
-        self.a.relocs = Vec::new();
-        let calls = self.a.calls;
-        self.a.calls = Vec::new();
+        let relocs = std::mem::replace(&mut self.a.relocs, Vec::new());
+        let calls = std::mem::replace(&mut self.a.calls, Vec::new());
         Code {
             code: self.a.bytes(),
             relocs,
@@ -753,7 +752,7 @@ impl Machine for Arm64 {
     }
 
     fn prologue(&mut self, frame: i64) {
-        let a = self.a;
+        let mut a = self.a;
         a.stp_pre(XFP, LR, XSP, -16);
         a.mov_sp(XFP, XSP);
         if frame < 4096 {
@@ -1027,7 +1026,7 @@ impl Machine for Arm64 {
     }
 
     fn arith(&mut self, op: lm::Op, dst: lm::Reg, x: lm::Reg, y: lm::Reg) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let k = r(y);
@@ -1073,7 +1072,7 @@ impl Machine for Arm64 {
         y: lm::Reg,
         ovf: LLabel,
     ) {
-        let a = self.a;
+        let mut a = self.a;
         let d = r(dst);
         let n = r(x);
         let k = r(y);
@@ -1120,7 +1119,7 @@ impl Machine for Arm64 {
         c: i64,
         ovf: LLabel,
     ) {
-        let a = self.a;
+        let mut a = self.a;
         // (The 32-bit forms for size 4.)
         if op == lm::ADD {
             a.add_sub_imm(size != 4, false, true, r(dst), r(x), c);
@@ -1140,7 +1139,7 @@ impl Machine for Arm64 {
         y: lm::Reg,
         ovf: LLabel,
     ) {
-        let a = self.a;
+        let mut a = self.a;
         let sub = op != lm::ADD;
         a.emit(e::add_sub_shifted(
             false,
@@ -1204,14 +1203,14 @@ impl Machine for Arm64 {
         ret: i64,
     ) {
         let _ = ret;
-        let a = self.a;
+        let mut a = self.a;
         // The arguments are read from base (the outgoing area): SP, or (sys)
         // x17 keeping the G's SP while SP moves to the C stack.
         let mut base = XSP;
         if sys {
             a.mov_sp(X17, XSP);
-            a.str(8, X17, 28, RT_ABI.g_c_sp);
-            a.ldr(8, X16, 28, RT_ABI.g_c_stack);
+            a.str(8, X17, 28, unsafe { RT_ABI.g_c_sp });
+            a.ldr(8, X16, 28, unsafe { RT_ABI.g_c_stack });
             let same = a.new_label();
             a.cbz(X16, same);
             a.mov_sp(XSP, X16);
@@ -1273,14 +1272,14 @@ impl Machine for Arm64 {
         }
         if sys {
             // Back on the G's stack (x28, the G register, is kept by C).
-            a.ldr(8, X16, 28, RT_ABI.g_c_sp);
+            a.ldr(8, X16, 28, unsafe { RT_ABI.g_c_sp });
             a.mov_sp(XSP, X16);
-            a.str(8, ZR, 28, RT_ABI.g_c_sp);
+            a.str(8, ZR, 28, unsafe { RT_ABI.g_c_sp });
         }
     }
 
     fn c_callback(&mut self, cb: &lm::CCallback) {
-        let a = self.a;
+        let mut a = self.a;
         // C's frame record and saved registers, then the argument registers:
         // x19-x28 at sp, d8-d15 at sp + 80, x0-x7 at sp + 144, d0-d7 at
         // sp + 208; the rest of the arguments are where C's sp was (x19 +
@@ -1307,7 +1306,7 @@ impl Machine for Arm64 {
         } else {
             self.c_callback_g(cb, bad);
         }
-        let a = self.a;
+        let mut a = self.a;
         let n = if cb.args.len() > 0 { cb.args.len() } else { 1 };
         let res = (8 * n) as i64;
         a.sub_imm(XSP, XSP, (res + 16 + 15) / 16 * 16);
@@ -1323,7 +1322,7 @@ impl Machine for Arm64 {
     }
 
     fn copy_words(&mut self, dst: lm::Reg, src: lm::Reg, n: i64) {
-        let a = self.a;
+        let mut a = self.a;
         a.mov_imm(X13, n);
         let lp = a.new_label();
         a.bind(lp);
@@ -1351,7 +1350,7 @@ impl Machine for Arm64 {
         }
         // (The word read in x17, the status in x14: the hidden scratch, I2
         // and T1.)
-        let a = self.a;
+        let mut a = self.a;
         let lp = a.new_label();
         let done = a.new_label();
         a.bind(lp);
@@ -1378,7 +1377,7 @@ impl Machine for Arm64 {
             self.a.bind(l);
         }
         // (The word read in x17, the sum in x14, the status in dst.)
-        let a = self.a;
+        let mut a = self.a;
         let lp = a.new_label();
         a.bind(lp);
         a.emit(e::ldaxr(size, r(addr), X17));
@@ -1402,7 +1401,7 @@ impl Machine for Arm64 {
     }
 
     fn call_morestack(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.stp_pre(XFP, LR, XSP, -16);
         a.bl(&"_navi_morestack".to_string());
         a.ldp_post(XFP, LR, XSP, 16);
@@ -1456,7 +1455,7 @@ impl RtRoutines for Arm64 {
     // area (the callee writes it as it returns), else they hold what an
     // earlier frame left there (docs/stalewords.md).
     fn run_defers(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.stp_pre(XFP, LR, XSP, -16);
         a.mov_sp(XFP, XSP);
         a.sub_imm(XSP, XSP, RUNDEFERS_FRAME);
@@ -1520,7 +1519,7 @@ impl RtRoutines for Arm64 {
     // Saves x0-x15 and x19-x28 (x16/x17 are scratch), zeroes [x28] (the
     // G's stack limit, so morestack's own prologues pass) and calls sym.
     fn morestack(&mut self, sym: &str, loc: &str) {
-        let a = self.a;
+        let mut a = self.a;
         a.stp_pre(XFP, LR, XSP, -16);
         a.mov_sp(XFP, XSP);
         a.sub_imm(XSP, XSP, 256);
@@ -1539,23 +1538,23 @@ impl RtRoutines for Arm64 {
         // from inside another (the collector poisoned the limit again)
         // must not overwrite the outer one's SP and need.
         let nested = a.new_label();
-        a.ldr(8, X16, 28, RT_ABI.g_ms_depth);
+        a.ldr(8, X16, 28, unsafe { RT_ABI.g_ms_depth });
         a.add_imm(X17, X16, 1);
-        a.str(8, X17, 28, RT_ABI.g_ms_depth);
+        a.str(8, X17, 28, unsafe { RT_ABI.g_ms_depth });
         a.cbnz(X16, nested);
         a.mov_sp(X16, XSP);
-        a.str(8, X16, 28, RT_ABI.g_entry_sp);
+        a.str(8, X16, 28, unsafe { RT_ABI.g_entry_sp });
         a.ldr(8, X16, XSP, 208); // the need (x16 = I1)
-        a.str(8, X16, 28, RT_ABI.g_need);
+        a.str(8, X16, 28, unsafe { RT_ABI.g_need });
         a.bind(nested);
         a.str(8, ZR, 28, 0);
         a.add_imm(X8, XSP, 240); // result slot: how far the stack moved
         a.adr_sym(X9, &loc.to_string());
         a.mov_imm(X0, 0);
         a.bl(&sym.to_string());
-        a.ldr(8, X17, 28, RT_ABI.g_ms_depth);
+        a.ldr(8, X17, 28, unsafe { RT_ABI.g_ms_depth });
         a.sub_imm(X17, X17, 1);
-        a.str(8, X17, 28, RT_ABI.g_ms_depth);
+        a.str(8, X17, 28, unsafe { RT_ABI.g_ms_depth });
         a.ldr(8, X16, XSP, 240);
         a.add_ext(XSP, XSP, X16);
         a.add(XFP, XFP, X16);
@@ -1578,7 +1577,7 @@ impl RtRoutines for Arm64 {
     // v2-v7 and v16-v31 (stp/ldp d), then LR, below the caller's SP; x29
     // stays the loop's FP.
     fn poll_stub(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.sub_imm(XSP, XSP, 192);
         let regs = [2u32, 4, 6, 16, 18, 20, 22, 24, 26, 28, 30];
         let mut k = 0;
@@ -1618,7 +1617,7 @@ impl RtRoutines for Arm64 {
     }
 
     fn mstart(&mut self, sym: &str, loc: &str) {
-        let a = self.a;
+        let mut a = self.a;
         a.stp_pre(XFP, LR, XSP, -16);
         a.mov_sp(XFP, XSP);
         a.sub_imm(XSP, XSP, 64);
@@ -1632,7 +1631,7 @@ impl RtRoutines for Arm64 {
 
     // x0 = buf: x19-x28, fp, lr and sp; returns 0.
     fn set_jmp(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         let mut k = 0;
         while k < 6 {
             a.stp(19 + 2 * k as u32, 20 + 2 * k as u32, X0, (16 * k) as i64);
@@ -1645,7 +1644,7 @@ impl RtRoutines for Arm64 {
     }
 
     fn unw_jump(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.mov(XFP, X1);
         a.mov_sp(XSP, X2);
         a.emit(e::br(X0));
@@ -1653,7 +1652,7 @@ impl RtRoutines for Arm64 {
 
     // x0 = buf saved by set_jmp, x1 = the value set_jmp returns again.
     fn long_jmp(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         let mut k = 0;
         while k < 6 {
             a.ldp(19 + 2 * k as u32, 20 + 2 * k as u32, X0, (16 * k) as i64);
@@ -1672,7 +1671,7 @@ impl RtRoutines for Arm64 {
     // std::rt::scan_heap(p, hi, index, nidx, limit, offs) in x0-x5 (see
     // amd64's). Uses only x0-x17 (no frame).
     fn scan_heap(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         let lp = a.new_label();
         let one = a.new_label();
         let have = a.new_label();
@@ -1725,7 +1724,7 @@ impl RtRoutines for Arm64 {
     }
 
     fn scan_heap_bits(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         let lp = a.new_label();
         let one = a.new_label();
         let have = a.new_label();
@@ -1783,7 +1782,7 @@ impl RtRoutines for Arm64 {
     }
 
     fn swap_context(&mut self) {
-        let a = self.a;
+        let mut a = self.a;
         a.sub_imm(XSP, XSP, 80);
         let mut k = 0;
         while k < 5 {
@@ -1813,7 +1812,7 @@ impl Arm64 {
     // register), whose stack the rest runs on; x19 keeps the C stack, x20
     // the M (navi code keeps both).
     fn c_callback_g(&mut self, cb: &lm::CCallback, bad: usize) {
-        let a = self.a;
+        let mut a = self.a;
         a.ldr_sym(X0, &"_navi_tls_key".to_string());
         a.bl(&cb.tls_get);
         a.cbz(X0, bad);
@@ -1822,9 +1821,9 @@ impl Arm64 {
             28,
             X0,
             if cb.signal {
-                RT_ABI.m_gsignal
+                unsafe { RT_ABI.m_gsignal }
             } else {
-                RT_ABI.m_cb
+                unsafe { RT_ABI.m_cb }
             },
         );
         a.cbz(28, bad);
@@ -1832,8 +1831,8 @@ impl Arm64 {
         a.mov(20, X0);
         // Below C's frames: the callback G's system stack (G.c_stack: its
         // C calls and systemstack run there, as Go's g0 on a C thread).
-        a.str(8, 19, 28, RT_ABI.g_c_stack);
-        a.ldr(8, X16, 28, RT_ABI.g_cb_stack);
+        a.str(8, 19, 28, unsafe { RT_ABI.g_c_stack });
+        a.ldr(8, X16, 28, unsafe { RT_ABI.g_cb_stack });
         if cb.signal {
             // A fault's handler as the gsignal: on its stack already (a
             // Unix handler on the signal stack), on below; else from its
@@ -1852,7 +1851,7 @@ impl Arm64 {
 
     // c_callback from the arguments on: copied, the call, the result, back.
     fn c_callback_rest(&mut self, cb: &lm::CCallback, res: i64, bad: usize) {
-        let a = self.a;
+        let mut a = self.a;
         let mut k;
         let mut ii = 0;
         let mut fi = 0;

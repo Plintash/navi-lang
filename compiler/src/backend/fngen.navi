@@ -1,9 +1,10 @@
 //! FnGen, the state of lowering one function, and its entry (gen,
 //! try_ssa).
 
-use std::collections::HashMap;
+use std::{boxed::Box, collections::HashMap};
 
 use crate::{
+    arena::{Mut, Ref},
     backend::{lower::*, machine::*},
     codegen::{Group, Inst},
     mir::Func,
@@ -30,12 +31,12 @@ pub(crate) enum Stub {
 
 /// Generates one function body.
 pub struct FnGen {
-    pub g: &mut Gen,
-    pub(crate) m: &mut dyn Machine,
-    pub(crate) grp: &mut Group,
-    pub inst: &mut Inst,
-    pub f: &mut Func,
-    pub ltypes: Vec<&Type>,
+    pub g: Mut<Gen>,
+    pub(crate) m: Mut<Box<dyn Machine>>,
+    pub(crate) grp: Mut<Group>,
+    pub inst: Mut<Inst>,
+    pub f: Mut<Func>,
+    pub ltypes: Vec<Ref<Type>>,
     /// FP-relative offsets of locals.
     pub(crate) loff: Vec<i64>,
     /// The call result buffer.
@@ -47,7 +48,7 @@ pub struct FnGen {
     /// The saved registers used, with their save slots.
     pub(crate) saved: Vec<(Reg, i64)>,
     /// conc's results, by type id.
-    pub(crate) concs: HashMap<u32, &Type>,
+    pub(crate) concs: HashMap<u32, Ref<Type>>,
     /// The frame's size, and where (from FP) the saved registers end: below
     /// are the buffers and the outgoing area (any word may be a pointer).
     pub(crate) frame: i64,
@@ -56,7 +57,7 @@ pub struct FnGen {
     /// allocation, where the spill slots start, the pointer slots, the
     /// calls' masks, whether the result is a variable and whether the
     /// function defers calls.
-    pub(crate) ssa_alloc: &mut crate::ssa::regalloc::Alloc,
+    pub(crate) ssa_alloc: Mut<crate::ssa::regalloc::Alloc>,
     pub(crate) ssa_slots: i64,
     pub(crate) ptr_slots: Vec<i64>,
     /// Each defer's record in the frame: (its number, offset from FP).
@@ -102,7 +103,7 @@ pub struct FnGen {
     /// whether its carry out is read as a value.
     pub(crate) ssa_sel0: Vec<i64>,
     pub(crate) ssa_sel1: Vec<i64>,
-    pub(crate) ssa_func: Option<&mut crate::ssa::Func>,
+    pub(crate) ssa_func: Option<Mut<crate::ssa::Func>>,
     pub(crate) ssa_chained: Vec<bool>,
     pub(crate) ssa_need_carry: Vec<bool>,
     /// The function's signature as callers pass it (its parameters'
@@ -110,12 +111,12 @@ pub struct FnGen {
     pub(crate) sig: crate::backend::abi::Sig,
 }
 
-pub(crate) fn is_signed(t: &Type) -> bool {
+pub(crate) fn is_signed(t: Ref<Type>) -> bool {
     t.kind == types::K_INT && types::int_signed(t.int)
 }
 
 impl FnGen {
-    pub fn conc(&mut self, t: &Type) -> &Type {
+    pub fn conc(&mut self, t: Ref<Type>) -> Ref<Type> {
         if let Some(c) = self.concs.get(&t.id) {
             return *c;
         }
@@ -135,7 +136,7 @@ impl FnGen {
         c
     }
 
-    pub fn size(&mut self, t: &Type) -> i64 {
+    pub fn size(&mut self, t: Ref<Type>) -> i64 {
         self.g.size_of(Some(t))
     }
 
@@ -161,7 +162,7 @@ impl FnGen {
     }
 
     pub(crate) fn gen(&mut self) {
-        let m = self.m;
+        let mut m = self.m;
         let f = self.f;
         m.set_tag(0);
         let n = f.locals.len();

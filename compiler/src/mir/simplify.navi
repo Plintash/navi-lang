@@ -4,7 +4,10 @@
 //! order). Blocks may be shared with other functions (inlining copies the
 //! list), so changed ones are new blocks.
 
-use crate::mir::*;
+use crate::{
+    arena::{Mut, alloc_mut},
+    mir::*,
+};
 
 // Whether some target b of t has m(b) != b.
 fn moves(t: &Term, m: &Vec<usize>) -> bool {
@@ -89,7 +92,7 @@ fn retarget(t: &Term, m: &Vec<usize>) -> Term {
 }
 
 /// Simplifies f's blocks in place.
-pub fn simplify(f: &mut Func) {
+pub fn simplify(mut f: Mut<Func>) {
     let n = f.blocks.len();
     if n == 0 {
         return;
@@ -122,16 +125,16 @@ pub fn simplify(f: &mut Func) {
         i += 1;
     }
     // Unchanged blocks are kept (new ones only where something changes).
-    let mut blocks: Vec<&mut Block> = Vec::new();
+    let mut blocks: Vec<Mut<Block>> = Vec::new();
     i = 0;
     while i < n {
         let blk = f.blocks[i];
         if moves(&blk.term, &dest) {
-            blocks.push(&mut Block {
+            blocks.push(alloc_mut(Block {
                 stmts: blk.stmts.clone(),
                 term: retarget(&blk.term, &dest),
                 depth: blk.depth,
-            });
+            }));
         } else {
             blocks.push(blk);
         }
@@ -179,17 +182,18 @@ pub fn simplify(f: &mut Func) {
                 for s in nb.stmts.iter() {
                     stmts.push(s.clone());
                 }
-                blocks[i] = &mut Block {
+                let depth = if nb.depth < blocks[i].depth {
+                    nb.depth
+                } else {
+                    blocks[i].depth
+                };
+                blocks[i] = alloc_mut(Block {
                     stmts,
                     term: nb.term.clone(),
                     // (The only way into nb: run as often as nb is, a loop's
                     // exit absorbed by its break.)
-                    depth: if nb.depth < blocks[i].depth {
-                        nb.depth
-                    } else {
-                        blocks[i].depth
-                    },
-                };
+                    depth,
+                });
                 dead[next] = true;
             }
         }
@@ -220,17 +224,17 @@ pub fn simplify(f: &mut Func) {
         }
         i += 1;
     }
-    let mut out: Vec<&mut Block> = Vec::new();
+    let mut out: Vec<Mut<Block>> = Vec::new();
     i = 0;
     while i < n {
         if seen[i] {
             let b = blocks[i];
             if moves(&b.term, &num) {
-                out.push(&mut Block {
+                out.push(alloc_mut(Block {
                     stmts: b.stmts.clone(),
                     term: retarget(&b.term, &num),
                     depth: b.depth,
-                });
+                }));
             } else {
                 out.push(b);
             }
@@ -239,7 +243,7 @@ pub fn simplify(f: &mut Func) {
     }
     f.blocks = out;
     if f.unwinds.len() > 0 {
-        let mut keep: Vec<&mut Unwind> = Vec::new();
+        let mut keep: Vec<Mut<Unwind>> = Vec::new();
         for u in f.unwinds.iter_mut() {
             if seen[u.block] {
                 u.block = num[u.block];

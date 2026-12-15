@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref},
     mir::{build::*, expr::*, *},
     resolve::{self, Def},
     syntax::{
@@ -15,7 +16,7 @@ use crate::{
 impl Builder {
     /// Lowers a closure expression into its own Func and stores the closure
     /// value (code + environment of captured cell pointers) in dest.
-    pub fn closure(&mut self, x: &Expr, dest: Place) {
+    pub fn closure(&mut self, x: Ref<Expr>, dest: Place) {
         if self.own {
             self.own_closure(x, dest);
             return;
@@ -31,23 +32,23 @@ impl Builder {
         } else {
             vt
         };
-        let caps: Vec<&mut resolve::Local> = match self.closure_caps.get(&x.id) {
+        let caps: Vec<Mut<resolve::Local>> = match self.closure_caps.get(&x.id) {
             Some(c) => c.clone(),
             None => Vec::new(),
         };
-        let mut cap_tys: Vec<&Type> = Vec::new();
+        let mut cap_tys: Vec<Ref<Type>> = Vec::new();
         for l in caps.iter() {
             let lt = self.body.locals[&l.id];
             cap_tys.push(self.ctx().reference(true, lt));
         }
         let name = `${self.fn_.name}::{closure#${self.p.closure_base + self.p.closures.len()}}`
             .to_string();
-        let f = new_func(name, None, self.fn_.owner, self.fn_.file);
+        let mut f = new_func(name, None, self.fn_.owner, self.fn_.file);
         f.closure = true;
         f.closure_id = x.id;
         f.captures = cap_tys.clone();
         self.p.closures.push(f);
-        let child = &mut Builder {
+        let mut child = Builder {
             p: self.p,
             info: self.info,
             body: self.body,
@@ -60,10 +61,10 @@ impl Builder {
             ldepth: 0,
             defer_scopes: Vec::new(),
             closure_node: Some(x),
-            closure_caps: self.closure_caps,
+            closure_caps: self.closure_caps.clone(),
             // (The defer blocks of the whole item, those in closures too:
             // analyze_captures.)
-            defer_closures: self.defer_closures,
+            defer_closures: self.defer_closures.clone(),
             or_bound: None,
             own: self.own,
             drops: Vec::new(),
@@ -77,7 +78,7 @@ impl Builder {
             async_cx: None,
         };
         child.new_local(ft.ret.unwrap(), "");
-        let tt = self.ctx().tuple(cap_tys);
+        let tt = self.ctx().tuple(cap_tys.clone());
         let et = self.ctx().ptr(false, tt);
         child.env_local = child.new_local(et, "env");
         let mut i = 0;
@@ -123,12 +124,12 @@ impl Builder {
     /// it escapes (docs/closures.md).
     pub fn make_closure(
         &mut self,
-        f: &mut Func,
-        ft: &Type,
-        caps: Vec<(Operand, &Type)>,
+        f: Mut<Func>,
+        ft: Ref<Type>,
+        caps: Vec<(Operand, Ref<Type>)>,
         dest: Place,
     ) {
-        let mut tys: Vec<&Type> = Vec::new();
+        let mut tys: Vec<Ref<Type>> = Vec::new();
         tys.push(self.ctx().usize_());
         for c in caps.iter() {
             tys.push(c.1);
@@ -192,7 +193,13 @@ impl Builder {
     /// pieces, in a local array, form fmt::Arguments. Escape analysis
     /// decides whether the values and the array need heap cells (they do
     /// when the Arguments outlive the frame).
-    pub fn template(&mut self, x: &Expr, parts: &Vec<&TemplatePart>, pos: Pos, dest: Place) {
+    pub fn template(
+        &mut self,
+        x: Ref<Expr>,
+        parts: &Vec<Ref<TemplatePart>>,
+        pos: Pos,
+        dest: Place,
+    ) {
         if self.own {
             self.own_template(parts, pos, dest);
             return;
@@ -202,9 +209,8 @@ impl Builder {
         let args_ty = self.ctx().adt(args_def, Vec::new());
         let piece_ty = self.field_elem_type(args_ty, 0);
         let spec_ty = self.p.std_type(&["fmt", "Spec"]);
-        let fmtr_ty = self
-            .ctx()
-            .adt(self.info.lang_def("Formatter").unwrap(), Vec::new());
+        let fmtr_def = self.info.lang_def("Formatter").unwrap();
+        let fmtr_ty = self.ctx().adt(fmtr_def, Vec::new());
         let disp_fmt = self.info.trait_item("Display", "fmt").unwrap();
         let res_ty = self.info.fn_sig_of(disp_fmt).ret;
         let str_ty = self.ctx().str_;
@@ -217,11 +223,11 @@ impl Builder {
         for part in parts.iter() {
             let px = match part.x {
                 None => {
-                    let c = cnst(C_STR, Some(ref_str));
+                    let mut c = cnst(C_STR, Some(ref_str));
                     c.bytes = decode_escapes(part.text.as_str());
                     let pv = self.temp(piece_ty);
                     let mut ops = Vec::new();
-                    ops.push(const_op(c));
+                    ops.push(const_op(c.as_ref()));
                     self.assign(pv.clone(), aggregate(AGG_ADT, piece_ty, 0, ops));
                     pieces.push(copy(pv));
                     continue;
@@ -299,7 +305,8 @@ impl Builder {
         let fmt_fn = self.p.lang_fn("format").unwrap();
         let mut cargs = Vec::new();
         cargs.push(copy(args));
-        self.call(self.fn_const(fmt_fn, Vec::new()), cargs, dest, pos);
+        let fn_op = self.fn_const(fmt_fn, Vec::new());
+        self.call(fn_op, cargs, dest, pos);
     }
 
     /// Ownership semantics: a template string as fmt::Arguments<'a>, as
@@ -308,7 +315,7 @@ impl Builder {
     /// fmt::rt::Argument<'a> std's fmt::rt::new_<trait>::<T> makes of the
     /// reference (the call's signature keeps the value borrowed while the
     /// Arguments live).
-    pub fn own_template(&mut self, parts: &Vec<&TemplatePart>, pos: Pos, dest: Place) {
+    pub fn own_template(&mut self, parts: &Vec<Ref<TemplatePart>>, pos: Pos, dest: Place) {
         let args_def = self.info.lang_def("Arguments").unwrap();
         let args_ty = self.ctx().adt(args_def, Vec::new());
         let piece_ty = self.field_elem_type(args_ty, 0);
@@ -318,11 +325,11 @@ impl Builder {
         for part in parts.iter() {
             let px = match part.x {
                 None => {
-                    let c = cnst(C_STR, Some(ref_str));
+                    let mut c = cnst(C_STR, Some(ref_str));
                     c.bytes = decode_escapes(part.text.as_str());
                     let pv = self.temp(piece_ty);
                     let mut ops = Vec::new();
-                    ops.push(const_op(c));
+                    ops.push(const_op(c.as_ref()));
                     self.assign(pv.clone(), aggregate(AGG_ADT, piece_ty, 0, ops));
                     pieces.push(copy(pv));
                     continue;
@@ -375,7 +382,8 @@ impl Builder {
             targs.push(vt);
             let mut cargs = Vec::new();
             cargs.push(copy(vr));
-            self.call(self.fn_const(fd, targs), cargs, a.clone(), pos);
+            let fn_op = self.fn_const(fd, targs);
+            self.call(fn_op, cargs, a.clone(), pos);
             let sv = self.spec_value(&sp);
             let pv = self.temp(piece_ty);
             let mut pops = Vec::new();
@@ -415,9 +423,9 @@ impl Builder {
     }
 
     // The field types of variant v of enum t.
-    fn field_types_of(&mut self, t: &Type, v: usize) -> Vec<&Type> {
+    fn field_types_of(&mut self, t: Ref<Type>, v: usize) -> Vec<Ref<Type>> {
         let ai = self.info.adts[&t.d().id];
-        let mut out: Vec<&Type> = Vec::new();
+        let mut out: Vec<Ref<Type>> = Vec::new();
         for f in ai.variants[v].fields.iter() {
             out.push(f.ty);
         }
@@ -428,7 +436,7 @@ impl Builder {
     /// appended and each hole is formatted with a Formatter writing into the
     /// String, without closures or heap cells (escape analysis keeps the
     /// String, the Formatter and the values in the frame).
-    pub fn template_direct(&mut self, parts: &Vec<&TemplatePart>, pos: Pos, dest: Place) {
+    pub fn template_direct(&mut self, parts: &Vec<Ref<TemplatePart>>, pos: Pos, dest: Place) {
         let string_def = self.info.lang_def("String").unwrap();
         let string_ty = self.ctx().adt(string_def, Vec::new());
         let fmtr_def = self.info.lang_def("Formatter").unwrap();
@@ -445,12 +453,8 @@ impl Builder {
         let u8_ = self.ctx().int(types::U8);
         let s = self.temp(string_ty);
         let new_fn = self.p.inherent_fn(string_def, "new");
-        self.call(
-            self.fn_const(new_fn, Vec::new()),
-            Vec::new(),
-            s.clone(),
-            pos,
-        );
+        let new_fn_op = self.fn_const(new_fn, Vec::new());
+        self.call(new_fn_op, Vec::new(), s.clone(), pos);
         let push_str = self.p.inherent_fn(string_def, "push_str");
         let ref_s_ty = self.ctx().reference(true, string_ty);
         let fmtr_new = self.p.inherent_fn(fmtr_def, "new");
@@ -463,7 +467,7 @@ impl Builder {
                     if text.len() == 0 {
                         continue;
                     }
-                    let c = cnst(C_STR, Some(ref_str));
+                    let mut c = cnst(C_STR, Some(ref_str));
                     c.bytes = text;
                     let r = self.temp(ref_s_ty);
                     self.assign(
@@ -477,8 +481,9 @@ impl Builder {
                     let u = self.temp(unit);
                     let mut args = Vec::new();
                     args.push(copy(r));
-                    args.push(const_op(c));
-                    self.call(self.fn_const(push_str, Vec::new()), args, u, pos);
+                    args.push(const_op(c.as_ref()));
+                    let fn_op = self.fn_const(push_str, Vec::new());
+                    self.call(fn_op, args, u, pos);
                     continue;
                 }
                 Some(e) => e,
@@ -520,7 +525,8 @@ impl Builder {
             let mut nargs = Vec::new();
             nargs.push(copy(wd));
             nargs.push(copy(rspec));
-            self.call(self.fn_const(fmtr_new, Vec::new()), nargs, f.clone(), pos);
+            let fn_op = self.fn_const(fmtr_new, Vec::new());
+            self.call(fn_op, nargs, f.clone(), pos);
             let rv_ty = self.ctx().reference(false, vt);
             let rv = self.temp(rv_ty);
             self.assign(
@@ -546,12 +552,14 @@ impl Builder {
             let mut fargs = Vec::new();
             fargs.push(copy(rv));
             fargs.push(copy(rf));
-            self.call(self.trait_fn(m, vt, Vec::new()), fargs, res.clone(), pos);
+            let fn_op = self.trait_fn(m, vt, Vec::new());
+            self.call(fn_op, fargs, res.clone(), pos);
             // A failed fmt panics (Rust's format! and to_string do).
             let u = self.temp(unit);
             let mut cargs = Vec::new();
             cargs.push(copy(res));
-            self.call(self.fn_const(check_fn, Vec::new()), cargs, u, pos);
+            let check_op = self.fn_const(check_fn, Vec::new());
+            self.call(check_op, cargs, u, pos);
         }
         self.assign(dest, Rvalue::Use(copy(s)));
     }
@@ -564,10 +572,10 @@ impl Builder {
     /// after them (println).
     pub fn template_write(
         &mut self,
-        parts: &Vec<&TemplatePart>,
+        parts: &Vec<Ref<TemplatePart>>,
         pos: Pos,
         recv: Operand,
-        t: &Type,
+        t: Ref<Type>,
         fmtr: bool,
         nl: bool,
         dest: Place,
@@ -602,7 +610,8 @@ impl Builder {
         let mut vals: Vec<Place> = Vec::new();
         for part in parts.iter() {
             if let Some(px) = part.x {
-                let v = self.temp(self.type_of(px));
+                let pt = self.type_of(px);
+                let v = self.temp(pt);
                 self.expr_into(px, v.clone());
                 vals.push(v);
             }
@@ -631,24 +640,26 @@ impl Builder {
             );
         }
         let write_str = if fmtr {
-            self.fn_const(self.p.inherent_fn(fmtr_def, "write_str"), Vec::new())
+            let ws_fn = self.p.inherent_fn(fmtr_def, "write_str");
+            self.fn_const(ws_fn, Vec::new())
         } else {
             let m = self.info.trait_item("FmtWrite", "write_str").unwrap();
             self.trait_fn(m, t, Vec::new())
+        };
+        let nl_part = TemplatePart {
+            text: "\\n".to_string(),
+            x: None,
+            spec: String::new(),
         };
         let done = self.new_block();
         let mut vi = 0;
         let mut k = 0;
         while k < parts.len() + if nl { 1 } else { 0 } {
             // (println's newline: a last literal.)
-            let part = if k < parts.len() {
-                parts[k]
+            let part: &TemplatePart = if k < parts.len() {
+                parts[k].r()
             } else {
-                &TemplatePart {
-                    text: "\\n".to_string(),
-                    x: None,
-                    spec: String::new(),
-                }
+                &nl_part
             };
             k += 1;
             let res = self.temp(res_ty);
@@ -658,11 +669,11 @@ impl Builder {
                     if text.len() == 0 {
                         continue;
                     }
-                    let c = cnst(C_STR, Some(ref_str));
+                    let mut c = cnst(C_STR, Some(ref_str));
                     c.bytes = text;
                     let mut args = Vec::new();
                     args.push(copy(r.clone()));
-                    args.push(const_op(c));
+                    args.push(const_op(c.as_ref()));
                     self.call(write_str.clone(), args, res.clone(), pos);
                 }
                 Some(px) => {
@@ -686,7 +697,8 @@ impl Builder {
                     let mut nargs = Vec::new();
                     nargs.push(copy(w.clone()));
                     nargs.push(copy(rspec));
-                    self.call(self.fn_const(fmtr_new, Vec::new()), nargs, f.clone(), pos);
+                    let fn_op = self.fn_const(fmtr_new, Vec::new());
+                    self.call(fn_op, nargs, f.clone(), pos);
                     let rv_ty = self.ctx().reference(false, vt);
                     let rv = self.temp(rv_ty);
                     self.assign(
@@ -711,7 +723,8 @@ impl Builder {
                     let mut fargs = Vec::new();
                     fargs.push(copy(rv));
                     fargs.push(copy(rf));
-                    self.call(self.trait_fn(m, vt, Vec::new()), fargs, res.clone(), pos);
+                    let fn_op = self.trait_fn(m, vt, Vec::new());
+                    self.call(fn_op, fargs, res.clone(), pos);
                 }
             }
             // An error ends the writing: it is the result.
@@ -736,7 +749,7 @@ impl Builder {
             self.cur = ok as i64;
         }
         let mut uops = Vec::new();
-        uops.push(const_op(cnst(C_UNIT, Some(unit))));
+        uops.push(const_op(cnst(C_UNIT, Some(unit)).as_ref()));
         self.assign(dest, aggregate(AGG_ADT, res_ty, ok_idx, uops));
         self.goto_block(done);
     }
@@ -744,13 +757,13 @@ impl Builder {
     /// Builds |f| <T as Trait>::fmt(&*cell, f) for a template hole.
     fn fmt_closure(
         &mut self,
-        vt: &Type,
+        vt: Ref<Type>,
         trait_name: &str,
-        res_ty: &Type,
-        fmtr_ty: &Type,
-    ) -> &mut Func {
+        res_ty: Ref<Type>,
+        fmtr_ty: Ref<Type>,
+    ) -> Mut<Func> {
         let cap_ty = self.ctx().reference(true, vt);
-        let f = new_func(
+        let mut f = new_func(
             `${self.fn_.name}::{fmt}`.to_string(),
             None,
             self.fn_.owner,
@@ -798,7 +811,7 @@ impl Builder {
 
     /// The element type of the slice in field i of a struct type
     /// (Arguments.pieces: &[Piece] -> Piece).
-    fn field_elem_type(&self, t: &Type, i: usize) -> &Type {
+    fn field_elem_type(&self, t: Ref<Type>, i: usize) -> Ref<Type> {
         let mut ft = self.info.adts[&t.d().id].fields[i].ty;
         while ft.kind == types::K_REF {
             ft = ft.el();
@@ -811,7 +824,7 @@ impl Builder {
 
     /// Lowers select { ... } into a call of the runtime's select with one
     /// case per arm; see std::sync::mpmc::select.
-    pub fn select_expr(&mut self, pos: Pos, arms: &Vec<&SelectArm>, dest: Place) {
+    pub fn select_expr(&mut self, pos: Pos, arms: &Vec<Ref<SelectArm>>, dest: Place) {
         let case_ty = self.p.std_type(&["rt", "lang", "SelectCase"]);
         // (Two entry points: one waits, one does not, for docs/effects.md.)
         let (wait_def, now_def) =
@@ -1019,7 +1032,8 @@ impl Builder {
         let mut cargs = Vec::new();
         cargs.push(copy(sl));
         let sel_def = if has_default { now_def } else { wait_def };
-        self.call(self.fn_const(sel_def, Vec::new()), cargs, idx.clone(), pos);
+        let sel_op = self.fn_const(sel_def, Vec::new());
+        self.call(sel_op, cargs, idx.clone(), pos);
         let join = self.new_block();
         let mut vals: Vec<i64> = Vec::new();
         let mut targets: Vec<usize> = Vec::new();

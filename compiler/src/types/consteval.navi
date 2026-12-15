@@ -2,6 +2,7 @@
 //! patterns (full const evaluation runs on MIR).
 
 use crate::{
+    arena::{Mut, Ref},
     resolve::{self, Def, Node},
     syntax::{
         ast::{Expr, ExprKind, Item, LitKind},
@@ -28,7 +29,7 @@ fn go_shr(a: i64, b: i64) -> i64 {
 impl Collector {
     /// Evaluates an integer constant expression: literals, constants,
     /// arithmetic, bit operations and casts.
-    pub fn eval_const(&mut self, file: Option<&File>, x: &Expr) -> (i64, bool) {
+    pub fn eval_const(&mut self, file: Option<Ref<File>>, x: Ref<Expr>) -> (i64, bool) {
         let (v, ok) = self.eval(file, x);
         if !ok {
             self.errorf(
@@ -40,7 +41,7 @@ impl Collector {
         (v, ok)
     }
 
-    fn eval(&mut self, file: Option<&File>, x: &Expr) -> (i64, bool) {
+    fn eval(&mut self, file: Option<Ref<File>>, x: Ref<Expr>) -> (i64, bool) {
         match &x.kind {
             ExprKind::Lit { kind, value, .. } => {
                 if *kind != LitKind::Int {
@@ -123,25 +124,26 @@ impl Collector {
         }
     }
 
-    pub fn const_value(&mut self, d: &Def) -> (i64, bool) {
+    pub fn const_value(&mut self, d: Mut<Def>) -> (i64, bool) {
         // Every copy of the Collector (workers, a query's solver, the main
         // one checking a std body lazily) shares the cache: one evaluates
         // at a time. (Evaluation calls nothing but itself: no other lock is
         // taken under this one.)
-        let l = self.info.clock;
-        if self.const_depth == 0 {
-            l.lock();
+        if self.const_depth > 0 {
+            self.const_depth += 1;
+            let r = self.const_value_now(d);
+            self.const_depth -= 1;
+            return r;
         }
-        self.const_depth += 1;
+        let clock = self.info.clock;
+        let _g = clock.r().lock().unwrap();
+        self.const_depth = 1;
         let r = self.const_value_now(d);
-        self.const_depth -= 1;
-        if self.const_depth == 0 {
-            l.unlock();
-        }
+        self.const_depth = 0;
         r
     }
 
-    fn const_value_now(&mut self, d: &Def) -> (i64, bool) {
+    fn const_value_now(&mut self, d: Mut<Def>) -> (i64, bool) {
         if let Some(v) = self.consts.get(&d.id) {
             return (*v, true);
         }
@@ -170,7 +172,7 @@ impl Collector {
     }
 }
 
-const INT_SUFFIXES: [&str; 12] = [
+const INT_SUFFIXES: [&'static str; 12] = [
     "isize", "usize", "i128", "u128", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
 ];
 

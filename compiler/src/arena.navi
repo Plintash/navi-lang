@@ -1,0 +1,241 @@
+//! Session-lived arena handles for compiler IR nodes.
+//!
+//! Compiler IR graphs (AST, Def/Module/Crate, interned Types, MIR, SSA) are
+//! shared, cyclic, and read across parallel worker threads for the lifetime of
+//! a compilation. `Ref<T>` (immutable) and `Mut<T>` (mutable) are `Copy`
+//! non-null pointers allocated on the heap without GC; dereferencing them
+//! accesses the underlying node directly via `Deref` / `DerefMut`.
+
+use std::{
+    boxed::Box,
+    cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
+    fmt::{self, Debug, Display, Formatter},
+    hash::{Hash, Hasher},
+    ops::{Deref, DerefMut},
+};
+
+/// A `Copy` handle to an immutable arena-allocated value of type `T`.
+pub struct Ref<T> {
+    _ptr: *const T,
+}
+
+/// A `Copy` handle to a mutable arena-allocated value of type `T`.
+pub struct Mut<T> {
+    _ptr: *mut T,
+}
+
+impl<T> Copy for Ref<T> {}
+
+impl<T> Clone for Ref<T> {
+    fn clone(&self) -> Ref<T> {
+        *self
+    }
+}
+
+impl<T> Copy for Mut<T> {}
+
+impl<T> Clone for Mut<T> {
+    fn clone(&self) -> Mut<T> {
+        *self
+    }
+}
+
+// Compiler threads share immutable IR and disjoint mutable partitions.
+unsafe impl<T> Send for Ref<T> {}
+unsafe impl<T> Sync for Ref<T> {}
+unsafe impl<T> Send for Mut<T> {}
+unsafe impl<T> Sync for Mut<T> {}
+
+/// Allocates `v` in the session arena and returns an immutable handle.
+pub fn alloc<T>(v: T) -> Ref<T> {
+    Ref {
+        _ptr: Box::into_raw(Box::new(v)) as *const T,
+    }
+}
+
+/// Allocates `v` in the session arena and returns a mutable handle.
+pub fn alloc_mut<T>(v: T) -> Mut<T> {
+    Mut {
+        _ptr: Box::into_raw(Box::new(v)),
+    }
+}
+
+/// Allocates `s` in the session arena and returns a `&'static str`.
+pub fn alloc_str(s: String) -> &'static str {
+    if s.len() == 0 {
+        return "";
+    }
+    let p = Box::into_raw(s.into_boxed_str());
+    unsafe { &*p }
+}
+
+/// Pointer identity for two `Ref<T>` handles.
+pub fn ptr_eq<T>(a: Ref<T>, b: Ref<T>) -> bool {
+    a._ptr == b._ptr
+}
+
+/// Pointer identity for two `Mut<T>` handles.
+pub fn mut_eq<T>(a: Mut<T>, b: Mut<T>) -> bool {
+    a._ptr == b._ptr
+}
+
+impl<T> Ref<T> {
+    /// Wraps a reference to an arena-allocated value as a `Ref<T>`.
+    pub fn from_ref(r: &T) -> Ref<T> {
+        Ref {
+            _ptr: r as *const T,
+        }
+    }
+
+    /// Raw pointer to the underlying value.
+    pub fn as_ptr(self) -> *const T {
+        self._ptr
+    }
+
+    /// Borrow with `'static` lifetime (for pattern matching or passing `&T`
+    /// without tying the borrow to a container).
+    pub fn r(self) -> &'static T {
+        unsafe { &*self._ptr }
+    }
+
+    /// Pointer equality with another handle.
+    pub fn is_same(self, other: Ref<T>) -> bool {
+        self._ptr == other._ptr
+    }
+
+    /// Pointer address as `usize` (for identity maps/hashes).
+    pub fn raw_addr(self) -> usize {
+        self._ptr as usize
+    }
+}
+
+impl<T> Mut<T> {
+    /// Wraps a mutable reference to an arena-allocated value as a `Mut<T>`.
+    pub fn from_mut(r: &mut T) -> Mut<T> {
+        Mut { _ptr: r as *mut T }
+    }
+
+    /// Wraps a shared reference to an arena-allocated value as a `Mut<T>`.
+    pub fn from_ref(r: &T) -> Mut<T> {
+        Mut {
+            _ptr: r as *const T as *mut T,
+        }
+    }
+
+    /// Raw pointer to the underlying value.
+    pub fn as_ptr(self) -> *mut T {
+        self._ptr
+    }
+
+    /// Converts to an immutable handle `Ref<T>`.
+    pub fn as_ref(self) -> Ref<T> {
+        Ref {
+            _ptr: self._ptr as *const T,
+        }
+    }
+
+    /// Shared borrow with `'static` lifetime.
+    pub fn r(self) -> &'static T {
+        unsafe { &*self._ptr }
+    }
+
+    /// Mutable borrow with `'static` lifetime (allows mutating fields through
+    /// a non-`mut` handle binding or indexed vector element).
+    pub fn m(self) -> &'static mut T {
+        unsafe { &mut *self._ptr }
+    }
+
+    /// Pointer equality with another handle.
+    pub fn is_same(self, other: Mut<T>) -> bool {
+        self._ptr == other._ptr
+    }
+
+    /// Pointer address as `usize` (for identity maps/hashes).
+    pub fn raw_addr(self) -> usize {
+        self._ptr as usize
+    }
+}
+
+impl<T> Deref for Ref<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self._ptr }
+    }
+}
+
+impl<T> Deref for Mut<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self._ptr }
+    }
+}
+
+impl<T> DerefMut for Mut<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self._ptr }
+    }
+}
+
+impl<T: Display> Display for Ref<T> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: Debug> Debug for Ref<T> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: Display> Display for Mut<T> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: Debug> Debug for Mut<T> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Ref<T> {
+    fn eq(&self, other: &Ref<T>) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq> Eq for Ref<T> {}
+
+impl<T: PartialOrd> PartialOrd for Ref<T> {
+    fn partial_cmp(&self, other: &Ref<T>) -> Option<Ordering> {
+        (**self).partial_cmp(&**other)
+    }
+}
+
+impl<T: Ord> Ord for Ref<T> {
+    fn cmp(&self, other: &Ref<T>) -> Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl<T: Hash> Hash for Ref<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+impl<T: PartialEq> PartialEq for Mut<T> {
+    fn eq(&self, other: &Mut<T>) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq> Eq for Mut<T> {}
+
+impl<T: Hash> Hash for Mut<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}

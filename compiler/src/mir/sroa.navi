@@ -7,6 +7,7 @@
 //! registers.
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     mir::{visit::Rewriter, *},
     types::{
         self, Type,
@@ -16,7 +17,7 @@ use crate::{
 };
 
 // The field types of a struct or tuple type, none for others.
-fn fields(info: &mut Info, t: &Type) -> Option<Vec<&Type>> {
+fn fields(info: Mut<Info>, t: Ref<Type>) -> Option<Vec<Ref<Type>>> {
     if t.kind == types::K_TUPLE {
         if t.elems.len() == 0 {
             return None;
@@ -34,7 +35,7 @@ fn fields(info: &mut Info, t: &Type) -> Option<Vec<&Type>> {
         return None;
     }
     let sub = param_map(Some(ai.generics), &t.args);
-    let mut out: Vec<&Type> = Vec::new();
+    let mut out: Vec<Ref<Type>> = Vec::new();
     for f in ai.fields.iter() {
         // (Not normalized: generic code's projections are resolved when it
         // is instantiated.)
@@ -66,7 +67,7 @@ impl Split {
     }
 
     // An operand; a split local used whole is reassembled first.
-    fn op(&self, f: &mut Func, o: &Operand, pre: &mut Vec<Stmt>) -> Operand {
+    fn op(&self, mut f: Mut<Func>, o: &Operand, pre: &mut Vec<Stmt>) -> Operand {
         if !o.is_place() {
             return o.clone();
         }
@@ -91,13 +92,13 @@ impl Split {
 
 // The rewriting of one statement or terminator: what reassembles split
 // locals used whole goes to pre, before it.
-struct SplitRw {
-    sp: &Split,
-    f: &mut Func,
+struct SplitRw<'a> {
+    sp: &'a Split,
+    f: Mut<Func>,
     pre: Vec<Stmt>,
 }
 
-impl visit::Rewriter for SplitRw {
+impl<'a> visit::Rewriter for SplitRw<'a> {
     fn place(&mut self, p: &Place) -> Place {
         self.sp.place(p)
     }
@@ -121,7 +122,7 @@ fn whole_use(cand: &mut Vec<bool>, flows: &mut Vec<(usize, usize)>, o: &Operand,
 }
 
 /// Splits f's aggregate locals (rounds until none is left); whether any was.
-pub fn split(info: &mut Info, f: &mut Func) -> bool {
+pub fn split(info: Mut<Info>, f: Mut<Func>) -> bool {
     split_some(info, f, false)
 }
 
@@ -129,11 +130,11 @@ pub fn split(info: &mut Info, f: &mut Func) -> bool {
 /// adapter with its closure): before escape analysis, which does not tell
 /// fields apart, so a closure kept with a pointer to the caller's memory
 /// would make what it captures escape (docs/refactor.md D5).
-pub fn split_closure_holders(info: &mut Info, f: &mut Func) -> bool {
+pub fn split_closure_holders(info: Mut<Info>, f: Mut<Func>) -> bool {
     split_some(info, f, true)
 }
 
-fn split_some(info: &mut Info, f: &mut Func, closures: bool) -> bool {
+fn split_some(info: Mut<Info>, f: Mut<Func>, closures: bool) -> bool {
     let mut any = false;
     let mut round = 0;
     while round < 6 && split_round(info, f, closures) {
@@ -144,7 +145,7 @@ fn split_some(info: &mut Info, f: &mut Func, closures: bool) -> bool {
 }
 
 // Whether t is or holds (in its fields, recursively) a closure's own type.
-fn holds_closure(info: &mut Info, t: &Type, depth: usize) -> bool {
+fn holds_closure(info: Mut<Info>, t: Ref<Type>, depth: usize) -> bool {
     if t.kind == types::K_CLOSURE {
         return true;
     }
@@ -164,9 +165,9 @@ fn holds_closure(info: &mut Info, t: &Type, depth: usize) -> bool {
     }
 }
 
-fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
+fn split_round(info: Mut<Info>, mut f: Mut<Func>, closures: bool) -> bool {
     let n = f.locals.len();
-    let mut ftys: Vec<Option<Vec<&Type>>> = Vec::new();
+    let mut ftys: Vec<Option<Vec<Ref<Type>>>> = Vec::new();
     let mut cand: Vec<bool> = Vec::new();
     let mut l = 0;
     while l < n {
@@ -305,7 +306,7 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
             }
         }
     }
-    let mut sp = &mut Split {
+    let mut sp = Split {
         fl: Vec::new(),
         kinds: Vec::new(),
     };
@@ -322,9 +323,9 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
             let name = f.locals[l].name.clone();
             let dl = f.locals[l].depth;
             let mut i = 0;
-            for ft in ftys[l].unwrap().iter() {
+            for ft in ftys[l].as_ref().unwrap().iter() {
                 v.push(f.locals.len());
-                f.locals.push(&mut Local {
+                f.locals.push(alloc_mut(Local {
                     ty: *ft,
                     name: if name.len() > 0 {
                         `${name}.${i}`.to_string()
@@ -334,7 +335,7 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
                     boxed: false,
                     depth: dl,
                     mutable: true,
-                });
+                }));
                 i += 1;
             }
             changed = true;
@@ -352,12 +353,12 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
     }
     let mut bi = 0;
     while bi < f.blocks.len() {
-        let b = f.blocks[bi];
+        let mut b = f.blocks[bi];
         bi += 1;
         let mut out: Vec<Stmt> = Vec::new();
         for s in b.stmts.iter() {
-            let rw = &mut SplitRw {
-                sp,
+            let mut rw = SplitRw {
+                sp: &sp,
                 f,
                 pre: Vec::new(),
             };
@@ -366,7 +367,7 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
                     if sp.fl[place.local].len() > 0 && place.proj.len() == 0 {
                         // A whole write: each field's.
                         let fs = sp.fl[place.local].clone();
-                        let ftv = ftys[place.local].unwrap();
+                        let ftv = ftys[place.local].as_ref().unwrap();
                         let mut i = 0;
                         while i < fs.len() {
                             let r = match rv {
@@ -377,10 +378,10 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
                                     if x.is_place() {
                                         Rvalue::Use(copy(sp.place(&x.place().field(i))))
                                     } else {
-                                        Rvalue::Use(const_op(cnst(C_ZERO, Some(ftv[i]))))
+                                        Rvalue::Use(const_op(cnst(C_ZERO, Some(ftv[i])).as_ref()))
                                     }
                                 }
-                                _ => Rvalue::Use(const_op(cnst(C_ZERO, Some(ftv[i])))),
+                                _ => Rvalue::Use(const_op(cnst(C_ZERO, Some(ftv[i])).as_ref())),
                             };
                             rw.pre.push(Stmt::Assign {
                                 place: local_place(fs[i]),
@@ -389,7 +390,8 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
                             i += 1;
                         }
                     } else {
-                        rw.pre.push(visit::rewrite_stmt(rw, s));
+                        let ns = visit::rewrite_stmt(&mut rw, s);
+                        rw.pre.push(ns);
                     }
                 }
                 Stmt::StorageLive(x) => {
@@ -401,19 +403,22 @@ fn split_round(info: &mut Info, f: &mut Func, closures: bool) -> bool {
                         rw.pre.push(Stmt::StorageLive(*x));
                     }
                 }
-                _ => rw.pre.push(visit::rewrite_stmt(rw, s)),
+                _ => {
+                    let ns = visit::rewrite_stmt(&mut rw, s);
+                    rw.pre.push(ns);
+                }
             }
             for p in rw.pre.iter() {
                 out.push(p.clone());
             }
         }
         // The terminator's operands (reassembled before it).
-        let rw = &mut SplitRw {
-            sp,
+        let mut rw = SplitRw {
+            sp: &sp,
             f,
             pre: Vec::new(),
         };
-        let t = visit::rewrite_term(rw, &b.term);
+        let t = visit::rewrite_term(&mut rw, &b.term);
         for p in rw.pre.iter() {
             out.push(p.clone());
         }

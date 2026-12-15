@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{self, Mut},
     lsp::{
         Server,
         analysis::*,
@@ -17,10 +18,10 @@ use crate::{
 
 /// Where a request points: its analysis, file, offset and the file's index.
 pub struct At {
-    pub a: &mut Analysis,
-    pub fd: &mut FileData,
+    pub a: Mut<Analysis>,
+    pub fd: Mut<FileData>,
     pub off: Pos,
-    pub idx: &mut FileIndex,
+    pub idx: Mut<FileIndex>,
 }
 
 pub fn uri_of(p: &Json) -> String {
@@ -31,7 +32,7 @@ pub fn uri_of(p: &Json) -> String {
 }
 
 impl Analysis {
-    pub fn index(&mut self, fd: &FileData) -> Option<&mut FileIndex> {
+    pub fn index(&mut self, fd: Mut<FileData>) -> Option<Mut<FileIndex>> {
         if let Some(i) = self.indexes.get(&fd.path) {
             return Some(*i);
         }
@@ -44,9 +45,9 @@ impl Analysis {
     /// Where a field is declared: (file, position).
     pub fn field_def(
         &self,
-        owner: &Def,
+        owner: Mut<Def>,
         name: &str,
-    ) -> Option<(&mut FileData, Pos, Option<&crate::types::Type>)> {
+    ) -> Option<(Mut<FileData>, Pos, Option<arena::Ref<crate::types::Type>>)> {
         let info = self.info?;
         let f = owner.file?;
         let fd = self.file_of(f)?;
@@ -77,7 +78,7 @@ impl Analysis {
     }
 
     /// The location of what a target names.
-    pub fn target_location(&self, t: &Target, here: &FileData) -> Option<Json> {
+    pub fn target_location(&self, t: &Target, here: Mut<FileData>) -> Option<Json> {
         match t {
             Target::Def(d) => {
                 if d.kind == DEF_MOD {
@@ -133,13 +134,13 @@ impl Analysis {
     }
 
     /// Every reference to a target in the crate's files.
-    pub fn all_refs(&mut self, t: &Target, here: &FileData) -> Vec<(&mut FileData, Ref)> {
+    pub fn all_refs(&mut self, t: &Target, here: Mut<FileData>) -> Vec<(Mut<FileData>, Ref)> {
         let mut out = Vec::new();
         let only_here = match t {
             Target::Local(_) => true,
             _ => false,
         };
-        let files: Vec<&mut FileData> = self.files.iter().map(|f| *f).collect();
+        let files: Vec<Mut<FileData>> = self.files.iter().map(|f| *f).collect();
         for fd in files.iter() {
             if !fd.user {
                 continue;
@@ -165,7 +166,7 @@ impl Analysis {
 // (a shorthand field is both).
 fn pick(refs: &Vec<Ref>) -> Option<Ref> {
     for r in refs.iter() {
-        match r.target {
+        match &r.target {
             Target::Field(_, _) => {}
             _ => return Some(r.clone()),
         }
@@ -179,7 +180,7 @@ fn pick(refs: &Vec<Ref>) -> Option<Ref> {
 impl Server {
     pub fn at(&mut self, p: &Json) -> Option<At> {
         let uri = uri_of(p);
-        let a = self.analysis_for(uri.as_str())?;
+        let mut a = self.analysis_for(uri.as_str())?;
         let fd = a.file_by_path(uri_to_path(uri.as_str()).as_str())?;
         let off = json_offset(p, fd.sf.file.src.as_str(), &fd.lines) as Pos;
         let idx = a.index(fd)?;
@@ -301,7 +302,7 @@ impl Server {
     }
 
     pub fn references(&mut self, p: &Json) -> Result<Json, (i64, String)> {
-        let at = match self.at(p) {
+        let mut at = match self.at(p) {
             Some(a) => a,
             None => return Ok(Json::Null),
         };
@@ -314,7 +315,8 @@ impl Server {
             .and_then(|b| b.as_bool())
             .unwrap_or(true);
         let mut out = arr();
-        for (fd, x) in at.a.all_refs(&r.target, at.fd).iter() {
+        let refs = at.a.all_refs(&r.target, at.fd);
+        for (fd, x) in refs.iter() {
             if x.decl && !with_decl {
                 continue;
             }
@@ -382,7 +384,7 @@ impl Server {
         if !is_ident(name.as_str()) {
             return Err((-32602, `${name} is not an identifier`.to_string()));
         }
-        let at = match self.at(p) {
+        let mut at = match self.at(p) {
             Some(a) => a,
             None => return Ok(Json::Null),
         };
@@ -398,7 +400,8 @@ impl Server {
         }
         let mut by_uri: HashMap<String, Json> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
-        for (fd, x) in at.a.all_refs(&r.target, at.fd).iter() {
+        let refs = at.a.all_refs(&r.target, at.fd);
+        for (fd, x) in refs.iter() {
             let src = fd.sf.file.src.as_str();
             // A shorthand field (S { x }) keeps its field name.
             let mut new_text = name.clone();
@@ -553,7 +556,7 @@ impl Server {
             None => return Ok(Json::Null),
         };
         let toks = crate::syntax::lexer::tokenize(
-            fd.sf.file.src.as_str(),
+            fd.sf.file.r().src.as_str(),
             crate::syntax::source::Errors::new(fd.sf.file),
         );
         let fx = crate::fmt::ctx::Ctx::new(fd.sf.file, toks);
@@ -639,7 +642,7 @@ impl Server {
             crate::syntax::walk::inspect_item(it, |v| {
                 match v {
                     crate::syntax::walk::Visit::Stmt(s) => {
-                        if let Stmt::Let(l) = s {
+                        if let Stmt::Let(l) = s.r() {
                             if l.ty.is_none() {
                                 collect_binding_names(l.pat, &mut names);
                             }
@@ -660,7 +663,7 @@ impl Server {
             if !r.decl || (r.lo as usize) < lo || (r.lo as usize) > hi {
                 continue;
             }
-            let is_local = match r.target {
+            let is_local = match &r.target {
                 Target::Local(_) => true,
                 _ => false,
             };
@@ -704,7 +707,7 @@ impl Server {
             Some(f) => f,
             None => return Ok(Json::Null),
         };
-        let src = fd.sf.file.src.as_str();
+        let src = fd.sf.file.r().src.as_str();
         let toks =
             crate::syntax::lexer::tokenize(src, crate::syntax::source::Errors::new(fd.sf.file));
         let fx = crate::fmt::ctx::Ctx::new(fd.sf.file, toks);
@@ -776,7 +779,7 @@ impl Server {
 
     pub fn semantic_tokens(&mut self, p: &Json) -> Result<Json, (i64, String)> {
         let uri = uri_of(p);
-        let a = match self.analysis_for(uri.as_str()) {
+        let mut a = match self.analysis_for(uri.as_str()) {
             Some(a) => a,
             None => return Ok(Json::Null),
         };
@@ -785,7 +788,7 @@ impl Server {
             None => return Ok(Json::Null),
         };
         let idx = a.index(fd);
-        let src = fd.sf.file.src.as_str();
+        let src = fd.sf.file.r().src.as_str();
         let toks =
             crate::syntax::lexer::tokenize(src, crate::syntax::source::Errors::new(fd.sf.file));
         let fx = crate::fmt::ctx::Ctx::new(fd.sf.file, toks);
@@ -1033,7 +1036,7 @@ fn is_use(it: &Item) -> bool {
     }
 }
 
-fn collect_binding_names(p: &Pat, out: &mut Vec<Pos>) {
+fn collect_binding_names(p: arena::Ref<Pat>, out: &mut Vec<Pos>) {
     match &p.kind {
         PatKind::Ident { name, sub, .. } => {
             out.push(name.pos);
@@ -1095,14 +1098,14 @@ pub fn is_ident(s: &str) -> bool {
 
 // Whether the name at lo is a shorthand field of a struct literal or
 // pattern (S { x }): renaming x must keep the field's name.
-fn field_shorthand(a: &mut Analysis, fd: &FileData, lo: Pos) -> bool {
+fn field_shorthand(mut a: Mut<Analysis>, fd: Mut<FileData>, lo: Pos) -> bool {
     let ix = match a.index(fd) {
         Some(i) => i,
         None => return false,
     };
     for r in ix.refs.iter() {
         if r.lo == lo {
-            if let Target::Field(_, _) = r.target {
+            if let Target::Field(_, _) = &r.target {
                 return true;
             }
         }
@@ -1239,7 +1242,7 @@ pub fn module_doc(src: &str) -> String {
     lines.join("\n")
 }
 
-fn symbols(fx: &crate::fmt::ctx::Ctx, fd: &FileData, items: &Vec<Item>) -> Json {
+fn symbols(fx: arena::Ref<crate::fmt::ctx::Ctx>, fd: Mut<FileData>, items: &Vec<Item>) -> Json {
     let src = fd.sf.file.src.as_str();
     let mut out = arr();
     for it in items.iter() {
@@ -1355,7 +1358,7 @@ fn cat2(a: &str, b: &str) -> String {
 }
 
 fn sym(
-    fd: &FileData,
+    fd: Mut<FileData>,
     name: &str,
     kind: i64,
     npos: usize,

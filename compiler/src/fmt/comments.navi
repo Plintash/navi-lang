@@ -63,15 +63,27 @@ pub fn wrap_comments_at(text: &str, indent: usize, width: usize) -> String {
         };
         if content.trim_start().starts_with("```") {
             flush(&mut out, &mut carry);
-            if let Some((m, lines, raw)) = code {
+            if let Some((m, lines, raw)) = code.take() {
                 match format_doc_code(&lines) {
                     Some(f) => {
-                        for x in f.iter() { out.push(if x.len() == 0 { m.clone() } else { cat3(m.as_str(), " ", x.as_str()) }); }
+                        for x in f.iter() {
+                            out.push(if x.len() == 0 {
+                                m.clone()
+                            } else {
+                                cat3(m.as_str(), " ", x.as_str())
+                            });
+                        }
                     }
-                    None => { for x in raw.iter() { out.push(x.clone()); } }
+                    None => {
+                        for x in raw.iter() {
+                            out.push(x.clone());
+                        }
+                    }
                 }
-                code = None;
-            } else if !in_fence && (marker == "///" || marker == "//!") && rust_info(&content.trim_start()[3..]) {
+            } else if !in_fence
+                && (marker == "///" || marker == "//!")
+                && rust_info(&content.trim_start()[3..])
+            {
                 code = Some((marker.to_string(), Vec::new(), Vec::new()));
             }
             in_fence = !in_fence;
@@ -94,7 +106,7 @@ pub fn wrap_comments_at(text: &str, indent: usize, width: usize) -> String {
         // joins it to any line but an empty one or a list item's).
         let mut joined: Option<Carry> = None;
         if let Some(c) = &carry {
-            if c.marker == marker && body.len() > 0 && list_marker(body) == 0 {
+            if c.marker.as_str() == marker && body.len() > 0 && list_marker(body) == 0 {
                 joined = Some(Carry {
                     marker: marker.to_string(),
                     indent: c.indent,
@@ -338,14 +350,13 @@ fn wrap_line(
 }
 
 fn flush(out: &mut Vec<String>, carry: &mut Option<Carry>) {
-    if let Some(c) = carry {
+    if let Some(c) = carry.take() {
         out.push(cat3(
             c.marker.as_str(),
             " ",
             cat(spaces(c.indent).as_str(), c.text.as_str()).as_str(),
         ));
     }
-    *carry = None;
 }
 
 // The // of a line comment ("///", "//!" or "//"), or "" for anything else.

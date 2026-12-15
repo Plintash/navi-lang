@@ -4,6 +4,7 @@
 //! values become calls (a statement that needs one splits its block).
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     layout,
     mir::{build::Program, *},
     resolve::Def,
@@ -11,32 +12,32 @@ use crate::{
     types::{self, Type},
 };
 
-pub fn is_wide(t: &Type) -> bool {
+pub fn is_wide(t: Ref<Type>) -> bool {
     t.kind == types::K_INT && (t.int == types::I128 || t.int == types::U128)
 }
 
-fn signed(t: &Type) -> bool {
+fn signed(t: Ref<Type>) -> bool {
     t.kind == types::K_INT && types::int_signed(t.int)
 }
 
 /// One step of a lowered statement: a plain statement or a call.
 enum Step {
     S(Stmt),
-    C(&mut Def, Vec<Operand>, Place, Pos),
+    C(Mut<Def>, Vec<Operand>, Place, Pos),
 }
 
 struct Lower {
-    p: &mut Program,
-    f: &mut Func,
-    lay: Option<&mut layout::Computer>,
+    p: Mut<Program>,
+    f: Mut<Func>,
+    lay: Option<Mut<layout::Computer>>,
 }
 
 impl Lower {
-    fn temp(&mut self, t: &Type) -> Place {
+    fn temp(&mut self, t: Ref<Type>) -> Place {
         local_place(self.f.add_local(t, "", 0))
     }
 
-    fn rt(&self, name: &str) -> &mut Def {
+    fn rt(&self, name: &str) -> Mut<Def> {
         self.p.std_fn(&["rt", "int128", name])
     }
 
@@ -45,7 +46,7 @@ impl Lower {
     }
 
     /// The type of an operand (places: through their projections).
-    fn op_type(&mut self, o: &Operand) -> &Type {
+    fn op_type(&mut self, o: &Operand) -> Ref<Type> {
         if !o.is_place() {
             return o.constant().ty.unwrap();
         }
@@ -69,7 +70,7 @@ impl Lower {
                     if self.lay.is_none() {
                         self.lay = Some(layout::new_computer(self.p.info));
                     }
-                    let fts = self.lay.unwrap().field_types(t, variant);
+                    let fts = self.lay.unwrap().m().field_types(t, variant);
                     t = fts[pj.field];
                     variant = -1;
                 }
@@ -109,7 +110,7 @@ impl Lower {
         op: BinOp,
         x: Operand,
         y: Operand,
-        ty: &Type,
+        ty: Ref<Type>,
         pos: Pos,
         dest: Place,
         steps: &mut Vec<Step>,
@@ -192,7 +193,14 @@ impl Lower {
         }));
     }
 
-    fn cast(&mut self, x: Operand, from: &Type, to: &Type, dest: Place, steps: &mut Vec<Step>) {
+    fn cast(
+        &mut self,
+        x: Operand,
+        from: Ref<Type>,
+        to: Ref<Type>,
+        dest: Place,
+        steps: &mut Vec<Step>,
+    ) {
         let ctx = self.p.info.ctx;
         if is_wide(from) && is_wide(to) {
             steps.push(Step::S(Stmt::Assign {
@@ -373,7 +381,7 @@ fn vec2(a: Operand, b: Operand) -> Vec<Operand> {
 
 /// Whether f has a 128-bit local (only such functions can need lowering:
 /// every 128-bit operation reads or writes one, or a 128-bit constant).
-fn has_wide(f: &Func) -> bool {
+fn has_wide(f: Mut<Func>) -> bool {
     for l in f.locals.iter() {
         if is_wide(l.ty) {
             return true;
@@ -407,11 +415,11 @@ fn has_wide(f: &Func) -> bool {
 }
 
 /// Lowers the 128-bit operations of f.
-pub fn lower(p: &mut Program, f: &mut Func) {
+pub fn lower(p: Mut<Program>, f: Mut<Func>) {
     if !has_wide(f) {
         return;
     }
-    let lw = &mut Lower { p, f, lay: None };
+    let mut lw = Lower { p, f, lay: None };
     let mut bi = 0;
     while bi < f.blocks.len() {
         let b = f.blocks[bi];
@@ -439,7 +447,7 @@ pub fn lower(p: &mut Program, f: &mut Func) {
             si += 1;
         }
         if !done {
-            switch(lw, bi);
+            switch(&mut lw, bi);
         }
         bi += 1;
     }
@@ -447,7 +455,7 @@ pub fn lower(p: &mut Program, f: &mut Func) {
 
 /// Replaces statement si of block bi by steps: calls end blocks, and the
 /// statements after si and the old terminator move to the last new block.
-fn split(f: &mut Func, bi: usize, si: usize, steps: Vec<Step>) {
+fn split(mut f: Mut<Func>, bi: usize, si: usize, steps: Vec<Step>) {
     let b = f.blocks[bi];
     let rest: Vec<Stmt> = b.stmts[si + 1..].to_vec();
     let term = b.term.clone();
@@ -457,11 +465,11 @@ fn split(f: &mut Func, bi: usize, si: usize, steps: Vec<Step>) {
         match st {
             Step::S(s) => stmts.push(s.clone()),
             Step::C(d, args, dest, pos) => {
-                let nb = &mut Block {
+                let nb = alloc_mut(Block {
                     stmts: Vec::new(),
                     term: Term::Unreachable,
                     depth: b.depth,
-                };
+                });
                 f.blocks.push(nb);
                 let target = f.blocks.len() - 1;
                 cur.stmts = stmts;
@@ -486,8 +494,8 @@ fn split(f: &mut Func, bi: usize, si: usize, steps: Vec<Step>) {
 
 /// A switch on a 128-bit value becomes a chain of equality tests.
 fn switch(lw: &mut Lower, bi: usize) {
-    let f = lw.f;
-    let b = f.blocks[bi];
+    let mut f = lw.f;
+    let mut b = f.blocks[bi];
     let (x, ty, vals, targets, els) = match &b.term {
         Term::Switch {
             x,
@@ -507,31 +515,31 @@ fn switch(lw: &mut Lower, bi: usize) {
     let mut i = 0;
     while i < vals.len() {
         let t = lw.temp(bool_);
-        let c = cnst(C_INT, Some(ty));
+        let mut c = cnst(C_INT, Some(ty));
         c.int = vals[i];
         // The high word of a negative pattern value.
         if vals[i] < 0 {
             c.bytes = [0xffu8; 8].to_vec();
         }
-        let test = &mut Block {
+        let mut test = alloc_mut(Block {
             stmts: Vec::new(),
             term: Term::Unreachable,
             depth: b.depth,
-        };
+        });
         f.blocks.push(test);
         let test_i = f.blocks.len() - 1;
         cur.term = Term::Call {
             fn_op: fn_op(fn_ref(eq, Vec::new(), None), None),
-            args: vec2(x.clone(), const_op(c)),
+            args: vec2(x.clone(), const_op(c.as_ref())),
             dest: t.clone(),
             target: test_i as i64,
             pos: 0,
         };
-        let next = &mut Block {
+        let next = alloc_mut(Block {
             stmts: Vec::new(),
             term: Term::Goto(els),
             depth: b.depth,
-        };
+        });
         f.blocks.push(next);
         let next_i = f.blocks.len() - 1;
         let mut zero = Vec::new();

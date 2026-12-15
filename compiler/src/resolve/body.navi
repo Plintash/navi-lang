@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     resolve::{imports::*, *},
     syntax::{
         ast::*,
@@ -13,18 +14,18 @@ use crate::{
 
 pub struct Rib {
     pub types: HashMap<String, Res>,
-    pub values: HashMap<String, &mut Local>,
+    pub values: HashMap<String, Mut<Local>>,
     /// The lifetimes declared here (generics' or for<'a>'s), without the
     /// quote.
     pub lifetimes: Vec<String>,
 }
 
-fn new_rib() -> &mut Rib {
-    &mut Rib {
+fn new_rib() -> Mut<Rib> {
+    alloc_mut(Rib {
         types: HashMap::new(),
         values: HashMap::new(),
         lifetimes: Vec::new(),
-    }
+    })
 }
 
 struct Label {
@@ -33,9 +34,9 @@ struct Label {
 }
 
 pub struct Scope {
-    pub module: &mut Module,
-    pub file: Option<&File>,
-    ribs: Vec<&mut Rib>,
+    pub module: Mut<Module>,
+    pub file: Option<Ref<File>>,
+    ribs: Vec<Mut<Rib>>,
     self_res: Option<Res>,
     fn_node: Node,
     labels: Vec<Label>,
@@ -43,7 +44,7 @@ pub struct Scope {
 }
 
 impl Scope {
-    fn push(&mut self) -> &mut Rib {
+    fn push(&mut self) -> Mut<Rib> {
         let rb = new_rib();
         self.ribs.push(rb);
         rb
@@ -51,12 +52,12 @@ impl Scope {
     fn pop(&mut self) {
         self.ribs.pop();
     }
-    fn top(&self) -> &mut Rib {
+    fn top(&self) -> Mut<Rib> {
         self.ribs[self.ribs.len() - 1]
     }
 }
 
-fn fresh_scope(m: &mut Module) -> Scope {
+fn fresh_scope(m: Mut<Module>) -> Scope {
     Scope {
         module: m,
         file: m.file,
@@ -99,12 +100,12 @@ pub fn describe(res: &Res) -> String {
     }
 }
 
-fn ns_word(ns: Namespace) -> &str {
+fn ns_word(ns: Namespace) -> &'static str {
     if ns == TYPE_NS { "type" } else { "value" }
 }
 
 // The names in a that are missing from b, sorted and comma separated.
-fn diff_keys(a: &HashMap<String, &mut Local>, b: &HashMap<String, &mut Local>) -> String {
+fn diff_keys(a: &HashMap<String, Mut<Local>>, b: &HashMap<String, Mut<Local>>) -> String {
     let mut missing: Vec<String> = Vec::new();
     for (n, _) in a.iter() {
         if !b.contains_key(n) {
@@ -117,8 +118,8 @@ fn diff_keys(a: &HashMap<String, &mut Local>, b: &HashMap<String, &mut Local>) -
 
 // What a worker found resolving one item.
 struct UnitOut {
-    defs: Vec<&mut Def>,
-    errs: &mut Sink,
+    defs: Vec<Mut<Def>>,
+    errs: Mut<Sink>,
     bail: bool,
 }
 
@@ -129,25 +130,26 @@ impl Resolver {
     /// the items, so the result is the same on any number of threads). An
     /// item whose body declares items (which makes modules and imports) is
     /// resolved again afterwards by the resolver itself.
-    pub fn resolve_all(&mut self, crates: &Vec<&mut Crate>) {
-        let mut mods: Vec<&mut Module> = Vec::new();
+    pub fn resolve_all(&mut self, crates: &Vec<Mut<Crate>>) {
+        let mut mods: Vec<Mut<Module>> = Vec::new();
         let mut items: Vec<Item> = Vec::new();
         for c in crates.iter() {
             if let Some(root) = c.root {
                 self.units_of(root, &mut mods, &mut items);
             }
         }
-        let mut outs: Vec<Option<&mut UnitOut>> = Vec::new();
+        let mut outs_vec: Vec<Option<Mut<UnitOut>>> = Vec::new();
         for _ in items.iter() {
-            outs.push(None);
+            outs_vec.push(None);
         }
-        let mut workers: Vec<&mut Resolver> = Vec::new();
+        let outs = alloc_mut(outs_vec);
+        let mut workers: Vec<Mut<Resolver>> = Vec::new();
         let mut k = 0;
         while k < crate::util::max_workers() {
-            let info = &mut Info {
-                crates: self.info.crates,
-                defs: self.info.defs,
-                def_of: self.info.def_of,
+            let info = alloc_mut(Info {
+                crates: self.info.crates.clone(),
+                defs: Vec::new(),
+                def_of: self.info.def_of.clone(),
                 paths: HashMap::new(),
                 path_files: HashMap::new(),
                 bindings: HashMap::new(),
@@ -156,13 +158,13 @@ impl Resolver {
                 labels: HashMap::new(),
                 macro_uses: Vec::new(),
                 block_modules: HashMap::new(),
-            };
-            workers.push(&mut Resolver {
+            });
+            workers.push(alloc_mut(Resolver {
                 cfg: self.cfg.clone(),
                 info,
                 errs: Sink::new(),
-                crates: self.crates,
-                imports: self.imports,
+                crates: self.crates.clone(),
+                imports: Vec::new(),
                 par: true,
                 bail: false,
                 unit_defs: Vec::new(),
@@ -172,21 +174,22 @@ impl Resolver {
                 pending: Vec::new(),
                 attr_items: Vec::new(),
                 js_decls: Vec::new(),
-            });
+            }));
             k += 1;
         }
         crate::util::par_for_w(items.len(), 16, |w, i| {
-            let r = workers[w];
+            let mut r = workers[w];
             r.errs = Sink::new();
             r.unit_defs = Vec::new();
             r.bail = false;
             let mut s = fresh_scope(mods[i]);
             r.resolve_item(&mut s, &items[i]);
-            outs[i] = Some(&mut UnitOut {
-                defs: r.unit_defs,
+            let defs = std::mem::take(&mut r.unit_defs);
+            outs.m()[i] = Some(alloc_mut(UnitOut {
+                defs,
                 errs: r.errs,
                 bail: r.bail,
-            });
+            }));
         });
         for o in outs.iter() {
             let u = o.unwrap();
@@ -196,7 +199,7 @@ impl Resolver {
             for d in u.defs.iter() {
                 self.add_def(*d);
             }
-            self.errs.append(u.errs);
+            self.errs.append(u.errs.r());
         }
         // Room first: a map filled in another's slot order while it grows
         // piles keys up.
@@ -234,7 +237,7 @@ impl Resolver {
                 self.info.self_locals.insert(*id, *l);
             }
             for (id, n) in wi.labels.iter() {
-                self.info.labels.insert(*id, n.clone());
+                self.info.labels.insert(*id, *n);
             }
         }
         let mut i = 0;
@@ -249,23 +252,25 @@ impl Resolver {
 
     // The items of m and of its child modules, in the order resolve_module
     // takes them.
-    fn units_of(&mut self, m: &mut Module, mods: &mut Vec<&mut Module>, items: &mut Vec<Item>) {
+    fn units_of(&mut self, m: Mut<Module>, mods: &mut Vec<Mut<Module>>, items: &mut Vec<Item>) {
         for it in m.items.iter() {
             if let Item::Mod(_) = it {
-                if let Some(d) = self.info.def_of.get(&it.id()) {
-                    if let Some(cm) = d.module {
-                        self.units_of(cm, mods, items);
-                    }
+                let cm = match self.info.def_of.get(&it.id()) {
+                    Some(d) => d.module,
+                    None => None,
+                };
+                if let Some(cm) = cm {
+                    self.units_of(cm, mods, items);
                 }
                 continue;
             }
             mods.push(m);
-            items.push(it.clone());
+            items.push(*it);
         }
     }
 
     /// Resolves every item of m and of its child modules.
-    pub fn resolve_module(&mut self, m: &mut Module) {
+    pub fn resolve_module(&mut self, m: Mut<Module>) {
         let mut s = fresh_scope(m);
         let items = m.items.clone();
         for it in items.iter() {
@@ -369,10 +374,12 @@ impl Resolver {
                 s.pop();
             }
             Item::Mod(_) => {
-                if let Some(d) = self.info.def_of.get(&it.id()) {
-                    if let Some(m) = d.module {
-                        self.resolve_module(m);
-                    }
+                let cm = match self.info.def_of.get(&it.id()) {
+                    Some(d) => d.module,
+                    None => None,
+                };
+                if let Some(m) = cm {
+                    self.resolve_module(m);
                 }
             }
             Item::Extern(eb) => {
@@ -387,8 +394,8 @@ impl Resolver {
     }
 
     // const_expr resolves an expression evaluated at compile time.
-    fn const_expr(&mut self, s: &mut Scope, x: &Expr, owner: Node) {
-        let old_fn = s.fn_node.clone();
+    fn const_expr(&mut self, s: &mut Scope, x: Ref<Expr>, owner: Node) {
+        let old_fn = s.fn_node;
         let old_labels = std::mem::take(&mut s.labels);
         let old_loops = s.loops;
         s.fn_node = owner;
@@ -401,7 +408,7 @@ impl Resolver {
         s.loops = old_loops;
     }
 
-    fn generic_params(&mut self, s: &mut Scope, g: &Generics) {
+    fn generic_params(&mut self, s: &mut Scope, g: Mut<Generics>) {
         let mut names = Vec::new();
         for lp in g.lifetimes.iter() {
             names.push(lp.name);
@@ -412,7 +419,7 @@ impl Resolver {
                 self.use_lifetime(s, *b);
             }
         }
-        let top = s.top();
+        let mut top = s.top();
         for gp in g.params.iter() {
             if top.types.contains_key(&gp.name.value) {
                 self.errorf(
@@ -459,7 +466,7 @@ impl Resolver {
             }
         }
         for wp in g.wheres.iter() {
-            match *wp {
+            match wp.r() {
                 WherePredicate::Type { binder, ty, bounds } => {
                     s.push();
                     self.declare_lifetimes(s, binder);
@@ -482,7 +489,7 @@ impl Resolver {
     // Lifetimes a list of generic parameters or for<...> declares, in the
     // scope's innermost rib (docs/ownership.md, B2: only with ownership
     // semantics, the old reports them as syntax it lacks).
-    fn declare_lifetimes(&mut self, s: &mut Scope, names: &Vec<&Name>) {
+    fn declare_lifetimes(&mut self, s: &mut Scope, names: &Vec<Ref<Name>>) {
         if !s.module.krate.ownership {
             return;
         }
@@ -496,7 +503,7 @@ impl Resolver {
                 );
                 continue;
             }
-            let top = s.top();
+            let mut top = s.top();
             if top.lifetimes.contains(&n.value) {
                 self.errorf(
                     s.file,
@@ -513,7 +520,7 @@ impl Resolver {
                         .to_string(),
                 );
             }
-            s.top().lifetimes.push(n.value.clone());
+            top.lifetimes.push(n.value.clone());
         }
     }
 
@@ -529,7 +536,7 @@ impl Resolver {
     }
 
     // A lifetime used: 'static, '_ or one in scope.
-    fn use_lifetime(&mut self, s: &mut Scope, n: &Name) {
+    fn use_lifetime(&mut self, s: &mut Scope, n: Ref<Name>) {
         if !s.module.krate.ownership {
             return;
         }
@@ -544,7 +551,7 @@ impl Resolver {
         );
     }
 
-    fn resolve_fn(&mut self, s: &mut Scope, f: &mut FnDecl) {
+    fn resolve_fn(&mut self, s: &mut Scope, f: Mut<FnDecl>) {
         s.push();
         self.generic_params(s, f.generics);
         for p in f.params.iter() {
@@ -569,12 +576,12 @@ impl Resolver {
             }
         }
         if let Some(body) = f.body {
-            let old_fn = s.fn_node.clone();
+            let old_fn = s.fn_node;
             let old_labels = std::mem::take(&mut s.labels);
             let old_loops = s.loops;
             s.fn_node = Node::Item(Item::Fn(f));
             s.loops = 0;
-            let params = s.push();
+            let mut params = s.push();
             if let Some(sp) = f.self_param {
                 let l = self.new_local(
                     f.base.id,
@@ -586,8 +593,8 @@ impl Resolver {
                 params.values.insert("self".to_string(), l);
                 self.info.self_locals.insert(f.base.id, l);
             }
-            let mut names: HashMap<String, &mut Local> = HashMap::new();
-            let empty: HashMap<String, &mut Local> = HashMap::new();
+            let mut names: HashMap<String, Mut<Local>> = HashMap::new();
+            let empty: HashMap<String, Mut<Local>> = HashMap::new();
             for p in f.params.iter() {
                 self.pat(s, p.pat, &mut names, &empty);
             }
@@ -637,7 +644,7 @@ impl Resolver {
                 }
             }
         }
-        let mut x: Option<&mut Module> = Some(s.module);
+        let mut x: Option<Mut<Module>> = Some(s.module);
         while let Some(m) = x {
             let (b, st) = self.lookup_in(m, name, ns, s.module);
             if st == FOUND {
@@ -683,7 +690,7 @@ impl Resolver {
     }
 
     /// Resolves a path in namespace ns and records the result.
-    fn resolve_path(&mut self, s: &mut Scope, p: &Path, ns: Namespace) -> Res {
+    fn resolve_path(&mut self, s: &mut Scope, p: Ref<Path>, ns: Namespace) -> Res {
         let res = self.resolve_path_inner(s, p, ns);
         self.info.paths.insert(p.id, res.clone());
         if let Some(f) = s.file {
@@ -692,7 +699,7 @@ impl Resolver {
         res
     }
 
-    fn resolve_generic_args(&mut self, s: &mut Scope, a: &GenericArgs) {
+    fn resolve_generic_args(&mut self, s: &mut Scope, a: Ref<GenericArgs>) {
         for l in a.lifetimes.iter() {
             self.use_lifetime(s, *l);
         }
@@ -707,7 +714,7 @@ impl Resolver {
         }
     }
 
-    fn resolve_path_inner(&mut self, s: &mut Scope, p: &Path, ns: Namespace) -> Res {
+    fn resolve_path_inner(&mut self, s: &mut Scope, p: Ref<Path>, ns: Namespace) -> Res {
         for seg in p.segments.iter() {
             if let Some(a) = seg.args {
                 self.resolve_generic_args(s, a);
@@ -787,7 +794,7 @@ impl Resolver {
                 while j < segs.len() && is_module_keyword(segs[j].name.value.as_str()) {
                     j += 1;
                 }
-                let mut names: Vec<&Name> = Vec::new();
+                let mut names: Vec<Ref<Name>> = Vec::new();
                 let mut k = 0;
                 while k < j {
                     names.push(segs[k].name);
@@ -898,7 +905,7 @@ impl Resolver {
         res
     }
 
-    fn not_found(&mut self, s: &mut Scope, name: &Name, ns: Namespace, single: bool) {
+    fn not_found(&mut self, s: &mut Scope, name: Ref<Name>, ns: Namespace, single: bool) {
         if !single {
             self.errorf(
                 s.file,
@@ -943,7 +950,7 @@ impl Resolver {
 
     // Whether the modules in scope (as lexical looks) find name ambiguous.
     fn ambiguous(&self, s: &mut Scope, name: &str, ns: Namespace) -> bool {
-        let mut x: Option<&mut Module> = Some(s.module);
+        let mut x: Option<Mut<Module>> = Some(s.module);
         while let Some(m) = x {
             let (_, st) = self.lookup_in(m, name, ns, s.module);
             if st == AMBIGUOUS {
@@ -958,8 +965,8 @@ impl Resolver {
     }
 
     /// Resolves the names in a type expression.
-    fn resolve_type(&mut self, s: &mut Scope, t: &Type) {
-        match &t.kind {
+    fn resolve_type(&mut self, s: &mut Scope, t: Ref<Type>) {
+        match &t.r().kind {
             TypeKind::Path(p) => {
                 let res = self.resolve_path(s, *p, TYPE_NS);
                 if res.kind == RES_ERR || res.rest.len() > 0 {
@@ -1044,8 +1051,8 @@ impl Resolver {
         }
     }
 
-    fn resolve_bound(&mut self, s: &mut Scope, b: &Bound) {
-        match b {
+    fn resolve_bound(&mut self, s: &mut Scope, b: Ref<Bound>) {
+        match b.r() {
             Bound::Trait { binder, path, .. } => {
                 s.push();
                 self.declare_lifetimes(s, binder);
@@ -1056,7 +1063,7 @@ impl Resolver {
         }
     }
 
-    fn resolve_trait(&mut self, s: &mut Scope, p: &Path) {
+    fn resolve_trait(&mut self, s: &mut Scope, p: Ref<Path>) {
         let res = self.resolve_path(s, p, TYPE_NS);
         if res.kind == RES_ERR {
             return;
@@ -1072,7 +1079,7 @@ impl Resolver {
 
     // --- Blocks and statements -----------------------------------------------
 
-    fn block(&mut self, s: &mut Scope, bx: &Expr) {
+    fn block(&mut self, s: &mut Scope, bx: Ref<Expr>) {
         let b = bx.block();
         let old_module = s.module;
         if let Some(m) = self.block_module(s, b) {
@@ -1081,7 +1088,7 @@ impl Resolver {
         }
         s.push();
         for st in b.stmts.iter() {
-            match *st {
+            match st.r() {
                 Stmt::Let(l) => {
                     if let Some(t) = l.ty {
                         self.resolve_type(s, t);
@@ -1108,10 +1115,10 @@ impl Resolver {
 
     // block_module creates the anonymous module of a block that declares
     // items (None if it has none).
-    fn block_module(&mut self, s: &mut Scope, b: &Block) -> Option<&mut Module> {
+    fn block_module(&mut self, s: &mut Scope, b: Mut<Block>) -> Option<Mut<Module>> {
         let mut has_items = false;
         for st in b.stmts.iter() {
-            if let Stmt::Item(_) = *st {
+            if let Stmt::Item(_) = st.r() {
                 has_items = true;
             }
         }
@@ -1122,15 +1129,15 @@ impl Resolver {
             self.bail = true;
             return None;
         }
-        let m = new_module(s.module.krate, Some(s.module), "");
+        let mut m = new_module(s.module.krate, Some(s.module), "");
         m.anonymous = true;
         m.dir = s.module.dir.clone();
         m.path_dir = s.module.path_dir.clone();
         m.def = s.module.nearest_named().def;
         let first_import = self.imports.len();
-        let mut no_files: HashMap<String, &SourceFile> = HashMap::new();
+        let mut no_files: HashMap<String, Ref<SourceFile>> = HashMap::new();
         for st in b.stmts.iter() {
-            if let Stmt::Item(it) = *st {
+            if let Stmt::Item(it) = st.r() {
                 if let Item::Mod(md) = it {
                     if !md.inline {
                         self.errorf(
@@ -1146,7 +1153,7 @@ impl Resolver {
             }
         }
         m.file = s.file;
-        let mut local: Vec<&mut Import> = Vec::new();
+        let mut local: Vec<Mut<Import>> = Vec::new();
         let mut i = first_import;
         while i < self.imports.len() {
             local.push(self.imports[i]);
@@ -1159,14 +1166,14 @@ impl Resolver {
 
     // --- Expressions ---------------------------------------------------------
 
-    fn opt_expr(&mut self, s: &mut Scope, x: Option<&Expr>) {
+    fn opt_expr(&mut self, s: &mut Scope, x: Option<Ref<Expr>>) {
         if let Some(e) = x {
             self.expr(s, e);
         }
     }
 
-    fn expr(&mut self, s: &mut Scope, x: &Expr) {
-        match &x.kind {
+    fn expr(&mut self, s: &mut Scope, x: Ref<Expr>) {
+        match &x.r().kind {
             ExprKind::Lit { .. } | ExprKind::Bad(_) => {}
             ExprKind::Template { parts, .. } => {
                 for p in parts.iter() {
@@ -1331,14 +1338,14 @@ impl Resolver {
                 body,
                 ..
             } => {
-                let old_fn = s.fn_node.clone();
+                let old_fn = s.fn_node;
                 let old_labels = std::mem::take(&mut s.labels);
                 let old_loops = s.loops;
                 s.fn_node = Node::Expr(x);
                 s.loops = 0;
-                let prib = s.push();
-                let mut names: HashMap<String, &mut Local> = HashMap::new();
-                let empty: HashMap<String, &mut Local> = HashMap::new();
+                let mut prib = s.push();
+                let mut names: HashMap<String, Mut<Local>> = HashMap::new();
+                let empty: HashMap<String, Mut<Local>> = HashMap::new();
                 for p in params.iter() {
                     if let Some(t) = p.ty {
                         self.resolve_type(s, t);
@@ -1376,14 +1383,14 @@ impl Resolver {
     // cond resolves an if/while condition; `let pat = x` binds into the top
     // rib so that the body sees the bindings.
     // A let chain's lets bind for what follows them (the same scope).
-    fn cond(&mut self, s: &mut Scope, c: &Expr) {
-        if let ExprKind::Let { pat, x, .. } = &c.kind {
+    fn cond(&mut self, s: &mut Scope, c: Ref<Expr>) {
+        if let ExprKind::Let { pat, x, .. } = &c.r().kind {
             self.expr(s, *x);
             self.bind_pattern(s, *pat);
             return;
         }
         if crate::syntax::ast::has_let(c) {
-            if let ExprKind::Binary { x, y, .. } = &c.kind {
+            if let ExprKind::Binary { x, y, .. } = &c.r().kind {
                 self.cond(s, *x);
                 self.cond(s, *y);
                 return;
@@ -1392,7 +1399,7 @@ impl Resolver {
         self.expr(s, c);
     }
 
-    fn enter_loop(&mut self, s: &mut Scope, lbl: Option<&Name>, node: &Expr) {
+    fn enter_loop(&mut self, s: &mut Scope, lbl: Option<Ref<Name>>, node: Ref<Expr>) {
         if let Some(l) = lbl {
             for o in s.labels.iter() {
                 if o.name == l.value {
@@ -1412,7 +1419,7 @@ impl Resolver {
         s.loops += 1;
     }
 
-    fn exit_loop(&mut self, s: &mut Scope, lbl: Option<&Name>) {
+    fn exit_loop(&mut self, s: &mut Scope, lbl: Option<Ref<Name>>) {
         s.loops -= 1;
         if lbl.is_some() {
             s.labels.pop();
@@ -1421,13 +1428,13 @@ impl Resolver {
 
     // jump records the loop a labeled break/continue refers to (keyed by the
     // break/continue expression).
-    fn jump(&mut self, s: &mut Scope, kw: &str, pos: Pos, lbl: Option<&Name>, x: &Expr) {
+    fn jump(&mut self, s: &mut Scope, kw: &str, pos: Pos, lbl: Option<Ref<Name>>, x: Ref<Expr>) {
         if let Some(l) = lbl {
             let mut i = s.labels.len();
             while i > 0 {
                 i -= 1;
                 if s.labels[i].name == l.value {
-                    self.info.labels.insert(x.id, s.labels[i].node.clone());
+                    self.info.labels.insert(x.id, s.labels[i].node);
                     return;
                 }
             }
@@ -1443,7 +1450,7 @@ impl Resolver {
         }
     }
 
-    fn check_value(&mut self, s: &Scope, p: &Path, res: &Res) {
+    fn check_value(&mut self, s: &Scope, p: Ref<Path>, res: &Res) {
         if res.kind == RES_ERR
             || res.rest.len() > 0
             || res.kind == RES_LOCAL
@@ -1479,7 +1486,7 @@ impl Resolver {
         );
     }
 
-    fn check_struct_path(&mut self, s: &Scope, p: &Path, res: &Res) {
+    fn check_struct_path(&mut self, s: &Scope, p: Ref<Path>, res: &Res) {
         if res.kind == RES_ERR || res.kind == RES_SELF_TY || res.rest.len() > 0 {
             return;
         }
@@ -1498,11 +1505,11 @@ impl Resolver {
 
     // --- Patterns ------------------------------------------------------------
 
-    fn bind_pattern(&mut self, s: &mut Scope, p: &Pat) {
-        let mut names: HashMap<String, &mut Local> = HashMap::new();
-        let empty: HashMap<String, &mut Local> = HashMap::new();
+    fn bind_pattern(&mut self, s: &mut Scope, p: Ref<Pat>) {
+        let mut names: HashMap<String, Mut<Local>> = HashMap::new();
+        let empty: HashMap<String, Mut<Local>> = HashMap::new();
         self.pat(s, p, &mut names, &empty);
-        let top = s.top();
+        let mut top = s.top();
         for (n, l) in names.iter() {
             top.values.insert(n.clone(), *l);
         }
@@ -1513,11 +1520,11 @@ impl Resolver {
     fn pat(
         &mut self,
         s: &mut Scope,
-        p: &Pat,
-        names: &mut HashMap<String, &mut Local>,
-        shared: &HashMap<String, &mut Local>,
+        p: Ref<Pat>,
+        names: &mut HashMap<String, Mut<Local>>,
+        shared: &HashMap<String, Mut<Local>>,
     ) {
-        match &p.kind {
+        match &p.r().kind {
             PatKind::Wild(_) | PatKind::Rest(_) => {}
             PatKind::Ident {
                 by_ref,
@@ -1601,12 +1608,12 @@ impl Resolver {
             }
             PatKind::Ref { pat, .. } => self.pat(s, *pat, names, shared),
             PatKind::Or(alts) => {
-                let mut first: HashMap<String, &mut Local> = HashMap::new();
+                let mut first: HashMap<String, Mut<Local>> = HashMap::new();
                 self.pat(s, alts[0], &mut first, shared);
                 let mut i = 1;
                 while i < alts.len() {
                     let alt = alts[i];
-                    let mut other: HashMap<String, &mut Local> = HashMap::new();
+                    let mut other: HashMap<String, Mut<Local>> = HashMap::new();
                     self.pat(s, alt, &mut other, &first);
                     let missing = diff_keys(&first, &other);
                     if missing.len() > 0 {
@@ -1679,7 +1686,7 @@ impl Resolver {
 }
 
 /// Whether d is a const generic parameter.
-pub fn is_const_param(d: Option<&mut Def>) -> bool {
+pub fn is_const_param(d: Option<Mut<Def>>) -> bool {
     match d {
         Some(x) => {
             x.kind == DEF_TYPE_PARAM

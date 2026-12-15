@@ -1,7 +1,10 @@
 //! Dominators (Cooper, Harvey and Kennedy, "A Simple, Fast Dominance
 //! Algorithm"), over the blocks reachable from the entry.
 
-use crate::ssa::*;
+use crate::{
+    arena::{Mut, alloc_mut},
+    ssa::*,
+};
 
 /// Immediate dominators and the reverse postorder.
 pub struct Dom {
@@ -12,17 +15,17 @@ pub struct Dom {
     /// unreachable).
     pub order: Vec<i32>,
     /// The reachable blocks in reverse postorder.
-    pub rpo: Vec<&mut Block>,
+    pub rpo: Vec<Mut<Block>>,
 }
 
 /// The reachable blocks in reverse postorder.
-pub fn postorder_rev(f: &Func) -> Vec<&mut Block> {
+pub fn postorder_rev(f: Mut<Func>) -> Vec<Mut<Block>> {
     let n = f.blocks.len();
     let mut seen: Vec<bool> = Vec::new();
     seen.resize(n, false);
-    let mut post: Vec<&mut Block> = Vec::new();
+    let mut post: Vec<Mut<Block>> = Vec::new();
     // An explicit stack of (block, next successor).
-    let mut stack: Vec<(&mut Block, usize)> = Vec::new();
+    let mut stack: Vec<(Mut<Block>, usize)> = Vec::new();
     let e = f.entry.unwrap();
     seen[e.id as usize] = true;
     stack.push((e, 0));
@@ -47,7 +50,7 @@ pub fn postorder_rev(f: &Func) -> Vec<&mut Block> {
 
 /// f's dominator tree, computed once until its blocks change
 /// (Func::invalidate_cfg).
-pub fn dominators(f: &mut Func) -> &mut Dom {
+pub fn dominators(mut f: Mut<Func>) -> Mut<Dom> {
     if let Some(d) = f.dom {
         // (-d mircheck: a pass changed the blocks without saying so.)
         if crate::dflags::on("mircheck") && compute(f).idom != d.idom {
@@ -63,9 +66,9 @@ pub fn dominators(f: &mut Func) -> &mut Dom {
 /// By block: how many loops hold it (the blocks reaching a back edge's
 /// source without passing its header, which dominates the source); computed
 /// once until the blocks change.
-pub fn loop_depths(f: &mut Func) -> Vec<i32> {
-    if let Some(ds) = f.depths {
-        return ds;
+pub fn loop_depths(mut f: Mut<Func>) -> Vec<i32> {
+    if let Some(ds) = f.depths.as_ref() {
+        return ds.clone();
     }
     let d = dominators(f);
     let nb = f.blocks.len();
@@ -92,7 +95,7 @@ pub fn loop_depths(f: &mut Func) -> Vec<i32> {
             stamp += 1;
             mark[h.id as usize] = stamp;
             depth[h.id as usize] += 1;
-            let mut work: Vec<&mut Block> = Vec::new();
+            let mut work: Vec<Mut<Block>> = Vec::new();
             if mark[b.id as usize] != stamp {
                 mark[b.id as usize] = stamp;
                 depth[b.id as usize] += 1;
@@ -110,12 +113,12 @@ pub fn loop_depths(f: &mut Func) -> Vec<i32> {
             }
         }
     }
-    f.depths = Some(depth);
+    f.depths = Some(depth.clone());
     depth
 }
 
 /// f's dominator tree, computed now.
-pub fn compute(f: &Func) -> &mut Dom {
+pub fn compute(f: Mut<Func>) -> Mut<Dom> {
     let n = f.blocks.len();
     let rpo = postorder_rev(f);
     let mut order: Vec<i32> = Vec::new();
@@ -166,7 +169,7 @@ pub fn compute(f: &Func) -> &mut Dom {
         }
     }
     idom[e] = -1;
-    &mut Dom { idom, order, rpo }
+    alloc_mut(Dom { idom, order, rpo })
 }
 
 impl Dom {

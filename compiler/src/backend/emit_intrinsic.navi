@@ -2,6 +2,7 @@
 //! operations (registers stored, bulk memory, atomics), and defer records.
 
 use crate::{
+    arena::Mut,
     backend::{abi, fngen::*, frame::*, machine::*},
     obj, types,
 };
@@ -53,19 +54,20 @@ impl FnGen {
         let (enter, exit, tls_get, abort) = if own {
             (String::new(), String::new(), String::new(), String::new())
         } else {
+            let tls_name = if self.g.tgt.os == "windows" {
+                "TlsGetValue"
+            } else {
+                "pthread_getspecific"
+            };
             (
                 self.g.p.runtime[&"cb_enter".to_string()].grp().sym.clone(),
                 self.g.p.runtime[&"cb_exit".to_string()].grp().sym.clone(),
-                self.g.extern_sym(if self.g.tgt.os == "windows" {
-                    "TlsGetValue"
-                } else {
-                    "pthread_getspecific"
-                }),
+                self.g.extern_sym(tls_name),
                 self.g.extern_sym("abort"),
             )
         };
         let loc = self.g.loc_at("<C callback>", 0, 0);
-        let cb = &CCallback {
+        let cb = CCallback {
             sym: self.grp.sym.clone(),
             loc,
             enter,
@@ -82,16 +84,17 @@ impl FnGen {
             },
             own,
         };
-        self.g.cur_c_off = self.m.entry_point() as i64;
-        self.m.c_callback(cb);
+        let off = self.m.entry_point() as i64;
+        self.g.cur_c_off = off;
+        self.m.c_callback(&cb);
     }
 
     /// A C call (OP_CCALL): the argument words to the outgoing area (its
     /// descriptor's slots), then Machine::call_c; the result in V1 (a narrow
     /// integer zero-extended: C leaves the rest of the register undefined,
     /// Windows' BOOLEAN is AL alone).
-    pub(crate) fn ssa_ccall(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_ccall(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let d = match &v.aux {
             crate::ssa::Aux::Call(d) => *d,
             _ => return,
@@ -101,7 +104,7 @@ impl FnGen {
             Some(def) => self.g.extern_def_sym(def),
             None => d.sym.clone(),
         };
-        let mut fptr: Option<&mut crate::ssa::Value> = None;
+        let mut fptr: Option<Mut<crate::ssa::Value>> = None;
         let mut k = 0;
         while k < d.slots.len() {
             let s = &d.slots[k];
@@ -155,8 +158,8 @@ impl FnGen {
 
     /// The runtime's operations: the saved registers stored, js-wasm32's
     /// bulk memory, atomic operations (their results in V1).
-    pub(crate) fn ssa_system(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_system(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_SPILLREGS => {
@@ -232,8 +235,8 @@ impl FnGen {
     // --- Defer ---------------------------------------------------------------
 
     /// A defer (its record pushed) or the end of its block (the record run).
-    pub(crate) fn ssa_defer(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_defer(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_POPDEFER => {

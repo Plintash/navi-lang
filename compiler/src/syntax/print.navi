@@ -2,17 +2,20 @@
 //! code it makes (types, paths, generics), from the tree alone (a crate
 //! read from its export data has no text).
 
-use crate::syntax::{ast::*, token::kind_name};
+use crate::{
+    arena::Ref,
+    syntax::{ast::*, token::kind_name},
+};
 
 /// A type as source.
-pub fn ty(t: &Type) -> String {
+pub fn ty(t: Ref<Type>) -> String {
     let mut b = String::new();
     type_into(&mut b, t);
     b
 }
 
 /// A path as source.
-pub fn path(p: &Path) -> String {
+pub fn path(p: Ref<Path>) -> String {
     let mut b = String::new();
     path_into(&mut b, p);
     b
@@ -20,13 +23,13 @@ pub fn path(p: &Path) -> String {
 
 /// An expression as source (the simple ones types hold: array lengths,
 /// const arguments).
-pub fn expr(x: &Expr) -> String {
+pub fn expr(x: Ref<Expr>) -> String {
     let mut b = String::new();
     expr_into(&mut b, x);
     b
 }
 
-fn type_into(b: &mut String, t: &Type) {
+fn type_into(b: &mut String, t: Ref<Type>) {
     match &t.kind {
         TypeKind::Path(p) => path_into(b, *p),
         TypeKind::Ref {
@@ -122,19 +125,19 @@ fn type_into(b: &mut String, t: &Type) {
 }
 
 /// Bounds joined by +.
-pub fn bounds(bs: &Vec<&Bound>) -> String {
+pub fn bounds(bs: &Vec<Ref<Bound>>) -> String {
     let mut b = String::new();
     bounds_into(&mut b, bs);
     b
 }
 
-fn bounds_into(b: &mut String, bs: &Vec<&Bound>) {
+fn bounds_into(b: &mut String, bs: &Vec<Ref<Bound>>) {
     let mut i = 0;
     while i < bs.len() {
         if i > 0 {
             b.push_str(" + ");
         }
-        match bs[i] {
+        match bs[i].r() {
             Bound::Trait {
                 binder,
                 maybe,
@@ -153,9 +156,9 @@ fn bounds_into(b: &mut String, bs: &Vec<&Bound>) {
 }
 
 /// A where clause's predicate.
-pub fn where_pred(w: &WherePredicate) -> String {
+pub fn where_pred(w: Ref<WherePredicate>) -> String {
     let mut b = String::new();
-    match w {
+    match w.r() {
         WherePredicate::Type { binder, ty, bounds } => {
             binder_into(&mut b, binder);
             type_into(&mut b, *ty);
@@ -172,7 +175,7 @@ pub fn where_pred(w: &WherePredicate) -> String {
 }
 
 /// Lifetimes joined by + ('a + 'b).
-pub fn lifetimes(ls: &Vec<&Name>) -> String {
+pub fn lifetimes(ls: &Vec<Ref<Name>>) -> String {
     let mut b = String::new();
     let mut i = 0;
     while i < ls.len() {
@@ -185,13 +188,13 @@ pub fn lifetimes(ls: &Vec<&Name>) -> String {
     b
 }
 
-fn lifetime_into(b: &mut String, l: &Name) {
+fn lifetime_into(b: &mut String, l: Ref<Name>) {
     b.push('\'');
     b.push_str(l.value.as_str());
 }
 
 // for<'a, 'b> (and a space), if any.
-fn binder_into(b: &mut String, ls: &Vec<&Name>) {
+fn binder_into(b: &mut String, ls: &Vec<Ref<Name>>) {
     if ls.len() == 0 {
         return;
     }
@@ -207,7 +210,7 @@ fn binder_into(b: &mut String, ls: &Vec<&Name>) {
     b.push_str("> ");
 }
 
-fn path_into(b: &mut String, p: &Path) {
+fn path_into(b: &mut String, p: Ref<Path>) {
     let mut first = true;
     if let Some(q) = p.qself {
         b.push('<');
@@ -231,7 +234,7 @@ fn path_into(b: &mut String, p: &Path) {
     }
 }
 
-fn args_into(b: &mut String, a: &GenericArgs) {
+fn args_into(b: &mut String, a: Ref<GenericArgs>) {
     if a.paren {
         b.push('(');
         if let TypeKind::Tuple { elems, .. } = &a.args[0].kind {
@@ -287,7 +290,7 @@ fn args_into(b: &mut String, a: &GenericArgs) {
     b.push('>');
 }
 
-fn expr_into(b: &mut String, x: &Expr) {
+fn expr_into(b: &mut String, x: Ref<Expr>) {
     match &x.kind {
         ExprKind::Lit { value, .. } => b.push_str(value.as_str()),
         ExprKind::Path(p) => path_into(b, *p),

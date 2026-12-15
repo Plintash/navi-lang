@@ -20,9 +20,16 @@ pub mod query;
 pub mod solve;
 pub mod variance;
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def, Visibility},
     syntax::{ast::StructKind, source::Pos},
 };
@@ -92,11 +99,11 @@ pub const U128: IntKind = 11;
 /// The number of integer kinds.
 pub const NUM_INTS: IntKind = 12;
 
-const INT_NAMES: [&str; 12] = [
+const INT_NAMES: [&'static str; 12] = [
     "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "i128", "u128",
 ];
 
-pub fn int_name(k: IntKind) -> &str {
+pub fn int_name(k: IntKind) -> &'static str {
     INT_NAMES[k as usize]
 }
 pub fn int_signed(k: IntKind) -> bool {
@@ -111,26 +118,26 @@ pub struct Type {
     pub int: IntKind,
     pub f64: bool,
     pub is_mut: bool,
-    pub elem: Option<&Type>,
+    pub elem: Option<Ref<Type>>,
     pub len: i64,
-    pub elems: Vec<&Type>,
-    pub ret: Option<&Type>,
+    pub elems: Vec<Ref<Type>>,
+    pub ret: Option<Ref<Type>>,
     pub abi: String,
-    pub def: Option<&mut Def>,
-    pub args: Vec<&Type>,
+    pub def: Option<Mut<Def>>,
+    pub args: Vec<Ref<Type>>,
     pub is_self: bool,
-    pub trait_ref: Option<&TraitRef>,
-    pub bounds: Vec<&TraitRef>,
+    pub trait_ref: Option<Ref<TraitRef>>,
+    pub bounds: Vec<Ref<TraitRef>>,
     pub index: i32,
     pub var: i32,
     /// The type without its regions, if it has any (K_REGION arguments
     /// left out, references', dyn's and impl Trait's dropped): what the type
     /// checker and the later phases see.
-    pub erased: Option<&Type>,
+    pub erased: Option<Ref<Type>>,
 }
 
 /// t without regions.
-pub fn erased(t: &Type) -> &Type {
+pub fn erased(t: Ref<Type>) -> Ref<Type> {
     match t.erased {
         Some(e) => e,
         None => t,
@@ -174,7 +181,7 @@ fn has_regions(t: &Type) -> bool {
     false
 }
 
-fn list_has_regions(ts: &Vec<&Type>) -> bool {
+fn list_has_regions(ts: &Vec<Ref<Type>>) -> bool {
     for t in ts.iter() {
         if t.kind == K_REGION || t.erased.is_some() {
             return true;
@@ -183,7 +190,7 @@ fn list_has_regions(ts: &Vec<&Type>) -> bool {
     false
 }
 
-pub fn trait_ref_has_regions(tr: &TraitRef) -> bool {
+pub fn trait_ref_has_regions(tr: Ref<TraitRef>) -> bool {
     if let Some(s) = tr.self_ty {
         if s.erased.is_some() {
             return true;
@@ -201,7 +208,7 @@ pub fn trait_ref_has_regions(tr: &TraitRef) -> bool {
 }
 
 /// ts without regions: K_REGION arguments left out, the others erased.
-pub fn erase_list(ts: &Vec<&Type>) -> Vec<&Type> {
+pub fn erase_list(ts: &Vec<Ref<Type>>) -> Vec<Ref<Type>> {
     let mut out = Vec::with_capacity(ts.len());
     for t in ts.iter() {
         if t.kind != K_REGION {
@@ -212,7 +219,7 @@ pub fn erase_list(ts: &Vec<&Type>) -> Vec<&Type> {
 }
 
 /// tr without regions.
-pub fn erase_trait_ref(tr: &TraitRef) -> &TraitRef {
+pub fn erase_trait_ref(tr: Ref<TraitRef>) -> Ref<TraitRef> {
     if !trait_ref_has_regions(tr) {
         return tr;
     }
@@ -224,7 +231,7 @@ pub fn erase_trait_ref(tr: &TraitRef) -> &TraitRef {
             ty: erased(b.ty),
         });
     }
-    &TraitRef {
+    alloc(TraitRef {
         tdef: tr.tdef,
         self_ty: match tr.self_ty {
             Some(s) => Some(erased(s)),
@@ -232,10 +239,10 @@ pub fn erase_trait_ref(tr: &TraitRef) -> &TraitRef {
         },
         args: erase_list(&tr.args),
         bindings,
-    }
+    })
 }
 
-fn erase_bounds(bs: &Vec<&TraitRef>) -> Vec<&TraitRef> {
+fn erase_bounds(bs: &Vec<Ref<TraitRef>>) -> Vec<Ref<TraitRef>> {
     let mut out = Vec::with_capacity(bs.len());
     for b in bs.iter() {
         out.push(erase_trait_ref(*b));
@@ -245,17 +252,18 @@ fn erase_bounds(bs: &Vec<&TraitRef>) -> Vec<&TraitRef> {
 
 /// Whether t is a coroutine future (async block int=2, or an async closure's
 /// CallOnceFuture int=6 / CallRefFuture int=7).
-pub fn is_coroutine(t: &Type) -> bool {
+pub fn is_coroutine(t: Ref<Type>) -> bool {
     t.kind == K_CLOSURE && !t.is_self && (t.int == 2 || t.int == 6 || t.int == 7)
 }
 
-/// Whether t is an async closure (int=3 non-lending, int=4 lending, int=5 once).
-pub fn is_async_closure(t: &Type) -> bool {
+/// Whether t is an async closure (int=3 non-lending, int=4 lending, int=5
+/// once).
+pub fn is_async_closure(t: Ref<Type>) -> bool {
     t.kind == K_CLOSURE && !t.is_self && (t.int == 3 || t.int == 4 || t.int == 5)
 }
 
 /// Key in Info.closure_envs (and Func.closure_id) for closure/coroutine type t.
-pub fn closure_env_key(t: &Type) -> u32 {
+pub fn closure_env_key(t: Ref<Type>) -> u32 {
     let id = t.len as u32;
     if t.int == 6 {
         id | 0x40000000
@@ -266,11 +274,11 @@ pub fn closure_env_key(t: &Type) -> u32 {
     }
 }
 
-pub fn same(a: &Type, b: &Type) -> bool {
-    std::ptr::eq(a, b)
+pub fn same(a: Ref<Type>, b: Ref<Type>) -> bool {
+    a.is_same(b)
 }
 
-pub fn same_opt(a: Option<&Type>, b: Option<&Type>) -> bool {
+pub fn same_opt(a: Option<Ref<Type>>, b: Option<Ref<Type>>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => same(x, y),
         (None, None) => true,
@@ -278,7 +286,7 @@ pub fn same_opt(a: Option<&Type>, b: Option<&Type>) -> bool {
     }
 }
 
-pub fn same_list(a: &Vec<&Type>, b: &Vec<&Type>) -> bool {
+pub fn same_list(a: &Vec<Ref<Type>>, b: &Vec<Ref<Type>>) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -293,23 +301,16 @@ pub fn same_list(a: &Vec<&Type>, b: &Vec<&Type>) -> bool {
 }
 
 impl Type {
-    pub fn el(&self) -> &Type {
+    pub fn el(&self) -> Ref<Type> {
         self.elem.unwrap()
     }
-    pub fn d(&self) -> &mut Def {
+    pub fn d(&self) -> Mut<Def> {
         self.def.unwrap()
     }
-    pub fn tr(&self) -> &TraitRef {
+    pub fn tr(&self) -> Ref<TraitRef> {
         self.trait_ref.unwrap()
     }
 }
-
-// Shared empty lists and string for the fields a type does not use (types
-// are never changed after creation, so sharing them is safe and saves three
-// allocations per type built).
-static NO_TYPES: Vec<&Type> = Vec::new();
-static NO_BOUNDS: Vec<&TraitRef> = Vec::new();
-static NO_ABI: String = String::new();
 
 fn blank(kind: Kind) -> Type {
     Type {
@@ -320,14 +321,14 @@ fn blank(kind: Kind) -> Type {
         is_mut: false,
         elem: None,
         len: 0,
-        elems: NO_TYPES,
+        elems: Vec::new(),
         ret: None,
-        abi: NO_ABI,
+        abi: String::new(),
         def: None,
-        args: NO_TYPES,
+        args: Vec::new(),
         is_self: false,
         trait_ref: None,
-        bounds: NO_BOUNDS,
+        bounds: Vec::new(),
         index: 0,
         var: 0,
         erased: None,
@@ -337,32 +338,41 @@ fn blank(kind: Kind) -> Type {
 /// A reference to a trait with its self type and generic arguments; the
 /// bindings carry `Item = T` constraints.
 pub struct TraitRef {
-    pub tdef: Option<&mut Def>,
-    pub self_ty: Option<&Type>,
-    pub args: Vec<&Type>,
+    pub tdef: Option<Mut<Def>>,
+    pub self_ty: Option<Ref<Type>>,
+    pub args: Vec<Ref<Type>>,
     pub bindings: Vec<AssocBinding>,
 }
 
 #[derive(Clone)]
 pub struct AssocBinding {
     pub name: String,
-    pub args: Vec<&Type>,
-    pub ty: &Type,
+    pub args: Vec<Ref<Type>>,
+    pub ty: Ref<Type>,
 }
 
 impl TraitRef {
-    pub fn trait_def(&self) -> &mut Def {
+    pub fn trait_def(&self) -> Mut<Def> {
         self.tdef.unwrap()
     }
 }
 
-pub fn trait_ref(trait_def: &mut Def, self_ty: Option<&Type>, args: Vec<&Type>) -> &TraitRef {
-    &TraitRef {
+pub fn trait_ref(
+    trait_def: Mut<Def>,
+    self_ty: Option<Ref<Type>>,
+    args: Vec<Ref<Type>>,
+) -> Ref<TraitRef> {
+    alloc(TraitRef {
         tdef: Some(trait_def),
         self_ty,
         args,
         bindings: Vec::new(),
-    }
+    })
+}
+
+struct Shard {
+    types: HashMap<u64, Vec<Ref<Type>>>,
+    count: u32,
 }
 
 /// Interns types: structurally equal types (by kind and the ids of their
@@ -372,27 +382,26 @@ pub struct Ctx {
     // (taken only while threads share it: several intern). A type's id is its
     // shard plus SHARDS + 1 times a count in the shard; inference variables
     // use the remainder SHARDS.
-    shards: Vec<HashMap<u64, Vec<&Type>>>,
-    counts: Vec<u32>,
-    locks: Vec<&Mutex>,
+    shards: Vec<Mutex<Shard>>,
+    infer_count: AtomicU32,
     // How many parallel phases are under way (see shared).
     threads: u32,
-    pub bool_: &Type,
-    pub char_: &Type,
-    pub str_: &Type,
-    pub never: &Type,
-    pub unit: &Type,
-    pub err: &Type,
-    pub f32: &Type,
-    pub f64: &Type,
-    pub ints: Vec<&Type>,
+    pub bool_: Ref<Type>,
+    pub char_: Ref<Type>,
+    pub str_: Ref<Type>,
+    pub never: Ref<Type>,
+    pub unit: Ref<Type>,
+    pub err: Ref<Type>,
+    pub f32: Ref<Type>,
+    pub f64: Ref<Type>,
+    pub ints: Vec<Ref<Type>>,
 }
 
 fn mix(h: u64, v: u64) -> u64 {
     (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95)
 }
 
-fn hash_list(h0: u64, ts: &Vec<&Type>) -> u64 {
+fn hash_list(h0: u64, ts: &Vec<Ref<Type>>) -> u64 {
     let mut h = mix(h0, ts.len() as u64);
     for t in ts.iter() {
         h = mix(h, t.id as u64);
@@ -400,7 +409,7 @@ fn hash_list(h0: u64, ts: &Vec<&Type>) -> u64 {
     h
 }
 
-fn hash_trait_ref(h0: u64, tr: &TraitRef) -> u64 {
+fn hash_trait_ref(h0: u64, tr: Ref<TraitRef>) -> u64 {
     let mut h = mix(h0, tr.trait_def().id as u64);
     h = mix(
         h,
@@ -491,11 +500,11 @@ fn hash_type(t: &Type) -> u64 {
     }
 }
 
-fn list_eq(a: &Vec<&Type>, b: &Vec<&Type>) -> bool {
+fn list_eq(a: &Vec<Ref<Type>>, b: &Vec<Ref<Type>>) -> bool {
     same_list(a, b)
 }
 
-fn trait_ref_eq(a: &TraitRef, b: &TraitRef) -> bool {
+fn trait_ref_eq(a: Ref<TraitRef>, b: Ref<TraitRef>) -> bool {
     if a.trait_def().id != b.trait_def().id
         || !same_opt(a.self_ty, b.self_ty)
         || !list_eq(&a.args, &b.args)
@@ -594,22 +603,20 @@ fn type_eq(a: &Type, b: &Type) -> bool {
 
 const SHARDS: usize = 256;
 
-pub fn new_ctx() -> &mut Ctx {
-    let mut shards: Vec<HashMap<u64, Vec<&Type>>> = Vec::new();
-    let mut counts: Vec<u32> = Vec::new();
-    let mut locks: Vec<&Mutex> = Vec::new();
+pub fn new_ctx() -> Mut<Ctx> {
+    let mut shards: Vec<Mutex<Shard>> = Vec::new();
     let mut i = 0;
-    while i <= SHARDS {
-        shards.push(HashMap::new());
-        counts.push(0);
-        locks.push(&Mutex::new());
+    while i < SHARDS {
+        shards.push(Mutex::new(Shard {
+            types: HashMap::new(),
+            count: 0,
+        }));
         i += 1;
     }
-    let x = &blank(K_ERROR);
-    let cx = &mut Ctx {
+    let x = alloc(blank(K_ERROR));
+    let mut cx = Ctx {
         shards,
-        counts,
-        locks,
+        infer_count: AtomicU32::new(0),
         threads: 0,
         bool_: x,
         char_: x,
@@ -621,17 +628,25 @@ pub fn new_ctx() -> &mut Ctx {
         f64: x,
         ints: Vec::new(),
     };
-    cx.err = cx.intern(blank(K_ERROR));
-    cx.bool_ = cx.intern(blank(K_BOOL));
-    cx.char_ = cx.intern(blank(K_CHAR));
-    cx.str_ = cx.intern(blank(K_STR));
-    cx.never = cx.intern(blank(K_NEVER));
-    cx.unit = cx.intern(blank(K_TUPLE));
-    cx.f32 = cx.intern(blank(K_FLOAT));
-    cx.f64 = cx.intern(Type {
+    let err = cx.intern(blank(K_ERROR));
+    cx.err = err;
+    let bool_ = cx.intern(blank(K_BOOL));
+    cx.bool_ = bool_;
+    let char_ = cx.intern(blank(K_CHAR));
+    cx.char_ = char_;
+    let str_ = cx.intern(blank(K_STR));
+    cx.str_ = str_;
+    let never = cx.intern(blank(K_NEVER));
+    cx.never = never;
+    let unit = cx.intern(blank(K_TUPLE));
+    cx.unit = unit;
+    let f32_t = cx.intern(blank(K_FLOAT));
+    cx.f32 = f32_t;
+    let f64_t = cx.intern(Type {
         f64: true,
         ..blank(K_FLOAT)
     });
+    cx.f64 = f64_t;
     let mut k = 0u8;
     while k < NUM_INTS {
         let t = cx.intern(Type {
@@ -641,10 +656,10 @@ pub fn new_ctx() -> &mut Ctx {
         cx.ints.push(t);
         k += 1;
     }
-    cx
+    alloc_mut(cx)
 }
 
-fn types_key(ts: &Vec<&Type>) -> String {
+fn types_key(ts: &Vec<Ref<Type>>) -> String {
     let mut b = String::new();
     let mut i = 0;
     while i < ts.len() {
@@ -657,7 +672,7 @@ fn types_key(ts: &Vec<&Type>) -> String {
     b
 }
 
-pub fn trait_key(tr: Option<&TraitRef>) -> String {
+pub fn trait_key(tr: Option<Ref<TraitRef>>) -> String {
     match tr {
         None => "-".to_string(),
         Some(t) => {
@@ -678,6 +693,17 @@ pub fn trait_key(tr: Option<&TraitRef>) -> String {
     }
 }
 
+fn lookup_in(types: &HashMap<u64, Vec<Ref<Type>>>, h: u64, t: &Type) -> Option<Ref<Type>> {
+    if let Some(bucket) = types.get(&h) {
+        for old in bucket.iter() {
+            if type_eq(t, old.r()) {
+                return Some(*old);
+            }
+        }
+    }
+    None
+}
+
 impl Ctx {
     /// Whether threads share the type checker's results now (a parallel
     /// phase: queries, interning and caches take their locks).
@@ -695,7 +721,7 @@ impl Ctx {
         self.threads -= 1;
     }
 
-    fn intern(&mut self, t: Type) -> &Type {
+    fn intern(&mut self, t: Type) -> Ref<Type> {
         let h = hash_type(&t);
         let sh = (h % SHARDS as u64) as usize;
         if !self.shared() {
@@ -703,70 +729,59 @@ impl Ctx {
         }
         // While threads share the table the new type is made outside the
         // lock (allocating may take long), then the lookup repeated.
-        self.locks[sh].lock();
-        let found = self.lookup_in(sh, h, &t);
-        self.locks[sh].unlock();
+        let found = {
+            let g = self.shards[sh].lock().unwrap();
+            lookup_in(&g.types, h, &t)
+        };
         if let Some(o) = found {
             return o;
         }
         let er = self.erase_new(&t);
-        let r = &mut Type {
+        let mut t = Type {
             id: 0,
             erased: er,
             ..t
         };
-        let fresh: Vec<&Type> = Vec::with_capacity(1);
-        self.locks[sh].lock();
-        if let Some(o) = self.lookup_in(sh, h, &t) {
-            self.locks[sh].unlock();
+        let mut g = self.shards[sh].lock().unwrap();
+        let shard = &mut *g;
+        if let Some(o) = lookup_in(&shard.types, h, &t) {
             return o;
         }
-        self.counts[sh] += 1;
-        r.id = sh as u32 + (SHARDS as u32 + 1) * self.counts[sh];
-        let mut types = self.shards[sh];
-        if !types.contains_key(&h) {
-            types.insert(h, fresh);
+        shard.count += 1;
+        t.id = sh as u32 + (SHARDS as u32 + 1) * shard.count;
+        let r = alloc(t);
+        if !shard.types.contains_key(&h) {
+            shard.types.insert(h, Vec::with_capacity(1));
         }
-        let mut bucket = types[&h];
-        bucket.push(r);
-        self.locks[sh].unlock();
+        shard.types.get_mut(&h).unwrap().push(r);
         r
     }
 
-    fn lookup_in(&self, sh: usize, h: u64, t: &Type) -> Option<&Type> {
-        if let Some(bucket) = self.shards[sh].get(&h) {
-            for old in bucket.iter() {
-                if type_eq(t, *old) {
-                    return Some(*old);
-                }
+    fn intern_in(&mut self, sh: usize, h: u64, t: Type) -> Ref<Type> {
+        {
+            let shard = self.shards[sh].get_mut().unwrap();
+            if let Some(o) = lookup_in(&shard.types, h, &t) {
+                return o;
             }
         }
-        None
-    }
-
-    fn intern_in(&mut self, sh: usize, h: u64, t: Type) -> &Type {
-        if let Some(o) = self.lookup_in(sh, h, &t) {
-            return o;
-        }
         let er = self.erase_new(&t);
-        self.counts[sh] += 1;
-        let r = &Type {
-            id: sh as u32 + (SHARDS as u32 + 1) * self.counts[sh],
+        let shard = self.shards[sh].get_mut().unwrap();
+        shard.count += 1;
+        let r = alloc(Type {
+            id: sh as u32 + (SHARDS as u32 + 1) * shard.count,
             erased: er,
             ..t
-        };
-        let mut types = self.shards[sh];
-        if !types.contains_key(&h) {
-            types.insert(h, Vec::new());
+        });
+        if !shard.types.contains_key(&h) {
+            shard.types.insert(h, Vec::with_capacity(1));
         }
-        let mut bucket = types[&h];
-        bucket.push(r);
+        shard.types.get_mut(&h).unwrap().push(r);
         r
     }
 
     // The erased form of a type about to be interned (None: it has no
     // regions; its parts are interned, so theirs are known).
-    fn erase_new(&mut self, t: &Type) -> Option<&Type> {
+    fn erase_new(&mut self, t: &Type) -> Option<Ref<Type>> {
         if t.kind == K_REGION || !has_regions(t) {
             return None;
         }
@@ -780,7 +795,7 @@ impl Ctx {
             },
             K_TUPLE => self.tuple_overlap(erase_list(&t.elems), t.len),
             K_FN => self.func(erase_list(&t.elems), erased(t.ret.unwrap()), t.abi.as_str()),
-            K_CLOSURE => self.closure_like(t, erased(t.el()), erase_list(&t.args)),
+            K_CLOSURE => self.closure_like(Ref::from_ref(t), erased(t.el()), erase_list(&t.args)),
             K_ADT => self.adt(t.d(), erase_list(&t.args)),
             K_PROJ => {
                 let tr = erase_trait_ref(t.tr());
@@ -798,14 +813,14 @@ impl Ctx {
         })
     }
 
-    pub fn int(&self, k: IntKind) -> &Type {
+    pub fn int(&self, k: IntKind) -> Ref<Type> {
         self.ints[k as usize]
     }
-    pub fn usize_(&self) -> &Type {
+    pub fn usize_(&self) -> Ref<Type> {
         self.ints[USIZE as usize]
     }
 
-    pub fn reference(&mut self, is_mut: bool, elem: &Type) -> &Type {
+    pub fn reference(&mut self, is_mut: bool, elem: Ref<Type>) -> Ref<Type> {
         self.intern(Type {
             is_mut,
             elem: Some(elem),
@@ -813,7 +828,12 @@ impl Ctx {
         })
     }
     /// &'r T (region a K_REGION; None: none, as reference makes).
-    pub fn reference_r(&mut self, region: Option<&Type>, is_mut: bool, elem: &Type) -> &Type {
+    pub fn reference_r(
+        &mut self,
+        region: Option<Ref<Type>>,
+        is_mut: bool,
+        elem: Ref<Type>,
+    ) -> Ref<Type> {
         self.intern(Type {
             is_mut,
             elem: Some(elem),
@@ -821,14 +841,14 @@ impl Ctx {
             ..blank(K_REF)
         })
     }
-    pub fn region_static(&mut self) -> &Type {
+    pub fn region_static(&mut self) -> Ref<Type> {
         self.intern(Type {
             int: R_STATIC,
             ..blank(K_REGION)
         })
     }
     /// The region of lifetime parameter def.
-    pub fn region_param(&mut self, def: &mut Def) -> &Type {
+    pub fn region_param(&mut self, def: Mut<Def>) -> Ref<Type> {
         self.intern(Type {
             int: R_PARAM,
             def: Some(def),
@@ -836,7 +856,7 @@ impl Ctx {
         })
     }
     /// The borrow checker's region variable i.
-    pub fn region_var(&mut self, i: i32) -> &Type {
+    pub fn region_var(&mut self, i: i32) -> Ref<Type> {
         self.intern(Type {
             int: R_VAR,
             index: i,
@@ -844,7 +864,7 @@ impl Ctx {
         })
     }
     /// The index-th region of the depth-th binder out.
-    pub fn region_bound(&mut self, depth: i32, index: i32) -> &Type {
+    pub fn region_bound(&mut self, depth: i32, index: i32) -> Ref<Type> {
         self.intern(Type {
             int: R_BOUND,
             len: depth as i64,
@@ -852,20 +872,20 @@ impl Ctx {
             ..blank(K_REGION)
         })
     }
-    pub fn ptr(&mut self, is_mut: bool, elem: &Type) -> &Type {
+    pub fn ptr(&mut self, is_mut: bool, elem: Ref<Type>) -> Ref<Type> {
         self.intern(Type {
             is_mut,
             elem: Some(elem),
             ..blank(K_PTR)
         })
     }
-    pub fn slice(&mut self, elem: &Type) -> &Type {
+    pub fn slice(&mut self, elem: Ref<Type>) -> Ref<Type> {
         self.intern(Type {
             elem: Some(elem),
             ..blank(K_SLICE)
         })
     }
-    pub fn array(&mut self, elem: &Type, n: i64) -> &Type {
+    pub fn array(&mut self, elem: Ref<Type>, n: i64) -> Ref<Type> {
         self.intern(Type {
             elem: Some(elem),
             len: n,
@@ -873,7 +893,7 @@ impl Ctx {
         })
     }
     /// The value of a const generic argument.
-    pub fn const_val(&mut self, v: i64) -> &Type {
+    pub fn const_val(&mut self, v: i64) -> Ref<Type> {
         self.intern(Type {
             len: v,
             ..blank(K_CONST)
@@ -882,7 +902,7 @@ impl Ctx {
     /// An array whose length is the type len: a value (K_CONST) gives a
     /// plain array; a const parameter or inference variable is kept (in
     /// ret, with len -1).
-    pub fn array_n(&mut self, elem: &Type, len: &Type) -> &Type {
+    pub fn array_n(&mut self, elem: Ref<Type>, len: Ref<Type>) -> Ref<Type> {
         if len.kind == K_CONST {
             return self.array(elem, len.len);
         }
@@ -897,13 +917,13 @@ impl Ctx {
         })
     }
     /// The length of an array as a type.
-    pub fn array_len(&mut self, t: &Type) -> &Type {
+    pub fn array_len(&mut self, t: Ref<Type>) -> Ref<Type> {
         match t.ret {
             Some(l) => l,
             None => self.const_val(t.len),
         }
     }
-    pub fn tuple(&mut self, elems: Vec<&Type>) -> &Type {
+    pub fn tuple(&mut self, elems: Vec<Ref<Type>>) -> Ref<Type> {
         if elems.len() == 0 {
             return self.unit;
         }
@@ -915,7 +935,7 @@ impl Ctx {
     /// A tuple whose last n elements share their storage (an async block's
     /// future: what each suspension keeps, crate::mir::coroutine); n == 0:
     /// a tuple.
-    pub fn tuple_overlap(&mut self, elems: Vec<&Type>, n: i64) -> &Type {
+    pub fn tuple_overlap(&mut self, elems: Vec<Ref<Type>>, n: i64) -> Ref<Type> {
         if n == 0 {
             return self.tuple(elems);
         }
@@ -925,7 +945,7 @@ impl Ctx {
             ..blank(K_TUPLE)
         })
     }
-    pub fn func(&mut self, params: Vec<&Type>, ret: &Type, abi: &str) -> &Type {
+    pub fn func(&mut self, params: Vec<Ref<Type>>, ret: Ref<Type>, abi: &str) -> Ref<Type> {
         self.intern(Type {
             elems: params,
             ret: Some(ret),
@@ -937,14 +957,14 @@ impl Ctx {
     /// is_mut: it assigns to what it captures (FnMut only).
     pub fn closure(
         &mut self,
-        def: &mut Def,
+        def: Mut<Def>,
         id: u32,
         at: i32,
-        sig: &Type,
-        args: Vec<&Type>,
+        sig: Ref<Type>,
+        args: Vec<Ref<Type>>,
         is_mut: bool,
         once: bool,
-    ) -> &Type {
+    ) -> Ref<Type> {
         self.intern(Type {
             def: Some(def),
             len: id as i64,
@@ -960,12 +980,12 @@ impl Ctx {
     /// (int 2) whose signature is fn() -> Output; it implements Future.
     pub fn async_block(
         &mut self,
-        def: &mut Def,
+        def: Mut<Def>,
         id: u32,
         at: i32,
-        sig: &Type,
-        args: Vec<&Type>,
-    ) -> &Type {
+        sig: Ref<Type>,
+        args: Vec<Ref<Type>>,
+    ) -> Ref<Type> {
         self.intern(Type {
             def: Some(def),
             len: id as i64,
@@ -979,14 +999,14 @@ impl Ctx {
     /// The type of an async closure (kind: 3 non-lending, 4 lending, 5 once).
     pub fn async_closure(
         &mut self,
-        def: &mut Def,
+        def: Mut<Def>,
         id: u32,
         at: i32,
-        sig: &Type,
-        args: Vec<&Type>,
+        sig: Ref<Type>,
+        args: Vec<Ref<Type>>,
         is_mut: bool,
         kind: IntKind,
-    ) -> &Type {
+    ) -> Ref<Type> {
         self.intern(Type {
             def: Some(def),
             len: id as i64,
@@ -999,7 +1019,7 @@ impl Ctx {
         })
     }
     /// The CallOnceFuture (int=6) or CallRefFuture (int=7) of async closure c.
-    pub fn async_closure_fut(&mut self, c: &Type, by_ref: bool) -> &Type {
+    pub fn async_closure_fut(&mut self, c: Ref<Type>, by_ref: bool) -> Ref<Type> {
         let out = c.el().ret.unwrap();
         let sig = self.func(Vec::new(), out, "");
         self.intern(Type {
@@ -1016,7 +1036,12 @@ impl Ctx {
 
     /// Closure or function item type t with its signature and arguments
     /// replaced.
-    pub fn closure_like(&mut self, t: &Type, sig: &Type, args: Vec<&Type>) -> &Type {
+    pub fn closure_like(
+        &mut self,
+        t: Ref<Type>,
+        sig: Ref<Type>,
+        args: Vec<Ref<Type>>,
+    ) -> Ref<Type> {
         self.intern(Type {
             def: t.def,
             len: t.len,
@@ -1033,11 +1058,11 @@ impl Ctx {
     /// arguments and Self.
     pub fn fn_item(
         &mut self,
-        def: &mut Def,
-        sig: &Type,
-        args: Vec<&Type>,
-        self_ty: Option<&Type>,
-    ) -> &Type {
+        def: Mut<Def>,
+        sig: Ref<Type>,
+        args: Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+    ) -> Ref<Type> {
         let n = args.len();
         let mut all = args;
         if let Some(s) = self_ty {
@@ -1052,30 +1077,35 @@ impl Ctx {
             ..blank(K_CLOSURE)
         })
     }
-    pub fn adt(&mut self, def: &mut Def, args: Vec<&Type>) -> &Type {
+    pub fn adt(&mut self, def: Mut<Def>, args: Vec<Ref<Type>>) -> Ref<Type> {
         self.intern(Type {
             def: Some(def),
             args,
             ..blank(K_ADT)
         })
     }
-    pub fn param(&mut self, def: &mut Def) -> &Type {
+    pub fn param(&mut self, def: Mut<Def>) -> Ref<Type> {
         self.intern(Type {
             def: Some(def),
             ..blank(K_PARAM)
         })
     }
-    pub fn self_param(&mut self, trait_def: &mut Def) -> &Type {
+    pub fn self_param(&mut self, trait_def: Mut<Def>) -> Ref<Type> {
         self.intern(Type {
             def: Some(trait_def),
             is_self: true,
             ..blank(K_PARAM)
         })
     }
-    pub fn proj(&mut self, assoc: &mut Def, tr: &TraitRef) -> &Type {
+    pub fn proj(&mut self, assoc: Mut<Def>, tr: Ref<TraitRef>) -> Ref<Type> {
         self.proj_args(assoc, tr, Vec::new())
     }
-    pub fn proj_args(&mut self, assoc: &mut Def, tr: &TraitRef, args: Vec<&Type>) -> &Type {
+    pub fn proj_args(
+        &mut self,
+        assoc: Mut<Def>,
+        tr: Ref<TraitRef>,
+        args: Vec<Ref<Type>>,
+    ) -> Ref<Type> {
         self.intern(Type {
             def: Some(assoc),
             trait_ref: Some(tr),
@@ -1083,21 +1113,21 @@ impl Ctx {
             ..blank(K_PROJ)
         })
     }
-    pub fn dyn_(&mut self, bounds: Vec<&TraitRef>) -> &Type {
+    pub fn dyn_(&mut self, bounds: Vec<Ref<TraitRef>>) -> Ref<Type> {
         self.intern(Type {
             bounds,
             ..blank(K_DYN)
         })
     }
     /// dyn bounds + 'r (the object lifetime).
-    pub fn dyn_r(&mut self, bounds: Vec<&TraitRef>, region: Option<&Type>) -> &Type {
+    pub fn dyn_r(&mut self, bounds: Vec<Ref<TraitRef>>, region: Option<Ref<Type>>) -> Ref<Type> {
         self.intern(Type {
             bounds,
             ret: region,
             ..blank(K_DYN)
         })
     }
-    pub fn opaque(&mut self, f: &mut Def, index: i32, bounds: Vec<&TraitRef>) -> &Type {
+    pub fn opaque(&mut self, f: Mut<Def>, index: i32, bounds: Vec<Ref<TraitRef>>) -> Ref<Type> {
         self.intern(Type {
             def: Some(f),
             index,
@@ -1109,11 +1139,11 @@ impl Ctx {
     /// arguments in args (each impl's method decides the type).
     pub fn opaque_args(
         &mut self,
-        f: &mut Def,
+        f: Mut<Def>,
         index: i32,
-        bounds: Vec<&TraitRef>,
-        args: Vec<&Type>,
-    ) -> &Type {
+        bounds: Vec<Ref<TraitRef>>,
+        args: Vec<Ref<Type>>,
+    ) -> Ref<Type> {
         self.intern(Type {
             def: Some(f),
             index,
@@ -1123,32 +1153,26 @@ impl Ctx {
         })
     }
     /// A fresh (not interned) inference variable.
-    pub fn infer_var(&mut self, var: i32) -> &Type {
-        if self.shared() {
-            self.locks[SHARDS].lock();
-        }
-        self.counts[SHARDS] += 1;
-        let id = SHARDS as u32 + (SHARDS as u32 + 1) * self.counts[SHARDS];
-        if self.shared() {
-            self.locks[SHARDS].unlock();
-        }
-        &Type {
+    pub fn infer_var(&mut self, var: i32) -> Ref<Type> {
+        let c = self.infer_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = SHARDS as u32 + (SHARDS as u32 + 1) * c;
+        alloc(Type {
             id,
             var,
             ..blank(K_INFER)
-        }
+        })
     }
 }
 
 // --- Printing ----------------------------------------------------------------
 
-pub fn type_string(t: &Type) -> String {
+pub fn type_string(t: Ref<Type>) -> String {
     let mut b = String::new();
     write_type(&mut b, t);
     b
 }
 
-fn write_types(b: &mut String, ts: &Vec<&Type>) {
+fn write_types(b: &mut String, ts: &Vec<Ref<Type>>) {
     let mut i = 0;
     while i < ts.len() {
         if i > 0 {
@@ -1159,7 +1183,7 @@ fn write_types(b: &mut String, ts: &Vec<&Type>) {
     }
 }
 
-pub fn write_type(b: &mut String, t: &Type) {
+pub fn write_type(b: &mut String, t: Ref<Type>) {
     match t.kind {
         K_ERROR => b.push_str("{error}"),
         K_BOOL => b.push_str("bool"),
@@ -1254,11 +1278,13 @@ pub fn write_type(b: &mut String, t: &Type) {
                 b.push('>');
             }
         }
-        K_PARAM => b.push_str(if t.is_self {
-            "Self"
-        } else {
-            t.d().name.as_str()
-        }),
+        K_PARAM => {
+            if t.is_self {
+                b.push_str("Self");
+            } else {
+                b.push_str(t.d().name.as_str());
+            }
+        }
         K_PROJ => {
             let tr = t.tr();
             let plain = match tr.self_ty {
@@ -1316,7 +1342,7 @@ pub fn write_type(b: &mut String, t: &Type) {
     }
 }
 
-fn write_bounds(b: &mut String, bounds: &Vec<&TraitRef>) {
+fn write_bounds(b: &mut String, bounds: &Vec<Ref<TraitRef>>) {
     let mut i = 0;
     while i < bounds.len() {
         if i > 0 {
@@ -1328,7 +1354,7 @@ fn write_bounds(b: &mut String, bounds: &Vec<&TraitRef>) {
 }
 
 /// The trait part of a trait reference (without Self): Iterator<Item = i32>.
-pub fn trait_ref_string(tr: &TraitRef) -> String {
+pub fn trait_ref_string(tr: Ref<TraitRef>) -> String {
     let mut b = tr.trait_def().name.clone();
     // std's Fn/AsyncFn traits as written: Fn(A, B) -> C.
     let d = tr.trait_def();
@@ -1380,7 +1406,7 @@ pub fn trait_ref_string(tr: &TraitRef) -> String {
 
 impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(type_string(self).as_str())
+        f.write_str(type_string(Ref::from_ref(self)).as_str())
     }
 }
 
@@ -1389,39 +1415,39 @@ impl std::fmt::Display for Type {
 /// The type parameters of an item; associated items have the impl/trait
 /// generics as parent.
 pub struct Generics {
-    pub parent: Option<&mut Generics>,
-    pub params: Vec<&mut TypeParam>,
-    pub preds: Vec<&Pred>,
-    pub self_trait: Option<&mut Def>,
+    pub parent: Option<Mut<Generics>>,
+    pub params: Vec<Mut<TypeParam>>,
+    pub preds: Vec<Ref<Pred>>,
+    pub self_trait: Option<Mut<Def>>,
     /// The lifetime parameters (DEF_LIFETIME_PARAM), written ones then the
     /// ones elision made (a function's or an impl's), and what they and
     /// types outlive ('a: 'b, T: 'a): ownership semantics only.
-    pub lifetimes: Vec<&mut Def>,
-    pub outlives: Vec<&Outlives>,
+    pub lifetimes: Vec<Mut<Def>>,
+    pub outlives: Vec<Ref<Outlives>>,
 }
 
 /// ty: bound, ty a type or a K_REGION, bound a K_REGION.
 pub struct Outlives {
-    pub ty: &Type,
-    pub bound: &Type,
+    pub ty: Ref<Type>,
+    pub bound: Ref<Type>,
 }
 
 pub struct TypeParam {
-    pub def: &mut Def,
-    pub ty: &Type,
-    pub default: Option<&Type>,
+    pub def: Mut<Def>,
+    pub ty: Ref<Type>,
+    pub default: Option<Ref<Type>>,
 }
 
 /// A where-clause predicate `Type: Trait<...>`; with ownership semantics
 /// the trait reference with regions too (its binder: for<'a>).
 pub struct Pred {
-    pub trait_ref: &TraitRef,
-    pub rtrait_ref: Option<&TraitRef>,
+    pub trait_ref: Ref<TraitRef>,
+    pub rtrait_ref: Option<Ref<TraitRef>>,
 }
 
 impl Generics {
     /// The parameters of g and its parents, outermost first.
-    pub fn all(&self) -> Vec<&mut TypeParam> {
+    pub fn all(&self) -> Vec<Mut<TypeParam>> {
         let mut out = match self.parent {
             Some(p) => p.all(),
             None => Vec::new(),
@@ -1432,7 +1458,7 @@ impl Generics {
         out
     }
 
-    pub fn all_preds(&self) -> Vec<&Pred> {
+    pub fn all_preds(&self) -> Vec<Ref<Pred>> {
         let mut out = match self.parent {
             Some(p) => p.all_preds(),
             None => Vec::new(),
@@ -1444,14 +1470,14 @@ impl Generics {
     }
 }
 
-pub fn all_params(g: Option<&mut Generics>) -> Vec<&mut TypeParam> {
+pub fn all_params(g: Option<Mut<Generics>>) -> Vec<Mut<TypeParam>> {
     match g {
         Some(x) => x.all(),
         None => Vec::new(),
     }
 }
 
-pub fn all_preds(g: Option<&mut Generics>) -> Vec<&Pred> {
+pub fn all_preds(g: Option<Mut<Generics>>) -> Vec<Ref<Pred>> {
     match g {
         Some(x) => x.all_preds(),
         None => Vec::new(),
@@ -1460,15 +1486,15 @@ pub fn all_preds(g: Option<&mut Generics>) -> Vec<&Pred> {
 
 pub struct Field {
     pub name: String,
-    pub ty: &Type,
+    pub ty: Ref<Type>,
     pub vis: Visibility,
     pub pos: Pos,
     /// ty with regions (ownership semantics).
-    pub rty: Option<&Type>,
+    pub rty: Option<Ref<Type>>,
 }
 
 /// Representation attributes (#[repr(...)]) of a struct, union or enum.
-#[derive(Clone)]
+#[derive(Copy, Clone)]
 pub struct Repr {
     /// #[repr(C)]
     pub c: bool,
@@ -1493,90 +1519,90 @@ pub fn default_repr() -> Repr {
 }
 
 pub struct AdtInfo {
-    pub def: &mut Def,
-    pub generics: &mut Generics,
+    pub def: Mut<Def>,
+    pub generics: Mut<Generics>,
     pub is_enum: bool,
     pub is_union: bool,
     pub repr: Repr,
     pub kind: StructKind,
-    pub fields: Vec<&mut Field>,
-    pub variants: Vec<&mut VariantInfo>,
+    pub fields: Vec<Mut<Field>>,
+    pub variants: Vec<Mut<VariantInfo>>,
 }
 
 pub struct VariantInfo {
-    pub def: &mut Def,
+    pub def: Mut<Def>,
     pub kind: StructKind,
-    pub fields: Vec<&mut Field>,
+    pub fields: Vec<Mut<Field>>,
     pub discr: i64,
 }
 
 pub struct FnSig {
-    pub def: &mut Def,
-    pub generics: &mut Generics,
-    pub self_ty: Option<&Type>,
-    pub params: Vec<&Type>,
-    pub ret: &Type,
+    pub def: Mut<Def>,
+    pub generics: Mut<Generics>,
+    pub self_ty: Option<Ref<Type>>,
+    pub params: Vec<Ref<Type>>,
+    pub ret: Ref<Type>,
     pub abi: String,
     pub is_const: bool,
     pub is_unsafe: bool,
     pub has_body: bool,
-    pub opaques: Vec<&Type>,
+    pub opaques: Vec<Ref<Type>>,
     pub variadic: bool,
     /// The signature with regions (ownership semantics).
-    pub rsig: Option<&RegionSig>,
+    pub rsig: Option<Ref<RegionSig>>,
 }
 
 /// A signature's types with regions (docs/ownership.md, B3).
 pub struct RegionSig {
-    pub self_ty: Option<&Type>,
-    pub params: Vec<&Type>,
-    pub ret: &Type,
+    pub self_ty: Option<Ref<Type>>,
+    pub params: Vec<Ref<Type>>,
+    pub ret: Ref<Type>,
 }
 
 pub struct TraitInfo {
-    pub def: &mut Def,
-    pub generics: &mut Generics,
-    pub supers: Vec<&TraitRef>,
+    pub def: Mut<Def>,
+    pub generics: Mut<Generics>,
+    pub supers: Vec<Ref<TraitRef>>,
     /// supers with regions (ownership semantics).
-    pub rsupers: Vec<&TraitRef>,
-    pub items: HashMap<String, &mut Def>,
-    pub order: Vec<&mut Def>,
+    pub rsupers: Vec<Ref<TraitRef>>,
+    pub items: HashMap<String, Mut<Def>>,
+    pub order: Vec<Mut<Def>>,
 }
 
 pub struct ImplInfo {
-    pub def: &mut Def,
-    pub generics: &mut Generics,
-    pub trait_ref: Option<&TraitRef>,
-    pub self_ty: &Type,
+    pub def: Mut<Def>,
+    pub generics: Mut<Generics>,
+    pub trait_ref: Option<Ref<TraitRef>>,
+    pub self_ty: Ref<Type>,
     /// trait_ref and self_ty with regions (ownership semantics).
-    pub rtrait_ref: Option<&TraitRef>,
-    pub rself_ty: Option<&Type>,
+    pub rtrait_ref: Option<Ref<TraitRef>>,
+    pub rself_ty: Option<Ref<Type>>,
     /// impl !Trait for T: T never implements it (auto traits only).
     pub negative: bool,
-    pub items: HashMap<String, &mut Def>,
+    pub items: HashMap<String, Mut<Def>>,
 }
 
 pub struct AssocTypeInfo {
-    pub def: &mut Def,
-    pub generics: &mut Generics,
-    pub bounds: Vec<&TraitRef>,
-    pub value: Option<&Type>,
+    pub def: Mut<Def>,
+    pub generics: Mut<Generics>,
+    pub bounds: Vec<Ref<TraitRef>>,
+    pub value: Option<Ref<Type>>,
     /// value with regions (ownership semantics).
-    pub rvalue: Option<&Type>,
+    pub rvalue: Option<Ref<Type>>,
 }
 
 pub struct ConstInfo {
-    pub def: &mut Def,
-    pub ty: &Type,
+    pub def: Mut<Def>,
+    pub ty: Ref<Type>,
     pub is_mut: bool,
     /// ty with regions (ownership semantics).
-    pub rty: Option<&Type>,
+    pub rty: Option<Ref<Type>>,
 }
 
 pub struct AliasInfo {
-    pub def: &mut Def,
-    pub generics: &mut Generics,
-    pub ty: &Type,
+    pub def: Mut<Def>,
+    pub generics: Mut<Generics>,
+    pub ty: Ref<Type>,
     /// ty with regions (ownership semantics).
-    pub rty: Option<&Type>,
+    pub rty: Option<Ref<Type>>,
 }

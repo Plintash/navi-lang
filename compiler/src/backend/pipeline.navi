@@ -4,6 +4,7 @@
 //! layout's order (blocklayout, emit_ssa).
 
 use crate::{
+    arena::Mut,
     backend::{fngen::*, lower::*, machine::*},
     types,
 };
@@ -56,7 +57,7 @@ impl FnGen {
     }
 
     /// Whether the SSA backend handles every value of sf.
-    fn ssa_supported(&mut self, sf: &crate::ssa::Func) -> Result<(), String> {
+    fn ssa_supported(&mut self, sf: Mut<crate::ssa::Func>) -> Result<(), String> {
         for b in sf.blocks.iter() {
             for v in b.values.iter() {
                 let op = v.op;
@@ -70,7 +71,7 @@ impl FnGen {
 
     /// Generates f from its SSA form: optimized, its registers allocated,
     /// then its frame, entries, prologue and blocks.
-    pub(crate) fn gen_ssa(&mut self, sf: &mut crate::ssa::Func) {
+    pub(crate) fn gen_ssa(&mut self, sf: Mut<crate::ssa::Func>) {
         let t1 = self.ssa_clock();
         if !self.g.ssa_noopt {
             self.ssa_optimize(sf);
@@ -102,7 +103,7 @@ impl FnGen {
     }
 
     /// The SSA optimizations (-d nossaopt: none).
-    fn ssa_optimize(&mut self, sf: &mut crate::ssa::Func) {
+    fn ssa_optimize(&mut self, sf: Mut<crate::ssa::Func>) {
         let f = self.f;
         if !crate::dflags::on("noshortcircuit") {
             crate::ssa::opt::shortcircuit(sf);
@@ -142,21 +143,22 @@ impl FnGen {
 
     /// Prepares sf for the register allocator and allocates its
     /// registers (self.ssa_alloc); the compares fused into their branches.
-    fn ssa_allocate(&mut self, sf: &mut crate::ssa::Func) -> Vec<bool> {
+    fn ssa_allocate(&mut self, sf: Mut<crate::ssa::Func>) -> Vec<bool> {
         crate::ssa::prep::split_critical(sf);
         crate::ssa::prep::fold_offsets(sf);
         crate::ssa::deadcode(sf);
         let mut fused = crate::ssa::prep::fuse_compares(sf);
         let cfg = self.ssa_regalloc_config();
         // Go's allocator (docs/ssa.md 11).
-        crate::ssa::greedy::allocate(sf, cfg, &fused, self.g.ssa_ra);
+        crate::ssa::greedy::allocate(sf, &cfg, &fused, self.g.ssa_ra);
         // Spill slots shared by live range (Go's stackalloc).
         if !crate::dflags::on("noslotshare") {
             crate::ssa::stacklive::share_slots(sf, self.g.ssa_ra);
         }
         let (cl, sl) = crate::ssa::stacklive::live_at_calls(sf, self.g.ssa_ra);
-        self.g.ssa_ra.call_live = cl;
-        self.g.ssa_ra.start_live = sl;
+        let mut ra = self.g.ssa_ra;
+        ra.call_live = cl;
+        ra.start_live = sl;
         // The locals kept in the frame with pointer words, by the calls
         // they are live at (a closure's environment is written on entry,
         // a result kept in the frame read by the returns).
@@ -209,7 +211,7 @@ impl FnGen {
             }
         }
         if crate::dflags::on("racheck") {
-            for e in crate::ssa::greedy::check(sf, cfg, self.g.ssa_ra).iter() {
+            for e in crate::ssa::greedy::check(sf, &cfg, self.g.ssa_ra).iter() {
                 eprintln(`racheck: ${e}`);
             }
         }
@@ -223,7 +225,7 @@ impl FnGen {
 
     /// The register allocator's configuration for the target (its
     /// TargetInfo's registers).
-    fn ssa_regalloc_config(&self) -> &crate::ssa::regalloc::Config {
+    fn ssa_regalloc_config(&self) -> crate::ssa::regalloc::Config {
         let ti = &self.g.ti;
         let mut callee = reg_range(S0, ti.num_saved);
         // (Ownership semantics: no G register; callee-saved in C as the
@@ -231,7 +233,7 @@ impl FnGen {
         if self.g.p.own && !ti.wasm {
             callee.push(GREG);
         }
-        &crate::ssa::regalloc::Config {
+        crate::ssa::regalloc::Config {
             caller: ti.alloc_caller.clone(),
             callee,
             fregs: reg_range(FA1, ti.num_fregs),

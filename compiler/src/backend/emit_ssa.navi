@@ -2,6 +2,7 @@
 //! spill slots, remade), each value's code and the moves of phis.
 
 use crate::{
+    arena::Mut,
     backend::{fngen::*, frame::*, machine::*},
     mir,
 };
@@ -16,13 +17,13 @@ pub(crate) struct Loc {
     pub(crate) f64: bool,
     pub(crate) reg: Reg,
     pub(crate) off: i64,
-    pub(crate) val: Option<&mut crate::ssa::Value>,
+    pub(crate) val: Option<Mut<crate::ssa::Value>>,
 }
 
 impl FnGen {
     /// The register holding v as an operand: its own, else scratch (made or
     /// loaded there).
-    pub(crate) fn ssa_in(&mut self, v: &crate::ssa::Value, scratch0: Reg) -> Reg {
+    pub(crate) fn ssa_in(&mut self, v: Mut<crate::ssa::Value>, scratch0: Reg) -> Reg {
         let id = v.id as usize;
         let r = self.ssa_alloc.reg[id];
         if r >= 0 {
@@ -39,10 +40,11 @@ impl FnGen {
         };
         let s = self.ssa_alloc.slot[id];
         if s >= 0 {
+            let off = self.ssa_slot_off(s);
             if fp {
-                self.m.fload(8, scratch, FP, self.ssa_slot_off(s));
+                self.m.fload(8, scratch, FP, off);
             } else {
-                self.m.load(8, scratch, FP, self.ssa_slot_off(s));
+                self.m.load(8, scratch, FP, off);
             }
             return scratch;
         }
@@ -51,7 +53,7 @@ impl FnGen {
     }
 
     /// v in register r.
-    pub(crate) fn ssa_into(&mut self, v: &crate::ssa::Value, r: Reg) {
+    pub(crate) fn ssa_into(&mut self, v: Mut<crate::ssa::Value>, r: Reg) {
         let x = self.ssa_in(v, r);
         if x != r {
             self.m.mov(r, x);
@@ -64,7 +66,7 @@ impl FnGen {
 
     /// The register v's result is made in: its own, else scratch (stored
     /// to its slot by ssa_out).
-    pub(crate) fn ssa_dst(&self, v: &crate::ssa::Value, scratch: Reg) -> Reg {
+    pub(crate) fn ssa_dst(&self, v: Mut<crate::ssa::Value>, scratch: Reg) -> Reg {
         let r = self.ssa_alloc.reg[v.id as usize];
         if r >= 0 {
             r as Reg
@@ -75,13 +77,14 @@ impl FnGen {
         }
     }
 
-    pub(crate) fn ssa_out(&mut self, v: &crate::ssa::Value, r: Reg) {
+    pub(crate) fn ssa_out(&mut self, v: Mut<crate::ssa::Value>, r: Reg) {
         let s = self.ssa_alloc.slot[v.id as usize];
         if s >= 0 {
+            let off = self.ssa_slot_off(s);
             if crate::ssa::is_float(v.ty) {
-                self.m.fstore(8, r, FP, self.ssa_slot_off(s));
+                self.m.fstore(8, r, FP, off);
             } else {
-                self.m.store(8, r, FP, self.ssa_slot_off(s));
+                self.m.store(8, r, FP, off);
             }
         }
     }
@@ -89,7 +92,7 @@ impl FnGen {
     /// Stores a value's register (of its class) at base + off.
     pub(crate) fn ssa_store_word(
         &mut self,
-        v: &crate::ssa::Value,
+        v: Mut<crate::ssa::Value>,
         r: Reg,
         size: i64,
         base: Reg,
@@ -103,8 +106,8 @@ impl FnGen {
     }
 
     /// Makes a value that has no register in r.
-    fn ssa_remat(&mut self, v: &crate::ssa::Value, r: Reg) {
-        let m = self.m;
+    fn ssa_remat(&mut self, v: Mut<crate::ssa::Value>, r: Reg) {
+        let mut m = self.m;
         match v.op {
             crate::ssa::OP_CONST => {
                 if crate::ssa::is_float(v.ty) {
@@ -167,7 +170,12 @@ impl FnGen {
     }
 
     /// The base register and offset of a load or store's address.
-    pub(crate) fn ssa_addr(&mut self, a: &crate::ssa::Value, off: i64, scratch: Reg) -> (Reg, i64) {
+    pub(crate) fn ssa_addr(
+        &mut self,
+        a: Mut<crate::ssa::Value>,
+        off: i64,
+        scratch: Reg,
+    ) -> (Reg, i64) {
         if self.ssa_alloc.reg[a.id as usize] < 0 && self.ssa_alloc.slot[a.id as usize] < 0 {
             if a.op == crate::ssa::OP_LOCALADDR {
                 return (FP, self.loff[a.aux_int as usize] + off);
@@ -184,8 +192,8 @@ impl FnGen {
 
     /// The blocks' code, in the layout's order (blocklayout), with the
     /// loop headers' polls and the calls' masks (ssa_masks).
-    pub(crate) fn ssa_blocks(&mut self, sf: &mut crate::ssa::Func, fused: &Vec<bool>) {
-        let m = self.m;
+    pub(crate) fn ssa_blocks(&mut self, sf: Mut<crate::ssa::Func>, fused: &Vec<bool>) {
+        let mut m = self.m;
         let al = self.ssa_alloc;
         // The calls' tags (in emission order) index their masks.
         let mut masks: Vec<u16> = Vec::new();
@@ -337,7 +345,7 @@ impl FnGen {
     // arguments (abi::c_call: the words it takes them from); at a return
     // that runs the defers, the staged result. Other calls (the runtime's,
     // panics): [-1], the whole area taken conservatively.
-    fn call_area(&self, v: &crate::ssa::Value) -> Vec<i64> {
+    fn call_area(&self, v: Mut<crate::ssa::Value>) -> Vec<i64> {
         let mut out: Vec<i64> = Vec::new();
         if v.op == crate::ssa::OP_CCALL {
             if let crate::ssa::Aux::Call(d) = &v.aux {
@@ -396,14 +404,14 @@ impl FnGen {
     /// next, next: -1 if none).
     fn ssa_block_end(
         &mut self,
-        sf: &mut crate::ssa::Func,
-        b: &crate::ssa::Block,
+        sf: Mut<crate::ssa::Func>,
+        b: Mut<crate::ssa::Block>,
         to: &Vec<usize>,
         labels: &Vec<Label>,
         next: i64,
         fused: &Vec<bool>,
     ) {
-        let m = self.m;
+        let mut m = self.m;
         match b.kind {
             crate::ssa::B_PLAIN => {
                 let s = b.succs[0];
@@ -450,7 +458,7 @@ impl FnGen {
     }
 
     /// The location of v for moves.
-    pub(crate) fn ssa_loc(&self, v: &mut crate::ssa::Value) -> Loc {
+    pub(crate) fn ssa_loc(&self, v: Mut<crate::ssa::Value>) -> Loc {
         let id = v.id as usize;
         let fp = crate::ssa::is_float(v.ty);
         let f64 = v.ty == crate::ssa::T_F64;
@@ -487,7 +495,7 @@ impl FnGen {
     }
 
     fn ssa_move(&mut self, dst: &Loc, src: &Loc) {
-        let m = self.m;
+        let mut m = self.m;
         // Argument registers carry floats as bits.
         if dst.fp && src.kind == 0 && !src.fp {
             if dst.kind == 0 {
@@ -553,9 +561,9 @@ impl FnGen {
 
     /// The moves at the end of plain block b into the places its successor
     /// expects (the allocation's edge moves: a parallel copy).
-    fn ssa_edge_moves(&mut self, sf: &crate::ssa::Func, b: &crate::ssa::Block) {
+    fn ssa_edge_moves(&mut self, sf: Mut<crate::ssa::Func>, b: Mut<crate::ssa::Block>) {
         let al = self.ssa_alloc;
-        let ms = al.edge_moves[b.id as usize];
+        let ms = &al.edge_moves[b.id as usize];
         if ms.len() == 0 {
             return;
         }
@@ -679,8 +687,8 @@ impl FnGen {
     }
 
     /// Generates one value.
-    fn ssa_value(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    fn ssa_value(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_INITMEM | crate::ssa::OP_PHI => {}
@@ -805,8 +813,8 @@ impl FnGen {
     }
 
     /// A copy (of the same bits, between registers of either class).
-    pub(crate) fn ssa_copy(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_copy(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let a = self.ssa_in(v.args[0], V1);
         let d = self.ssa_dst(v, V1);
         let fa = crate::ssa::is_float(v.args[0].ty);
@@ -824,8 +832,8 @@ impl FnGen {
     }
 
     /// A spill (StoreReg) or a restore (LoadReg).
-    pub(crate) fn ssa_spill(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_spill(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_STOREREG => {
@@ -855,8 +863,8 @@ impl FnGen {
     }
 
     /// Loads, stores, copies and zeroing of memory, and the write barrier.
-    pub(crate) fn ssa_memory(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_memory(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_LOAD => {
@@ -898,8 +906,8 @@ impl FnGen {
     }
 
     /// An enum's variant index read, or its tag written.
-    pub(crate) fn ssa_discr(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_discr(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let op = v.op;
         match op {
             crate::ssa::OP_DISCR => {
@@ -932,8 +940,8 @@ impl FnGen {
 
     /// A heap allocation (its pointer words told to the collector); an
     /// array's (AllocN) by its element's.
-    pub(crate) fn ssa_alloc_object(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_alloc_object(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         let t = match &v.aux {
             crate::ssa::Aux::Ty(t) => *t,
             _ => return,
@@ -977,8 +985,8 @@ impl FnGen {
     }
 
     /// A panic: an index out of bounds (aux_int 1) or with a message.
-    pub(crate) fn ssa_panic(&mut self, v: &mut crate::ssa::Value) {
-        let m = self.m;
+    pub(crate) fn ssa_panic(&mut self, v: Mut<crate::ssa::Value>) {
+        let mut m = self.m;
         if v.aux_int == 1 {
             let l = self.ssa_in(v.args[0], V1);
             m.store(8, l, SP, 0);
@@ -1009,7 +1017,7 @@ impl FnGen {
         if !self.ssa_defers {
             return;
         }
-        let m = self.m;
+        let mut m = self.m;
         m.load(8, CTX, FP, SLOT_DEFERS);
         let skip = m.new_label();
         m.branch_zero(CTX, skip);
@@ -1029,12 +1037,12 @@ impl FnGen {
         0
     }
 
-    pub(crate) fn f_values(&self, id: i64) -> &mut crate::ssa::Value {
+    pub(crate) fn f_values(&self, id: i64) -> Mut<crate::ssa::Value> {
         self.ssa_func.unwrap().values[id as usize]
     }
 
     /// Whether an Arg value is a word of a two-word variable.
-    pub(crate) fn ssa_two(&mut self, v: &crate::ssa::Value) -> bool {
+    pub(crate) fn ssa_two(&mut self, v: Mut<crate::ssa::Value>) -> bool {
         let l = (v.aux_int >> 1) as usize;
         let t = self.ltypes[l];
         self.size(t) == 16
@@ -1042,30 +1050,32 @@ impl FnGen {
 
     /// The out-of-line stubs (stack growth, panics).
     pub(crate) fn emit_stubs(&mut self) {
-        let m = self.m;
+        let mut m = self.m;
         let mut k = 0;
         while k < self.stub_list.len() {
             match &self.stub_list[k] {
                 Stub::Overflow(l, resume, need) => {
-                    m.bind(*l);
+                    let (l, resume, need) = (*l, *resume, *need);
+                    m.bind(l);
                     m.set_tag(0);
                     // Register arguments go to their stack slots around
                     // morestack (Go spills them likewise): a moved stack
                     // has the caller's outgoing area adjusted, not these
                     // registers.
                     self.ssa_spill_args(true);
-                    m.mov_imm(I1, *need);
+                    m.mov_imm(I1, need);
                     m.call_morestack();
                     self.ssa_spill_args(false);
-                    m.jump(*resume);
+                    m.jump(resume);
                 }
                 Stub::Poll(l, back, tag) => {
-                    m.bind(*l);
+                    let (l, back, tag) = (*l, *back, *tag);
+                    m.bind(l);
                     // The loop's frame by the poll's own entry, the saved
                     // registers by its mask (docs/precisestops.md).
-                    m.set_tag(*tag);
+                    m.set_tag(tag);
                     m.call_poll();
-                    m.jump(*back);
+                    m.jump(back);
                 }
                 Stub::Panic {
                     label,
@@ -1073,17 +1083,17 @@ impl FnGen {
                     pos,
                     unw,
                 } => {
-                    m.bind(*label);
-                    m.set_tag(if self.g.p.own && *unw >= 0 {
-                        *unw + 1
+                    let (label, ms, pos, unw) = (*label, msg.clone(), *pos, *unw);
+                    m.bind(label);
+                    m.set_tag(if self.g.p.own && unw >= 0 {
+                        unw + 1
                     } else {
                         -1
                     });
-                    if self.g.dwarf && *pos > 0 {
-                        self.note_line(*pos);
+                    if self.g.dwarf && pos > 0 {
+                        self.note_line(pos);
                     }
-                    let ms = msg.clone();
-                    self.call_panic(ms.as_str(), *pos);
+                    self.call_panic(ms.as_str(), pos);
                 }
             }
             k += 1;
@@ -1098,7 +1108,7 @@ impl FnGen {
     /// the call (the unwinder's), then calls std's unwind_resume, which
     /// unwinds on from this frame's caller.
     pub(crate) fn emit_pads(&mut self) {
-        let m = self.m;
+        let mut m = self.m;
         let mf = self.f;
         self.unw_pads = Vec::new();
         let resume = match self.g.p.runtime.get(&"unwind_resume".to_string()) {
@@ -1128,11 +1138,11 @@ impl FnGen {
                     // (Through the pointer in the local, drop glue's, or in
                     // a field of it, an async block's future in its Pin.)
                     Some(k) => {
-                        let pre = &mir::Place {
+                        let pre = mir::Place {
                             local: d.place.local,
                             proj: d.place.proj[..k].to_vec(),
                         };
-                        let poff = self.place_off(pre);
+                        let poff = self.place_off(&pre);
                         m.load(8, V1, FP, poff);
                         m.add_imm(V1, off);
                     }
@@ -1142,7 +1152,10 @@ impl FnGen {
                 m.mov_imm(LOC, 0);
                 m.mov_imm(RET, 0);
                 m.mov_imm(CTX, 0);
-                let tg = self.g.p.site_target(self.inst, d.glue.unwrap().constant());
+                let tg = self
+                    .g
+                    .p
+                    .site_target(self.inst, d.glue.as_ref().unwrap().constant());
                 m.call(&tg.inst.unwrap().grp().sym);
                 m.bind(skip);
             }

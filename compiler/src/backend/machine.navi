@@ -1,7 +1,12 @@
 //! The abstract machine the lowering emits to, and the runtime routines
 //! it makes (RtRoutines); each architecture implements both.
 
-use crate::obj::Reloc;
+use std::boxed::Box;
+
+use crate::{
+    arena::{Mut, alloc_mut},
+    obj::Reloc,
+};
 
 /// An abstract register. Each architecture maps them to physical
 /// registers; the lowering only relies on the roles below.
@@ -45,6 +50,7 @@ pub const GREG: Reg = 24;
 /// the plan is made (crate::codegen's rt_abi): reordering the runtime's
 /// fields cannot leave the code using another. The G's stack limit (guard)
 /// must stay its first word: prologues and polls compare with it there.
+#[derive(Copy, Clone)]
 pub struct RtAbi {
     pub g_nopreempt: i64,
     pub g_need: i64,
@@ -70,6 +76,24 @@ pub static mut RT_ABI: RtAbi = RtAbi {
     m_cb: 16,
     m_gsignal: 32,
 };
+
+/// Returns the current runtime ABI offsets.
+pub fn rt_abi() -> RtAbi {
+    unsafe { RT_ABI }
+}
+
+/// Sets the runtime ABI offsets from std::rt::sched layouts.
+pub fn set_rt_abi(abi: RtAbi) {
+    unsafe {
+        RT_ABI = abi;
+    }
+}
+
+/// Wraps an arena-allocated machine handle as a `Mut<Box<dyn Machine>>`.
+pub fn into_machine<M: Machine>(m: Mut<M>) -> Mut<Box<dyn Machine>> {
+    let b: Box<dyn Machine> = unsafe { Box::from_raw(m.as_ptr()) };
+    alloc_mut(b)
+}
 /// Registers the SSA backend allocates that calls clobber besides CTX,
 /// RET, LOC, RA and RM (arm64 x1-x7, also its argument registers).
 pub const A1: Reg = 25;

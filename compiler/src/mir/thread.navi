@@ -4,13 +4,16 @@
 //! copied into that predecessor, which then jumps to the arm directly. The
 //! payload then reaches the arm without a merge (and its facts with it).
 
-use crate::mir::*;
+use crate::{
+    arena::{Mut, alloc_mut},
+    mir::*,
+};
 
 // The most statements of a block copied into its predecessors.
 const MAX_STMTS: usize = 8;
 
 /// Threads f's jumps into switches on variants known in the predecessor.
-pub fn thread_jumps(f: &mut Func) -> bool {
+pub fn thread_jumps(mut f: Mut<Func>) -> bool {
     let mut changed = false;
     let n = f.blocks.len();
     // Predecessors that only jump (Goto) to each block.
@@ -31,7 +34,7 @@ pub fn thread_jumps(f: &mut Func) -> bool {
     while bi < n {
         let b = f.blocks[bi];
         bi += 1;
-        let (x, vals, targets, els) = match &b.term {
+        let (x, vals, targets, els) = match &b.r().term {
             Term::Switch {
                 x,
                 vals,
@@ -81,11 +84,11 @@ pub fn thread_jumps(f: &mut Func) -> bool {
             for st in b.stmts.iter() {
                 stmts.push(st.clone());
             }
-            f.blocks[*pp] = &mut Block {
+            f.blocks[*pp] = alloc_mut(Block {
                 stmts,
                 term: Term::Goto(target),
                 depth: p.depth,
-            };
+            });
             changed = true;
         }
     }

@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     resolve::Def,
     types::{self, TraitRef, Type},
 };
@@ -16,7 +17,7 @@ use crate::{
 /// root and its position there, its kind and name. A definition without a
 /// file (derived and generated items) is its parent's identity and its
 /// own kind and name.
-pub fn def_id(d: &Def) -> String {
+pub fn def_id(d: Mut<Def>) -> String {
     let mut b = String::new();
     match d.file {
         Some(f) => {
@@ -80,16 +81,16 @@ pub struct Canon {
     cache: HashMap<u32, String>,
 }
 
-pub fn new_canon() -> &mut Canon {
-    &mut Canon {
+pub fn new_canon() -> Mut<Canon> {
+    alloc_mut(Canon {
         cache: HashMap::new(),
-    }
+    })
 }
 
 impl Canon {
     /// A stable description of t (two types get the same one iff they are
     /// the same type).
-    pub fn ty(&mut self, t: &Type) -> String {
+    pub fn ty(&mut self, t: Ref<Type>) -> String {
         if let Some(s) = self.cache.get(&t.id) {
             return s.clone();
         }
@@ -98,7 +99,7 @@ impl Canon {
         s
     }
 
-    fn list(&mut self, b: &mut String, ts: &Vec<&Type>) {
+    fn list(&mut self, b: &mut String, ts: &Vec<Ref<Type>>) {
         b.push('<');
         for t in ts.iter() {
             b.push_str(self.ty(*t).as_str());
@@ -107,7 +108,7 @@ impl Canon {
         b.push('>');
     }
 
-    fn opt(&mut self, b: &mut String, t: Option<&Type>) {
+    fn opt(&mut self, b: &mut String, t: Option<Ref<Type>>) {
         match t {
             Some(x) => b.push_str(self.ty(x).as_str()),
             None => b.push('-'),
@@ -115,7 +116,7 @@ impl Canon {
     }
 
     /// A stable description of a trait reference.
-    pub fn trait_ref(&mut self, r: &TraitRef) -> String {
+    pub fn trait_ref(&mut self, r: Ref<TraitRef>) -> String {
         let mut b = String::new();
         b.push('T');
         match r.tdef {
@@ -135,7 +136,7 @@ impl Canon {
         short(b)
     }
 
-    fn ty_uncached(&mut self, t: &Type) -> String {
+    fn ty_uncached(&mut self, t: Ref<Type>) -> String {
         let mut b = String::new();
         match t.kind {
             types::K_BOOL => b.push_str("bool"),
@@ -253,7 +254,7 @@ pub fn symbol(prefix: &str, name: &str, what: &str) -> String {
 }
 
 /// Whether d is a definition (for def_id's users that hold an Option).
-pub fn def_id_opt(d: Option<&mut Def>) -> String {
+pub fn def_id_opt(d: Option<Mut<Def>>) -> String {
     match d {
         Some(x) => def_id(x),
         None => "-".to_string(),

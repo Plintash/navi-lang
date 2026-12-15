@@ -3,7 +3,12 @@
 //! own (navi compile-crate, as Go's compile: the compiler's state is one
 //! build's), -j at a time, each after those it depends on.
 
-use crate::{driver, resolve::CrateSpec, util};
+use crate::{
+    arena::{Ref, alloc},
+    driver,
+    resolve::CrateSpec,
+    util,
+};
 
 /// -j: how many things a build does at once (0: the default, what
 /// std::thread::available_parallelism says: NAVI_MAXPROCS or the CPUs).
@@ -14,7 +19,7 @@ pub fn jobs() -> usize {
         return JOBS;
     }
     match std::thread::available_parallelism() {
-        Ok(n) => n,
+        Ok(n) => n.get(),
         Err(_) => 1,
     }
 }
@@ -24,7 +29,7 @@ pub fn jobs() -> usize {
 // compile -c of at most 4: std is large, and compiled alone first.)
 fn compile_threads(k: usize) -> usize {
     let p = match std::thread::available_parallelism() {
-        Ok(n) => n,
+        Ok(n) => n.get(),
         Err(_) => 1,
     };
     if k <= 1 {
@@ -48,8 +53,8 @@ pub struct Job {
 /// the cache has not (split_keys' keys), and whether it compiled any. One
 /// that fails is left for the build to compile from its source, which
 /// reports its errors as always (those depending on it are left too).
-pub fn build_deps(specs: &Vec<&CrateSpec>) -> bool {
-    let mut jobs: Vec<&Job> = Vec::new();
+pub fn build_deps(specs: &Vec<Ref<CrateSpec>>) -> bool {
+    let mut jobs: Vec<Ref<Job>> = Vec::new();
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     plan(specs, &mut jobs, &mut seen);
     run(&jobs)
@@ -59,14 +64,14 @@ pub fn build_deps(specs: &Vec<&CrateSpec>) -> bool {
 /// compiled (split_keys' keys: run first), those seen (by key) once, each
 /// after those it needs.
 pub fn plan(
-    specs: &Vec<&CrateSpec>,
-    jobs: &mut Vec<&Job>,
+    specs: &Vec<Ref<CrateSpec>>,
+    jobs: &mut Vec<Ref<Job>>,
     seen: &mut std::collections::HashMap<String, bool>,
 ) {
     if specs.len() < 2 || crate::dflags::on("checkstd") {
         return;
     }
-    let mut by_name: std::collections::HashMap<String, &CrateSpec> =
+    let mut by_name: std::collections::HashMap<String, Ref<CrateSpec>> =
         std::collections::HashMap::new();
     for s in specs.iter() {
         by_name.insert(s.name.clone(), *s);
@@ -97,21 +102,21 @@ pub fn plan(
             }
         }
         // Its specs: what it depends on (each after its own), then it.
-        let mut cs: Vec<&CrateSpec> = Vec::new();
+        let mut cs: Vec<Ref<CrateSpec>> = Vec::new();
         for n in driver::deps_first(name.as_str(), deps_of).iter() {
             cs.push(by_name[n]);
         }
         cs.push(by_name[name]);
-        jobs.push(&Job {
+        jobs.push(alloc(Job {
             key: key.clone(),
             needs,
             text: driver::crate_specs_text(&cs, key.as_str()),
-        });
+        }));
     }
 }
 
 /// Compiles todo (plan's jobs), -j at a time; whether any compiled.
-pub fn run(todo: &Vec<&Job>) -> bool {
+pub fn run(todo: &Vec<Ref<Job>>) -> bool {
     if todo.len() == 0 {
         return false;
     }
@@ -143,7 +148,7 @@ pub fn run(todo: &Vec<&Job>) -> bool {
         }
         needs.push(ns);
     }
-    let (tx, rx) = std::sync::mpmc::channel::<(usize, bool, String)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, bool, String)>();
     let mut running = 0;
     let mut built = false;
     let limit = jobs();
@@ -187,8 +192,9 @@ pub fn run(todo: &Vec<&Job>) -> bool {
             state[i] = 1;
             running += 1;
             let me = me.clone();
+            let tx = tx.clone();
             let threads = compile_threads(at_once);
-            std::thread::spawn(|| {
+            std::thread::spawn(move || {
                 let (ok, text) = compile(me.as_str(), file.as_str(), out.as_str(), threads);
                 let _ = tx.send((i, ok, text));
             });
@@ -220,7 +226,7 @@ pub fn run(todo: &Vec<&Job>) -> bool {
 /// depend on that the cache has not, compiled once each before the paths
 /// are tested in processes of their own (which find them in the cache).
 pub fn prepare_tests(paths: &Vec<String>, package: &str) {
-    let mut jobs: Vec<&Job> = Vec::new();
+    let mut jobs: Vec<Ref<Job>> = Vec::new();
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for p in paths.iter() {
         // (A path that does not load is reported by its own process.)
@@ -238,10 +244,6 @@ pub fn prepare_tests(paths: &Vec<String>, package: &str) {
 // navi compile-crate file, its output (stdout and stderr) in out; whether
 // it compiled, and the output.
 fn compile(me: &str, file: &str, out: &str, threads: usize) -> (bool, String) {
-    let f = match std::fs::File::create(out) {
-        Ok(f) => f,
-        Err(_) => return (false, String::new()),
-    };
     let mut cmd = std::process::Command::new(me);
     cmd.arg("compile-crate").arg(file);
     if driver::timings() {
@@ -252,11 +254,16 @@ fn compile(me: &str, file: &str, out: &str, threads: usize) -> (bool, String) {
     }
     cmd.env("NAVI_MAXPROCS", `${threads}`.to_string().as_str());
     cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(f);
-    cmd.stderr(f);
-    let ok = match cmd.status() {
-        Ok(s) => s.success(),
-        Err(_) => false,
-    };
-    (ok, std::fs::read_to_string(out).unwrap_or(String::new()))
+    let res = std::task::block_on(async { cmd.output().await });
+    match res {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(o.stdout.as_slice()).into_owned();
+            text.push_str(String::from_utf8_lossy(o.stderr.as_slice()).as_ref());
+            if crate::dflags::on("keeptemps") {
+                let _ = std::fs::write(out, text.as_bytes());
+            }
+            (o.status.success(), text)
+        }
+        Err(_) => (false, String::new()),
+    }
 }

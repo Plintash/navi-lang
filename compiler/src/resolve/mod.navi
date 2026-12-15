@@ -8,9 +8,13 @@ pub mod expand;
 pub mod imports;
 pub mod load;
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     diag::{Error, Sink},
     syntax::{
         ast::*,
@@ -38,7 +42,7 @@ pub const DEF_EXTERN_STATIC: DefKind = 15;
 /// A lifetime parameter (made by the type checker, docs/ownership.md B3).
 pub const DEF_LIFETIME_PARAM: DefKind = 16;
 
-const DEF_KIND_NAMES: [&str; 17] = [
+const DEF_KIND_NAMES: [&'static str; 17] = [
     "module",
     "struct",
     "enum",
@@ -58,19 +62,19 @@ const DEF_KIND_NAMES: [&str; 17] = [
     "lifetime parameter",
 ];
 
-pub fn def_kind_name(k: DefKind) -> &str {
+pub fn def_kind_name(k: DefKind) -> &'static str {
     DEF_KIND_NAMES[k as usize]
 }
 
 /// The declaring AST node of a definition or local.
-#[derive(Clone)]
+#[derive(Copy, Clone)]
 pub enum Node {
     None,
     Item(Item),
-    Variant(&Variant),
-    Param(&GenericParam),
-    Expr(&Expr),
-    Type(&Type),
+    Variant(Ref<Variant>),
+    Param(Ref<GenericParam>),
+    Expr(Ref<Expr>),
+    Type(Ref<Type>),
 }
 
 impl Node {
@@ -92,7 +96,7 @@ impl Node {
         }
     }
 
-    pub fn fn_decl(&self) -> Option<&mut FnDecl> {
+    pub fn fn_decl(&self) -> Option<Mut<FnDecl>> {
         match self {
             Node::Item(Item::Fn(f)) => Some(*f),
             _ => None,
@@ -105,13 +109,13 @@ pub struct Def {
     pub id: u32,
     pub kind: DefKind,
     pub name: String,
-    pub krate: &mut Crate,
-    pub file: Option<&File>,
+    pub krate: Mut<Crate>,
+    pub file: Option<Ref<File>>,
     pub pos: Pos,
     pub node: Node,
-    pub parent: Option<&mut Def>,
+    pub parent: Option<Mut<Def>>,
     pub vis: Visibility,
-    pub module: Option<&mut Module>,
+    pub module: Option<Mut<Module>>,
     pub ctor: bool,
     // An extern function marked #[nonblocking] (on it or its extern block):
     // calls to it are not wrapped in enter_blocked/exit_blocked.
@@ -122,12 +126,12 @@ pub struct Def {
 }
 
 impl Def {
-    pub fn is(&self, other: &Def) -> bool {
+    pub fn is(&self, other: Mut<Def>) -> bool {
         self.id == other.id
     }
 }
 
-pub fn same_def(a: Option<&mut Def>, b: Option<&mut Def>) -> bool {
+pub fn same_def(a: Option<Mut<Def>>, b: Option<Mut<Def>>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => x.id == y.id,
         (None, None) => true,
@@ -145,9 +149,9 @@ pub const NS_COUNT: usize = 3;
 
 /// Where a definition or import can be named from: anywhere (pub) or
 /// inside a module and its descendants.
-#[derive(Clone)]
+#[derive(Copy, Clone)]
 pub struct Visibility {
-    pub restricted: Option<&mut Module>,
+    pub restricted: Option<Mut<Module>>,
 }
 
 pub fn public() -> Visibility {
@@ -155,7 +159,7 @@ pub fn public() -> Visibility {
 }
 
 impl Visibility {
-    pub fn accessible_from(&self, m: &Module) -> bool {
+    pub fn accessible_from(&self, m: Mut<Module>) -> bool {
         match self.restricted {
             None => true,
             Some(r) => m.is_descendant_of(r),
@@ -167,9 +171,9 @@ impl Visibility {
 /// anonymous scope of a block that declares items.
 pub struct Module {
     pub id: u32,
-    pub def: Option<&mut Def>,
-    pub krate: &mut Crate,
-    pub parent: Option<&mut Module>,
+    pub def: Option<Mut<Def>>,
+    pub krate: Mut<Crate>,
+    pub parent: Option<Mut<Module>>,
     pub name: String,
     pub anonymous: bool,
     pub is_enum: bool,
@@ -178,18 +182,18 @@ pub struct Module {
     /// Rust's): the directory of its file for a module of its own file,
     /// else (an inline module) dir.
     pub path_dir: String,
-    pub bindings: Vec<HashMap<String, &mut Binding>>,
-    pub globs: Vec<HashMap<String, Vec<&mut Binding>>>,
-    pub glob_srcs: Vec<&mut Import>,
-    pub children: Vec<&mut Module>,
-    pub file: Option<&File>,
+    pub bindings: Vec<HashMap<String, Mut<Binding>>>,
+    pub globs: Vec<HashMap<String, Vec<Mut<Binding>>>>,
+    pub glob_srcs: Vec<Mut<Import>>,
+    pub children: Vec<Mut<Module>>,
+    pub file: Option<Ref<File>>,
     pub items: Vec<Item>,
-    pub underscore_traits: Vec<&mut Def>,
+    pub underscore_traits: Vec<Mut<Def>>,
 }
 
-static mut NEXT_MODULE: u32 = 1;
+static NEXT_MODULE: AtomicUsize = AtomicUsize::new(1);
 
-pub fn new_module(c: &mut Crate, parent: Option<&mut Module>, name: &str) -> &mut Module {
+pub fn new_module(c: Mut<Crate>, parent: Option<Mut<Module>>, name: &str) -> Mut<Module> {
     let mut b = Vec::new();
     let mut g = Vec::new();
     let mut i = 0;
@@ -198,8 +202,8 @@ pub fn new_module(c: &mut Crate, parent: Option<&mut Module>, name: &str) -> &mu
         g.push(HashMap::new());
         i += 1;
     }
-    let m = &mut Module {
-        id: NEXT_MODULE,
+    let m = alloc_mut(Module {
+        id: NEXT_MODULE.fetch_add(1, Ordering::Relaxed) as u32,
         def: None,
         krate: c,
         parent,
@@ -215,16 +219,15 @@ pub fn new_module(c: &mut Crate, parent: Option<&mut Module>, name: &str) -> &mu
         file: None,
         items: Vec::new(),
         underscore_traits: Vec::new(),
-    };
-    NEXT_MODULE += 1;
-    if let Some(p) = parent {
+    });
+    if let Some(mut p) = parent {
         p.children.push(m);
     }
     m
 }
 
 impl Module {
-    pub fn is(&self, other: &Module) -> bool {
+    pub fn is(&self, other: Mut<Module>) -> bool {
         self.id == other.id
     }
 
@@ -242,7 +245,7 @@ impl Module {
         }
     }
 
-    pub fn is_descendant_of(&self, anc: &Module) -> bool {
+    pub fn is_descendant_of(&self, anc: Mut<Module>) -> bool {
         if self.id == anc.id {
             return true;
         }
@@ -257,8 +260,8 @@ impl Module {
     }
 
     /// m, or the closest enclosing non-block module.
-    pub fn nearest_named(&mut self) -> &mut Module {
-        let mut m = self;
+    pub fn nearest_named(&self) -> Mut<Module> {
+        let mut m = Mut::from_ref(self);
         while m.anonymous {
             m = m.parent.unwrap();
         }
@@ -267,7 +270,7 @@ impl Module {
 
     /// The binding of name in ns, ignoring visibility: an item or single
     /// import, else an unambiguous glob import.
-    pub fn lookup(&self, name: &str, ns: Namespace) -> Option<&mut Binding> {
+    pub fn lookup(&self, name: &str, ns: Namespace) -> Option<Mut<Binding>> {
         if let Some(b) = self.bindings[ns].get(&name.to_string()) {
             return Some(*b);
         }
@@ -289,10 +292,10 @@ impl Module {
     /// The traits whose methods can be called in m: traits named in m (and
     /// enclosing block scopes), imported with `as _`, or in the prelude.
     /// Sorted by definition id for a stable order.
-    pub fn traits_in_scope(&mut self) -> Vec<&mut Def> {
+    pub fn traits_in_scope(&self) -> Vec<Mut<Def>> {
         let mut seen: HashMap<u32, bool> = HashMap::new();
-        let mut out: Vec<&mut Def> = Vec::new();
-        let mut x: Option<&mut Module> = Some(self);
+        let mut out: Vec<Mut<Def>> = Vec::new();
+        let mut x: Option<Mut<Module>> = Some(Mut::from_ref(self));
         while let Some(m) = x {
             add_module_traits(m, &mut seen, &mut out);
             if !m.anonymous {
@@ -308,7 +311,7 @@ impl Module {
     }
 }
 
-fn add_module_traits(x: &Module, seen: &mut HashMap<u32, bool>, out: &mut Vec<&mut Def>) {
+fn add_module_traits(x: Mut<Module>, seen: &mut HashMap<u32, bool>, out: &mut Vec<Mut<Def>>) {
     for (_, b) in x.bindings[TYPE_NS].iter() {
         add_trait(b.res.def, seen, out);
     }
@@ -322,7 +325,7 @@ fn add_module_traits(x: &Module, seen: &mut HashMap<u32, bool>, out: &mut Vec<&m
     }
 }
 
-fn add_trait(d: Option<&mut Def>, seen: &mut HashMap<u32, bool>, out: &mut Vec<&mut Def>) {
+fn add_trait(d: Option<Mut<Def>>, seen: &mut HashMap<u32, bool>, out: &mut Vec<Mut<Def>>) {
     if let Some(def) = d {
         if def.kind == DEF_TRAIT && !seen.contains_key(&def.id) {
             seen.insert(def.id, true);
@@ -332,7 +335,7 @@ fn add_trait(d: Option<&mut Def>, seen: &mut HashMap<u32, bool>, out: &mut Vec<&
 }
 
 /// The module a definition is declared in.
-pub fn module_of(d: &Def) -> Option<&mut Module> {
+pub fn module_of(d: Mut<Def>) -> Option<Mut<Module>> {
     let mut x = d.parent;
     while let Some(p) = x {
         if p.kind == DEF_MOD {
@@ -352,14 +355,14 @@ pub fn module_of(d: &Def) -> Option<&mut Module> {
 pub struct Binding {
     pub res: Res,
     pub vis: Visibility,
-    pub import: Option<&mut Import>,
+    pub import: Option<Mut<Import>>,
 }
 
 /// One leaf of a use tree.
 pub struct Import {
-    pub module: &mut Module,
-    pub file: &File,
-    pub segs: Vec<&Name>,
+    pub module: Mut<Module>,
+    pub file: Ref<File>,
+    pub segs: Vec<Ref<Name>>,
     pub name: String,
     pub pos: Pos,
     pub glob: bool,
@@ -381,10 +384,10 @@ pub const RES_QUALIFIED: ResKind = 6;
 #[derive(Clone)]
 pub struct Res {
     pub kind: ResKind,
-    pub def: Option<&mut Def>,
-    pub local: Option<&mut Local>,
+    pub def: Option<Mut<Def>>,
+    pub local: Option<Mut<Local>>,
     pub prim: String,
-    pub rest: Vec<&PathSegment>,
+    pub rest: Vec<Ref<PathSegment>>,
 }
 
 pub fn res_err() -> Res {
@@ -396,7 +399,7 @@ pub fn res_err() -> Res {
         rest: Vec::new(),
     }
 }
-pub fn res_def(d: &mut Def) -> Res {
+pub fn res_def(d: Mut<Def>) -> Res {
     Res {
         kind: RES_DEF,
         def: Some(d),
@@ -405,7 +408,7 @@ pub fn res_def(d: &mut Def) -> Res {
         rest: Vec::new(),
     }
 }
-pub fn res_kind_def(kind: ResKind, d: &mut Def) -> Res {
+pub fn res_kind_def(kind: ResKind, d: Mut<Def>) -> Res {
     Res {
         kind,
         def: Some(d),
@@ -459,14 +462,14 @@ pub struct Crate {
     pub display: String,
     pub dir: String,
     pub fs_root: String,
-    pub root: Option<&mut Module>,
-    pub files: Vec<&SourceFile>,
-    pub deps: HashMap<String, &mut Crate>,
+    pub root: Option<Mut<Module>>,
+    pub files: Vec<Ref<SourceFile>>,
+    pub deps: HashMap<String, Mut<Crate>>,
     pub is_std: bool,
-    pub prelude: Option<&mut Module>,
+    pub prelude: Option<Mut<Module>>,
     /// Its files by path in the crate (what its export data holds,
     /// crate::navih).
-    pub sources: HashMap<String, &SourceFile>,
+    pub sources: HashMap<String, Ref<SourceFile>>,
     /// Its files came from its export data (crate::navih).
     pub preloaded: bool,
     /// It is checked and compiled with ownership semantics: its program's
@@ -485,20 +488,20 @@ impl Crate {
 
 /// The results of name resolution.
 pub struct Info {
-    pub crates: Vec<&mut Crate>,
-    pub defs: Vec<&mut Def>,
-    pub def_of: HashMap<u32, &mut Def>,
+    pub crates: Vec<Mut<Crate>>,
+    pub defs: Vec<Mut<Def>>,
+    pub def_of: HashMap<u32, Mut<Def>>,
     pub paths: HashMap<u32, Res>,
-    pub path_files: HashMap<u32, &File>,
-    pub bindings: HashMap<u32, &mut Local>,
+    pub path_files: HashMap<u32, Ref<File>>,
+    pub bindings: HashMap<u32, Mut<Local>>,
     pub pat_consts: HashMap<u32, Res>,
-    pub self_locals: HashMap<u32, &mut Local>,
+    pub self_locals: HashMap<u32, Mut<Local>>,
     pub labels: HashMap<u32, Node>,
     /// Each derive and attribute macro used (for navi lsp).
     pub macro_uses: Vec<expand::MacroUse>,
     /// The anonymous module of each block (by its expression's id) that
     /// declares items: the type checker finds the traits it imports there.
-    pub block_modules: HashMap<u32, &mut Module>,
+    pub block_modules: HashMap<u32, Mut<Module>>,
 }
 
 /// The #[cfg] settings.
@@ -511,36 +514,36 @@ pub struct Config {
 
 pub struct Resolver {
     pub cfg: Config,
-    pub info: &mut Info,
-    pub errs: &mut Sink,
-    pub crates: HashMap<String, &mut Crate>,
-    pub imports: Vec<&mut Import>,
+    pub info: Mut<Info>,
+    pub errs: Mut<Sink>,
+    pub crates: HashMap<String, Mut<Crate>>,
+    pub imports: Vec<Mut<Import>>,
     /// Set in a worker's copy (see resolve_all): definitions are kept in
     /// unit_defs, numbered later in order; bail is set for what only the
     /// resolver itself may do.
     pub par: bool,
     pub bail: bool,
-    pub unit_defs: Vec<&mut Def>,
+    pub unit_defs: Vec<Mut<Def>>,
     /// The crate cfg(test) holds in (the last, the one tested: as Rust's,
     /// its dependencies are compiled as always); "" if none. cfg.test says
     /// whether it holds in the crate being loaded.
     pub test_crate: String,
     /// The crates being resolved (derive macros' programs are built from
     /// them).
-    pub specs: Vec<&CrateSpec>,
+    pub specs: Vec<Ref<CrateSpec>>,
     /// The derives of the crate being loaded (expanded when it is).
-    pub derives: Vec<&mut expand::Pending>,
+    pub derives: Vec<Mut<expand::Pending>>,
     /// Derives that may be macros: expanded once imports are resolved.
-    pub pending: Vec<&mut expand::Pending>,
+    pub pending: Vec<Mut<expand::Pending>>,
     /// Items with attributes that may be attribute macros (docs/macros.md),
     /// looked up once imports are resolved.
-    pub attr_items: Vec<&mut expand::AttrItem>,
+    pub attr_items: Vec<Mut<expand::AttrItem>>,
     /// The functions extern "js" blocks declare (expand::check_js_decls).
-    pub js_decls: Vec<&mut expand::JsDecl>,
+    pub js_decls: Vec<Mut<expand::JsDecl>>,
 }
 
 impl Resolver {
-    pub fn errorf(&mut self, f: Option<&File>, pos: Pos, msg: String) {
+    pub fn errorf(&mut self, f: Option<Ref<File>>, pos: Pos, msg: String) {
         self.errs.errorf(f, pos, msg);
     }
 
@@ -550,7 +553,8 @@ impl Resolver {
     // (SourceFile::own_syntax).
     fn semantics(&mut self) {
         let mut own = false;
-        for c in self.info.crates.iter() {
+        let mut crates = self.info.crates.clone();
+        for c in crates.iter() {
             if c.files.len() == 0 {
                 continue;
             }
@@ -572,7 +576,6 @@ impl Resolver {
                 }
             }
         }
-        let mut crates = self.info.crates.clone();
         for c in crates.iter_mut() {
             c.ownership = own;
             if own {
@@ -594,27 +597,27 @@ impl Resolver {
         &mut self,
         kind: DefKind,
         name: &str,
-        file: Option<&File>,
+        file: Option<Ref<File>>,
         node: Node,
         pos: Pos,
-        parent: Option<&mut Def>,
-        c: &mut Crate,
-    ) -> &mut Def {
-        let d = &mut Def {
+        parent: Option<Mut<Def>>,
+        c: Mut<Crate>,
+    ) -> Mut<Def> {
+        let d = alloc_mut(Def {
             id: 0,
             kind,
             name: name.to_string(),
             krate: c,
             file,
             pos,
-            node: node.clone(),
+            node,
             parent,
             vis: public(),
             module: None,
             ctor: false,
             nonblocking: false,
             link: String::new(),
-        };
+        });
         if self.par {
             self.unit_defs.push(d);
             return d;
@@ -624,7 +627,7 @@ impl Resolver {
     }
 
     /// Numbers a definition and records it.
-    pub fn add_def(&mut self, d: &mut Def) {
+    pub fn add_def(&mut self, mut d: Mut<Def>) {
         d.id = self.info.defs.len() as u32;
         self.info.defs.push(d);
         if !d.node.is_none() {
@@ -640,21 +643,21 @@ impl Resolver {
         pos: Pos,
         is_mut: bool,
         fn_node: Node,
-    ) -> &mut Local {
-        &mut Local {
+    ) -> Mut<Local> {
+        alloc_mut(Local {
             id,
             name: name.to_string(),
             pos,
             is_mut,
             fn_node,
-        }
+        })
     }
 }
 
 /// Loads the given crates and resolves all names. The std crate must be
 /// among the specs (named "std"); every other crate depends on it.
-pub fn resolve(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut Info, Vec<Error>) {
-    let info = &mut Info {
+pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Error>) {
+    let info = alloc_mut(Info {
         crates: Vec::new(),
         defs: Vec::new(),
         def_of: HashMap::new(),
@@ -666,7 +669,7 @@ pub fn resolve(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut Info, Vec<Error>) 
         labels: HashMap::new(),
         macro_uses: Vec::new(),
         block_modules: HashMap::new(),
-    };
+    });
     let test_crate = if cfg.test && specs.len() > 0 {
         specs[specs.len() - 1].name.clone()
     } else {
@@ -694,7 +697,7 @@ pub fn resolve(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut Info, Vec<Error>) 
         } else {
             spec.dir.clone()
         };
-        let c = &mut Crate {
+        let c = alloc_mut(Crate {
             name: spec.name.clone(),
             display: spec.display.clone(),
             dir,
@@ -707,7 +710,7 @@ pub fn resolve(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut Info, Vec<Error>) 
             sources: HashMap::new(),
             preloaded: false,
             ownership: false,
-        };
+        });
         r.crates.insert(spec.name.clone(), c);
         r.info.crates.push(c);
         r.cfg.test = r.test_crate == spec.name;
@@ -717,7 +720,7 @@ pub fn resolve(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut Info, Vec<Error>) 
     let std = r.crates.get(&"std".to_string()).map(|c| *c);
     r.semantics();
     for spec in specs.iter() {
-        let c = r.crates[&spec.name];
+        let mut c = r.crates[&spec.name];
         // A dependency is "alias=crate" (the name the crate uses for it), or
         // a crate's name.
         for d in spec.deps.iter() {
@@ -725,9 +728,9 @@ pub fn resolve(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut Info, Vec<Error>) 
                 Some((a, n)) => (a.to_string(), n.to_string()),
                 None => (d.clone(), d.clone()),
             };
-            match r.crates.get(&name) {
+            match r.crates.get(&name).map(|dc| *dc) {
                 Some(dc) => {
-                    c.deps.insert(alias, *dc);
+                    c.deps.insert(alias, dc);
                 }
                 None => {
                     r.errorf(None, 0, `crate ${spec.name}: unknown dependency ${crate::util::quote(name.as_str())}`.to_string());
@@ -771,21 +774,22 @@ pub fn resolve(cfg: Config, specs: &Vec<&CrateSpec>) -> (&mut Info, Vec<Error>) 
 /// it), else a crate's root, else the prelude; then through modules (each
 /// name a type's or else a value's). It stops at the first name that is
 /// not in a module (a member of a type: a variant, a method), at rest.
+#[derive(Copy, Clone)]
 pub struct PathEnd {
     /// The definition reached (none: a module only).
-    pub def: Option<&mut Def>,
-    pub module: Option<&mut Module>,
+    pub def: Option<Mut<Def>>,
+    pub module: Option<Mut<Module>>,
     /// The index of the first segment not looked up (segs.len(): all).
     pub rest: usize,
 }
 
 /// See PathEnd; none if a name is not found.
-pub fn lookup_path(crates: &Vec<&mut Crate>, m: &mut Module, segs: &Vec<&str>) -> Option<PathEnd> {
+pub fn lookup_path(crates: &Vec<Mut<Crate>>, m: Mut<Module>, segs: &Vec<&str>) -> Option<PathEnd> {
     if segs.len() == 0 {
         return None;
     }
-    let mut cur: Option<&mut Def> = None;
-    let mut cur_mod: Option<&mut Module> = None;
+    let mut cur: Option<Mut<Def>> = None;
+    let mut cur_mod: Option<Mut<Module>> = None;
     let mut i = 1;
     let first = segs[0];
     if first == "" {
@@ -851,7 +855,7 @@ pub fn lookup_path(crates: &Vec<&mut Crate>, m: &mut Module, segs: &Vec<&str>) -
 
 /// A crate's root by name, as seen from module m: its own, a dependency's,
 /// std's.
-pub fn crate_root(crates: &Vec<&mut Crate>, m: &Module, name: &str) -> Option<&mut Module> {
+pub fn crate_root(crates: &Vec<Mut<Crate>>, m: Mut<Module>, name: &str) -> Option<Mut<Module>> {
     if m.krate.name == name {
         return m.krate.root;
     }
@@ -868,8 +872,8 @@ pub fn crate_root(crates: &Vec<&mut Crate>, m: &Module, name: &str) -> Option<&m
 
 // Name in module m or the block modules around it, then the prelude (a
 // type's name first).
-fn lookup_scoped(m: &mut Module, name: &str) -> Option<&mut Def> {
-    let mut x: Option<&mut Module> = Some(m);
+fn lookup_scoped(m: Mut<Module>, name: &str) -> Option<Mut<Def>> {
+    let mut x: Option<Mut<Module>> = Some(m);
     while let Some(mm) = x {
         for ns in [TYPE_NS, VALUE_NS].iter() {
             if let Some(b) = mm.lookup(name, *ns) {
@@ -897,7 +901,7 @@ fn lookup_scoped(m: &mut Module, name: &str) -> Option<&mut Def> {
 
 /// std's item at path ("rt::native::copy"): modules on the way, the last
 /// name in namespace ns.
-pub fn std_item(crates: &Vec<&mut Crate>, path: &str, ns: Namespace) -> Option<&mut Def> {
+pub fn std_item(crates: &Vec<Mut<Crate>>, path: &str, ns: Namespace) -> Option<Mut<Def>> {
     for c in crates.iter() {
         if !c.is_std {
             continue;

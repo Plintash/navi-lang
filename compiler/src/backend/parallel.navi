@@ -6,12 +6,18 @@
 //! (emit_func): merge alone names strings, locations and C symbols.
 
 use std::{
+    boxed::Box,
     collections::HashMap,
-    sync::mpmc::{Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Sender, channel},
+    },
     thread,
 };
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     backend::{lower::*, machine::*},
     codegen::Group,
     layout,
@@ -51,12 +57,12 @@ pub(crate) struct FuncOut {
     code: Vec<u8>,
     relocs: Vec<OutReloc>,
     /// (offset in code, file, line, inlined call) when recording DWARF.
-    lines: Vec<(u64, &File, u32, i64)>,
+    lines: Vec<(u64, Ref<File>, u32, i64)>,
     /// The calls inlined into it (function, parent, file, line).
-    inl: Vec<(String, i64, &File, u32)>,
+    inl: Vec<(String, i64, Ref<File>, u32)>,
     /// The stack map (see stack_meta), with the calls' masks.
     meta: Vec<u64>,
-    file: Option<&File>,
+    file: Option<Ref<File>>,
     strs: Vec<Vec<u8>>,
     locs: Vec<LocData>,
     undef: Vec<String>,
@@ -68,8 +74,8 @@ pub(crate) struct FuncOut {
 
 /// A function to lower, in the order of the object.
 pub(crate) struct Job {
-    pub(crate) grp: &mut Group,
-    pub(crate) f: &mut Func,
+    pub(crate) grp: Mut<Group>,
+    pub(crate) f: Mut<Func>,
     pub(crate) sym: String,
 }
 
@@ -102,22 +108,22 @@ pub(crate) const CHUNK: usize = 4;
 
 // Lowers jobs, CHUNK at a time, until none is left.
 pub(crate) fn run_jobs(
-    w: &mut Gen,
-    jobs: &mut Vec<Job>,
-    order: &Vec<usize>,
-    next: &std::sync::atomic::AtomicUsize,
-    tx: Sender<Vec<(usize, &mut FuncOut)>>,
+    mut w: Mut<Gen>,
+    jobs: Ref<Vec<Job>>,
+    order: Ref<Vec<usize>>,
+    next: Arc<AtomicUsize>,
+    tx: Sender<Vec<(usize, Mut<FuncOut>)>>,
 ) {
     loop {
-        let start = next.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+        let start = next.fetch_add(CHUNK, Ordering::Relaxed);
         if start >= jobs.len() {
             return;
         }
         let mut k = start;
-        let mut done: Vec<(usize, &mut FuncOut)> = Vec::new();
+        let mut done: Vec<(usize, Mut<FuncOut>)> = Vec::new();
         while k < start + CHUNK && k < jobs.len() {
             let j = order[k];
-            let job = &mut jobs[j];
+            let job = &jobs[j];
             done.push((j, w.gen_func(job.grp, job.f, job.sym.clone())));
             k += 1;
         }
@@ -152,7 +158,7 @@ fn job_order(jobs: &Vec<Job>) -> Vec<usize> {
     order
 }
 
-fn collect_closures(f: &Func, todo: &mut Vec<&mut Func>) {
+fn collect_closures(f: Mut<Func>, todo: &mut Vec<Mut<Func>>) {
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
             if let Stmt::Assign { rv, .. } = s {
@@ -194,7 +200,7 @@ impl Gen {
             if grp.external {
                 continue;
             }
-            let mut todo: Vec<&mut Func> = Vec::new();
+            let mut todo: Vec<Mut<Func>> = Vec::new();
             // (Ownership semantics: closures are instances of their own.)
             if !p.own {
                 collect_closures(grp.rep.func, &mut todo);
@@ -243,39 +249,45 @@ impl Gen {
     pub(crate) fn lower_all(
         &mut self,
         jobs: &mut Vec<Job>,
-        new_m: &mut dyn FnMut() -> &mut dyn Machine,
+        new_m: &mut dyn FnMut() -> Mut<Box<dyn Machine>>,
     ) {
-        let p = self.p;
+        let mut p = self.p;
         let mut nw = match thread::available_parallelism() {
-            Ok(n) => n,
+            Ok(n) => n.get(),
             Err(_) => 1,
         };
         if nw > jobs.len() / CHUNK {
             nw = jobs.len() / CHUNK;
         }
-        let next = &std::sync::atomic::AtomicUsize::new(0);
+        let next = Arc::new(AtomicUsize::new(0));
         let order = job_order(jobs);
         // Functions are placed in the order they are taken, each as soon as
         // it is done (while the workers lower the rest).
         let ids = self.o.ids.clone();
-        let (tx, rx) = channel::<Vec<(usize, &mut FuncOut)>>();
+        let (tx, rx) = channel::<Vec<(usize, Mut<FuncOut>)>>();
         let mut hs = Vec::new();
         if nw > 1 {
             p.info.ctx.enter_threads();
         }
+        let jobs_ref = Ref::from_ref(jobs);
+        let order_ref = Ref::from_ref(&order);
         let mut k = 0;
         while k < nw || k == 0 {
-            let w = self.worker_gen(new_m(), ids);
+            let w = self.worker_gen(new_m(), ids.clone());
             if nw <= 1 {
-                run_jobs(w, jobs, &order, next, tx);
+                run_jobs(w, jobs_ref, order_ref, next.clone(), tx.clone());
             } else {
-                hs.push(thread::spawn(|| run_jobs(w, jobs, &order, next, tx)));
+                let next_c = next.clone();
+                let tx_c = tx.clone();
+                hs.push(thread::spawn(move || {
+                    run_jobs(w, jobs_ref, order_ref, next_c, tx_c);
+                }));
             }
             k += 1;
         }
         // The start of the text (the stack map table counts from it).
         self.o.define("_navi_text0", obj::TEXT, 4, false);
-        let mut outs: Vec<Option<&mut FuncOut>> = Vec::new();
+        let mut outs: Vec<Option<Mut<FuncOut>>> = Vec::new();
         for _ in jobs.iter() {
             outs.push(None);
         }
@@ -288,8 +300,8 @@ impl Gen {
             self.merge(outs[*j].unwrap());
             outs[*j] = None;
         }
-        for h in hs.iter() {
-            h.join().unwrap();
+        for h in hs.into_iter() {
+            let _ = h.join();
         }
         if nw > 1 {
             p.info.ctx.leave_threads();
@@ -300,10 +312,10 @@ impl Gen {
     /// the closure symbols, read only).
     pub(crate) fn worker_gen(
         &mut self,
-        m: &mut dyn Machine,
+        m: Mut<Box<dyn Machine>>,
         ids: HashMap<String, u32>,
-    ) -> &mut Gen {
-        let w = new_gen(
+    ) -> Mut<Gen> {
+        let mut w = new_gen(
             self.p,
             m,
             self.tgt.clone(),
@@ -314,8 +326,8 @@ impl Gen {
         // Its own layouts (the type context and the type checker's queries
         // are safe to share while ctx.shared() is set).
         w.lay = layout::new_computer(self.p.info);
-        w.statics = self.statics;
-        w.closure = self.closure;
+        w.statics = self.statics.clone();
+        w.closure = self.closure.clone();
         // The symbol numbers before any function is placed (the main
         // thread numbers more while the workers run).
         w.main_ids = ids;
@@ -324,7 +336,7 @@ impl Gen {
 
     /// Places a function in the text section: a worker's in the order of
     /// the object, the main thread's when made.
-    pub(crate) fn merge(&mut self, out: &mut FuncOut) {
+    pub(crate) fn merge(&mut self, out: Mut<FuncOut>) {
         for e in out.errs.iter() {
             self.errorf(e.clone());
         }
@@ -431,7 +443,7 @@ impl Gen {
     /// The machine's current function, to be placed by merge (global:
     /// whether sym is global), with what making it named (strings,
     /// locations, C symbols) and the errors since the last one.
-    pub(crate) fn func_out(&mut self, sym: &str, global: bool) -> &mut FuncOut {
+    pub(crate) fn func_out(&mut self, sym: &str, global: bool) -> Mut<FuncOut> {
         let c = self.m.finish();
         let name = if self.cur_name.len() > 0 {
             self.cur_name.clone()
@@ -440,7 +452,7 @@ impl Gen {
         };
         // (The names are shared with the machine's relocations.)
         let mut relocs: Vec<OutReloc> = Vec::with_capacity(c.relocs.len());
-        for r in c.relocs.iter() {
+        for r in c.relocs.into_iter() {
             let (ph, ix) = placeholder_index(&r.sym);
             if ph > 0 {
                 relocs.push(OutReloc {
@@ -471,8 +483,7 @@ impl Gen {
         self.cur_reg_off = 0;
         let c_off = self.cur_c_off;
         self.cur_c_off = -1;
-        let errs = self.errs;
-        let out = &mut FuncOut {
+        let mut out = alloc_mut(FuncOut {
             sym: sym.to_string(),
             global,
             frame: c.frame,
@@ -485,13 +496,13 @@ impl Gen {
             inl: Vec::new(),
             meta,
             file: self.cur_file,
-            strs: self.fstrs,
-            locs: self.flocs,
-            undef: self.fundef,
-            libs: self.flibs,
-            errs,
+            strs: std::mem::take(&mut self.fstrs),
+            locs: std::mem::take(&mut self.flocs),
+            undef: std::mem::take(&mut self.fundef),
+            libs: std::mem::take(&mut self.flibs),
+            errs: std::mem::take(&mut self.errs),
             failed: false,
-        };
+        });
         if c.err.len() > 0 {
             out.errs.push(`${sym}: ${c.err}`.to_string());
             out.failed = true;
@@ -508,14 +519,9 @@ impl Gen {
         self.cur_inl = Vec::new();
         self.cur_file = None;
         self.cur_name = String::new();
-        self.fstrs = Vec::new();
         self.fstr_ix = HashMap::new();
-        self.flocs = Vec::new();
         self.floc_ix = HashMap::new();
         self.floc_pos = HashMap::new();
-        self.fundef = Vec::new();
-        self.flibs = Vec::new();
-        self.errs = Vec::new();
         out
     }
 

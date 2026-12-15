@@ -10,6 +10,7 @@
 //! it, as an associated constant's is.
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     mir::{build::*, *},
     resolve::{self, Def},
     syntax::{
@@ -21,7 +22,7 @@ use crate::{
 
 impl Builder {
     /// Whether &x (shared) borrows a promoted constant.
-    pub fn promotable_ref(&mut self, x: &Expr) -> bool {
+    pub fn promotable_ref(&mut self, x: Ref<Expr>) -> bool {
         if !self.own {
             return false;
         }
@@ -37,8 +38,8 @@ impl Builder {
     }
 
     // Whether x is a constant expression (see the module's comment).
-    fn promotable(&mut self, x: &Expr) -> bool {
-        match &x.kind {
+    fn promotable(&mut self, x: Ref<Expr>) -> bool {
+        match &x.r().kind {
             ExprKind::Lit { .. } => true,
             ExprKind::Paren { x: inner, .. } => self.promotable(*inner),
             ExprKind::Unary { op, x: inner, .. } => {
@@ -121,14 +122,14 @@ impl Builder {
 
     /// &x (promotable_ref) into dest: x's value a body of its own, the
     /// static it initializes borrowed.
-    pub fn promote(&mut self, x: &Expr, dest: Place) {
+    pub fn promote(&mut self, x: Ref<Expr>, dest: Place) {
         let t = self.type_of(x);
         let name = `${self.fn_.name}::{promoted#${self.p.closure_base + self.p.closures.len()}}`
             .to_string();
-        let f = new_func(name, None, None, self.fn_.file);
+        let mut f = new_func(name, None, None, self.fn_.file);
         f.promoted = true;
         self.p.closures.push(f);
-        let child = &mut Builder {
+        let mut child = Builder {
             p: self.p,
             info: self.info,
             body: self.body,
@@ -141,8 +142,8 @@ impl Builder {
             ldepth: 0,
             defer_scopes: Vec::new(),
             closure_node: None,
-            closure_caps: self.closure_caps,
-            defer_closures: self.defer_closures,
+            closure_caps: self.closure_caps.clone(),
+            defer_closures: self.defer_closures.clone(),
             or_bound: None,
             own: true,
             drops: Vec::new(),
@@ -164,21 +165,21 @@ impl Builder {
         child.drops.pop();
         finish_func(self.p, f);
         let rt = self.ctx().reference(false, t);
-        let c = cnst(C_STATIC, Some(rt));
-        c.fn_ref = Some(&FnRef {
+        let mut c = cnst(C_STATIC, Some(rt));
+        c.fn_ref = Some(alloc(FnRef {
             def: Some(self.body.owner),
             args: Vec::new(),
             self_ty: None,
             closure: None,
             ctor: false,
             inst: Some(f),
-        });
-        self.assign(dest, Rvalue::Use(const_op(c)));
+        }));
+        self.assign(dest, Rvalue::Use(const_op(c.as_ref())));
     }
 }
 
 // Whether t is a number, bool or char (whose operators are builtin).
-fn scalar(t: &Type) -> bool {
+fn scalar(t: Ref<Type>) -> bool {
     t.kind == types::K_INT
         || t.kind == types::K_FLOAT
         || t.kind == types::K_BOOL
@@ -187,7 +188,11 @@ fn scalar(t: &Type) -> bool {
 
 // Whether a value of type t has an UnsafeCell in it (not behind a
 // reference): it may change through a shared reference.
-fn has_cell(info: &mut Info, t: &Type, seen: &mut std::collections::HashMap<u32, bool>) -> bool {
+fn has_cell(
+    info: Mut<Info>,
+    t: Ref<Type>,
+    seen: &mut std::collections::HashMap<u32, bool>,
+) -> bool {
     if seen.contains_key(&t.id) {
         return false;
     }
@@ -196,7 +201,7 @@ fn has_cell(info: &mut Info, t: &Type, seen: &mut std::collections::HashMap<u32,
         types::K_TUPLE => t.elems.iter().any(|e| has_cell(info, *e, seen)),
         types::K_ARRAY => has_cell(info, t.el(), seen),
         types::K_ADT => {
-            let d: &Def = t.d();
+            let d: Mut<Def> = t.d();
             if d.krate.is_std && d.name == "UnsafeCell" {
                 return true;
             }

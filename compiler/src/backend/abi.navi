@@ -17,6 +17,7 @@
 //! a result of up to TargetInfo.ret_regs words back in V1, V2.
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     backend::{fngen::FnGen, lower::round8, machine::*},
     codegen, layout,
     mir::{self, Operand},
@@ -60,7 +61,7 @@ fn of(kind: u8, t0: Ty, t1: Ty) -> Class {
 
 /// t's class: scalars one word, fat pointers, closures, fn values and
 /// 128-bit integers two, other types of a size in memory.
-pub fn class(fg: &mut FnGen, t: &Type) -> Class {
+pub fn class(fg: &mut FnGen, t: Ref<Type>) -> Class {
     match t.kind {
         types::K_NEVER => of(C_NONE, ssa::T_VOID, ssa::T_VOID),
         types::K_INT => {
@@ -144,7 +145,7 @@ pub struct Param {
 /// callee's receiver).
 /// Callers and callees agree (classes are the same for every type of a
 /// shape).
-pub fn params(fg: &mut FnGen, ts: &Vec<&Type>, regs: bool, thin_first: bool) -> Vec<Param> {
+pub fn params(fg: &mut FnGen, ts: &Vec<Ref<Type>>, regs: bool, thin_first: bool) -> Vec<Param> {
     let n = if regs {
         fg.g.ti.arg_regs.len() as i64
     } else {
@@ -184,7 +185,7 @@ pub fn params(fg: &mut FnGen, ts: &Vec<&Type>, regs: bool, thin_first: bool) -> 
 /// buffer): a value of one or two words, or an aggregate of up to
 /// TargetInfo.ret_regs words as its words in memory (the last one of 1, 2,
 /// 4 or 8 bytes), each a pointer or not as its words in memory are.
-pub fn ret_words(fg: &mut FnGen, t: &Type) -> i64 {
+pub fn ret_words(fg: &mut FnGen, t: Ref<Type>) -> i64 {
     let nr = fg.g.ti.ret_regs;
     if nr == 0 {
         return 0;
@@ -226,7 +227,7 @@ pub fn empty_sig() -> Sig {
 /// The signature of the function fg makes (its locals' types known).
 pub fn sig(fg: &mut FnGen) -> Sig {
     let f = fg.f;
-    let mut ts: Vec<&Type> = Vec::new();
+    let mut ts: Vec<Ref<Type>> = Vec::new();
     let mut l = fg.first_arg();
     while l <= f.nargs {
         ts.push(fg.ltypes[l]);
@@ -313,7 +314,7 @@ pub struct CallDesc {
     /// else its size; a narrow integer result zero-extended from ext bytes
     /// (C leaves the rest of the register undefined).
     pub cargs: Vec<CArg>,
-    pub c_def: Option<&Def>,
+    pub c_def: Option<Mut<Def>>,
     pub sys: bool,
     pub float_ret: bool,
     pub f64_ret: bool,
@@ -327,8 +328,8 @@ pub struct CallDesc {
     pub out_ptrs: Vec<i64>,
 }
 
-fn new_desc(kind: u8) -> &mut CallDesc {
-    &mut CallDesc {
+fn new_desc(kind: u8) -> CallDesc {
+    CallDesc {
         kind,
         callee: of(C_NONE, ssa::T_VOID, ssa::T_VOID),
         args: Vec::new(),
@@ -355,9 +356,9 @@ pub fn call(
     fg: &mut FnGen,
     fn_op: &Operand,
     args: &Vec<Operand>,
-    site: Option<&mut codegen::Target>,
-    dt: &Type,
-) -> &mut CallDesc {
+    site: Option<Mut<codegen::Target>>,
+    dt: Ref<Type>,
+) -> Ref<CallDesc> {
     let kind = match site {
         None => K_CLOSURE,
         Some(t) => {
@@ -370,7 +371,7 @@ pub fn call(
             }
         }
     };
-    let d = new_desc(kind);
+    let mut d = new_desc(kind);
     match site {
         None => d.pass_loc = true,
         Some(t) => {
@@ -395,13 +396,12 @@ pub fn call(
             d.slots.push(slot(S_ENV, 0, 8));
         }
     }
-    let mut ts: Vec<&Type> = Vec::new();
+    let mut ts: Vec<Ref<Type>> = Vec::new();
     for a in args.iter() {
         ts.push(fg.operand_type(a));
     }
     let direct = kind == K_DIRECT;
     let ps = params(fg, &ts, direct, kind == K_VIRTUAL);
-    let aregs = &fg.g.ti.arg_regs;
     let mut i = 0;
     while i < ps.len() {
         let p = &ps[i];
@@ -419,7 +419,7 @@ pub fn call(
             let mut w = 0;
             while w < words {
                 let mut s = slot(S_REG, 0, 8);
-                s.reg = aregs[(p.reg + w) as usize];
+                s.reg = fg.g.ti.arg_regs[(p.reg + w) as usize];
                 d.slots.push(s);
                 // (Its word in the outgoing area stays reserved, the
                 // callee's to say: it stores the parameter there only
@@ -450,7 +450,7 @@ pub fn call(
     if direct {
         d.ret_words = ret_words(fg, dt);
     }
-    d
+    alloc(d)
 }
 
 // --- C calls
@@ -458,7 +458,7 @@ pub fn call(
 
 /// A C argument of type t (variadic: after the named ones, a float
 /// promoted to a double).
-pub fn c_arg(fg: &mut FnGen, t: &Type, variadic: bool) -> CArg {
+pub fn c_arg(fg: &mut FnGen, t: Ref<Type>, variadic: bool) -> CArg {
     if t.kind == types::K_FLOAT {
         let d = t.f64 || variadic;
         return CArg {
@@ -484,10 +484,10 @@ pub fn c_call(
     fg: &mut FnGen,
     fn_op: &Operand,
     args: &Vec<Operand>,
-    site: Option<&mut codegen::Target>,
-    dt: &Type,
-) -> &mut CallDesc {
-    let d = new_desc(K_C);
+    site: Option<Mut<codegen::Target>>,
+    dt: Ref<Type>,
+) -> Ref<CallDesc> {
+    let mut d = new_desc(K_C);
     // A variadic function's arguments after the named ones.
     let mut nfixed = -1i64;
     match site {
@@ -534,13 +534,13 @@ pub fn c_call(
     {
         d.ext = rsize;
     }
-    d
+    alloc(d)
 }
 
 /// A call of the runtime routine sym under the C ABI with args, each
 /// passed as an integer word, its result of ret bytes.
-pub fn c_routine(fg: &mut FnGen, sym: String, args: &Vec<Operand>, ret: i64) -> &mut CallDesc {
-    let d = new_desc(K_C);
+pub fn c_routine(fg: &mut FnGen, sym: String, args: &Vec<Operand>, ret: i64) -> Ref<CallDesc> {
+    let mut d = new_desc(K_C);
     d.sym = sym;
     d.ret_size = ret;
     let mut i = 0;
@@ -555,7 +555,7 @@ pub fn c_routine(fg: &mut FnGen, sym: String, args: &Vec<Operand>, ret: i64) -> 
         d.slots.push(slot(S_CWORD, (8 * i) as i64, 8));
         i += 1;
     }
-    d
+    alloc(d)
 }
 
 // --- Defer records
@@ -588,11 +588,11 @@ pub fn defer_record(
     fg: &mut FnGen,
     fn_op: &Operand,
     args: &Vec<Operand>,
-) -> Option<&mut DeferDesc> {
+) -> Option<Ref<DeferDesc>> {
     let mut virt = false;
     let mut method = 0i64;
     let mut dyn_key = String::new();
-    let mut ret_ty: Option<&Type> = None;
+    let mut ret_ty: Option<Ref<Type>> = None;
     if !fn_op.is_place() && fn_op.constant().kind == mir::C_FN {
         let t = fg.g.p.site_target(fg.inst, fn_op.constant());
         match t.kind {
@@ -659,7 +659,7 @@ pub fn defer_record(
             ret_size = rs;
         }
     }
-    Some(&mut DeferDesc {
+    Some(alloc(DeferDesc {
         virt,
         method,
         dyn_key,
@@ -668,5 +668,5 @@ pub fn defer_record(
         size: off,
         offs,
         ptrs,
-    })
+    }))
 }

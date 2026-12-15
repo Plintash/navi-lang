@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     derive::{DeriveRef, builtin_attrs},
     macros::{info, macro_decl},
     resolve::*,
@@ -48,7 +49,7 @@ pub static mut EXPANDED: Vec<(String, String, String)> = Vec::new();
 pub struct MacroUse {
     pub file: String,
     pub pos: Pos,
-    pub def: Option<&mut Def>,
+    pub def: Option<Mut<Def>>,
     pub what: String,
     pub code: String,
 }
@@ -58,10 +59,10 @@ pub struct MacroUse {
 /// taken by a derive in claims; else a function's, impl's or extern
 /// block's).
 pub struct AttrItem {
-    pub m: &mut Module,
-    pub file: &File,
+    pub m: Mut<Module>,
+    pub file: Ref<File>,
     pub it: Item,
-    pub attrs: Vec<&Attr>,
+    pub attrs: Vec<Ref<Attr>>,
     pub krate: String,
     pub strict: bool,
     pub claims: Vec<String>,
@@ -70,15 +71,15 @@ pub struct AttrItem {
 /// A function or type (type Name;, a unit struct) an extern "js" block
 /// declares, in module m.
 pub struct JsDecl {
-    pub m: &mut Module,
-    pub file: &File,
+    pub m: Mut<Module>,
+    pub file: Ref<File>,
     pub it: Item,
 }
 
 /// A struct's or enum's derives.
 pub struct Pending {
-    pub m: &mut Module,
-    pub file: &File,
+    pub m: Mut<Module>,
+    pub file: Ref<File>,
     pub it: Item,
     pub refs: Vec<DeriveRef>,
     /// The built-in derives expanded already.
@@ -140,7 +141,7 @@ const FN_ATTRS: [&str; 35] = [
     "conservative_frame",
 ];
 
-fn attr_name(a: &Attr) -> String {
+fn attr_name(a: Ref<Attr>) -> String {
     print::path(a.path)
 }
 
@@ -155,8 +156,8 @@ fn known(list: &[&str], name: &str) -> bool {
 
 // Each attribute of it the compiler does not read (with whether it is on
 // the type itself).
-fn odd_list(it: &Item) -> Vec<&Attr> {
-    let mut out: Vec<&Attr> = Vec::new();
+fn odd_list(it: &Item) -> Vec<Ref<Attr>> {
+    let mut out: Vec<Ref<Attr>> = Vec::new();
     let (attrs, fields, variants) = match it {
         Item::Struct(s) => (s.base.attrs.clone(), s.fields.clone(), Vec::new()),
         Item::Enum(e) => (e.base.attrs.clone(), Vec::new(), e.variants.clone()),
@@ -215,8 +216,8 @@ fn item_name(it: &Item) -> String {
 
 // The attributes of a struct or enum itself that the compiler does not
 // read.
-fn odd_type_attrs(it: &Item) -> Vec<&Attr> {
-    let mut out: Vec<&Attr> = Vec::new();
+fn odd_type_attrs(it: &Item) -> Vec<Ref<Attr>> {
+    let mut out: Vec<Ref<Attr>> = Vec::new();
     let attrs = match it {
         Item::Struct(s) => s.base.attrs.clone(),
         Item::Enum(e) => e.base.attrs.clone(),
@@ -231,8 +232,8 @@ fn odd_type_attrs(it: &Item) -> Vec<&Attr> {
 }
 
 // An attribute's path as a DeriveRef (macros are looked up alike).
-fn attr_ref(a: &Attr) -> DeriveRef {
-    let mut segs: Vec<&Name> = Vec::new();
+fn attr_ref(a: Ref<Attr>) -> DeriveRef {
+    let mut segs: Vec<Ref<Name>> = Vec::new();
     for sg in a.path.segments.iter() {
         segs.push(sg.name);
     }
@@ -242,11 +243,11 @@ fn attr_ref(a: &Attr) -> DeriveRef {
 // A request to a macro program: a derive's, or an attribute macro's
 // (attr: the attribute).
 struct Req {
-    p: &mut Pending,
+    p: Mut<Pending>,
     name: String,
     at: Pos,
-    def: Option<&mut Def>,
-    attr: Option<&Attr>,
+    def: Option<Mut<Def>>,
+    attr: Option<Ref<Attr>>,
 }
 
 // A macro crate's macros (name, function path, whether an attribute
@@ -254,7 +255,7 @@ struct Req {
 struct Group {
     krate: String,
     macros: Vec<(String, String, bool)>,
-    reqs: Vec<&mut Req>,
+    reqs: Vec<Mut<Req>>,
 }
 
 impl Group {
@@ -269,17 +270,17 @@ impl Group {
 }
 
 // The group of macro crate krate in groups (a new one if none).
-fn group_for(groups: &mut Vec<&mut Group>, krate: &str) -> &mut Group {
+fn group_for(groups: &mut Vec<Mut<Group>>, krate: &str) -> Mut<Group> {
     for g in groups.iter() {
         if g.krate == krate {
             return *g;
         }
     }
-    let g = &mut Group {
+    let g = alloc_mut(Group {
         krate: krate.to_string(),
         macros: Vec::new(),
         reqs: Vec::new(),
-    };
+    });
     groups.push(g);
     g
 }
@@ -294,7 +295,7 @@ impl Req {
         }
     }
 
-    fn kind(&self) -> &str {
+    fn kind(&self) -> &'static str {
         if self.attr.is_some() {
             "attribute macro"
         } else {
@@ -307,8 +308,7 @@ impl Resolver {
     /// Expands the derives of the crate just loaded: the built-in ones now,
     /// unless the module imports the name (expand_macros decides then).
     pub fn decide_derives(&mut self) {
-        let mut list = self.derives.clone();
-        self.derives = Vec::new();
+        let mut list = std::mem::take(&mut self.derives);
         for p in list.iter_mut() {
             let mut now: Vec<String> = Vec::new();
             let mut later: Vec<DeriveRef> = Vec::new();
@@ -329,7 +329,7 @@ impl Resolver {
             for r in p.refs.iter() {
                 let n = r.text();
                 if now.contains(&n) {
-                    self.use_of(p, r.last().pos, None, n.as_str(), code.clone());
+                    self.use_of(*p, r.last().pos, None, n.as_str(), code.clone());
                 }
             }
             p.done = now;
@@ -344,7 +344,14 @@ impl Resolver {
     }
 
     // Records a derive's use (MacroUse).
-    fn use_of(&mut self, p: &Pending, pos: Pos, def: Option<&mut Def>, name: &str, code: String) {
+    fn use_of(
+        &mut self,
+        p: Mut<Pending>,
+        pos: Pos,
+        def: Option<Mut<Def>>,
+        name: &str,
+        code: String,
+    ) {
         let what = `derive ${name} for ${type_name(&p.it)}`.to_string();
         self.info.macro_uses.push(MacroUse {
             file: p.file.name.clone(),
@@ -355,7 +362,7 @@ impl Resolver {
         });
     }
 
-    fn builtin_claims(&self, p: &Pending) -> Vec<String> {
+    fn builtin_claims(&self, p: Mut<Pending>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for n in p.done.iter() {
             for a in builtin_attrs(n.as_str()).iter() {
@@ -366,7 +373,7 @@ impl Resolver {
     }
 
     // Whether module m imports name (not by a glob).
-    fn imports_name(&self, m: &Module, name: &str) -> bool {
+    fn imports_name(&self, m: Mut<Module>, name: &str) -> bool {
         for imp in self.imports.iter() {
             if imp.module.id == m.id && !imp.glob && imp.name == name {
                 return true;
@@ -378,29 +385,29 @@ impl Resolver {
     // Reports the attributes of p's item that none of its derives take; if
     // the type itself has some, they may be attribute macros: all is
     // checked once those are found (expand_attr_items).
-    fn check_attrs(&mut self, p: &mut Pending, claims: &Vec<String>) {
-        let mut own: Vec<&Attr> = Vec::new();
+    fn check_attrs(&mut self, p: Mut<Pending>, claims: &Vec<String>) {
+        let mut own: Vec<Ref<Attr>> = Vec::new();
         for a in odd_type_attrs(&p.it).iter() {
             if !claims.contains(&attr_name(*a)) {
                 own.push(*a);
             }
         }
         if own.len() > 0 {
-            self.attr_items.push(&mut AttrItem {
+            self.attr_items.push(alloc_mut(AttrItem {
                 m: p.m,
                 file: p.file,
-                it: p.it.clone(),
+                it: p.it,
                 attrs: own,
                 krate: p.krate.clone(),
                 strict: true,
                 claims: claims.clone(),
-            });
+            }));
             return;
         }
         self.report_attrs(p.file, &p.it, claims);
     }
 
-    fn report_attrs(&mut self, file: &File, it: &Item, claims: &Vec<String>) {
+    fn report_attrs(&mut self, file: Ref<File>, it: &Item, claims: &Vec<String>) {
         let tn = type_name(it);
         let own = odd_type_attrs(it);
         for a in odd_list(it).iter() {
@@ -430,7 +437,7 @@ impl Resolver {
     /// #[global_allocator] static X: A: the functions the global allocator's
     /// intrinsics call (crate::mir::build::allocator_fn), A's GlobalAlloc
     /// methods on X (as Rust's expansion: __rg_alloc and the rest).
-    pub fn expand_global_allocator(&mut self, m: &mut Module, file: &File, it: &Item) {
+    pub fn expand_global_allocator(&mut self, m: Mut<Module>, file: Ref<File>, it: &Item) {
         let s = match it {
             Item::Static(s) => s,
             _ => return,
@@ -483,18 +490,18 @@ impl Resolver {
         }
         let what = `global_allocator ${x}`.to_string();
         let name = `${file.name}[${what}@${s.name.pos}]`.to_string();
-        let origin = &Origin {
+        let origin = alloc(Origin {
             file,
             at: a.path.pos(),
             spans: Vec::new(),
             what,
-        };
+        });
         let f = File::generated(name.as_str(), code, origin);
         let (sf, errs) = parser::parse_file(f);
         for d in errs.diags.iter() {
             self.errorf(Some(sf.file), d.pos, d.msg.clone());
         }
-        let mut files: HashMap<String, &SourceFile> = HashMap::new();
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
         for gi in sf.items.iter() {
             self.collect_item(m, sf.file, gi, &mut files);
         }
@@ -508,7 +515,7 @@ impl Resolver {
     /// fn f(arg0: A) -> impl Future<Output = T> { async move { let p = arg0;
     /// body } }: the arguments are moved into the future (dropped with it),
     /// their patterns matched when it first runs.
-    pub fn desugar_async_fn(&mut self, file: &File, fd: &mut FnDecl) {
+    pub fn desugar_async_fn(&mut self, file: Ref<File>, mut fd: Mut<FnDecl>) {
         if !fd.is_async {
             return;
         }
@@ -522,12 +529,12 @@ impl Resolver {
             None => {
                 let code = `fn __navi_async() -> impl ::std::future::Future<Output = ${ret}>;\n`
                     .to_string();
-                let origin = &Origin {
+                let origin = alloc(Origin {
                     file,
                     at: fd.name.pos,
                     spans: Vec::new(),
                     what: `async fn ${fd.name.value}`.to_string(),
-                };
+                });
                 let name = `${file.name}[async fn ${fd.name.value}@${fd.name.pos}]`.to_string();
                 let (sf, _) = parser::parse_file(File::generated(name.as_str(), code, origin));
                 if let Some(Item::Fn(g)) = sf.items.first() {
@@ -548,12 +555,12 @@ impl Resolver {
         let code = `fn __navi_async(${params.join(", ")}) -> impl ::std::future::Future<Output = ${ret}> { async move { ${lets.join(" ")} __navi_body } }\n`.to_string();
         let what = `async fn ${fd.name.value}`.to_string();
         let name = `${file.name}[${what}@${fd.name.pos}]`.to_string();
-        let origin = &Origin {
+        let origin = alloc(Origin {
             file,
             at: fd.name.pos,
             spans: Vec::new(),
             what,
-        };
+        });
         let f = File::generated(name.as_str(), code, origin);
         let (sf, errs) = parser::parse_file(f);
         for d in errs.diags.iter() {
@@ -564,48 +571,48 @@ impl Resolver {
             _ => return,
         };
         // The new parameters, of the old types.
-        let mut ps: Vec<&Param> = Vec::new();
+        let mut ps: Vec<Ref<Param>> = Vec::new();
         i = 0;
         while i < fd.params.len() {
-            ps.push(&Param {
+            ps.push(alloc(Param {
                 pat: g.params[i].pat,
                 ty: fd.params[i].ty,
-            });
+            }));
             i += 1;
         }
         // The lets' patterns are the old parameters'; the block ends with
         // the old body.
-        let outer = match &g.body.unwrap().kind {
+        let mut outer = match &g.body.unwrap().r().kind {
             ExprKind::Block(b) => *b,
             _ => return,
         };
         let tail = outer.tail.unwrap();
-        let (ab, ab_x, is_move) = match &tail.kind {
-            ExprKind::Async { body, is_move, .. } => match &body.kind {
+        let (mut ab, ab_x, is_move) = match &tail.r().kind {
+            ExprKind::Async { body, is_move, .. } => match &body.r().kind {
                 ExprKind::Block(b) => (*b, *body, *is_move),
                 _ => return,
             },
             _ => return,
         };
         // (The block is where the function is, for what is said of it.)
-        outer.tail = Some(&Expr {
+        outer.tail = Some(alloc(Expr {
             id: tail.id,
             kind: ExprKind::Async {
                 pos: fd.name.pos,
                 body: ab_x,
                 is_move,
             },
-        });
+        }));
         i = 0;
         while i < fd.params.len() {
-            if let Stmt::Let(l) = ab.stmts[i] {
-                ab.stmts[i] = &Stmt::Let(&LetStmt {
+            if let Stmt::Let(l) = ab.stmts[i].r() {
+                ab.stmts[i] = alloc(Stmt::Let(alloc(LetStmt {
                     pos: l.pos,
                     pat: fd.params[i].pat,
                     ty: l.ty,
                     init: l.init,
                     els: l.els,
-                });
+                })));
             }
             i += 1;
         }
@@ -616,11 +623,10 @@ impl Resolver {
         fd.is_async = false;
     }
 
-    pub fn expand_thread_local(&mut self, file: &File, it: &Item) {
+    pub fn expand_thread_local(&mut self, file: Ref<File>, it: &Item) {
         // (A copy of the item: its declaration, which it points to,
         // changed in place.)
-        let it2 = it.clone();
-        let s = match it2 {
+        let mut s = match *it {
             Item::Static(s) => s,
             _ => return,
         };
@@ -652,12 +658,12 @@ impl Resolver {
         let code = `static __navi_thread_local: ::std::thread::LocalKey<${print::ty(s.ty)}> = ::std::thread::LocalKey::new;\n`.to_string();
         let what = `thread_local ${s.name.value}`.to_string();
         let name = `${file.name}[${what}@${s.name.pos}]`.to_string();
-        let origin = &Origin {
+        let origin = alloc(Origin {
             file,
             at: a.path.pos(),
             spans: Vec::new(),
             what,
-        };
+        });
         let f = File::generated(name.as_str(), code, origin);
         let (sf, errs) = parser::parse_file(f);
         for d in errs.diags.iter() {
@@ -669,7 +675,7 @@ impl Resolver {
         };
         let id = crate::syntax::ast::next_id();
         crate::syntax::ast::set_next_id(id + 2);
-        let clo = &Expr {
+        let clo = alloc(Expr {
             id,
             kind: ExprKind::Closure {
                 pos: init.pos(),
@@ -679,22 +685,22 @@ impl Resolver {
                 result: Some(s.ty),
                 body: init,
             },
-        };
-        let mut args: Vec<&Expr> = Vec::new();
+        });
+        let mut args: Vec<Ref<Expr>> = Vec::new();
         args.push(clo);
-        let call = &Expr {
+        let call = alloc(Expr {
             id: id + 1,
             kind: ExprKind::Call {
                 fun: g.value.unwrap(),
                 lparen: init.pos(),
                 args,
             },
-        };
+        });
         s.ty = g.ty;
         s.value = Some(call);
     }
 
-    pub fn expand_register(&mut self, m: &mut Module, file: &File, it: &Item) {
+    pub fn expand_register(&mut self, m: Mut<Module>, file: Ref<File>, it: &Item) {
         let s = match it {
             Item::Static(s) => s,
             _ => return,
@@ -734,18 +740,18 @@ impl Resolver {
             spans.push((start, end, a.args[0].pos));
             let what = `register ${x}`.to_string();
             let name = `${file.name}[${what}@${s.name.pos}]`.to_string();
-            let origin = &Origin {
+            let origin = alloc(Origin {
                 file,
                 at: a.path.pos(),
                 spans,
                 what,
-            };
+            });
             let f = File::generated(name.as_str(), code, origin);
             let (sf, errs) = parser::parse_file(f);
             for d in errs.diags.iter() {
                 self.errorf(Some(sf.file), d.pos, d.msg.clone());
             }
-            let mut files: HashMap<String, &SourceFile> = HashMap::new();
+            let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
             for gi in sf.items.iter() {
                 self.collect_item(m, sf.file, gi, &mut files);
             }
@@ -755,7 +761,7 @@ impl Resolver {
     /// #[link_section = "name"] on a static (docs/macros.md): a string
     /// names the section, and the static's value is a string or byte string
     /// literal, whose bytes the program's section gets (link_sections).
-    pub fn check_link_section(&mut self, file: &File, it: &Item) {
+    pub fn check_link_section(&mut self, file: Ref<File>, it: &Item) {
         let s = match it {
             Item::Static(s) => s,
             _ => return,
@@ -783,8 +789,8 @@ impl Resolver {
 
     /// Notes the attributes of a function, impl or extern block that the
     /// compiler does not read: they may be attribute macros.
-    pub fn attr_macros_of(&mut self, m: &mut Module, file: &File, it: &Item) {
-        let mut odd: Vec<&Attr> = Vec::new();
+    pub fn attr_macros_of(&mut self, m: Mut<Module>, file: Ref<File>, it: &Item) {
+        let mut odd: Vec<Ref<Attr>> = Vec::new();
         for a in it.base().attrs.iter() {
             if !known(&FN_ATTRS, attr_name(*a).as_str()) {
                 odd.push(*a);
@@ -793,19 +799,19 @@ impl Resolver {
         if odd.len() == 0 {
             return;
         }
-        self.attr_items.push(&mut AttrItem {
+        self.attr_items.push(alloc_mut(AttrItem {
             m,
             file,
-            it: it.clone(),
+            it: *it,
             attrs: odd,
             krate: m.krate.name.clone(),
             strict: false,
             claims: Vec::new(),
-        });
+        }));
     }
 
     /// Finds the derive macro r names, as seen from m.
-    fn find_macro(&self, m: &mut Module, r: &DeriveRef) -> Option<&mut Def> {
+    fn find_macro(&self, m: Mut<Module>, r: &DeriveRef) -> Option<Mut<Def>> {
         let last = r.last();
         let res = if r.segs.len() == 1 {
             self.import_scope(m, last.value.as_str(), MACRO_NS)?
@@ -836,7 +842,8 @@ impl Resolver {
         let mut round = 0;
         while self.pending.len() > 0 || self.attr_items.len() > 0 {
             if round == 8 {
-                for p in self.pending.iter() {
+                let pend = self.pending.clone();
+                for p in pend.iter() {
                     self.errorf(
                         Some(p.file),
                         p.it.pos(),
@@ -844,7 +851,8 @@ impl Resolver {
                             .to_string(),
                     );
                 }
-                for a in self.attr_items.iter() {
+                let attrs = self.attr_items.clone();
+                for a in attrs.iter() {
                     self.errorf(
                         Some(a.file),
                         a.it.pos(),
@@ -926,9 +934,8 @@ impl Resolver {
     // One round of expand_macros: the derives and attribute macros found so
     // far.
     fn expand_round(&mut self) {
-        let mut list = self.pending.clone();
-        self.pending = Vec::new();
-        let mut groups: Vec<&mut Group> = Vec::new();
+        let mut list = std::mem::take(&mut self.pending);
+        let mut groups: Vec<Mut<Group>> = Vec::new();
         for p in list.iter_mut() {
             let mut claims = self.builtin_claims(*p);
             self.cfg.test = self.test_crate == p.krate;
@@ -992,15 +999,15 @@ impl Resolver {
                         continue;
                     }
                 };
-                let grp = group_for(&mut groups, d.krate.name.as_str());
+                let mut grp = group_for(&mut groups, d.krate.name.as_str());
                 grp.add(md.name.value.as_str(), path, false);
-                grp.reqs.push(&mut Req {
+                grp.reqs.push(alloc_mut(Req {
                     p: *p,
                     name: md.name.value.clone(),
                     at,
                     def: Some(d),
                     attr: None,
-                });
+                }));
             }
             self.check_attrs(*p, &claims);
         }
@@ -1013,20 +1020,19 @@ impl Resolver {
     // Looks up the attributes of the items in attr_items: those that are
     // attribute macros become requests in groups; a struct's or enum's that
     // are not, nor taken by a derive, are reported.
-    fn expand_attr_items(&mut self, groups: &mut Vec<&mut Group>) {
-        let mut items = self.attr_items.clone();
-        self.attr_items = Vec::new();
+    fn expand_attr_items(&mut self, groups: &mut Vec<Mut<Group>>) {
+        let mut items = std::mem::take(&mut self.attr_items);
         for ai in items.iter_mut() {
             let mut claims = ai.claims.clone();
             self.cfg.test = self.test_crate == ai.krate;
-            let p = &mut Pending {
+            let p = alloc_mut(Pending {
                 m: ai.m,
                 file: ai.file,
-                it: ai.it.clone(),
+                it: ai.it,
                 refs: Vec::new(),
                 done: Vec::new(),
                 krate: ai.krate.clone(),
-            };
+            });
             for a in ai.attrs.iter() {
                 let r = attr_ref(*a);
                 let n = r.text();
@@ -1094,15 +1100,15 @@ impl Resolver {
                         continue;
                     }
                 };
-                let grp = group_for(groups, d.krate.name.as_str());
+                let mut grp = group_for(groups, d.krate.name.as_str());
                 grp.add(md.name.value.as_str(), path, true);
-                grp.reqs.push(&mut Req {
+                grp.reqs.push(alloc_mut(Req {
                     p,
                     name: md.name.value.clone(),
                     at,
                     def: Some(d),
                     attr: Some(*a),
-                });
+                }));
             }
             if ai.strict {
                 self.report_attrs(ai.file, &ai.it, &claims);
@@ -1111,7 +1117,7 @@ impl Resolver {
     }
 
     // The path of macro function d from outside its crate, if public.
-    fn macro_path(&self, d: &Def) -> Option<String> {
+    fn macro_path(&self, d: Mut<Def>) -> Option<String> {
         if d.vis.restricted.is_some() {
             return None;
         }
@@ -1135,15 +1141,15 @@ impl Resolver {
     // they generate. Each request's answer is cached under the macro
     // crate's sources (and its dependencies'), the program's main and the
     // request: when all are, the program is neither built nor run.
-    fn run_group(&mut self, g: &mut Group) {
+    fn run_group(&mut self, g: Mut<Group>) {
         let (lines, src) = self.program_source(g);
         let gkey = self.group_key(g, lines.as_str(), src.as_str());
         let mut reqs: Vec<String> = Vec::new();
         let mut keys: Vec<String> = Vec::new();
         let mut answers: Vec<String> = Vec::new();
         let mut missing = false;
-        for r in g.reqs.iter_mut() {
-            let e = info::Enc::new();
+        for r in g.reqs.iter() {
+            let mut e = info::Enc::new();
             e.open();
             let mp = r.p.m.path();
             let module = match mp.find("::") {
@@ -1154,13 +1160,13 @@ impl Resolver {
                 Some(a) => {
                     e.str("a");
                     e.str(r.name.as_str());
-                    info::encode_attr(e, a);
-                    info::encode_item(e, &r.p.it, module.as_str(), r.p.file.src.as_str());
+                    info::encode_attr(&mut e, a);
+                    info::encode_item(&mut e, &r.p.it, module.as_str(), r.p.file.src.as_str());
                 }
                 None => {
                     e.str("d");
                     e.str(r.name.as_str());
-                    info::encode(e, &r.p.it, module.as_str(), r.p.file.src.as_str());
+                    info::encode(&mut e, &r.p.it, module.as_str(), r.p.file.src.as_str());
                 }
             }
             e.close();
@@ -1182,7 +1188,7 @@ impl Resolver {
                     missing = true;
                 }
             }
-            reqs.push(e.s.clone());
+            reqs.push(e.s);
             keys.push(k);
         }
         if missing {
@@ -1206,7 +1212,7 @@ impl Resolver {
             }
         }
         let mut i = 0;
-        for r in g.reqs.iter_mut() {
+        for r in g.reqs.iter() {
             let a = answers[i].clone();
             i += 1;
             let mut d = Dec {
@@ -1256,7 +1262,7 @@ impl Resolver {
     // part of the output: o<code>[spans] or e<pos><message>).
     fn run_program(
         &self,
-        g: &Group,
+        g: Mut<Group>,
         lines: String,
         src: String,
         reqs: &Vec<String>,
@@ -1272,9 +1278,12 @@ impl Resolver {
         if let Err(err) = std::fs::write(req_file.as_str(), all.as_bytes()) {
             return Err(`macro program: ${req_file}: ${err}`.to_string());
         }
-        let out = std::process::Command::new(exe.as_str())
-            .arg(req_file.as_str())
-            .output();
+        let out = std::task::block_on(async {
+            std::process::Command::new(exe.as_str())
+                .arg(req_file.as_str())
+                .output()
+                .await
+        });
         crate::util::remove_temp_file(req_file.as_str());
         let out = match out {
             Ok(o) => o,
@@ -1282,13 +1291,14 @@ impl Resolver {
         };
         if !out.status.success() {
             let msg = String::from_utf8_lossy(out.stderr.as_slice())
+                .as_ref()
                 .trim()
                 .to_string();
             return Err(
                 `the macros of crate ${g.krate} failed (${out.status}): ${msg}`.to_string(),
             );
         }
-        let text = String::from_utf8_lossy(out.stdout.as_slice());
+        let text = String::from_utf8_lossy(out.stdout.as_slice()).into_owned();
         let mut d = Dec {
             b: text.as_bytes(),
             i: 0,
@@ -1328,7 +1338,7 @@ impl Resolver {
 
     // The key of g's macros: each crate's (crate::libcache, as built for the
     // host) and the program's.
-    fn group_key(&self, g: &Group, lines: &str, src: &str) -> Option<String> {
+    fn group_key(&self, g: Mut<Group>, lines: &str, src: &str) -> Option<String> {
         crate::cache::dir()?;
         let need = self.program_crates(g);
         let mut keys: HashMap<String, String> = HashMap::new();
@@ -1371,7 +1381,7 @@ impl Resolver {
 
     // Parses what derive r generated and collects its impls into the
     // type's module.
-    fn collect_generated(&mut self, r: &mut Req, code: String, spans: Vec<(Pos, Pos, Pos)>) {
+    fn collect_generated(&mut self, r: Mut<Req>, code: String, spans: Vec<(Pos, Pos, Pos)>) {
         let p = r.p;
         let what = r.what();
         let name = `${p.file.name}[${what}@${p.it.pos()}]`.to_string();
@@ -1385,12 +1395,12 @@ impl Resolver {
             what: what.clone(),
             code: code.clone(),
         });
-        let origin = &Origin {
+        let origin = alloc(Origin {
             file: p.file,
             at: r.at,
             spans,
             what,
-        };
+        });
         let f = File::generated(name.as_str(), code, origin);
         let (sf, errs) = parser::parse_file(f);
         for d in errs.diags.iter() {
@@ -1399,7 +1409,7 @@ impl Resolver {
         self.check_absolute(r, sf);
         self.keep_generated(p.m, name.as_str(), sf);
         self.cfg.test = self.test_crate == p.krate;
-        let mut files: HashMap<String, &SourceFile> = HashMap::new();
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
         for gi in sf.items.iter() {
             match gi {
                 Item::Use(_) | Item::Mod(_) | Item::Extern(_) => {
@@ -1413,10 +1423,10 @@ impl Resolver {
     // Derived code names other crates from their roots (::std::fmt::Debug,
     // ::serde::Serialize, docs/derive.md): a crate's name starting a path
     // is an error, since the type's module may mean something else by it.
-    fn check_absolute(&mut self, r: &Req, sf: &SourceFile) {
+    fn check_absolute(&mut self, r: Mut<Req>, sf: Ref<SourceFile>) {
         let m = r.p.m;
         let errs = crate::syntax::source::Errors::new(sf.file);
-        let toks = crate::syntax::lexer::tokenize(sf.file.src.as_str(), errs);
+        let toks = crate::syntax::lexer::tokenize(sf.file.r().src.as_str(), errs);
         // (Code the user wrote, as attribute values, is read where they
         // wrote it: not checked.)
         let spans = match sf.file.origin {
@@ -1459,7 +1469,7 @@ impl Resolver {
 
     // The crates g's program is built from: the macro crate, what it
     // depends on, and std.
-    fn program_crates(&self, g: &Group) -> Vec<String> {
+    fn program_crates(&self, g: Mut<Group>) -> Vec<String> {
         let mut need: Vec<String> = Vec::new();
         need.push(g.krate.clone());
         need.push("std".to_string());
@@ -1485,7 +1495,7 @@ impl Resolver {
 
     // The specs (lines for navi macro-build, but the program's own) and
     // main of g's program.
-    fn program_source(&self, g: &Group) -> (String, String) {
+    fn program_source(&self, g: Mut<Group>) -> (String, String) {
         let need = self.program_crates(g);
         let mut lines = String::new();
         for s in self.specs.iter() {
@@ -1527,7 +1537,12 @@ impl Resolver {
 
     // The macro program of g (built by a navi macro-build of its own,
     // which uses the build cache).
-    fn macro_program(&self, g: &Group, lines_in: String, src: String) -> Result<String, String> {
+    fn macro_program(
+        &self,
+        g: Mut<Group>,
+        lines_in: String,
+        src: String,
+    ) -> Result<String, String> {
         let mut lines = lines_in;
         // main.navi lives where its path is the same each build (the cache
         // key names it).
@@ -1579,11 +1594,14 @@ impl Resolver {
             Some(p) => p,
             None => return Err("macro program: cannot find the navi executable".to_string()),
         };
-        let st = std::process::Command::new(navi.as_str())
-            .arg("macro-build")
-            .arg(specs.as_str())
-            .arg(exe.as_str())
-            .status();
+        let st = std::task::block_on(async {
+            std::process::Command::new(navi.as_str())
+                .arg("macro-build")
+                .arg(specs.as_str())
+                .arg(exe.as_str())
+                .status()
+                .await
+        });
         crate::util::remove_temp_file(specs.as_str());
         match st {
             Ok(s) => {
@@ -1615,13 +1633,13 @@ fn answer_cache(key: &str, store: Option<&str>) -> Option<String> {
 }
 
 // The macro program's output (std::macros::serve).
-struct Dec {
-    b: &[u8],
+struct Dec<'a> {
+    b: &'a [u8],
     i: usize,
     bad: bool,
 }
 
-impl Dec {
+impl<'a> Dec<'a> {
     fn byte(&mut self, c: u8) {
         if self.i < self.b.len() && self.b[self.i] == c {
             self.i += 1;
@@ -1641,7 +1659,7 @@ impl Dec {
             self.bad = true;
             return String::new();
         }
-        let s = String::from_utf8_lossy(&self.b[self.i..self.i + n]);
+        let s = String::from_utf8_lossy(&self.b[self.i..self.i + n]).into_owned();
         self.i += n;
         s
     }
@@ -1664,23 +1682,24 @@ impl Dec {
 }
 
 /// The section #[link_section = "name"] names.
-pub fn section_name(a: &Attr) -> Option<String> {
+pub fn section_name(a: Ref<Attr>) -> Option<String> {
     let v = a.value?;
-    match &v.kind {
+    match &v.r().kind {
         ExprKind::Lit {
             kind: LitKind::Str,
             value,
             ..
-        } => Some(String::from_utf8_lossy(
-            crate::mir::expr::unquote(value.as_str()).as_slice(),
-        )),
+        } => Some(
+            String::from_utf8_lossy(crate::mir::expr::unquote(value.as_str()).as_slice())
+                .into_owned(),
+        ),
         _ => None,
     }
 }
 
 /// The bytes of a string or byte string literal (or *b"...").
-pub fn literal_bytes(x: &Expr) -> Option<Vec<u8>> {
-    match &x.kind {
+pub fn literal_bytes(x: Ref<Expr>) -> Option<Vec<u8>> {
+    match &x.r().kind {
         ExprKind::Lit {
             kind: LitKind::Str,
             value,
@@ -1698,7 +1717,7 @@ pub fn literal_bytes(x: &Expr) -> Option<Vec<u8>> {
 }
 
 // A function's signature as written: its parameters' and result's types.
-fn fn_sig(f: &FnDecl) -> String {
+fn fn_sig(f: Mut<FnDecl>) -> String {
     let mut ps: Vec<String> = Vec::new();
     for p in f.params.iter() {
         ps.push(match p.ty {

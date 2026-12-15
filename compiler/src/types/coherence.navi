@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     resolve::{self, Def},
     syntax::source::{File, Pos},
     types::{body::*, collect::*, infer::*, lower::*, solve::*, *},
@@ -11,14 +12,14 @@ use crate::{
 
 impl Collector {
     /// A function context for solving outside any body.
-    pub fn scratch_ctx(&mut self, d: &mut Def) -> &mut FnCtx {
-        bare_ctx(self, d, d.file)
+    pub fn scratch_ctx(&mut self, d: Mut<Def>) -> Mut<FnCtx> {
+        bare_ctx(Mut::from_mut(self), d, d.file)
     }
 
     /// Compares each method of a trait impl with the trait's declaration
     /// (after substituting the impl's types and normalizing associated
     /// types through the solver).
-    pub fn check_impl_sigs(&mut self, d: &mut Def) {
+    pub fn check_impl_sigs(&mut self, d: Mut<Def>) {
         let ii = self.impl_info(d);
         let itr = match ii.trait_ref {
             Some(t) => t,
@@ -36,14 +37,14 @@ impl Collector {
         // promises Display of every type implementing A), under the impl's
         // where clauses.
         if ti.supers.len() > 0 {
-            let fc = self.new_fn_ctx(d);
+            let mut fc = self.new_fn_ctx(d);
             for sup in ti.supers.iter() {
                 let tr = subst_trait_ref(self.ctx(), *sup, &tm, Some(ii.self_ty));
                 fc.require(tr, d.pos);
             }
             fc.solve_pending(true);
         }
-        for (name, item) in ii.items.iter() {
+        for (name, item) in ii.r().items.iter() {
             let decl = match ti.items.get(name) {
                 Some(x) => *x,
                 None => continue,
@@ -80,7 +81,7 @@ impl Collector {
                 m.insert(ds.generics.params[i].def.id, is.generics.params[i].ty);
                 i += 1;
             }
-            let fc = self.new_fn_ctx(*item);
+            let mut fc = self.new_fn_ctx(*item);
             let mut wp = Vec::new();
             if let Some(s) = ds.self_ty {
                 wp.push(fc.conv_sig(s, &m, Some(ii.self_ty)));
@@ -116,10 +117,10 @@ impl Collector {
     // bounds on the associated type.
     fn check_assoc_type_impl(
         &mut self,
-        item: &mut Def,
-        decl: &mut Def,
-        ii: &mut ImplInfo,
-        itr: &TraitRef,
+        item: Mut<Def>,
+        decl: Mut<Def>,
+        ii: Mut<ImplInfo>,
+        itr: Ref<TraitRef>,
         tm: &ParamMap,
     ) {
         let ia = self.assoc_type(item);
@@ -161,16 +162,16 @@ impl Collector {
             m.insert(da.generics.params[i].def.id, ia.generics.params[i].ty);
             i += 1;
         }
-        let fc = self.new_fn_ctx(item);
+        let mut fc = self.new_fn_ctx(item);
         let nv = fc.norm_sig(val);
         for b in da.bounds.iter() {
             let nb = subst_trait_ref(self.ctx(), *b, &m, Some(ii.self_ty));
-            let tr = &TraitRef {
+            let tr = alloc(TraitRef {
                 tdef: Some(nb.trait_def()),
                 self_ty: Some(nv),
                 args: nb.args.clone(),
                 bindings: nb.bindings.clone(),
-            };
+            });
             fc.require(tr, item.pos);
         }
         fc.solve_pending(true);
@@ -180,7 +181,7 @@ impl Collector {
     // docs/ownership.md B4): negative impls only of auto traits, none of
     // Sized, Copy only for a struct or enum whose fields are Copy and that
     // has no Drop, Drop only for a struct or enum as declared.
-    fn check_lang_impl(&mut self, d: &mut Def, ii: &mut ImplInfo, itr: &TraitRef) {
+    fn check_lang_impl(&mut self, d: Mut<Def>, ii: Mut<ImplInfo>, itr: Ref<TraitRef>) {
         let name = self.lang_name(itr.trait_def());
         let n = name.as_str();
         let decl = impl_decl(d);
@@ -229,7 +230,7 @@ impl Collector {
                 }
                 let ai = self.adt(st.d());
                 let m = param_map(Some(ai.generics), &st.args);
-                let mut fields: Vec<&Field> = Vec::new();
+                let mut fields: Vec<Mut<Field>> = Vec::new();
                 for f in ai.fields.iter() {
                     fields.push(*f);
                 }
@@ -238,7 +239,7 @@ impl Collector {
                         fields.push(*f);
                     }
                 }
-                let fc = self.new_fn_ctx(d);
+                let mut fc = self.new_fn_ctx(d);
                 for f in fields.iter() {
                     let ft = subst(self.ctx(), f.ty, &m, None);
                     let tr = trait_ref(itr.trait_def(), Some(ft), Vec::new());
@@ -303,7 +304,7 @@ impl Collector {
     }
 
     // Whether struct or enum adt has a Drop impl.
-    fn has_drop(&mut self, adt: &Def) -> bool {
+    fn has_drop(&mut self, adt: Mut<Def>) -> bool {
         let drop = match self.info.lang_def("Drop") {
             Some(x) => x,
             None => return false,
@@ -316,7 +317,7 @@ impl Collector {
         false
     }
 
-    fn lang_name_def(&self, name: &str) -> Option<&mut Def> {
+    fn lang_name_def(&self, name: &str) -> Option<Mut<Def>> {
         self.info.lang_def(name)
     }
 
@@ -328,7 +329,7 @@ impl Collector {
             if *key == INHERENT {
                 continue;
             }
-            let impls = self.info.impls_of[key];
+            let impls = self.info.impls_of_trait(*key);
             let mut i = 0;
             while i < impls.len() {
                 let mut j = i + 1;
@@ -352,8 +353,8 @@ impl Collector {
         }
     }
 
-    fn impls_overlap(&mut self, a: &mut ImplInfo, b: &mut ImplInfo) -> bool {
-        let fc = self.scratch_ctx(b.def);
+    fn impls_overlap(&mut self, a: Mut<ImplInfo>, b: Mut<ImplInfo>) -> bool {
+        let mut fc = self.scratch_ctx(b.def);
         let (ma, _) = fc.instantiate(a.generics);
         let (mb, _) = fc.instantiate(b.generics);
         let ta = subst_trait_ref(self.ctx(), a.trait_ref.unwrap(), &ma, None);
@@ -362,7 +363,7 @@ impl Collector {
             return false;
         }
         // Both impls' where clauses must be satisfiable for a real overlap.
-        let mut nested: Vec<&TraitRef> = Vec::new();
+        let mut nested: Vec<Ref<TraitRef>> = Vec::new();
         for p in a.generics.all_preds().iter() {
             nested.push(subst_trait_ref(self.ctx(), p.trait_ref, &ma, None));
         }
@@ -381,7 +382,7 @@ impl Collector {
     /// &mut self, has no type parameters of its own and does not mention
     /// Self elsewhere. Other methods are left out of the vtable (as if they
     /// had Rust's `where Self: Sized`).
-    pub fn dyn_callable(&mut self, m: &mut Def) -> bool {
+    pub fn dyn_callable(&mut self, m: Mut<Def>) -> bool {
         let fs = self.fn_sig(m);
         let st = match fs.self_ty {
             Some(s) => s,
@@ -410,7 +411,7 @@ impl Collector {
     // &Self, &mut Self, and (ownership semantics, as Rust's) Pin<P> of one
     // and Box<Self>; a dyn value's is a pointer and its vtable, the method
     // gets the pointer.
-    fn dyn_receiver(&mut self, st: &Type) -> bool {
+    fn dyn_receiver(&mut self, st: Ref<Type>) -> bool {
         if st.kind == K_REF {
             return true;
         }
@@ -425,19 +426,19 @@ impl Collector {
     }
 
     /// Verifies a dyn type: every associated type must be given.
-    pub fn check_dyn(&mut self, file: Option<&File>, pos: Pos, bounds: &Vec<&TraitRef>) {
+    pub fn check_dyn(&mut self, file: Option<Ref<File>>, pos: Pos, bounds: &Vec<Ref<TraitRef>>) {
         for b in bounds.iter() {
             let mut given: HashMap<String, bool> = HashMap::new();
             for bd in b.bindings.iter() {
                 given.insert(bd.name.clone(), true);
             }
             let s = self.ctx().self_param(b.trait_def());
-            let tr = &TraitRef {
+            let tr = alloc(TraitRef {
                 tdef: Some(b.trait_def()),
                 self_ty: Some(s),
                 args: b.args.clone(),
                 bindings: Vec::new(),
-            };
+            });
             for t in self.supertraits(tr).iter() {
                 for ch in self.children_of(t.trait_def()).iter() {
                     if ch.kind == resolve::DEF_ASSOC_TYPE {
@@ -462,12 +463,12 @@ impl Collector {
 }
 
 impl FnCtx {
-    fn norm_sig(&mut self, t: &Type) -> &Type {
+    fn norm_sig(&mut self, t: Ref<Type>) -> Ref<Type> {
         let n = self.normalize(t);
         self.inf.resolve(n)
     }
 
-    fn conv_sig(&mut self, t: &Type, m: &ParamMap, self_ty: Option<&Type>) -> &Type {
+    fn conv_sig(&mut self, t: Ref<Type>, m: &ParamMap, self_ty: Option<Ref<Type>>) -> Ref<Type> {
         let s = subst(self.ctx(), t, m, self_ty);
         self.norm_sig(s)
     }
@@ -475,7 +476,7 @@ impl FnCtx {
 
 // Whether Self appears in t only as the self type of associated type
 // projections (<Self as Trait>::Assoc), which a dyn type gives.
-fn only_self_assoc(t: &Type) -> bool {
+fn only_self_assoc(t: Ref<Type>) -> bool {
     match t.kind {
         K_PARAM => !t.is_self,
         K_PROJ => true,

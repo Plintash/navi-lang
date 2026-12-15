@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::obj::{self, Object};
 
-const SECT_NAMES: [&str; 8] = [
+const SECT_NAMES: [&'static str; 8] = [
     "__TEXT", "__text", "__TEXT", "__const", "__DATA", "__const", "__DATA", "__data",
 ];
 
@@ -149,7 +149,7 @@ pub fn write(o: &Object) -> Result<Vec<u8>, String> {
             (1, 2, 1)
         }; // X86_64_RELOC_SIGNED
         let info = idx | pcrel << 24 | length << 25 | 1 << 27 | typ << 28;
-        let mut rl = relocs[r.sec];
+        let rl = &mut relocs[r.sec];
         rl.push(r.off);
         rl.push(info);
     }
@@ -181,7 +181,7 @@ pub fn write(o: &Object) -> Result<Vec<u8>, String> {
     let sym_off = (pos + 7) / 8 * 8;
     let str_off = sym_off + (syms.len() * 16) as u32;
 
-    let w = &mut W { b: Vec::new() };
+    let mut w = W { b: Vec::new() };
     let (cpu, sub) = if o.arch == "amd64" {
         (0x01000007u32, 3u32)
     } else {

@@ -1,8 +1,11 @@
 //! Inference variables and unification, local to one function body.
 
-use crate::types::{
-    lower::{mentions, visit},
-    *,
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    types::{
+        lower::{mentions, visit},
+        *,
+    },
 };
 
 pub type VarKind = u8;
@@ -13,52 +16,52 @@ pub const VAR_INT: VarKind = 1;
 pub const VAR_FLOAT: VarKind = 2;
 
 pub struct VarInfo {
-    pub t: &Type,
+    pub t: Ref<Type>,
     pub kind: VarKind,
-    pub bound: Option<&Type>,
+    pub bound: Option<Ref<Type>>,
     /// A value of type ! was coerced to it (as Rust's diverging type
     /// variables): unbound at the end, it is ().
     pub diverging: bool,
 }
 
 pub struct Infer {
-    pub ctx: &mut Ctx,
-    pub vars: Vec<&mut VarInfo>,
+    pub ctx: Mut<Ctx>,
+    pub vars: Vec<Mut<VarInfo>>,
     /// Variables bound since the start, for rollback.
     undo: Vec<i32>,
 }
 
-pub fn new_infer(ctx: &mut Ctx) -> &mut Infer {
-    &mut Infer {
+pub fn new_infer(ctx: Mut<Ctx>) -> Mut<Infer> {
+    alloc_mut(Infer {
         ctx,
         vars: Vec::new(),
         undo: Vec::new(),
-    }
+    })
 }
 
 /// Reports whether t mentions an inference variable.
-pub fn has_infer(t: &Type) -> bool {
+pub fn has_infer(t: Ref<Type>) -> bool {
     mentions(t, K_INFER, false)
 }
 
 impl Infer {
-    pub fn new_var(&mut self, kind: VarKind) -> &Type {
+    pub fn new_var(&mut self, kind: VarKind) -> Ref<Type> {
         let t = self.ctx.infer_var(self.vars.len() as i32);
-        self.vars.push(&mut VarInfo {
+        self.vars.push(alloc_mut(VarInfo {
             t,
             kind,
             bound: None,
             diverging: false,
-        });
+        }));
         t
     }
 
-    pub fn fresh(&mut self) -> &Type {
+    pub fn fresh(&mut self) -> Ref<Type> {
         self.new_var(VAR_GENERAL)
     }
 
     /// Follows bound variables at the top of t.
-    pub fn shallow(&self, t: &Type) -> &Type {
+    pub fn shallow(&self, t: Ref<Type>) -> Ref<Type> {
         let mut x = t;
         while x.kind == K_INFER {
             match self.vars[x.var as usize].bound {
@@ -71,7 +74,7 @@ impl Infer {
         x
     }
 
-    pub fn shallow_opt(&self, t: Option<&Type>) -> Option<&Type> {
+    pub fn shallow_opt(&self, t: Option<Ref<Type>>) -> Option<Ref<Type>> {
         match t {
             Some(x) => Some(self.shallow(x)),
             None => None,
@@ -89,13 +92,13 @@ impl Infer {
         }
     }
 
-    fn bind(&mut self, v: &mut VarInfo, t: &Type) {
+    fn bind(&mut self, mut v: Mut<VarInfo>, t: Ref<Type>) {
         v.bound = Some(t);
         self.undo.push(v.t.var);
     }
 
     /// Reports whether variable v appears in t.
-    fn occurs(&mut self, v: i32, t0: &Type) -> bool {
+    fn occurs(&mut self, v: i32, t0: Ref<Type>) -> bool {
         // Bound variables are followed (as resolve would) without building
         // the resolved type.
         let t = self.shallow(t0);
@@ -138,7 +141,7 @@ impl Infer {
         }
     }
 
-    fn occurs_any(&mut self, v: i32, ts: &Vec<&Type>) -> bool {
+    fn occurs_any(&mut self, v: i32, ts: &Vec<Ref<Type>>) -> bool {
         for t in ts.iter() {
             if self.occurs(v, *t) {
                 return true;
@@ -148,7 +151,7 @@ impl Infer {
     }
 
     /// Replaces bound variables throughout t.
-    pub fn resolve(&mut self, t0: &Type) -> &Type {
+    pub fn resolve(&mut self, t0: Ref<Type>) -> Ref<Type> {
         let t = self.shallow(t0);
         if !has_infer(t) {
             return t;
@@ -221,14 +224,14 @@ impl Infer {
         }
     }
 
-    pub fn resolve_opt(&mut self, t: Option<&Type>) -> Option<&Type> {
+    pub fn resolve_opt(&mut self, t: Option<Ref<Type>>) -> Option<Ref<Type>> {
         match t {
             Some(x) => Some(self.resolve(x)),
             None => None,
         }
     }
 
-    pub fn resolve_list(&mut self, ts: &Vec<&Type>) -> Vec<&Type> {
+    pub fn resolve_list(&mut self, ts: &Vec<Ref<Type>>) -> Vec<Ref<Type>> {
         let mut out = Vec::new();
         for x in ts.iter() {
             out.push(self.resolve(*x));
@@ -236,7 +239,7 @@ impl Infer {
         out
     }
 
-    pub fn resolve_trait_ref(&mut self, tr: &TraitRef) -> &TraitRef {
+    pub fn resolve_trait_ref(&mut self, tr: Ref<TraitRef>) -> Ref<TraitRef> {
         let s = self.resolve_opt(tr.self_ty);
         let args = self.resolve_list(&tr.args);
         let mut bindings = Vec::new();
@@ -247,15 +250,15 @@ impl Infer {
                 ty: self.resolve(b.ty),
             });
         }
-        &TraitRef {
+        alloc(TraitRef {
             tdef: Some(tr.trait_def()),
             self_ty: s,
             args,
             bindings,
-        }
+        })
     }
 
-    pub fn unify_all(&mut self, xs: &Vec<&Type>, ys: &Vec<&Type>) -> bool {
+    pub fn unify_all(&mut self, xs: &Vec<Ref<Type>>, ys: &Vec<Ref<Type>>) -> bool {
         if xs.len() != ys.len() {
             return false;
         }
@@ -271,7 +274,7 @@ impl Infer {
 
     /// Makes a and b equal, binding variables. It returns false (leaving
     /// partial bindings; callers that probe use snapshots) if they cannot be.
-    pub fn unify(&mut self, a0: &Type, b0: &Type) -> bool {
+    pub fn unify(&mut self, a0: Ref<Type>, b0: Ref<Type>) -> bool {
         let a = self.shallow(a0);
         let b = self.shallow(b0);
         if same(a, b) {
@@ -351,7 +354,7 @@ impl Infer {
         }
     }
 
-    pub fn unify_trait_ref(&mut self, a: &TraitRef, b: &TraitRef) -> bool {
+    pub fn unify_trait_ref(&mut self, a: Ref<TraitRef>, b: Ref<TraitRef>) -> bool {
         if a.trait_def().id != b.trait_def().id || a.args.len() != b.args.len() {
             return false;
         }
@@ -382,7 +385,7 @@ impl Infer {
         true
     }
 
-    fn bind_var(&mut self, v: &Type, t: &Type) -> bool {
+    fn bind_var(&mut self, v: Ref<Type>, t: Ref<Type>) -> bool {
         let vi = self.vars[v.var as usize];
         if t.kind == K_INFER {
             let ti = self.vars[t.var as usize];
@@ -423,7 +426,7 @@ impl Infer {
     }
 
     /// Unifies a and b, rolling back on failure.
-    pub fn try_unify(&mut self, a: &Type, b: &Type) -> bool {
+    pub fn try_unify(&mut self, a: Ref<Type>, b: Ref<Type>) -> bool {
         let snap = self.snapshot();
         if self.unify(a, b) {
             return true;
@@ -433,7 +436,7 @@ impl Infer {
     }
 
     /// The literal kind of an unresolved variable.
-    pub fn var_kind_of(&self, t: &Type) -> Option<VarKind> {
+    pub fn var_kind_of(&self, t: Ref<Type>) -> Option<VarKind> {
         let x = self.shallow(t);
         if x.kind != K_INFER {
             return None;

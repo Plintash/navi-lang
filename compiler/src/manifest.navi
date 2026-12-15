@@ -30,6 +30,7 @@
 //! has [package]).
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     toml::{self, Table, Value},
     util,
 };
@@ -53,7 +54,7 @@ pub struct Workspace {
     /// members if none).
     pub default_members: Vec<String>,
     /// [workspace.dependencies] (paths relative to the workspace root).
-    pub deps: Vec<&Dep>,
+    pub deps: Vec<Ref<Dep>>,
     /// [workspace.package]: what members' [package] keys written
     /// KEY.workspace = true take; the keys given.
     pub package: PackageInfo,
@@ -84,7 +85,7 @@ pub fn empty_info() -> PackageInfo {
 }
 
 // The keys of [package] a workspace may give (not name).
-const INFO_KEYS: [&str; 6] = [
+const INFO_KEYS: [&'static str; 6] = [
     "version",
     "description",
     "authors",
@@ -160,14 +161,14 @@ pub struct Manifest {
     /// are the workspace's ([workspace.package]: project::Member::info).
     pub info: PackageInfo,
     pub inherits: Vec<String>,
-    pub deps: Vec<&Dep>,
+    pub deps: Vec<Ref<Dep>>,
     /// [dev-dependencies]: what its tests (unit tests, tests/, doctests,
     /// benchmarks) use besides deps; nothing else reads or fetches them.
-    pub dev_deps: Vec<&Dep>,
+    pub dev_deps: Vec<Ref<Dep>>,
     /// [build-dependencies]: what its build script (build.navi) uses
     /// besides std (crate::buildscript).
-    pub build_deps: Vec<&Dep>,
-    pub workspace: Option<&Workspace>,
+    pub build_deps: Vec<Ref<Dep>>,
+    pub workspace: Option<Ref<Workspace>>,
     /// [fmt] comment_width (0: not set).
     pub comment_width: usize,
     /// [profile] panic = "abort": a panic ends the process where it
@@ -176,7 +177,7 @@ pub struct Manifest {
 }
 
 /// The manifest of the crate or workspace in dir (None: no navi.toml).
-pub fn load(dir: &str) -> Result<Option<&Manifest>, String> {
+pub fn load(dir: &str) -> Result<Option<Ref<Manifest>>, String> {
     let file = util::path_join(dir, "navi.toml");
     let text = match std::fs::read_to_string(file.as_str()) {
         Ok(t) => t,
@@ -191,12 +192,12 @@ pub fn load(dir: &str) -> Result<Option<&Manifest>, String> {
 }
 
 /// Parses the text of the navi.toml file in dir.
-pub fn parse(text: &str, file: &str, dir: &str) -> Result<&Manifest, String> {
+pub fn parse(text: &str, file: &str, dir: &str) -> Result<Ref<Manifest>, String> {
     let t = match toml::parse(text) {
         Ok(t) => t,
         Err(e) => return Err(`${file}: ${e}`.to_string()),
     };
-    let m = &mut Manifest {
+    let mut m = Manifest {
         file: file.to_string(),
         dir: dir.to_string(),
         name: String::new(),
@@ -213,7 +214,7 @@ pub fn parse(text: &str, file: &str, dir: &str) -> Result<&Manifest, String> {
         let at = `${file}:${t.line(k.as_str())}`.to_string();
         match k.as_str() {
             "package" => {
-                let p = table_at(t, "package", at.as_str())?;
+                let p = table_at(t.r(), "package", at.as_str())?;
                 match p.get("name") {
                     Some(Value::Str(s)) => m.name = s.clone(),
                     Some(v) => {
@@ -249,16 +250,30 @@ pub fn parse(text: &str, file: &str, dir: &str) -> Result<&Manifest, String> {
                     return Err(`${at}: [package] name cannot come from the workspace`.to_string());
                 }
             }
-            "dependencies" => m.deps = deps(table_at(t, "dependencies", at.as_str())?, file, true)?,
+            "dependencies" => {
+                m.deps = deps(
+                    table_at(t.r(), "dependencies", at.as_str())?.r(),
+                    file,
+                    true,
+                )?
+            }
             "dev-dependencies" => {
-                m.dev_deps = deps(table_at(t, "dev-dependencies", at.as_str())?, file, true)?
+                m.dev_deps = deps(
+                    table_at(t.r(), "dev-dependencies", at.as_str())?.r(),
+                    file,
+                    true,
+                )?
             }
             "build-dependencies" => {
-                m.build_deps = deps(table_at(t, "build-dependencies", at.as_str())?, file, true)?
+                m.build_deps = deps(
+                    table_at(t.r(), "build-dependencies", at.as_str())?.r(),
+                    file,
+                    true,
+                )?
             }
             "workspace" => {
-                let w = table_at(t, "workspace", at.as_str())?;
-                let ws = &mut Workspace {
+                let w = table_at(t.r(), "workspace", at.as_str())?;
+                let mut ws = Workspace {
                     members: Vec::new(),
                     exclude: Vec::new(),
                     default_members: Vec::new(),
@@ -274,9 +289,15 @@ pub fn parse(text: &str, file: &str, dir: &str) -> Result<&Manifest, String> {
                         "default-members" => {
                             ws.default_members = strings(w.get("default-members").unwrap(), "default-members", wat.as_str())?
                         }
-                        "dependencies" => ws.deps = deps(table_at(w, "dependencies", wat.as_str())?, file, false)?,
+                        "dependencies" => {
+                            ws.deps = deps(
+                                table_at(w.r(), "dependencies", wat.as_str())?.r(),
+                                file,
+                                false,
+                            )?
+                        }
                         "package" => {
-                            let wp = table_at(w, "package", wat.as_str())?;
+                            let wp = table_at(w.r(), "package", wat.as_str())?;
                             for pk in wp.keys().iter() {
                                 let pat = `${file}:${wp.line(pk.as_str())}`.to_string();
                                 if !INFO_KEYS.contains(&pk.as_str()) {
@@ -289,10 +310,10 @@ pub fn parse(text: &str, file: &str, dir: &str) -> Result<&Manifest, String> {
                         other => return Err(`${wat}: unknown key ${other} in [workspace] (members, exclude, default-members, dependencies, package)`.to_string()),
                     }
                 }
-                m.workspace = Some(ws);
+                m.workspace = Some(alloc(ws));
             }
             "fmt" => {
-                let f = table_at(t, "fmt", at.as_str())?;
+                let f = table_at(t.r(), "fmt", at.as_str())?;
                 match f.get("comment_width") {
                     Some(Value::Int(n)) if *n > 0 => m.comment_width = *n as usize,
                     Some(_) => return Err(`${file}:${f.line("comment_width")}: [fmt] comment_width must be a positive integer`.to_string()),
@@ -300,7 +321,7 @@ pub fn parse(text: &str, file: &str, dir: &str) -> Result<&Manifest, String> {
                 }
             }
             "profile" => {
-                let f = table_at(t, "profile", at.as_str())?;
+                let f = table_at(t.r(), "profile", at.as_str())?;
                 match f.get("panic") {
                     Some(Value::Str(s)) if s == "abort" => m.panic_abort = true,
                     Some(Value::Str(s)) if s == "unwind" => m.panic_abort = false,
@@ -321,7 +342,7 @@ pub fn parse(text: &str, file: &str, dir: &str) -> Result<&Manifest, String> {
             }
         }
     }
-    Ok(m)
+    Ok(alloc(m))
 }
 
 // A package name as Cargo allows it.
@@ -333,7 +354,7 @@ pub fn valid_name(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn table_at(t: &Table, key: &str, at: &str) -> Result<&mut Table, String> {
+fn table_at(t: &Table, key: &str, at: &str) -> Result<Mut<Table>, String> {
     match t.get(key) {
         Some(Value::Table(x)) => Ok(*x),
         Some(v) => Err(`${at}: ${key} must be a table, not ${toml::kind(v)}`.to_string()),
@@ -358,8 +379,8 @@ fn strings(v: &Value, key: &str, at: &str) -> Result<Vec<String>, String> {
 }
 
 // A [dependencies] table (in_package: { workspace = true } is allowed).
-fn deps(t: &Table, file: &str, in_package: bool) -> Result<Vec<&Dep>, String> {
-    let mut out: Vec<&Dep> = Vec::new();
+fn deps(t: &Table, file: &str, in_package: bool) -> Result<Vec<Ref<Dep>>, String> {
+    let mut out: Vec<Ref<Dep>> = Vec::new();
     for alias in t.keys().iter() {
         let at = `${file}:${t.line(alias.as_str())}: dependency ${alias}`.to_string();
         let spec = match t.get(alias.as_str()).unwrap() {
@@ -367,7 +388,7 @@ fn deps(t: &Table, file: &str, in_package: bool) -> Result<Vec<&Dep>, String> {
             Value::Str(_) => return Err(`${at}: versions from a registry are not supported; use { path = "..." } or { git = "...", tag = "..." }`.to_string()),
             _ => return Err(`${at}: expected { path = "..." } or { git = "...", tag = "..." }`.to_string()),
         };
-        let d = &mut Dep {
+        let mut d = Dep {
             alias: alias.clone(),
             path: String::new(),
             git: String::new(),
@@ -421,7 +442,7 @@ fn deps(t: &Table, file: &str, in_package: bool) -> Result<Vec<&Dep>, String> {
                 return Err(`${at}: tag or rev, not both`.to_string());
             }
         }
-        out.push(d);
+        out.push(alloc(d));
     }
     Ok(out)
 }
@@ -460,16 +481,16 @@ comment_width = 100
             "w",
         )
         .unwrap();
-        assert_eq(m.name, "my-app");
+        assert_eq(m.name.as_str(), "my-app");
         assert_eq(m.deps.len(), 3);
-        assert_eq(m.deps[1].tag, "v1.0.0");
+        assert_eq(m.deps[1].tag.as_str(), "v1.0.0");
         assert(m.deps[2].workspace);
         assert_eq(m.dev_deps.len(), 2);
-        assert_eq(m.dev_deps[0].path, "../check");
+        assert_eq(m.dev_deps[0].path.as_str(), "../check");
         assert(m.dev_deps[1].workspace);
         let w = m.workspace.unwrap();
-        assert_eq(w.members, Vec::from(["crates/*".to_string()]));
-        assert_eq(w.deps[0].path, "crates/baz");
+        assert_eq(w.members.clone(), Vec::from(["crates/*".to_string()]));
+        assert_eq(w.deps[0].path.as_str(), "crates/baz");
         assert_eq(m.comment_width, 100);
     }
 
@@ -534,17 +555,20 @@ authors = ["A", "B"]
         )
         .unwrap();
         assert_eq(
-            m.inherits,
+            m.inherits.clone(),
             Vec::from(["version".to_string(), "authors".to_string()]),
         );
-        assert_eq(m.info.license, "MIT");
-        assert_eq(m.info.version, "");
+        assert_eq(m.info.license.as_str(), "MIT");
+        assert_eq(m.info.version.as_str(), "");
         let w = m.workspace.unwrap();
-        assert_eq(w.default_members, Vec::from(["crates/a".to_string()]));
-        assert_eq(w.package.version, "2.1.0");
+        assert_eq(
+            w.default_members.clone(),
+            Vec::from(["crates/a".to_string()]),
+        );
+        assert_eq(w.package.version.as_str(), "2.1.0");
         assert_eq(w.package.authors.len(), 2);
         assert_eq(
-            w.package_keys,
+            w.package_keys.clone(),
             Vec::from(["version".to_string(), "authors".to_string()]),
         );
     }

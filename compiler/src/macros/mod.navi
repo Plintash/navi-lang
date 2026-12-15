@@ -3,7 +3,10 @@
 //! std::macros decodes them (info), and the functions that define macros
 //! (#[derive_macro], #[attr_macro]).
 
-use crate::syntax::{ast::*, token};
+use crate::{
+    arena::{Ref, alloc},
+    syntax::{ast::*, token},
+};
 
 pub mod info;
 
@@ -11,21 +14,21 @@ pub mod info;
 /// #[attr_macro(...)]): the macro's name and the attribute namespaces it
 /// takes.
 pub struct MacroDecl {
-    pub name: &Name,
+    pub name: Ref<Name>,
     pub attrs: Vec<String>,
 }
 
-pub fn macro_decl(attrs: &Vec<&Attr>) -> Option<MacroDecl> {
+pub fn macro_decl(attrs: &Vec<Ref<Attr>>) -> Option<MacroDecl> {
     decl_of(attrs, "derive_macro")
 }
 
 /// A function's #[attr_macro(name, attrs = [ns, ...])]: the attribute's
 /// name and the namespaces it takes (docs/macros.md).
-pub fn attr_macro_decl(attrs: &Vec<&Attr>) -> Option<MacroDecl> {
+pub fn attr_macro_decl(attrs: &Vec<Ref<Attr>>) -> Option<MacroDecl> {
     decl_of(attrs, "attr_macro")
 }
 
-fn decl_of(attrs: &Vec<&Attr>, kind: &str) -> Option<MacroDecl> {
+fn decl_of(attrs: &Vec<Ref<Attr>>, kind: &str) -> Option<MacroDecl> {
     for a in attrs.iter() {
         if a.path.segments.len() != 1 || a.path.segments[0].name.value != kind {
             continue;
@@ -34,10 +37,10 @@ fn decl_of(attrs: &Vec<&Attr>, kind: &str) -> Option<MacroDecl> {
         if toks.len() == 0 || toks[0].kind != token::IDENT {
             return None;
         }
-        let name = &Name {
+        let name = alloc(Name {
             pos: toks[0].pos,
             value: toks[0].text.to_string(),
-        };
+        });
         let mut claims: Vec<String> = Vec::new();
         let mut i = 1;
         while i < toks.len() {

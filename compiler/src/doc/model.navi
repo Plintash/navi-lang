@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Binding, Crate, Def, Module, RES_DEF, RES_PRIM, TYPE_NS, VALUE_NS},
     syntax::{
         ast::*,
@@ -24,18 +25,18 @@ pub struct Page {
     pub dir: String,
     /// The module path it is documented at: std::collections::HashMap.
     pub path: String,
-    pub def: Option<&mut Def>,
+    pub def: Option<Mut<Def>>,
     pub item: Option<Item>,
     /// A module: its resolver module (for an item: the module defining it,
     /// the scope of its documentation's links).
-    pub module: Option<&mut Module>,
-    pub file: Option<&File>,
+    pub module: Option<Mut<Module>>,
+    pub file: Option<Ref<File>>,
     pub krate: String,
     /// A module's pages and re-exports (`pub use` lines, as HTML).
-    pub children: Vec<&mut Page>,
-    pub reexports: Vec<(&mut Binding, String)>,
+    pub children: Vec<Mut<Page>>,
+    pub reexports: Vec<(Mut<Binding>, String)>,
     /// (For links to it from elsewhere.)
-    pub parent: Option<&mut Page>,
+    pub parent: Option<Mut<Page>>,
 }
 
 impl Page {
@@ -51,31 +52,31 @@ impl Page {
 /// An impl and where it is.
 #[derive(Clone)]
 pub struct ImplRef {
-    pub decl: &mut ImplDecl,
-    pub module: &mut Module,
-    pub file: &File,
+    pub decl: Mut<ImplDecl>,
+    pub module: Mut<Module>,
+    pub file: Ref<File>,
     pub krate: String,
     /// The trait it implements (None: inherent).
-    pub trait_def: Option<&mut Def>,
+    pub trait_def: Option<Mut<Def>>,
     /// The type it is for (None: a primitive or a type parameter).
-    pub self_def: Option<&mut Def>,
+    pub self_def: Option<Mut<Def>>,
 }
 
 pub struct Model {
-    pub info: &mut resolve::Info,
+    pub info: Mut<resolve::Info>,
     /// The crates documented, and the root pages.
-    pub crates: Vec<&mut Crate>,
-    pub roots: Vec<&mut Page>,
-    pub pages: Vec<&mut Page>,
+    pub crates: Vec<Mut<Crate>>,
+    pub roots: Vec<Mut<Page>>,
+    pub pages: Vec<Mut<Page>>,
     /// Where each documented definition's page is (by Def id).
-    pub loc: HashMap<u32, &mut Page>,
+    pub loc: HashMap<u32, Mut<Page>>,
     /// Impls by the type (Def id), primitives by name, trait impls by trait.
     pub impls: HashMap<u32, Vec<ImplRef>>,
     pub prim_impls: HashMap<String, Vec<ImplRef>>,
     pub implementors: HashMap<u32, Vec<ImplRef>>,
 }
 
-pub fn kind_of(it: &Item) -> &str {
+pub fn kind_of(it: &Item) -> &'static str {
     match it {
         Item::Fn(_) => "fn",
         Item::Struct(_) => "struct",
@@ -89,7 +90,7 @@ pub fn kind_of(it: &Item) -> &str {
     }
 }
 
-fn def_kind_page(d: &Def) -> &str {
+fn def_kind_page(d: Mut<Def>) -> &'static str {
     match d.kind {
         resolve::DEF_MOD => "mod",
         resolve::DEF_STRUCT => "struct",
@@ -106,7 +107,7 @@ fn def_kind_page(d: &Def) -> &str {
 }
 
 /// Whether attrs hold #[doc(hidden)].
-pub fn hidden(attrs: &Vec<&Attr>) -> bool {
+pub fn hidden(attrs: &Vec<Ref<Attr>>) -> bool {
     for a in attrs.iter() {
         if a.path.segments.len() == 1 && a.path.segments[0].name.value == "doc" {
             for t in a.args.iter() {
@@ -121,7 +122,7 @@ pub fn hidden(attrs: &Vec<&Attr>) -> bool {
 
 /// Whether attrs hold attribute name (#[name] or #[name(...)]); its
 /// arguments' text.
-pub fn attr_args(attrs: &Vec<&Attr>, name: &str) -> Option<String> {
+pub fn attr_args(attrs: &Vec<Ref<Attr>>, name: &str) -> Option<String> {
     for a in attrs.iter() {
         if a.path.segments.len() == 1 && a.path.segments[0].name.value == name {
             let mut s = String::new();
@@ -135,7 +136,7 @@ pub fn attr_args(attrs: &Vec<&Attr>, name: &str) -> Option<String> {
 }
 
 // The first token of attribute name's arguments.
-fn attr_first(attrs: &Vec<&Attr>, name: &str) -> Option<String> {
+fn attr_first(attrs: &Vec<Ref<Attr>>, name: &str) -> Option<String> {
     for a in attrs.iter() {
         if a.path.segments.len() == 1 && a.path.segments[0].name.value == name {
             if a.args.len() > 0 {
@@ -149,8 +150,8 @@ fn attr_first(attrs: &Vec<&Attr>, name: &str) -> Option<String> {
 impl Model {
     /// The model of crates (by name; their dependencies are linked to
     /// when they are documented too).
-    pub fn new(info: &mut resolve::Info, names: &Vec<String>) -> &mut Model {
-        let m = &mut Model {
+    pub fn new(info: Mut<resolve::Info>, names: &Vec<String>) -> Ref<Model> {
+        let mut m = Model {
             info,
             crates: Vec::new(),
             roots: Vec::new(),
@@ -160,19 +161,20 @@ impl Model {
             prim_impls: HashMap::new(),
             implementors: HashMap::new(),
         };
-        for c in info.crates.iter() {
+        for c in info.r().crates.iter() {
             if !names.contains(&c.name) {
                 continue;
             }
             // (std documenting itself is loaded twice, as std and as the
             // project: the project's.)
             m.crates
-                .retain(|x: &&mut Crate| -> bool { x.name != c.name });
+                .retain(|x: &Mut<Crate>| -> bool { x.name != c.name });
             m.crates.push(*c);
         }
         // Definitions reached by pub modules, then re-exports (which may
         // inline what has no page yet), then impls.
-        for c in m.crates.iter() {
+        let crates = m.crates.clone();
+        for c in crates.iter() {
             let root = match c.root {
                 Some(r) => r,
                 None => continue,
@@ -188,11 +190,11 @@ impl Model {
             }
             i += 1;
         }
-        for c in info.crates.iter() {
+        for c in info.r().crates.iter() {
             // (Not the copy of a documented crate left out above.)
             if m.crates
                 .iter()
-                .any(|x: &&mut Crate| -> bool { x.name == c.name && !std::ptr::eq(*x, *c) })
+                .any(|x: &Mut<Crate>| -> bool { x.name == c.name && !x.is_same(*c) })
             {
                 continue;
             }
@@ -209,13 +211,13 @@ impl Model {
         prims.sort();
         let mut k = 0;
         while k < m.roots.len() {
-            let r = m.roots[k];
+            let mut r = m.roots[k];
             k += 1;
             if r.krate != "std" {
                 continue;
             }
             for name in prims.iter() {
-                let pg = &mut Page {
+                let pg = alloc_mut(Page {
                     kind: "primitive".to_string(),
                     name: name.clone(),
                     dir: r.dir.clone(),
@@ -228,31 +230,31 @@ impl Model {
                     children: Vec::new(),
                     reexports: Vec::new(),
                     parent: Some(r),
-                };
+                });
                 r.children.push(pg);
                 m.pages.push(pg);
             }
         }
-        m
+        alloc(m)
     }
 
     // A module's page at dir (path: its module path) and its items'.
     fn module_page(
         &mut self,
-        rm: &mut Module,
+        rm: Mut<Module>,
         dir: String,
         path: String,
-        parent: Option<&mut Page>,
+        parent: Option<Mut<Page>>,
         krate: &str,
-    ) -> &mut Page {
+    ) -> Mut<Page> {
         let item = match rm.def {
-            Some(d) => match &d.node {
-                resolve::Node::Item(it) => Some(it.clone()),
+            Some(d) => match d.node {
+                resolve::Node::Item(it) => Some(it),
                 _ => None,
             },
             None => None,
         };
-        let p = &mut Page {
+        let mut p = alloc_mut(Page {
             kind: "mod".to_string(),
             name: rm.name.clone(),
             dir: dir.clone(),
@@ -265,20 +267,20 @@ impl Model {
             children: Vec::new(),
             reexports: Vec::new(),
             parent,
-        };
+        });
         if let Some(d) = rm.def {
             self.loc.insert(d.id, p);
         }
         self.pages.push(p);
-        for it in rm.items.iter() {
+        for it in rm.r().items.iter() {
             let b = it.base();
             if b.vis != Vis::Pub || hidden(&b.attrs) {
                 continue;
             }
             match it {
                 Item::Mod(md) => {
-                    let mut child: Option<&mut Module> = None;
-                    for c in rm.children.iter() {
+                    let mut child: Option<Mut<Module>> = None;
+                    for c in rm.r().children.iter() {
                         if c.name == md.name.value && !c.anonymous {
                             child = Some(*c);
                         }
@@ -295,30 +297,30 @@ impl Model {
                     }
                 }
                 Item::Extern(eb) => {
-                    for x in eb.items.iter() {
+                    for x in eb.r().items.iter() {
                         let xb = x.base();
                         if xb.vis != Vis::Pub || hidden(&xb.attrs) {
                             continue;
                         }
-                        self.leaf(p, x.clone(), rm, krate);
+                        self.leaf(p, *x, rm, krate);
                     }
                 }
                 Item::Use(_) => {}
                 Item::Impl(_) => {}
-                _ => self.leaf(p, it.clone(), rm, krate),
+                _ => self.leaf(p, *it, rm, krate),
             }
         }
         p
     }
 
     // An item's page in module page p.
-    fn leaf(&mut self, p: &mut Page, it: Item, rm: &mut Module, krate: &str) {
+    fn leaf(&mut self, mut p: Mut<Page>, it: Item, rm: Mut<Module>, krate: &str) {
         let def = match self.info.def_of.get(&it.id()) {
             Some(d) => Some(*d),
             None => None,
         };
         let mut kind = kind_of(&it).to_string();
-        if let Item::Fn(f) = &it {
+        if let Item::Fn(f) = it {
             if attr_args(&f.base.attrs, "derive_macro").is_some() {
                 kind = "derive".to_string();
             }
@@ -332,7 +334,7 @@ impl Model {
         };
         // (#[derive_macro(Name, attrs = [ns])]: Name.)
         let name = if kind == "derive" {
-            match &it {
+            match it {
                 Item::Fn(f) => attr_first(&f.base.attrs, "derive_macro").unwrap_or(name),
                 _ => name,
             }
@@ -344,7 +346,7 @@ impl Model {
                 return;
             }
         }
-        let pg = &mut Page {
+        let pg = alloc_mut(Page {
             kind,
             name: name.clone(),
             dir: p.dir.clone(),
@@ -360,7 +362,7 @@ impl Model {
             children: Vec::new(),
             reexports: Vec::new(),
             parent: Some(p),
-        };
+        });
         if let Some(d) = def {
             self.loc.insert(d.id, pg);
         }
@@ -370,29 +372,29 @@ impl Model {
 
     // A module page's pub use bindings: a link to a documented item, else
     // the item inlined here.
-    fn reexports(&mut self, p: &mut Page) {
+    fn reexports(&mut self, mut p: Mut<Page>) {
         let rm = match p.module {
             Some(m) => m,
             None => return,
         };
-        let mut cands: Vec<(String, &mut Binding)> = Vec::new();
+        let mut cands: Vec<(String, Mut<Binding>)> = Vec::new();
         let mut ns = 0;
         while ns < 2 {
             let n = if ns == 0 { TYPE_NS } else { VALUE_NS };
-            for (name, b) in rm.bindings[n].iter() {
+            for (name, b) in rm.r().bindings[n].iter() {
                 if b.import.is_some() {
                     cands.push((name.clone(), *b));
                 }
             }
-            for (name, bs) in rm.globs[n].iter() {
-                if bs.len() == 1 && !rm.bindings[n].contains_key(name) {
+            for (name, bs) in rm.r().globs[n].iter() {
+                if bs.len() == 1 && !rm.r().bindings[n].contains_key(name) {
                     cands.push((name.clone(), bs[0]));
                 }
             }
             ns += 1;
         }
         cands.sort_by(
-            |a: &(String, &mut Binding), b: &(String, &mut Binding)| -> std::cmp::Ordering {
+            |a: &(String, Mut<Binding>), b: &(String, Mut<Binding>)| -> std::cmp::Ordering {
                 a.0.cmp(&b.0)
             },
         );
@@ -428,35 +430,35 @@ impl Model {
                 continue;
             }
             // Inlined: hidden items stay hidden.
-            if let resolve::Node::Item(it) = &d.node {
+            if let resolve::Node::Item(it) = d.node {
                 if hidden(&it.base().attrs) {
                     continue;
                 }
             }
             if d.kind == resolve::DEF_MOD {
                 if let Some(m) = d.module {
-                    let cp = self.module_page(
+                    let mut cp = self.module_page(
                         m,
                         `${p.dir}/${name}`.to_string(),
                         `${p.path}::${name}`.to_string(),
                         Some(p),
-                        p.krate.as_str(),
+                        p.r().krate.as_str(),
                     );
                     cp.name = name.clone();
                     p.children.push(cp);
                 }
                 continue;
             }
-            let it = match &d.node {
-                resolve::Node::Item(it) => it.clone(),
+            let it = match d.node {
+                resolve::Node::Item(it) => it,
                 _ => continue,
             };
             let home = self.home_module(d);
             let before = p.children.len();
-            self.leaf(p, it, home, p.krate.as_str());
+            self.leaf(p, it, home, p.r().krate.as_str());
             // (Under the name it is re-exported as.)
             if p.children.len() > before {
-                let pg = p.children[p.children.len() - 1];
+                let mut pg = p.children[p.children.len() - 1];
                 if pg.kind != "derive" {
                     pg.name = name.clone();
                     pg.path = `${p.path}::${name}`.to_string();
@@ -466,7 +468,7 @@ impl Model {
     }
 
     // The module a definition is in (the scope of its docs' links).
-    pub fn home_module(&self, d: &Def) -> &mut Module {
+    pub fn home_module(&self, d: Mut<Def>) -> Mut<Module> {
         let mut x = d.parent;
         while let Some(pd) = x {
             if let Some(m) = pd.module {
@@ -479,9 +481,9 @@ impl Model {
     }
 
     // The impls of module rm and the modules in it.
-    fn collect_impls(&mut self, rm: &mut Module, c: &mut Crate) {
-        for it in rm.items.iter() {
-            if let Item::Impl(d) = it {
+    fn collect_impls(&mut self, rm: Mut<Module>, c: Mut<Crate>) {
+        for it in rm.r().items.iter() {
+            if let Item::Impl(d) = *it {
                 if hidden(&d.base.attrs) {
                     continue;
                 }
@@ -508,7 +510,7 @@ impl Model {
                 };
                 let (self_def, prim) = self.self_of(d.ty);
                 let r = ImplRef {
-                    decl: *d,
+                    decl: d,
                     module: rm,
                     file,
                     krate: c.name.clone(),
@@ -539,13 +541,13 @@ impl Model {
                 }
             }
         }
-        for ch in rm.children.iter() {
+        for ch in rm.r().children.iter() {
             self.collect_impls(*ch, c);
         }
     }
 
     // The definition an impl's type names, or the primitive's name.
-    fn self_of(&self, t: &Type) -> (Option<&mut Def>, String) {
+    fn self_of(&self, t: Ref<Type>) -> (Option<Mut<Def>>, String) {
         match &t.kind {
             TypeKind::Path(p) => match self.info.paths.get(&p.id) {
                 Some(r) => {
@@ -588,7 +590,7 @@ impl Model {
 
     /// The page of a definition (a struct's for a method or field: then the
     /// anchor in it).
-    pub fn url_of(&self, d: &Def) -> Option<String> {
+    pub fn url_of(&self, d: Mut<Def>) -> Option<String> {
         if let Some(p) = self.loc.get(&d.id) {
             return Some(p.url());
         }
@@ -605,7 +607,7 @@ impl Model {
         };
         // A variant's enum; an associated item's trait, or its impl's type.
         let owner = if parent.kind == resolve::DEF_IMPL {
-            match &parent.node {
+            match parent.node {
                 resolve::Node::Item(Item::Impl(im)) => match self.self_of(im.ty).0 {
                     Some(sd) => sd,
                     None => return None,
@@ -628,8 +630,8 @@ impl Model {
     /// with prim@.
     pub fn link(
         &self,
-        scope: Option<&mut Module>,
-        self_def: Option<&mut Def>,
+        scope: Option<Mut<Module>>,
+        self_def: Option<Mut<Def>>,
         text: &str,
     ) -> Option<String> {
         if let Some(k) = text.find('#') {
@@ -684,8 +686,8 @@ impl Model {
 
     fn item_link(
         &self,
-        scope: Option<&mut Module>,
-        self_def: Option<&mut Def>,
+        scope: Option<Mut<Module>>,
+        self_def: Option<Mut<Def>>,
         text: &str,
     ) -> Option<String> {
         // (Disambiguators and call parentheses.)
@@ -724,8 +726,8 @@ impl Model {
         // Self: the page's type; else the modules and items the path goes
         // through (crate::resolve::lookup_path), then a member of a type.
         let mut i = 1;
-        let mut cur: Option<&mut Def> = None;
-        let mut cur_mod: Option<&mut Module> = None;
+        let mut cur: Option<Mut<Def>> = None;
+        let mut cur_mod: Option<Mut<Module>> = None;
         if segs[0] == "Self" {
             cur = self_def;
         } else {
@@ -772,8 +774,8 @@ impl Model {
     }
 
     // The anchor of member name of type (or trait) d on its page.
-    fn member_anchor(&self, d: &Def, name: &str) -> Option<String> {
-        if let resolve::Node::Item(it) = &d.node {
+    fn member_anchor(&self, d: Mut<Def>, name: &str) -> Option<String> {
+        if let resolve::Node::Item(it) = d.node {
             match it {
                 Item::Enum(e) => {
                     for v in e.variants.iter() {
@@ -847,7 +849,7 @@ fn member_kind_anchor(x: &Item, name: &str) -> Option<String> {
 
 /// The documentation (/// above it, //! at the top of a module's file) of
 /// what starts at pos in file.
-pub fn docs_at(file: Option<&File>, pos: Pos) -> String {
+pub fn docs_at(file: Option<Ref<File>>, pos: Pos) -> String {
     match file {
         Some(f) => {
             if f.origin.is_some() || pos < 0 {
@@ -861,11 +863,11 @@ pub fn docs_at(file: Option<&File>, pos: Pos) -> String {
 }
 
 /// A module's documentation: /// on its declaration, then //! in its file.
-pub fn module_docs(p: &Page) -> String {
+pub fn module_docs(p: Mut<Page>) -> String {
     let mut out = String::new();
     // An inline module's //! are at the top of its braces.
     let mut inline_at: Option<usize> = None;
-    if let Some(it) = &p.item {
+    if let Some(it) = p.item {
         if let Some(d) = p.def {
             out = docs_at(d.file, it.pos());
             if let Item::Mod(md) = it {

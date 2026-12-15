@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, alloc_mut},
     backend::rtgen::INIT_NOP,
     obj::{self, Object},
 };
@@ -128,7 +129,7 @@ struct Part {
 }
 
 impl Part {
-    fn end(&self, p: &Object, s: usize, a: usize) -> u64 {
+    fn end(&self, p: Mut<Object>, s: usize, a: usize) -> u64 {
         if a + 1 < self.starts[s].len() {
             self.starts[s][a + 1]
         } else {
@@ -173,7 +174,7 @@ impl Names {
     }
 }
 
-fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
+fn cut(p: Mut<Object>, pi: usize, g: &mut Names) -> Mut<Part> {
     let mut starts: Vec<Vec<u64>> = Vec::new();
     let mut s = 0;
     while s < obj::NUM_SECTIONS {
@@ -194,15 +195,14 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
         {
             continue;
         }
-        let mut v = starts[sy.sec];
-        v.push(sy.off);
+        starts[sy.sec].push(sy.off);
     }
     let mut live: Vec<Vec<bool>> = Vec::new();
     let mut to: Vec<Vec<u64>> = Vec::new();
     let mut bare: Vec<bool> = Vec::new();
     s = 0;
     while s < obj::NUM_SECTIONS {
-        let mut v = starts[s];
+        let v = &mut starts[s];
         bare.push(!v.contains(&0));
         v.push(0);
         v.sort();
@@ -225,7 +225,7 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
             gid.push(g.id_of(n));
         }
     }
-    let part = &mut Part {
+    let mut part = alloc_mut(Part {
         starts,
         live,
         to,
@@ -240,7 +240,7 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
         gc_words: 0,
         gc_base: 0,
         bare,
-    };
+    });
     // Each atom's relocations (counted, then placed).
     let mut ra: Vec<u32> = Vec::with_capacity(p.relocs.len());
     s = 0;
@@ -258,21 +258,20 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
     for r in p.relocs.iter() {
         let a = find(&part.starts[r.sec], r.off as u64);
         ra.push(a as u32);
-        let mut f = part.first[r.sec];
-        f[a + 1] += 1;
+        part.first[r.sec][a + 1] += 1;
     }
     s = 0;
     while s < obj::NUM_SECTIONS {
-        let mut f = part.first[s];
         let mut k = 1;
-        while k < f.len() {
-            f[k] += f[k - 1];
+        while k < part.first[s].len() {
+            let prev = part.first[s][k - 1];
+            part.first[s][k] += prev;
             k += 1;
         }
-        let mut rl = part.rels[s];
+        let total = part.first[s][part.first[s].len() - 1];
         let mut k2 = 0;
-        while k2 < f[f.len() - 1] {
-            rl.push(0);
+        while k2 < total {
+            part.rels[s].push(0);
             k2 += 1;
         }
         s += 1;
@@ -285,24 +284,23 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
     while i < p.relocs.len() {
         let sec = p.relocs[i].sec;
         let a = ra[i] as usize;
-        let mut fl = fill[sec];
-        let mut rl = part.rels[sec];
-        rl[fl[a] as usize] = i as u32;
-        fl[a] += 1;
+        let idx = fill[sec][a] as usize;
+        part.rels[sec][idx] = i as u32;
+        fill[sec][a] += 1;
         i += 1;
     }
     // The stack map table.
     if ftab_off >= 0 {
-        let dc = p.sects[obj::DATA_CONST];
+        let dc = &p.sects[obj::DATA_CONST];
         let off = ftab_off as u64;
         let a = find(&part.starts[obj::DATA_CONST], off);
         part.ftab = a as i64;
-        let n = rd(&dc, off as usize, 4);
-        part.maps = off + rd(&dc, off as usize + 16, 4);
+        let n = rd(dc, off as usize, 4);
+        part.maps = off + rd(dc, off as usize + 16, 4);
         part.maps_end = part.end(p, obj::DATA_CONST, a);
-        let gc = rd(&dc, off as usize + 20, 4);
+        let gc = rd(dc, off as usize + 20, 4);
         if gc != 0 {
-            part.gc_words = rd(&dc, (off + gc) as usize, 8);
+            part.gc_words = rd(dc, (off + gc) as usize, 8);
             part.gc_at = off + gc + 8;
             part.gc_base = data_off;
         }
@@ -310,14 +308,14 @@ fn cut(p: &Object, pi: usize, g: &mut Names) -> &mut Part {
         while e < n as usize {
             let at = off as usize + 24 + 12 * e;
             part.entries
-                .push((rd(&dc, at, 4), rd(&dc, at + 4, 4), rd(&dc, at + 8, 4)));
+                .push((rd(dc, at, 4), rd(dc, at + 4, 4), rd(dc, at + 8, 4)));
             e += 1;
         }
     }
     part
 }
 
-fn reached(cuts: &Vec<&mut Part>, defs: &Vec<(i64, usize, usize)>, id: usize) -> bool {
+fn reached(cuts: &Vec<Mut<Part>>, defs: &Vec<(i64, usize, usize)>, id: usize) -> bool {
     let d = defs[id];
     d.0 >= 0 && cuts[d.0 as usize].live[d.1][d.2]
 }
@@ -356,12 +354,12 @@ fn wasm_import_used(g: &Names, used: &Vec<bool>, n: &String) -> bool {
 }
 
 /// The parts as one object.
-pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
+pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
     if parts.len() == 0 {
         return Err("merge: no objects".to_string());
     }
     let arch = parts[0].arch.clone();
-    let o = obj::new_object(arch.as_str());
+    let mut o = obj::new_object(arch.as_str());
     let mut k = 0;
     while k < obj::NUM_SECTIONS {
         let mut a = o.align[k];
@@ -373,14 +371,14 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
         o.align[k] = a;
         k += 1;
     }
-    let g = &mut Names {
+    let mut g = Names {
         ids: HashMap::new(),
         names: Vec::new(),
     };
-    let mut cuts: Vec<&mut Part> = Vec::new();
+    let mut cuts: Vec<Mut<Part>> = Vec::new();
     let mut pi = 0;
     while pi < parts.len() {
-        cuts.push(cut(parts[pi], pi, g));
+        cuts.push(cut(parts[pi], pi, &mut g));
         pi += 1;
     }
     let ng = g.names.len();
@@ -392,7 +390,7 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
     let mut k2 = 0;
     while k2 < ng {
         defs.push((-1, 0, 0));
-        let n = g.names[k2];
+        let n = &g.names[k2];
         let st = if n.ends_with(".i") {
             match g.ids.get(&n[..n.len() - 2].to_string()) {
                 Some(i) => *i as i64,
@@ -461,7 +459,7 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
     // whatever uses them: their initialization adds to a registry.
     k2 = 0;
     while k2 < ng {
-        let n = g.names[k2];
+        let n = &g.names[k2];
         if n.contains("__NAVI_REGISTER_") && !n.ends_with(".i") && defs[k2].0 >= 0 {
             work.push(defs[k2]);
         }
@@ -494,18 +492,16 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
             if wp < 0 {
                 continue;
             }
-            let c = cuts[wp as usize];
-            let mut lv = c.live[ws];
-            if lv[wa] {
+            let mut c = cuts[wp as usize];
+            if c.live[ws][wa] {
                 continue;
             }
-            lv[wa] = true;
+            c.live[ws][wa] = true;
             let p = parts[wp as usize];
-            let f = c.first[ws];
-            let rl = c.rels[ws];
-            let mut i = f[wa];
-            while i < f[wa + 1] {
-                let r = p.relocs[rl[i as usize] as usize];
+            let mut i = c.first[ws][wa];
+            let end_i = c.first[ws][wa + 1];
+            while i < end_i {
+                let r = &p.relocs[c.rels[ws][i as usize] as usize];
                 let id = c.gid[r.sym as usize];
                 i += 1;
                 if r.kind == obj::DYN_SLOT {
@@ -575,7 +571,7 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
     pi = 0;
     while pi < parts.len() {
         let c = cuts[pi];
-        let dc = parts[pi].sects[obj::DATA_CONST];
+        let dc = &parts[pi].sects[obj::DATA_CONST];
         let mut mos: Vec<u64> = Vec::new();
         for e in c.entries.iter() {
             mos.push(e.2);
@@ -594,10 +590,10 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
             } else {
                 c.maps_end
             };
-            let mut sect = o.sects[obj::DATA_CONST];
+            let sect = &mut o.sects[obj::DATA_CONST];
             at.insert(e.2, sect.len() as u64 - head_len as u64);
             sect.extend_from_slice(&dc[from as usize..to as usize]);
-            align_to(&mut sect, 8);
+            align_to(sect, 8);
         }
         map_at.push(at);
         pi += 1;
@@ -608,13 +604,12 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
     pi = 0;
     while pi < parts.len() {
         let p = parts[pi];
-        let c = cuts[pi];
+        let mut c = cuts[pi];
         let mut s = 0;
         while s < obj::NUM_SECTIONS {
-            let src = p.sects[s];
-            let mut sect = o.sects[s];
+            let src = &p.sects[s];
             let cap = 1u64 << o.align[s];
-            let mut to = c.to[s];
+            let sect = &mut o.sects[s];
             let mut a = 0;
             while a < c.starts[s].len() {
                 if c.live[s][a] {
@@ -623,8 +618,8 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
                     while al < cap && st % (al * 2) == 0 {
                         al = al * 2;
                     }
-                    align_to(&mut sect, al as usize);
-                    to[a] = sect.len() as u64;
+                    align_to(sect, al as usize);
+                    c.to[s][a] = sect.len() as u64;
                     let en = c.end(p, s, a);
                     sect.extend_from_slice(&src[st as usize..en as usize]);
                 }
@@ -665,7 +660,7 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
             }
             pi += 1;
         }
-        let mut dc = o.sects[obj::DATA_CONST];
+        let dc = &mut o.sects[obj::DATA_CONST];
         let mut i = 0;
         while i < t.len() {
             dc[i] = t[i];
@@ -705,15 +700,15 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
         // Each atom's relocations, moved with it.
         let mut s = 0;
         while s < obj::NUM_SECTIONS {
-            let f = c.first[s];
-            let rl = c.rels[s];
+            let f = &c.first[s];
+            let rl = &c.rels[s];
             let mut a = 0;
             while a < c.starts[s].len() {
                 if c.live[s][a] {
                     let delta = c.to[s][a] as i64 - c.starts[s][a] as i64;
                     let mut i = f[a];
                     while i < f[a + 1] {
-                        let r = p.relocs[rl[i as usize] as usize];
+                        let r = &p.relocs[rl[i as usize] as usize];
                         let mut id = c.gid[r.sym as usize] as usize;
                         i += 1;
                         if r.kind == obj::DYN_USE || r.kind == obj::DYN_SLOT {
@@ -746,22 +741,22 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
             s += 1;
         }
         for (n, _) in p.undef.iter() {
-            if is_used(g, &used, n) {
+            if is_used(&g, &used, n) {
                 o.undefined(n.as_str());
             }
         }
         for (n, l) in p.libs.iter() {
-            if is_used(g, &used, n) || wasm_import_used(g, &used, n) {
+            if is_used(&g, &used, n) || wasm_import_used(&g, &used, n) {
                 o.import_from(n.as_str(), l.as_str());
             }
         }
         let mut fmap: HashMap<u32, u32> = HashMap::new();
         // (Lines come by address: the atom found once for each run.)
-        let ts = c.starts[obj::TEXT];
+        let ts = &c.starts[obj::TEXT];
         let mut a = 0usize;
         for l in p.lines.iter() {
             if l.off < ts[a] || a + 1 < ts.len() && l.off >= ts[a + 1] {
-                a = find(&ts, l.off);
+                a = find(ts, l.off);
             }
             if !c.live[obj::TEXT][a] {
                 continue;
@@ -844,9 +839,9 @@ pub fn merge(parts: &Vec<&mut Object>) -> Result<&mut Object, String> {
 // reached atom's words where it went, appended to DATA_CONST: where it is
 // from the table (0: none, a part has none).
 fn gcdata(
-    o: &mut Object,
-    parts: &Vec<&mut Object>,
-    cuts: &Vec<&mut Part>,
+    mut o: Mut<Object>,
+    parts: &Vec<Mut<Object>>,
+    cuts: &Vec<Mut<Part>>,
     data_start: u64,
     data_end: u64,
     ftab_at: u64,
@@ -859,7 +854,7 @@ fn gcdata(
         if c.gc_at == 0 {
             return 0;
         }
-        let dc = p.sects[obj::DATA_CONST];
+        let dc = &p.sects[obj::DATA_CONST];
         let mut a = 0;
         while a < c.starts[obj::DATA].len() {
             if c.live[obj::DATA][a] {
@@ -884,14 +879,14 @@ fn gcdata(
         pi += 1;
     }
     let bits = crate::backend::objdata::gcdata_bits((data_end - data_start) / 8, &ptr_words);
-    let mut sect = o.sects[obj::DATA_CONST];
-    align_to(&mut sect, 8);
+    let sect = &mut o.sects[obj::DATA_CONST];
+    align_to(sect, 8);
     let at = sect.len() as u64;
     sect.extend_from_slice(bits.as_slice());
     at - ftab_at
 }
 
-fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
+fn names_part(mut o: Mut<Object>, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
     if o.funcs.len() == 0 {
         return;
     }
@@ -916,7 +911,7 @@ fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
             Some(k) => Some(o.funcs[*k].clone()),
             None => None,
         };
-        let name = match f {
+        let name = match &f {
             Some(ff) => ff.name.clone(),
             None => String::new(),
         };
@@ -930,7 +925,7 @@ fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
         }
         // The inlined calls some code is in, and those they are in: kept,
         // renumbered in order (the code of the others was optimized away).
-        let ninl = match f {
+        let ninl = match &f {
             Some(ff) => ff.inl.len(),
             None => 0,
         };
@@ -945,7 +940,7 @@ fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
             let mut n = rows[k0].3;
             while n >= 0 && (n as usize) < ninl && renum[n as usize] < 0 {
                 renum[n as usize] = 0;
-                n = f.unwrap().inl[n as usize].parent;
+                n = f.as_ref().unwrap().inl[n as usize].parent;
             }
             k0 += 1;
         }
@@ -995,7 +990,7 @@ fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
             }
         }
         if kept > 0 {
-            let ff = f.unwrap();
+            let ff = f.as_ref().unwrap();
             put(&mut ents, progs.len() as u64, 4);
             crate::link::put_uleb(&mut progs, kept as u64);
             j = 0;
@@ -1036,8 +1031,8 @@ fn names_part(o: &mut Object, ftab_at: u64, funcs: &Vec<(u64, u64)>) {
     part.extend_from_slice(files.as_slice());
     part.extend_from_slice(strs.as_slice());
     part.extend_from_slice(progs.as_slice());
-    let mut dc = o.sects[obj::DATA_CONST];
-    align_to(&mut dc, 8);
+    let dc = &mut o.sects[obj::DATA_CONST];
+    align_to(dc, 8);
     let at = dc.len() as u64 - ftab_at;
     dc.extend_from_slice(part.as_slice());
     let w = ftab_at as usize + 4;

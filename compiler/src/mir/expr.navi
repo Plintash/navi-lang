@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     mir::{build::*, *},
     resolve::{self, Def},
     syntax::{
@@ -14,15 +15,15 @@ use crate::{
     types::{self, TraitRef, Type, collect::Info},
 };
 
-fn unit_const(ctx: &types::Ctx) -> Operand {
-    const_op(cnst(C_UNIT, Some(ctx.unit)))
+fn unit_const(ctx: Mut<types::Ctx>) -> Operand {
+    const_op(cnst(C_UNIT, Some(ctx.unit)).as_ref())
 }
 
-pub fn zero_const(t: &Type) -> Operand {
-    const_op(cnst(C_ZERO, Some(t)))
+pub fn zero_const(t: Ref<Type>) -> Operand {
+    const_op(cnst(C_ZERO, Some(t)).as_ref())
 }
 
-pub fn is_prim(t: &Type) -> bool {
+pub fn is_prim(t: Ref<Type>) -> bool {
     t.kind == types::K_INT
         || t.kind == types::K_FLOAT
         || t.kind == types::K_BOOL
@@ -30,11 +31,11 @@ pub fn is_prim(t: &Type) -> bool {
 }
 
 // Whether t is a shared reference to a primitive.
-fn is_prim_ref(t: &Type) -> bool {
+fn is_prim_ref(t: Ref<Type>) -> bool {
     t.kind == types::K_REF && !t.is_mut && is_prim(t.el())
 }
 
-pub fn variant_index(info: &Info, d: &Def) -> usize {
+pub fn variant_index(info: Mut<Info>, d: Mut<Def>) -> usize {
     let ai = info.adts[&d.parent.unwrap().id];
     let mut i = 0;
     while i < ai.variants.len() {
@@ -69,7 +70,7 @@ fn bin_op_of(k: token::Kind) -> BinOp {
 }
 
 /// The operator trait and method of a binary operator token.
-fn op_trait(k: token::Kind) -> (&str, &str) {
+fn op_trait(k: token::Kind) -> (&'static str, &'static str) {
     match k {
         token::PLUS => ("Add", "add"),
         token::MINUS => ("Sub", "sub"),
@@ -101,11 +102,11 @@ fn assign_base(op: token::Kind) -> token::Kind {
     }
 }
 
-pub fn is_unsized(t: &Type) -> bool {
+pub fn is_unsized(t: Ref<Type>) -> bool {
     t.kind == types::K_SLICE || t.kind == types::K_STR || t.kind == types::K_DYN
 }
 
-fn is_place_expr(x: &Expr) -> bool {
+fn is_place_expr(x: Ref<Expr>) -> bool {
     match &x.kind {
         ExprKind::Path(_)
         | ExprKind::Field { .. }
@@ -117,13 +118,13 @@ fn is_place_expr(x: &Expr) -> bool {
 }
 
 // Serializes constant evaluation from MIR's threads (known_int_const).
-static CONST_MU: std::sync::Mutex = std::sync::Mutex::new();
+static CONST_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Builder {
     // Whether x is a place expression: a path only if it names a local, a
     // static or a constant (which lives in its static); a unit struct or
     // variant is a value (&M borrows a temporary, extended or promoted).
-    fn names_place(&self, x: &Expr) -> bool {
+    fn names_place(&self, x: Ref<Expr>) -> bool {
         if let ExprKind::Path(p) = &x.kind {
             if let Some(r) = self.info.res.paths.get(&p.id) {
                 if r.kind == resolve::RES_LOCAL {
@@ -145,13 +146,13 @@ impl Builder {
     }
 
     /// Lowers x to a value, applying recorded coercions.
-    pub fn operand(&mut self, x: &Expr) -> Operand {
+    pub fn operand(&mut self, x: Ref<Expr>) -> Operand {
         let op = self.raw_operand(x);
         self.coerce(x, op)
     }
 
     /// Applies the implicit conversion recorded for x.
-    pub fn coerce(&mut self, x: &Expr, op: Operand) -> Operand {
+    pub fn coerce(&mut self, x: Ref<Expr>, op: Operand) -> Operand {
         let a = match self.body.adjust.get(&x.id) {
             Some(a) => *a,
             None => return op,
@@ -243,7 +244,13 @@ impl Builder {
 
     /// Dereferences p of type t once: through a reference or raw pointer, or
     /// by calling Deref::deref (DerefMut::deref_mut if is_mut).
-    pub fn deref_place(&mut self, p: Place, t: &Type, is_mut: bool, pos: Pos) -> (Place, &Type) {
+    pub fn deref_place(
+        &mut self,
+        p: Place,
+        t: Ref<Type>,
+        is_mut: bool,
+        pos: Pos,
+    ) -> (Place, Ref<Type>) {
         if t.kind == types::K_REF || t.kind == types::K_PTR {
             return (p.deref(), t.el());
         }
@@ -275,22 +282,22 @@ impl Builder {
         (out.deref(), target)
     }
 
-    pub fn trait_fn(&self, method: &mut Def, self_ty: &Type, args: Vec<&Type>) -> Operand {
+    pub fn trait_fn(&self, method: Mut<Def>, self_ty: Ref<Type>, args: Vec<Ref<Type>>) -> Operand {
         fn_op(fn_ref(method, args, Some(self_ty)), None)
     }
 
-    pub fn fn_const(&self, def: &mut Def, args: Vec<&Type>) -> Operand {
+    pub fn fn_const(&self, def: Mut<Def>, args: Vec<Ref<Type>>) -> Operand {
         fn_op(fn_ref(def, args, None), None)
     }
 
     /// Lowers x without coercion.
     // Whether x is *b of a Box<T> whose T is not Copy (ownership semantics:
     // by value it moves the value out, Rust's builtin Box deref).
-    fn box_move(&mut self, x: &Expr) -> bool {
+    fn box_move(&mut self, x: Ref<Expr>) -> bool {
         if !self.own {
             return false;
         }
-        if let ExprKind::Unary { op, x: inner, .. } = &x.kind {
+        if let ExprKind::Unary { op, x: inner, .. } = &x.r().kind {
             if *op == token::STAR {
                 let bt = self.type_of(*inner);
                 return bt.kind == types::K_ADT
@@ -303,8 +310,8 @@ impl Builder {
     }
 
     // dest = *b (box_move): Box::into_inner(b), which frees the box.
-    fn box_move_into(&mut self, x: &Expr, dest: Place) {
-        if let ExprKind::Unary { x: inner, .. } = &x.kind {
+    fn box_move_into(&mut self, x: Ref<Expr>, dest: Place) {
+        if let ExprKind::Unary { x: inner, .. } = &x.r().kind {
             let bt = self.type_of(*inner);
             let b = self.operand(*inner);
             let d = self.p.std_fn(&["boxed", "into_inner"]);
@@ -316,7 +323,7 @@ impl Builder {
         }
     }
 
-    pub fn raw_operand(&mut self, x: &Expr) -> Operand {
+    pub fn raw_operand(&mut self, x: Ref<Expr>) -> Operand {
         // (Ownership semantics: *b of a Box<T> by value moves the value out
         // and frees the box, Rust's builtin Box deref: Box::into_inner.)
         if self.box_move(x) {
@@ -324,16 +331,16 @@ impl Builder {
             self.box_move_into(x, t.clone());
             return Operand::Move(t);
         }
-        match &x.kind {
+        match &x.r().kind {
             ExprKind::Lit { kind, value, .. } => {
-                return self.literal(x, kind.clone(), value.as_str());
+                return self.literal(x, *kind, value.as_str());
             }
             ExprKind::Paren { x: inner, .. } => return self.raw_operand(*inner),
             ExprKind::Path(p) => {
-                let res = self.info.res.paths.get(&p.id);
-                if let Some(r) = res {
+                if let Some(r) = self.info.res.paths.get(&p.id) {
                     if r.kind == resolve::RES_LOCAL {
-                        return copy(self.local_place_of(r.local.unwrap()));
+                        let loc = r.local.unwrap();
+                        return copy(self.local_place_of(loc));
                     }
                 }
                 if let Some(clr) = self.body.callees.get(&x.id) {
@@ -349,9 +356,9 @@ impl Builder {
                         }
                         resolve::DEF_TYPE_PARAM => {
                             // A const generic parameter: known per instance.
-                            let c = cnst(C_PARAM, Some(self.type_of(x)));
+                            let mut c = cnst(C_PARAM, Some(self.type_of(x)));
                             c.param = Some(self.ctx().param(d));
-                            return const_op(c);
+                            return const_op(c.as_ref());
                         }
                         resolve::DEF_CONST => {
                             // An integer constant known now (consteval) is an
@@ -382,14 +389,14 @@ impl Builder {
                         resolve::DEF_STRUCT | resolve::DEF_VARIANT => {
                             let t = self.type_of(x);
                             if t.kind == types::K_FN {
-                                let r = &FnRef {
+                                let r = alloc(FnRef {
                                     def: Some(d),
                                     args: cl.args.clone(),
                                     self_ty: None,
                                     closure: None,
                                     ctor: true,
                                     inst: None,
-                                };
+                                });
                                 return fn_op(r, Some(t));
                             }
                             let out = self.temp(t);
@@ -428,10 +435,10 @@ impl Builder {
     // (its impl's, or the trait's default).
     fn known_assoc_int(
         &mut self,
-        d: &mut Def,
-        args: &Vec<&Type>,
-        self_ty: Option<&Type>,
-        t: &Type,
+        d: Mut<Def>,
+        args: &Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+        t: Ref<Type>,
     ) -> Option<i64> {
         if t.kind != types::K_INT {
             return None;
@@ -458,23 +465,24 @@ impl Builder {
         self.known_int_const(item, t)
     }
 
-    fn known_int_const(&mut self, d: &Def, t: &Type) -> Option<i64> {
+    fn known_int_const(&mut self, d: Mut<Def>, t: Ref<Type>) -> Option<i64> {
         if t.kind != types::K_INT || t.int == types::I128 || t.int == types::U128 {
             return None;
         }
-        let c = self.info.c?;
+        let mut c = self.info.c?;
         // (MIR is built on several threads; the evaluation's state is
         // shared.)
-        CONST_MU.lock();
-        let (v, ok) = c.const_value(d);
-        CONST_MU.unlock();
+        let (v, ok) = {
+            let _g = CONST_MU.lock().unwrap();
+            c.const_value(d)
+        };
         if !ok {
             // (A u64 literal past i64::MAX, which consteval's signed
             // arithmetic leaves out: its bits.)
             if t.int != types::U64 && t.int != types::USIZE {
                 return None;
             }
-            if let resolve::Node::Item(ast::Item::Const(n)) = &d.node {
+            if let resolve::Node::Item(ast::Item::Const(n)) = d.node {
                 if let Some(x) = n.value {
                     if let ExprKind::Lit { kind, value, .. } = &x.kind {
                         if *kind == LitKind::Int {
@@ -511,41 +519,41 @@ impl Builder {
     // self type (codegen::Static: one per instance), of type t.
     fn assoc_place(
         &mut self,
-        d: &mut Def,
-        args: Vec<&Type>,
-        self_ty: Option<&Type>,
-        t: &Type,
+        d: Mut<Def>,
+        args: Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+        t: Ref<Type>,
     ) -> Place {
         let rt = self.ctx().reference(true, t);
         let ptr = self.temp(rt);
-        let c = cnst(C_STATIC, Some(rt));
+        let mut c = cnst(C_STATIC, Some(rt));
         c.static_def = Some(d);
         c.fn_ref = Some(fn_ref(d, args, self_ty));
-        self.assign(ptr.clone(), Rvalue::Use(const_op(c)));
+        self.assign(ptr.clone(), Rvalue::Use(const_op(c.as_ref())));
         ptr.deref()
     }
 
     // (An associated constant's static_place, in its initializer, is the
     // static of the instance being initialized: codegen::Plan::
     // static_key.)
-    pub fn static_place(&mut self, d: &mut Def) -> Place {
+    pub fn static_place(&mut self, d: Mut<Def>) -> Place {
         let t = self.info.consts[&d.id].ty;
         let rt = self.ctx().reference(true, t);
         let ptr = self.temp(rt);
-        let c = cnst(C_STATIC, Some(rt));
+        let mut c = cnst(C_STATIC, Some(rt));
         c.static_def = Some(d);
-        self.assign(ptr.clone(), Rvalue::Use(const_op(c)));
+        self.assign(ptr.clone(), Rvalue::Use(const_op(c.as_ref())));
         ptr.deref()
     }
 
     // A 128-bit literal wider than 64 bits: (high << 64) | low (lowered to
     // std::rt::int128 with the function's other 128-bit operations).
-    fn wide_literal(&mut self, value: &str, t: &Type) -> Operand {
+    fn wide_literal(&mut self, value: &str, t: Ref<Type>) -> Operand {
         let (hi, lo, _) = types::consteval::parse_int_bits128(value);
         self.wide_bits(hi, lo, t)
     }
 
-    fn wide_bits(&mut self, hi: u64, lo: u64, t: &Type) -> Operand {
+    fn wide_bits(&mut self, hi: u64, lo: u64, t: Ref<Type>) -> Operand {
         let u64_ = self.ctx().int(types::U64);
         let h = self.temp(t);
         self.assign(
@@ -594,7 +602,7 @@ impl Builder {
         copy(r)
     }
 
-    fn literal(&mut self, x: &Expr, kind: LitKind, value: &str) -> Operand {
+    fn literal(&mut self, x: Ref<Expr>, kind: LitKind, value: &str) -> Operand {
         let t = self.type_of(x);
         match kind {
             LitKind::Int => {
@@ -603,9 +611,9 @@ impl Builder {
                     return self.wide_literal(value, t);
                 }
                 if t.kind == types::K_FLOAT {
-                    let c = cnst(C_FLOAT, Some(t));
+                    let mut c = cnst(C_FLOAT, Some(t));
                     c.float = v as f64;
-                    return const_op(c);
+                    return const_op(c.as_ref());
                 }
                 int_const(C_INT, v, t)
             }
@@ -614,32 +622,32 @@ impl Builder {
                 if s.ends_with("f64") || s.ends_with("f32") {
                     s = s[0..s.len() - 3].to_string();
                 }
-                let c = cnst(C_FLOAT, Some(t));
+                let mut c = cnst(C_FLOAT, Some(t));
                 c.float = match s.parse::<f64>() {
                     Ok(f) => f,
                     Err(_) => 0.0,
                 };
-                const_op(c)
+                const_op(c.as_ref())
             }
             LitKind::Bool => int_const(C_BOOL, if value == "true" { 1 } else { 0 }, t),
             LitKind::Char => int_const(C_CHAR, char_lit(value), t),
             LitKind::Byte => int_const(C_INT, char_lit(&value[1..]), t),
             LitKind::Str => {
-                let c = cnst(C_STR, Some(t));
+                let mut c = cnst(C_STR, Some(t));
                 c.bytes = unquote(value);
-                const_op(c)
+                const_op(c.as_ref())
             }
             LitKind::ByteStr => {
-                let c = cnst(C_BYTES, Some(t));
+                let mut c = cnst(C_BYTES, Some(t));
                 c.bytes = unquote(&value[1..]);
-                const_op(c)
+                const_op(c.as_ref())
             }
         }
     }
 
     /// Lowers a place expression. is_mut requests a place that will be
     /// mutated or mutably borrowed (selecting DerefMut/IndexMut).
-    pub fn place(&mut self, x: &Expr, is_mut: bool) -> Place {
+    pub fn place(&mut self, x: Ref<Expr>, is_mut: bool) -> Place {
         // (A path a closure of ownership semantics captured: its
         // environment's.)
         if self.cap_env.is_some() {
@@ -649,12 +657,13 @@ impl Builder {
                 }
             }
         }
-        match &x.kind {
+        match &x.r().kind {
             ExprKind::Paren { x: inner, .. } => return self.place(*inner, is_mut),
             ExprKind::Path(p) => {
                 if let Some(r) = self.info.res.paths.get(&p.id) {
                     if r.kind == resolve::RES_LOCAL {
-                        return self.local_place_of(r.local.unwrap());
+                        let loc = r.local.unwrap();
+                        return self.local_place_of(loc);
                     }
                 }
                 if let Some(clr) = self.body.callees.get(&x.id) {
@@ -697,13 +706,14 @@ impl Builder {
                 x: inner,
             } => {
                 if *op == token::STAR {
-                    if let Some(a) = self.body.adjust.get(&x.id) {
-                        if a.derefs == 1 {
-                            let ip = self.place(*inner, is_mut);
-                            let (p, _) =
-                                self.deref_place(ip, self.type_of(*inner), is_mut, *op_pos);
-                            return p;
-                        }
+                    let deref1 = match self.body.adjust.get(&x.id) {
+                        Some(a) => a.derefs == 1,
+                        None => false,
+                    };
+                    if deref1 {
+                        let ip = self.place(*inner, is_mut);
+                        let (p, _) = self.deref_place(ip, self.type_of(*inner), is_mut, *op_pos);
+                        return p;
                     }
                     let t = self.type_of(*inner);
                     if t.kind == types::K_REF || t.kind == types::K_PTR {
@@ -724,7 +734,7 @@ impl Builder {
 
     /// The place of x if it is a place expression, else a temporary holding
     /// its value.
-    pub fn place_or_temp(&mut self, x: &Expr) -> Place {
+    pub fn place_or_temp(&mut self, x: Ref<Expr>) -> Place {
         if is_place_expr(x) {
             return self.place(x, false);
         }
@@ -738,7 +748,7 @@ impl Builder {
     /// of which the pattern moves out (moves, pat_moves): the value moved
     /// out of the box first, Box::into_inner, as Rust's builtin Box deref
     /// allows; the rest of it is dropped with the temporary.)
-    pub fn scrutinee_place(&mut self, x: &Expr, moves: bool) -> Place {
+    pub fn scrutinee_place(&mut self, x: Ref<Expr>, moves: bool) -> Place {
         if moves && self.box_move(x) {
             let tmp = self.temp(self.type_of(x));
             self.box_move_into(x, tmp.clone());
@@ -748,7 +758,7 @@ impl Builder {
     }
 
     // Whether pat binds a part by value whose type is not Copy (a move).
-    pub fn pat_moves(&mut self, pat: &crate::syntax::ast::Pat) -> bool {
+    pub fn pat_moves(&mut self, pat: Ref<crate::syntax::ast::Pat>) -> bool {
         let mut ids: Vec<(u32, bool)> = Vec::new();
         crate::syntax::walk::inspect_pat(pat, |v: crate::syntax::walk::Visit| -> bool {
             if let crate::syntax::walk::Visit::Pat(p) = v {
@@ -774,24 +784,24 @@ impl Builder {
 
     /// Lowers the base of a field or index expression, applying the
     /// autoderef steps recorded by the type checker.
-    pub fn autoderef_base(&mut self, x: &Expr, is_mut: bool) -> (Place, &Type) {
+    pub fn autoderef_base(&mut self, x: Ref<Expr>, is_mut: bool) -> (Place, Ref<Type>) {
         let mut p = self.place_or_temp_mut(x, is_mut);
         let mut t = self.type_of(x);
-        if let Some(a) = self.body.adjust.get(&x.id) {
-            if a.autoref == 0 {
-                let mut i = 0;
-                while i < a.derefs {
-                    let (np, nt) = self.deref_place(p, t, is_mut, x.pos());
-                    p = np;
-                    t = nt;
-                    i += 1;
-                }
-            }
+        let derefs = match self.body.adjust.get(&x.id) {
+            Some(a) if a.autoref == 0 => a.derefs,
+            _ => 0,
+        };
+        let mut i = 0;
+        while i < derefs {
+            let (np, nt) = self.deref_place(p, t, is_mut, x.pos());
+            p = np;
+            t = nt;
+            i += 1;
         }
         (p, t)
     }
 
-    pub fn place_or_temp_mut(&mut self, x: &Expr, is_mut: bool) -> Place {
+    pub fn place_or_temp_mut(&mut self, x: Ref<Expr>, is_mut: bool) -> Place {
         if is_place_expr(x) {
             return self.place(x, is_mut);
         }
@@ -802,10 +812,10 @@ impl Builder {
 
     fn index_place(
         &mut self,
-        x: &Expr,
-        base_x: &Expr,
+        x: Ref<Expr>,
+        base_x: Ref<Expr>,
         lbrack: Pos,
-        index_x: &Expr,
+        index_x: Ref<Expr>,
         is_mut: bool,
     ) -> Place {
         let (base, bt) = self.autoderef_base(base_x, is_mut);
@@ -871,7 +881,7 @@ impl Builder {
     }
 
     /// Builds a struct/variant value from positional operands.
-    pub fn aggregate_ctor(&mut self, d: &Def, t: &Type, ops: Vec<Operand>, dest: Place) {
+    pub fn aggregate_ctor(&mut self, d: Mut<Def>, t: Ref<Type>, ops: Vec<Operand>, dest: Place) {
         if d.kind == resolve::DEF_VARIANT {
             let vi = variant_index(self.info, d);
             self.assign(dest, aggregate(AGG_ADT, t, vi, ops));
@@ -881,7 +891,7 @@ impl Builder {
     }
 
     /// Lowers x (with its recorded coercion) and stores the value in dest.
-    pub fn expr_into(&mut self, x: &Expr, dest: Place) {
+    pub fn expr_into(&mut self, x: Ref<Expr>, dest: Place) {
         if self.cur < 0 {
             return;
         }
@@ -896,27 +906,29 @@ impl Builder {
         self.expr_into_adjusted(x, dest);
     }
 
-    fn expr_into_adjusted(&mut self, x: &Expr, dest: Place) {
-        if let Some(a) = self.body.adjust.get(&x.id) {
-            if a.autoref > 0 || a.unsize || a.to_dyn.is_some() {
-                // (A place's value coerced where it is: a &mut reborrowed.)
-                if self.own && is_place_expr(x) && !self.box_move(x) {
-                    let v = self.operand(x);
-                    self.assign(dest, Rvalue::Use(v));
-                    return;
-                }
-                let tmp = self.temp(self.type_of(x));
-                self.expr_into_raw(x, tmp.clone());
-                let v = self.coerce(x, copy(tmp));
+    fn expr_into_adjusted(&mut self, x: Ref<Expr>, dest: Place) {
+        let has_adj = match self.body.adjust.get(&x.id) {
+            Some(a) => a.autoref > 0 || a.unsize || a.to_dyn.is_some(),
+            None => false,
+        };
+        if has_adj {
+            // (A place's value coerced where it is: a &mut reborrowed.)
+            if self.own && is_place_expr(x) && !self.box_move(x) {
+                let v = self.operand(x);
                 self.assign(dest, Rvalue::Use(v));
                 return;
             }
+            let tmp = self.temp(self.type_of(x));
+            self.expr_into_raw(x, tmp.clone());
+            let v = self.coerce(x, copy(tmp));
+            self.assign(dest, Rvalue::Use(v));
+            return;
         }
         self.expr_into_raw(x, dest);
     }
 
     /// Lowers x without its coercion.
-    pub fn expr_into_raw(&mut self, x: &Expr, dest: Place) {
+    pub fn expr_into_raw(&mut self, x: Ref<Expr>, dest: Place) {
         if self.cur < 0 {
             return;
         }
@@ -926,9 +938,9 @@ impl Builder {
         self.pos = old_pos;
     }
 
-    fn expr_into_raw_at(&mut self, x: &Expr, dest: Place) {
+    fn expr_into_raw_at(&mut self, x: Ref<Expr>, dest: Place) {
         let unit = unit_const(self.info.ctx);
-        match &x.kind {
+        match &x.r().kind {
             ExprKind::Lit { .. } | ExprKind::Path(_) => {
                 let v = self.raw_operand(x);
                 self.assign(dest, Rvalue::Use(v));
@@ -989,10 +1001,10 @@ impl Builder {
             ExprKind::Range { lo, hi, .. } => {
                 let mut ops = Vec::new();
                 if let Some(l) = lo {
-                    ops.push(self.operand(l));
+                    ops.push(self.operand(*l));
                 }
                 if let Some(h) = hi {
-                    ops.push(self.operand(h));
+                    ops.push(self.operand(*h));
                 }
                 // (A field more: RangeInclusive's exhausted, as Rust's.)
                 let rt = self.type_of(x);
@@ -1144,7 +1156,7 @@ impl Builder {
 
     // --- Operators -----------------------------------------------------------
 
-    fn unary(&mut self, x: &Expr, op: token::Kind, op_pos: Pos, inner: &Expr, dest: Place) {
+    fn unary(&mut self, x: Ref<Expr>, op: token::Kind, op_pos: Pos, inner: Ref<Expr>, dest: Place) {
         let t = self.type_of(inner);
         if op == token::STAR {
             let p = self.place(x, false);
@@ -1157,7 +1169,7 @@ impl Builder {
                 kind: LitKind::Int,
                 value,
                 ..
-            } = &inner.kind
+            } = &inner.r().kind
             {
                 let (hi, lo, _) = types::consteval::parse_int_bits128(value.as_str());
                 let nlo = (!lo).wrapping_add(1);
@@ -1198,7 +1210,7 @@ impl Builder {
         }
     }
 
-    fn binary(&mut self, op: token::Kind, op_pos: Pos, xl: &Expr, xr: &Expr, dest: Place) {
+    fn binary(&mut self, op: token::Kind, op_pos: Pos, xl: Ref<Expr>, xr: Ref<Expr>, dest: Place) {
         let b = self.ctx().bool_;
         if op == token::AND_AND || op == token::OR_OR {
             // Short-circuit: if x is false (&&) or true (||) dest is that,
@@ -1298,7 +1310,7 @@ impl Builder {
 
     // The primitive value of op (of type t): op, or what it points to if
     // t is a reference.
-    fn prim_val(&mut self, op: Operand, t: &Type) -> Operand {
+    fn prim_val(&mut self, op: Operand, t: Ref<Type>) -> Operand {
         if is_prim(t) {
             return op;
         }
@@ -1312,11 +1324,12 @@ impl Builder {
 
     // A reference to x for a comparison: to its place, else to a
     // temporary holding its value.
-    fn cmp_ref(&mut self, x: &Expr, t: &Type) -> Operand {
+    fn cmp_ref(&mut self, x: Ref<Expr>, t: Ref<Type>) -> Operand {
         // (Ownership semantics: a place is borrowed where it is, as Rust's
         // a == b is PartialEq::eq(&a, &b): it is not moved.)
         if !is_unsized(t) && !self.own {
-            return self.ref_to(self.operand(x), t);
+            let op = self.operand(x);
+            return self.ref_to(op, t);
         }
         let p = if self.own {
             self.place_or_temp(x)
@@ -1341,8 +1354,8 @@ impl Builder {
         &mut self,
         op: token::Kind,
         op_pos: Pos,
-        lt: &Type,
-        rt: &Type,
+        lt: Ref<Type>,
+        rt: Ref<Type>,
         lref: Operand,
         rref: Operand,
         dest: Place,
@@ -1371,7 +1384,7 @@ impl Builder {
 
     /// A primitive arithmetic operation with the checks Rust performs:
     /// division by zero always, overflow in debug builds.
-    fn prim_bin(&mut self, op: BinOp, l: Operand, r: Operand, t: &Type, dest: Place, pos: Pos) {
+    fn prim_bin(&mut self, op: BinOp, l: Operand, r: Operand, t: Ref<Type>, dest: Place, pos: Pos) {
         if (op == DIV || op == REM) && t.kind == types::K_INT {
             let b = self.ctx().bool_;
             let nz = self.temp(b);
@@ -1411,7 +1424,7 @@ impl Builder {
     }
 
     /// Stores an operand in a temporary and returns a reference to it.
-    pub fn ref_to(&mut self, op: Operand, t: &Type) -> Operand {
+    pub fn ref_to(&mut self, op: Operand, t: Ref<Type>) -> Operand {
         let p = if op.is_place() {
             op.place().clone()
         } else {
@@ -1432,16 +1445,13 @@ impl Builder {
         copy(r)
     }
 
-    fn assign_expr(&mut self, op: token::Kind, op_pos: Pos, xl: &Expr, xr: &Expr) {
+    fn assign_expr(&mut self, op: token::Kind, op_pos: Pos, xl: Ref<Expr>, xr: Ref<Expr>) {
         if op == token::EQ {
             let v = self.operand(xr);
             let p = self.place(xl, true);
             // (The value it held is dropped first: ownership semantics.)
-            if self.own
-                && self
-                    .info
-                    .needs_drop(Some(self.body.owner), self.type_of(xl))
-            {
+            let lt = self.type_of(xl);
+            if self.own && self.info.needs_drop(Some(self.body.owner), lt) {
                 self.drop_place(p.clone());
             }
             self.assign(p, Rvalue::Use(v));
@@ -1484,16 +1494,18 @@ impl Builder {
         self.call(self.trait_fn(m, lt, targs), args, d, op_pos);
     }
 
-    fn cast(&mut self, x: &Expr, inner: &Expr, dest: Place) {
+    fn cast(&mut self, x: Ref<Expr>, inner: Ref<Expr>, dest: Place) {
         let from = self.type_of(inner);
         let to = self.type_of(x);
         let v = self.operand(inner);
         // (A cast to a trait object is the coercion its operand has.)
-        if let Some(a) = self.body.adjust.get(&inner.id) {
-            if a.to_dyn.is_some() || a.unsize {
-                self.assign(dest, Rvalue::Use(v));
-                return;
-            }
+        let is_coerce = match self.body.adjust.get(&inner.id) {
+            Some(a) => a.to_dyn.is_some() || a.unsize,
+            None => false,
+        };
+        if is_coerce {
+            self.assign(dest, Rvalue::Use(v));
+            return;
         }
         let kind = if (from.kind == types::K_REF || from.kind == types::K_PTR)
             && to.kind == types::K_PTR
@@ -1525,11 +1537,11 @@ impl Builder {
 
     // The contents of the file an include_str or include_bytes call names
     // (type checking reported a call it could not read: empty then).
-    fn included(&mut self, args: &Vec<&Expr>, text: bool) -> Vec<u8> {
+    fn included(&mut self, args: &Vec<Ref<Expr>>, text: bool) -> Vec<u8> {
         if args.len() != 1 {
             return Vec::new();
         }
-        let (Some(f), ExprKind::Lit { value, .. }) = (self.fn_.file, &args[0].kind) else {
+        let (Some(f), ExprKind::Lit { value, .. }) = (self.fn_.file, &args[0].r().kind) else {
             return Vec::new();
         };
         let Ok(path) = String::from_utf8(unquote(value.as_str())) else {
@@ -1540,22 +1552,22 @@ impl Builder {
 
     fn call_expr(
         &mut self,
-        x: &Expr,
-        fun: &Expr,
+        x: Ref<Expr>,
+        fun: Ref<Expr>,
         lparen: Pos,
-        call_args: &Vec<&Expr>,
+        call_args: &Vec<Ref<Expr>>,
         dest: Place,
     ) {
         // Constructors build the value directly.
-        if let ExprKind::Path(_) = &fun.kind {
+        if let ExprKind::Path(_) = &fun.r().kind {
             if let Some(clr) = self.body.callees.get(&fun.id) {
                 let cl = *clr;
                 // include_str / include_bytes: the file's contents, a
                 // constant as a literal's (crate::include).
                 if let Some(text) = crate::include::kind(cl.def) {
-                    let c = cnst(if text { C_STR } else { C_BYTES }, Some(self.type_of(x)));
+                    let mut c = cnst(if text { C_STR } else { C_BYTES }, Some(self.type_of(x)));
                     c.bytes = self.included(call_args, text);
-                    self.assign(dest, Rvalue::Use(const_op(c)));
+                    self.assign(dest, Rvalue::Use(const_op(c.as_ref())));
                     return;
                 }
                 if cl.def.kind == resolve::DEF_STRUCT || cl.def.kind == resolve::DEF_VARIANT {
@@ -1575,7 +1587,7 @@ impl Builder {
         // print(`...`) and println(`...`): formatted into the standard
         // output's buffer piece by piece, holding its lock (Rust's print!).
         if call_args.len() == 1 && !self.own {
-            if let ExprKind::Template { parts, .. } = &call_args[0].kind {
+            if let ExprKind::Template { parts, .. } = &call_args[0].r().kind {
                 if let Some(nl) = self.print_target(fun) {
                     self.print_template(parts, lparen, nl, dest);
                     return;
@@ -1587,10 +1599,10 @@ impl Builder {
         let mut fun = fun;
         if self.type_of(fun).kind == types::K_DYN {
             let mut e = fun;
-            while let ExprKind::Paren { x: inner, .. } = &e.kind {
+            while let ExprKind::Paren { x: inner, .. } = &e.r().kind {
                 e = *inner;
             }
-            if let ExprKind::Unary { op, x: inner, .. } = &e.kind {
+            if let ExprKind::Unary { op, x: inner, .. } = &e.r().kind {
                 if *op == token::STAR && self.type_of(*inner).kind == types::K_REF {
                     fun = *inner;
                 }
@@ -1598,14 +1610,16 @@ impl Builder {
         }
         // A #[caller_args] function's call: the Location passed for it
         // carries the arguments' source (assert's message).
-        if let ExprKind::Path(_) = &fun.kind {
-            if let Some(clr) = self.body.callees.get(&fun.id) {
-                if crate::codegen::fn_has_attr(clr.def, "caller_args") {
-                    if let (Some(file), Some(t)) =
-                        (self.fn_.file, call_args_text(self.fn_.file, lparen))
-                    {
-                        self.fn_.arg_texts.push((file, lparen, t));
-                    }
+        if let ExprKind::Path(_) = &fun.r().kind {
+            let caller_args = match self.body.callees.get(&fun.id) {
+                Some(clr) => crate::codegen::fn_has_attr(clr.def, "caller_args"),
+                None => false,
+            };
+            if caller_args {
+                if let (Some(file), Some(t)) =
+                    (self.fn_.file, call_args_text(self.fn_.file, lparen))
+                {
+                    self.fn_.arg_texts.push((file, lparen, t));
                 }
             }
         }
@@ -1614,9 +1628,10 @@ impl Builder {
         if self.own && self.own_dyn_call(fun, call_args, dest.clone(), lparen) {
             return;
         }
-        // (Ownership semantics: a lending async closure or a generic F: AsyncFn*
-        // is called through AsyncFn::async_call / AsyncFnMut::async_call_mut /
-        // AsyncFnOnce::async_call_once so NLL tracks CallRefFuture's borrow.)
+        // (Ownership semantics: a lending async closure or a generic F:
+        // AsyncFn* is called through AsyncFn::async_call /
+        // AsyncFnMut::async_call_mut / AsyncFnOnce::async_call_once so
+        // NLL tracks CallRefFuture's borrow.)
         if self.own && self.own_async_fn_call(fun, call_args, dest.clone(), lparen) {
             return;
         }
@@ -1720,7 +1735,13 @@ impl Builder {
     // Fn::call(&f, (args..)) or FnMut::call_mut(&mut f, (args..)), a call
     // through its vtable (the closure's shim untuples the arguments);
     // whether fun is one.
-    fn own_dyn_call(&mut self, fun: &Expr, call_args: &Vec<&Expr>, dest: Place, pos: Pos) -> bool {
+    fn own_dyn_call(
+        &mut self,
+        fun: Ref<Expr>,
+        call_args: &Vec<Ref<Expr>>,
+        dest: Place,
+        pos: Pos,
+    ) -> bool {
         let t0 = self.type_of(fun);
         let mut t = t0;
         let mut n = 0;
@@ -1741,7 +1762,7 @@ impl Builder {
             return false;
         }
         let mut how = "";
-        let mut args_ty: Option<&Type> = None;
+        let mut args_ty: Option<Ref<Type>> = None;
         for b in t.bounds.iter() {
             let bn = self.info.lang_name(b.trait_def());
             if (bn == "Fn" || bn == "FnMut" && how != "Fn") && b.args.len() == 1 {
@@ -1793,11 +1814,12 @@ impl Builder {
 
     // Ownership semantics: a call of a lending async closure (K_CLOSURE int==4)
     // or a generic F: AsyncFn / AsyncFnMut / AsyncFnOnce (without Fn* bounds)
-    // lowered to AsyncFn::async_call(&f, (args..)) / async_call_mut / async_call_once.
+    // lowered to AsyncFn::async_call(&f, (args..)) / async_call_mut /
+    // async_call_once.
     fn own_async_fn_call(
         &mut self,
-        fun: &Expr,
-        call_args: &Vec<&Expr>,
+        fun: Ref<Expr>,
+        call_args: &Vec<Ref<Expr>>,
         dest: Place,
         pos: Pos,
     ) -> bool {
@@ -1809,12 +1831,12 @@ impl Builder {
             n += 1;
         }
         let mut how = "";
-        let mut args_ty: Option<&Type> = None;
+        let mut args_ty: Option<Ref<Type>> = None;
         if t.kind == types::K_CLOSURE && t.int == 4 {
             how = if t.is_mut { "AsyncFnMut" } else { "AsyncFn" };
             args_ty = Some(self.ctx().tuple(t.el().elems.clone()));
         } else if t.kind == types::K_PARAM || t.kind == types::K_OPAQUE {
-            let mut bounds: Vec<&types::TraitRef> = Vec::new();
+            let mut bounds: Vec<Ref<types::TraitRef>> = Vec::new();
             if t.kind == types::K_PARAM {
                 if let Some(d) = self.fn_.owner.or(self.fn_.def) {
                     for p in self.info.generics_of(d).all_preds().iter() {
@@ -1910,11 +1932,12 @@ impl Builder {
     }
 
     // The function type of dyn Fn(A) -> B (or FnMut).
-    fn dyn_fn_type(&mut self, d: &Type) -> &Type {
-        let mut ps: Vec<&Type> = Vec::new();
+    fn dyn_fn_type(&mut self, d: Ref<Type>) -> Ref<Type> {
+        let mut ps: Vec<Ref<Type>> = Vec::new();
         let mut ret = self.ctx().unit;
         for b in d.bounds.iter() {
-            let n = b.trait_def().name.as_str();
+            let td = b.trait_def();
+            let n = td.name.as_str();
             if (n == "Fn" || n == "FnMut" || n == "FnOnce")
                 && b.args.len() == 1
                 && b.args[0].kind == types::K_TUPLE
@@ -1932,16 +1955,16 @@ impl Builder {
 
     fn method_call(
         &mut self,
-        x: &Expr,
-        recv_x: &Expr,
-        name: &Name,
-        call_args: &Vec<&Expr>,
+        x: Ref<Expr>,
+        recv_x: Ref<Expr>,
+        name: Ref<Name>,
+        call_args: &Vec<Ref<Expr>>,
         dest: Place,
     ) {
         // `...`.to_string(): formatted straight into the String (no
         // Arguments in between).
         if name.value == "to_string" && call_args.len() == 0 && !self.own {
-            if let ExprKind::Template { parts, .. } = &recv_x.kind {
+            if let ExprKind::Template { parts, .. } = &recv_x.r().kind {
                 self.template_direct(parts, name.pos, dest);
                 return;
             }
@@ -1957,7 +1980,7 @@ impl Builder {
         // w.write_fmt(`...`) on a Formatter or a fmt::Write type that keeps
         // the default write_fmt: written piece by piece (no Arguments).
         if name.value == "write_fmt" && call_args.len() == 1 && !self.own {
-            if let ExprKind::Template { parts, .. } = &call_args[0].kind {
+            if let ExprKind::Template { parts, .. } = &call_args[0].r().kind {
                 if let Some((t, fmtr)) = self.write_fmt_target(cl) {
                     let recv = self.method_recv(recv_x, cl, name.pos);
                     self.template_write(parts, name.pos, recv, t, fmtr, false, dest);
@@ -1980,9 +2003,9 @@ impl Builder {
     }
 
     // Whether fun is std::io::print (Some(false)) or println (Some(true)).
-    fn print_target(&mut self, fun: &Expr) -> Option<bool> {
-        if let ExprKind::Path(_) = &fun.kind {
-            let cl = self.body.callees.get(&fun.id)?;
+    fn print_target(&mut self, fun: Ref<Expr>) -> Option<bool> {
+        if let ExprKind::Path(_) = &fun.r().kind {
+            let cl = *self.body.callees.get(&fun.id)?;
             if cl.def.id == self.p.std_fn(&["io", "println"]).id {
                 return Some(true);
             }
@@ -1993,7 +2016,13 @@ impl Builder {
         None
     }
 
-    fn print_template(&mut self, parts: &Vec<&ast::TemplatePart>, pos: Pos, nl: bool, dest: Place) {
+    fn print_template(
+        &mut self,
+        parts: &Vec<Ref<ast::TemplatePart>>,
+        pos: Pos,
+        nl: bool,
+        dest: Place,
+    ) {
         let unit = self.ctx().unit;
         let u = self.temp(unit);
         let lock = self.p.std_fn(&["fmt", "rt", "stdout_lock"]);
@@ -2017,13 +2046,16 @@ impl Builder {
         self.template_write(parts, pos, copy(rw), wt, false, nl, res);
         let unlock = self.p.std_fn(&["fmt", "rt", "stdout_unlock"]);
         self.call(self.fn_const(unlock, Vec::new()), Vec::new(), u, pos);
-        self.assign(dest, Rvalue::Use(const_op(cnst(C_UNIT, Some(unit)))));
+        self.assign(
+            dest,
+            Rvalue::Use(const_op(cnst(C_UNIT, Some(unit)).as_ref())),
+        );
     }
 
     // The writer of a write_fmt call that may be expanded: (Formatter,
     // true) for Formatter::write_fmt, (T, false) for a concrete T whose
     // fmt::Write impl keeps the default write_fmt.
-    fn write_fmt_target(&mut self, cl: &mut types::body::Callee) -> Option<(&Type, bool)> {
+    fn write_fmt_target(&mut self, cl: Mut<types::body::Callee>) -> Option<(Ref<Type>, bool)> {
         let fmtr_def = self.info.lang_def("Formatter")?;
         if cl.def.id == self.p.inherent_fn(fmtr_def, "write_fmt").id {
             let t = self.ctx().adt(fmtr_def, Vec::new());
@@ -2050,7 +2082,12 @@ impl Builder {
     }
 
     /// A method call's receiver, evaluated with its adjustments.
-    fn method_recv(&mut self, recv_x: &Expr, cl: &types::body::Callee, pos: Pos) -> Operand {
+    fn method_recv(
+        &mut self,
+        recv_x: Ref<Expr>,
+        cl: Mut<types::body::Callee>,
+        pos: Pos,
+    ) -> Operand {
         let adj = cl.recv;
         let is_mut = match adj {
             Some(a) => a.autoref == 2,
@@ -2145,10 +2182,10 @@ impl Builder {
 
     fn struct_lit(
         &mut self,
-        x: &Expr,
-        path: &ast::Path,
-        fis: &Vec<&FieldInit>,
-        base_x: Option<&Expr>,
+        x: Ref<Expr>,
+        path: Ref<ast::Path>,
+        fis: &Vec<Ref<FieldInit>>,
+        base_x: Option<Ref<Expr>>,
         dest: Place,
     ) {
         let t = self.type_of(x);
@@ -2157,7 +2194,7 @@ impl Builder {
         }
         let ai = self.info.adts[&t.d().id];
         let mut variant: i64 = -1;
-        let mut fields = ai.fields;
+        let mut fields: &[Mut<types::Field>] = ai.r().fields.as_slice();
         if ai.is_enum {
             let mut name = String::new();
             if let Some(res) = self.info.res.paths.get(&path.id) {
@@ -2171,7 +2208,7 @@ impl Builder {
             while i < ai.variants.len() {
                 if ai.variants[i].def.name == name {
                     variant = i as i64;
-                    fields = ai.variants[i].fields;
+                    fields = ai.r().variants[i].r().fields.as_slice();
                 }
                 i += 1;
             }
@@ -2203,7 +2240,7 @@ impl Builder {
 
     // --- Control flow --------------------------------------------------------
 
-    fn block(&mut self, x: &Expr, dest: Place) {
+    fn block(&mut self, x: Ref<Expr>, dest: Place) {
         self.defer_scopes.push(0);
         self.push_scope(true);
         self.block_body(x, dest);
@@ -2221,8 +2258,8 @@ impl Builder {
     // of an extending array, tuple, struct literal, tuple struct or variant
     // constructor and cast; an extending block's tail, if's and match's
     // branches): Rust's temporary lifetime extension.
-    fn extending(&mut self, e: &Expr) {
-        match &e.kind {
+    fn extending(&mut self, e: Ref<Expr>) {
+        match &e.r().kind {
             ExprKind::Paren { x, .. } | ExprKind::Cast { x, .. } => self.extending(*x),
             ExprKind::Ref { x, .. } => {
                 self.extend_refs.push(e.id);
@@ -2239,15 +2276,16 @@ impl Builder {
                 }
             }
             ExprKind::Call { fun, args, .. } => {
-                if let Some(cl) = self.body.callees.get(&fun.id) {
-                    let k = cl.def.kind;
+                if let Some(clr) = self.body.callees.get(&fun.id) {
+                    let def = clr.def;
+                    let k = def.kind;
                     if k == resolve::DEF_STRUCT || k == resolve::DEF_VARIANT {
                         for x in args.iter() {
                             self.extending(*x);
                         }
                     }
                     // (pin::pin(x) as Rust's pin!: Pin { &mut { x } }.)
-                    if args.len() == 1 && crate::mir::coroutine::is_pin_fn(cl.def) {
+                    if args.len() == 1 && crate::mir::coroutine::is_pin_fn(def) {
                         self.extend_refs.push(e.id);
                         self.extending(args[0]);
                     }
@@ -2273,15 +2311,15 @@ impl Builder {
         }
     }
 
-    fn block_body(&mut self, x: &Expr, dest: Place) {
+    fn block_body(&mut self, x: Ref<Expr>, dest: Place) {
         let b = x.block();
-        for st in b.stmts.iter() {
+        for st in b.r().stmts.iter() {
             if self.cur < 0 {
                 return;
             }
             // (Each statement's temporaries end with it.)
             self.push_scope(false);
-            match *st {
+            match st.r() {
                 AStmt::Let(l) => {
                     let saved = std::mem::replace(&mut self.extend_refs, Vec::new());
                     let saved_scope = self.extend_scope;
@@ -2355,9 +2393,9 @@ impl Builder {
         n
     }
 
-    fn defer_stmt(&mut self, x: &Expr) {
+    fn defer_stmt(&mut self, x: Ref<Expr>) {
         self.fn_.has_defer = true;
-        match &x.kind {
+        match &x.r().kind {
             ExprKind::Call {
                 fun,
                 args: call_args,
@@ -2399,8 +2437,8 @@ impl Builder {
 
     /// Evaluates the receiver (with adjustments) and arguments of a method
     /// call.
-    pub fn method_args(&mut self, x: &Expr) -> Vec<Operand> {
-        let (recv_x, name, call_args) = match &x.kind {
+    pub fn method_args(&mut self, x: Ref<Expr>) -> Vec<Operand> {
+        let (recv_x, name, call_args) = match &x.r().kind {
             ExprKind::MethodCall {
                 recv, name, args, ..
             } => (*recv, *name, args.clone()),
@@ -2468,7 +2506,7 @@ impl Builder {
         });
     }
 
-    fn if_expr(&mut self, cond: &Expr, then: &Expr, els: Option<&Expr>, dest: Place) {
+    fn if_expr(&mut self, cond: Ref<Expr>, then: Ref<Expr>, els: Option<Ref<Expr>>, dest: Place) {
         let else_blk = self.new_block();
         let join = self.new_block();
         // (if let's bindings and its scrutinee's temporaries end with the
@@ -2497,15 +2535,15 @@ impl Builder {
 
     // Continues if the condition holds (its lets matched, binding), else
     // jumps to fail: a let chain part by part.
-    fn cond_into(&mut self, cond: &Expr, fail: usize) {
-        if let ExprKind::Let { pat, x: scrut, .. } = &cond.kind {
+    fn cond_into(&mut self, cond: Ref<Expr>, fail: usize) {
+        if let ExprKind::Let { pat, x: scrut, .. } = &cond.r().kind {
             let mv = self.pat_moves(*pat);
             let sp = self.scrutinee_place(*scrut, mv);
             self.test_pat(*pat, sp, fail);
             return;
         }
         if ast::has_let(cond) {
-            if let ExprKind::Binary { x, y, .. } = &cond.kind {
+            if let ExprKind::Binary { x, y, .. } = &cond.r().kind {
                 self.cond_into(*x, fail);
                 if self.cur >= 0 {
                     self.cond_into(*y, fail);
@@ -2519,7 +2557,7 @@ impl Builder {
         self.cur = next as i64;
     }
 
-    fn loop_for(&self, x: &Expr, label: Option<&Name>) -> Option<usize> {
+    fn loop_for(&self, x: Ref<Expr>, label: Option<Ref<Name>>) -> Option<usize> {
         if label.is_some() {
             let node = match self.info.res.labels.get(&x.id) {
                 Some(n) => n.id(),
@@ -2540,12 +2578,12 @@ impl Builder {
         Some(self.loops.len() - 1)
     }
 
-    fn loop_expr(&mut self, x: &Expr, body: &Expr, dest: Place) {
+    fn loop_expr(&mut self, x: Ref<Expr>, body: Ref<Expr>, dest: Place) {
         let exit = self.new_block();
         self.ldepth += 1;
         let head = self.new_block();
         self.goto_block(head);
-        self.loops.push(&mut LoopScope {
+        self.loops.push(LoopScope {
             node: x.id,
             depth: self.defer_scopes.len(),
             drop_depth: self.drops.len(),
@@ -2567,7 +2605,7 @@ impl Builder {
         self.cur = exit as i64;
     }
 
-    fn while_expr(&mut self, x: &Expr, cond: &Expr, body: &Expr) {
+    fn while_expr(&mut self, x: Ref<Expr>, cond: Ref<Expr>, body: Ref<Expr>) {
         let exit = self.new_block();
         self.ldepth += 1;
         let head = self.new_block();
@@ -2586,7 +2624,7 @@ impl Builder {
             self.bool_switch(c, fail, body_blk);
             self.cur = body_blk as i64;
         }
-        self.loops.push(&mut LoopScope {
+        self.loops.push(LoopScope {
             node: x.id,
             depth: self.defer_scopes.len(),
             drop_depth: outer,
@@ -2611,40 +2649,50 @@ impl Builder {
         self.cur = exit as i64;
     }
 
-    fn for_expr(&mut self, x: &Expr, for_pos: Pos, pat: &ast::Pat, iter_x: &Expr, body: &Expr) {
+    fn for_expr(
+        &mut self,
+        x: Ref<Expr>,
+        for_pos: Pos,
+        pat: Ref<ast::Pat>,
+        iter_x: Ref<Expr>,
+        body: Ref<Expr>,
+    ) {
         let mut iter_ty = self.type_of(iter_x);
-        if let Some(a) = self.body.adjust.get(&iter_x.id) {
-            if a.unsize && iter_ty.kind == types::K_REF {
-                let s = self.ctx().slice(iter_ty.el().el());
-                iter_ty = self.ctx().reference(iter_ty.is_mut, s);
-            }
+        let unsize = match self.body.adjust.get(&iter_x.id) {
+            Some(a) => a.unsize,
+            None => false,
+        };
+        if unsize && iter_ty.kind == types::K_REF {
+            let s = self.ctx().slice(iter_ty.el().el());
+            iter_ty = self.ctx().reference(iter_ty.is_mut, s);
         }
         let into_iter = self.info.trait_item("IntoIterator", "into_iter").unwrap();
         let next = self.info.trait_item("Iterator", "next").unwrap();
         let ii_def = self.info.lang_def("IntoIterator").unwrap();
-        let tr1 = &TraitRef {
+        let tr1 = alloc(TraitRef {
             tdef: Some(ii_def),
             self_ty: Some(iter_ty),
             args: Vec::new(),
             bindings: Vec::new(),
-        };
+        });
         let p1 = self
             .ctx()
             .proj(self.assoc_type("IntoIterator", "IntoIter"), tr1);
         let it_ty = self.info.normalize(Some(self.body.owner), p1);
-        let tr2 = &TraitRef {
+        let tr2 = alloc(TraitRef {
             tdef: Some(ii_def),
             self_ty: Some(iter_ty),
             args: Vec::new(),
             bindings: Vec::new(),
-        };
+        });
         let p2 = self
             .ctx()
             .proj(self.assoc_type("IntoIterator", "Item"), tr2);
         let item_ty = self.info.normalize(Some(self.body.owner), p2);
         let mut oargs = Vec::new();
         oargs.push(item_ty);
-        let opt_ty = self.ctx().adt(self.info.lang_def("Option").unwrap(), oargs);
+        let opt_def = self.info.lang_def("Option").unwrap();
+        let opt_ty = self.ctx().adt(opt_def, oargs);
         let iter = self.temp(it_ty);
         let mut args = Vec::new();
         args.push(self.operand(iter_x));
@@ -2685,7 +2733,8 @@ impl Builder {
         let isize_ = self.ctx().int(types::ISIZE);
         let d = self.temp(isize_);
         self.assign(d.clone(), Rvalue::Discr(opt.clone()));
-        let some_idx = variant_index(self.info, self.some_def());
+        let some_def = self.some_def();
+        let some_idx = variant_index(self.info, some_def);
         let mut vals = Vec::new();
         vals.push(some_idx as i64);
         let mut targets = Vec::new();
@@ -2701,7 +2750,7 @@ impl Builder {
         self.cur = body_blk as i64;
         let item = opt.downcast(some_idx).field(0);
         self.bind_pattern(pat, item);
-        self.loops.push(&mut LoopScope {
+        self.loops.push(LoopScope {
             node: x.id,
             depth: self.defer_scopes.len(),
             drop_depth: outer,
@@ -2726,14 +2775,14 @@ impl Builder {
         self.cur = exit as i64;
     }
 
-    pub fn assoc_type(&self, trait_name: &str, name: &str) -> &mut Def {
+    pub fn assoc_type(&self, trait_name: &str, name: &str) -> Mut<Def> {
         let ti = self.info.traits[&self.info.lang_def(trait_name).unwrap().id];
         ti.items[&name.to_string()]
     }
 
-    pub fn some_def(&self) -> &mut Def {
+    pub fn some_def(&self) -> Mut<Def> {
         let ai = self.info.adts[&self.info.lang_def("Option").unwrap().id];
-        for v in ai.variants.iter_mut() {
+        for v in ai.variants.iter() {
             if v.def.name == "Some" {
                 return v.def;
             }
@@ -2741,12 +2790,12 @@ impl Builder {
         panic("no Some")
     }
 
-    fn break_expr(&mut self, x: &Expr, label: Option<&Name>, value: Option<&Expr>) {
+    fn break_expr(&mut self, x: Ref<Expr>, label: Option<Ref<Name>>, value: Option<Ref<Expr>>) {
         let i = match self.loop_for(x, label) {
             Some(i) => i,
             None => return,
         };
-        let ls = self.loops[i];
+        let ls = self.loops[i].clone();
         if value.is_some() && ls.has_value {
             self.expr_into(value.unwrap(), ls.dest.clone());
         } else if ls.has_value {
@@ -2761,7 +2810,7 @@ impl Builder {
 
     /// Lowers x?: Ok(v)/Some(v) continue with v; Err(e) returns
     /// Err(From::from(e)); None returns None.
-    fn try_expr(&mut self, inner: &Expr, question: Pos, dest: Place) {
+    fn try_expr(&mut self, inner: Ref<Expr>, question: Pos, dest: Place) {
         let t = self.type_of(inner);
         let v = self.place_or_temp(inner);
         let is_option = t.d().id == self.info.lang_def("Option").unwrap().id;
@@ -2940,13 +2989,13 @@ pub fn char_lit(lit: &str) -> i64 {
 // lparen and the one closing it, each run of white space one space (as
 // Rust's assert! prints its condition); None without the source (a crate
 // read from its export data has none).
-fn call_args_text(file: Option<&File>, lparen: Pos) -> Option<String> {
+fn call_args_text(file: Option<Ref<File>>, lparen: Pos) -> Option<String> {
     let f = file?;
     let start = lparen as usize;
     if start >= f.src.len() || f.src.as_bytes()[start] != b'(' {
         return None;
     }
-    let mut lx = Lexer::new(&f.src[start..], lparen, Errors::new(f));
+    let mut lx = Lexer::new(&f.r().src[start..], lparen, Errors::new(f));
     let mut depth = 0;
     loop {
         let t = lx.next();
@@ -2981,9 +3030,9 @@ fn blocking_call(f: &Operand) -> bool {
 }
 
 // Whether x is a path (a function, a local: operand's own handling).
-fn matches_path(x: &Expr) -> bool {
+fn matches_path(x: Ref<Expr>) -> bool {
     let mut e = x;
-    while let ExprKind::Paren { x: inner, .. } = &e.kind {
+    while let ExprKind::Paren { x: inner, .. } = &e.r().kind {
         e = *inner;
     }
     match &e.kind {

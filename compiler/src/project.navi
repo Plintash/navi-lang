@@ -5,6 +5,7 @@
 //! navi.lock and target/.
 
 use crate::{
+    arena::{Ref, alloc},
     manifest::{self, Manifest, Workspace},
     util,
 };
@@ -15,7 +16,7 @@ use crate::{
 pub struct Member {
     /// Its directory (canonical).
     pub dir: String,
-    pub manifest: &Manifest,
+    pub manifest: Ref<Manifest>,
     /// The library's crate name (the package name, - as _): what other
     /// packages and the package's programs depend on.
     pub name: String,
@@ -116,15 +117,15 @@ impl Member {
 pub struct Project {
     /// The workspace's directory, else the crate's (canonical).
     pub root: String,
-    pub members: Vec<&Member>,
+    pub members: Vec<Ref<Member>>,
     /// The members the directory named: the crate it is in, or all of a
     /// workspace at its root.
-    pub selected: Vec<&Member>,
+    pub selected: Vec<Ref<Member>>,
 }
 
 impl Project {
     /// The member called name (the package or crate name).
-    pub fn member(&self, name: &str) -> Option<&Member> {
+    pub fn member(&self, name: &str) -> Option<Ref<Member>> {
         for m in self.members.iter() {
             if m.manifest.name == name || m.name == name {
                 return Some(*m);
@@ -133,7 +134,7 @@ impl Project {
         None
     }
 
-    pub fn member_at(&self, dir: &str) -> Option<&Member> {
+    pub fn member_at(&self, dir: &str) -> Option<Ref<Member>> {
         for m in self.members.iter() {
             if m.dir == dir {
                 return Some(*m);
@@ -155,7 +156,7 @@ pub fn canonical(p: &str) -> Result<String, String> {
 }
 
 /// The project dir is in.
-pub fn find(dir: &str) -> Result<&Project, String> {
+pub fn find(dir: &str) -> Result<Ref<Project>, String> {
     let start = canonical(dir)?;
     let mut d = start.clone();
     let m = loop {
@@ -175,52 +176,52 @@ pub fn find(dir: &str) -> Result<&Project, String> {
             if mem.dir != d
                 && (start == mem.dir || start.starts_with(`${mem.dir}/`.to_string().as_str()))
             {
-                let mut sel: Vec<&Member> = Vec::new();
+                let mut sel: Vec<Ref<Member>> = Vec::new();
                 sel.push(*mem);
-                return Ok(&Project {
+                return Ok(alloc(Project {
                     root: d,
                     members,
                     selected: sel,
-                });
+                }));
             }
         }
         // (At the root: its default-members, else every member.)
         let selected = default_members(d.as_str(), w, &members)?;
-        return Ok(&Project {
+        return Ok(alloc(Project {
             root: d.clone(),
             members,
             selected,
-        });
+        }));
     }
     let me = member(d.as_str(), m)?;
     if let Some((root, rm, w)) = workspace_of(d.as_str())? {
         let members = members_of(root.as_str(), rm, w)?;
         for mem in members.iter() {
             if mem.dir == d {
-                let mut sel: Vec<&Member> = Vec::new();
+                let mut sel: Vec<Ref<Member>> = Vec::new();
                 sel.push(*mem);
-                return Ok(&Project {
+                return Ok(alloc(Project {
                     root,
                     members,
                     selected: sel,
-                });
+                }));
             }
         }
     }
-    let mut ms: Vec<&Member> = Vec::new();
+    let mut ms: Vec<Ref<Member>> = Vec::new();
     ms.push(me);
-    Ok(&Project {
+    Ok(alloc(Project {
         root: d,
         members: ms.clone(),
         selected: ms,
-    })
+    }))
 }
 
 /// The workspace the crate in dir belongs to: the nearest navi.toml above
 /// it with [workspace] (its directory, manifest and table), if that lists
 /// dir as a member. One that does not (and does not exclude it) is an
 /// error, as in Cargo.
-pub fn workspace_of(dir: &str) -> Result<Option<(String, &Manifest, &Workspace)>, String> {
+pub fn workspace_of(dir: &str) -> Result<Option<(String, Ref<Manifest>, Ref<Workspace>)>, String> {
     let mut d = util::path_dir(dir);
     loop {
         if let Some(m) = manifest::load(d.as_str())? {
@@ -249,7 +250,7 @@ pub fn workspace_of(dir: &str) -> Result<Option<(String, &Manifest, &Workspace)>
 
 /// The crate in dir (canonical), which must have a navi.toml with
 /// [package].
-pub fn crate_at(dir: &str) -> Result<&Member, String> {
+pub fn crate_at(dir: &str) -> Result<Ref<Member>, String> {
     match manifest::load(dir)? {
         Some(m) => member(dir, m),
         None => Err(`${dir}: no navi.toml`.to_string()),
@@ -281,7 +282,7 @@ pub fn package_in(dir: &str, name: &str) -> Result<String, String> {
 
 // The package in dir (its navi.toml m has [package]): its library and
 // programs, found as Cargo finds them.
-fn member(dir: &str, m: &Manifest) -> Result<&Member, String> {
+fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
     if m.name.len() == 0 {
         return Err(`${m.file}: no [package] (a crate needs [package] name = "...")`.to_string());
     }
@@ -305,7 +306,7 @@ fn member(dir: &str, m: &Manifest) -> Result<&Member, String> {
                 Ok(e) => e,
                 Err(e) => return Err(`${bin_dir}: ${e}`.to_string()),
             };
-            let f = e.file_name();
+            let f = e.file_name().to_string_lossy().into_owned();
             let p = util::path_join(bin_dir.as_str(), f.as_str());
             let (bn, root) = if std::path::Path::new(p.as_str()).is_dir() {
                 if !std::path::Path::new(util::path_join(p.as_str(), "main.navi").as_str()).exists()
@@ -336,7 +337,8 @@ fn member(dir: &str, m: &Manifest) -> Result<&Member, String> {
     );
     let mut bins: Vec<Bin> = Vec::new();
     let has_lib = lib.len() > 0;
-    let krate_of = |bn: &str| -> String { `${name}__bin__${bn.replace("-", "_")}`.to_string() };
+    let name_ref = name.as_str();
+    let krate_of = |bn: &str| -> String { `${name_ref}__bin__${bn.replace("-", "_")}`.to_string() };
     if exists("src/main.navi") {
         for (o, oroot) in found.iter() {
             if *o == m.name {
@@ -372,7 +374,7 @@ fn member(dir: &str, m: &Manifest) -> Result<&Member, String> {
             `${m.file}: [build-dependencies] without a build script (build.navi)`.to_string(),
         );
     }
-    Ok(&Member {
+    Ok(alloc(Member {
         dir: dir.to_string(),
         manifest: m,
         name,
@@ -380,13 +382,13 @@ fn member(dir: &str, m: &Manifest) -> Result<&Member, String> {
         bins,
         info,
         build,
-    })
+    }))
 }
 
 // The package in dir's information: its [package]'s, with the keys it
 // inherits (KEY.workspace = true) from its workspace's [workspace.package]
 // (as Cargo's; the workspace is m itself at its root).
-fn package_info(dir: &str, m: &Manifest) -> Result<manifest::PackageInfo, String> {
+fn package_info(dir: &str, m: Ref<Manifest>) -> Result<manifest::PackageInfo, String> {
     let mut info = m.info.clone();
     if m.inherits.len() == 0 {
         return Ok(info);
@@ -413,13 +415,13 @@ fn package_info(dir: &str, m: &Manifest) -> Result<manifest::PackageInfo, String
 // default-members names (patterns as members'), else all of them.
 fn default_members(
     root: &str,
-    w: &Workspace,
-    members: &Vec<&Member>,
-) -> Result<Vec<&Member>, String> {
+    w: Ref<Workspace>,
+    members: &Vec<Ref<Member>>,
+) -> Result<Vec<Ref<Member>>, String> {
     if w.default_members.len() == 0 {
         return Ok(members.clone());
     }
-    let mut out: Vec<&Member> = Vec::new();
+    let mut out: Vec<Ref<Member>> = Vec::new();
     for pat in w.default_members.iter() {
         let dirs = expand(root, pat.as_str())?;
         if dirs.len() == 0 {
@@ -427,9 +429,12 @@ fn default_members(
         }
         for d0 in dirs.iter() {
             let d = canonical(d0.as_str())?;
-            match members.iter().find(|m: &&&Member| -> bool { m.dir == d }) {
+            match members
+                .iter()
+                .find(|m: &&Ref<Member>| -> bool { m.dir == d })
+            {
                 Some(m) => {
-                    if !out.iter().any(|o: &&Member| -> bool { o.dir == m.dir }) {
+                    if !out.iter().any(|o: &Ref<Member>| -> bool { o.dir == m.dir }) {
                         out.push(*m);
                     }
                 }
@@ -446,8 +451,12 @@ fn default_members(
 
 // The members of the workspace at root (the root itself first if it is a
 // crate too); two with one name are an error.
-fn members_of(root: &str, rm: &Manifest, w: &Workspace) -> Result<Vec<&Member>, String> {
-    let mut out: Vec<&Member> = Vec::new();
+fn members_of(
+    root: &str,
+    rm: Ref<Manifest>,
+    w: Ref<Workspace>,
+) -> Result<Vec<Ref<Member>>, String> {
+    let mut out: Vec<Ref<Member>> = Vec::new();
     if rm.name.len() > 0 {
         out.push(member(root, rm)?);
     }
@@ -472,7 +481,7 @@ fn members_of(root: &str, rm: &Manifest, w: &Workspace) -> Result<Vec<&Member>, 
 
 // The directories members names (with * matching within a path segment),
 // less those exclude names, canonical and sorted per pattern.
-fn member_dirs(root: &str, w: &Workspace) -> Result<Vec<String>, String> {
+fn member_dirs(root: &str, w: Ref<Workspace>) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for pat in w.members.iter() {
         let mut found = expand(root, pat.as_str())?;
@@ -523,7 +532,7 @@ fn expand(root: &str, pattern: &str) -> Result<Vec<String>, String> {
                     Ok(e) => e,
                     Err(_) => continue,
                 };
-                let name = e.file_name();
+                let name = e.file_name().to_string_lossy().into_owned();
                 let p = util::path_join(d.as_str(), name.as_str());
                 if !name.starts_with(".")
                     && glob(seg, name.as_str())

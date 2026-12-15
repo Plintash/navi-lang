@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::Ref,
     cache,
     deps::{Loaded, Script},
     sha256, util,
@@ -30,7 +31,7 @@ static mut ENV_READ: bool = false;
 
 const ENV: &str = "NAVI_OUT_DIRS";
 
-fn outs() -> &Vec<(String, String, String)> {
+fn outs() -> &'static Vec<(String, String, String)> {
     if !ENV_READ {
         ENV_READ = true;
         if let Ok(t) = std::env::var(ENV) {
@@ -117,7 +118,7 @@ pub fn key_line(root: &str) -> String {
 /// Runs the build scripts of the packages l loaded (those that did not run
 /// for this build already: a child of the process that did finds them in
 /// NAVI_OUT_DIRS), each after those of the packages its program uses.
-pub fn run_all(l: &Loaded) -> Result<(), String> {
+pub fn run_all(l: Ref<Loaded>) -> Result<(), String> {
     let mut done: HashMap<String, bool> = HashMap::new();
     for s in l.scripts.iter() {
         run(l, *s, &mut done, &mut Vec::new())?;
@@ -127,7 +128,7 @@ pub fn run_all(l: &Loaded) -> Result<(), String> {
 
 /// For the language server: the output directories of the scripts that
 /// ran before, as they are (it runs none).
-pub fn use_existing(l: &Loaded) {
+pub fn use_existing(l: Ref<Loaded>) {
     for s in l.scripts.iter() {
         let dir = s.member.dir.clone();
         if known(dir.as_str()) {
@@ -142,8 +143,8 @@ pub fn use_existing(l: &Loaded) {
 }
 
 fn run(
-    l: &Loaded,
-    s: &Script,
+    l: Ref<Loaded>,
+    s: Ref<Script>,
     done: &mut HashMap<String, bool>,
     stack: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -207,13 +208,13 @@ fn run(
         .env("NAVI_PKG_NAME", m.manifest.name.as_str())
         .env("NAVI_PKG_VERSION", m.info.version.as_str())
         .env_remove(ENV);
-    let res = match cmd.output() {
+    let res = match std::task::block_on(async { cmd.output().await }) {
         Ok(r) => r,
         Err(e) => return Err(`${exe}: ${e}`.to_string()),
     };
-    let stdout = String::from_utf8_lossy(&res.stdout).to_string();
+    let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
     if !res.status.success() {
-        let stderr = String::from_utf8_lossy(&res.stderr).to_string();
+        let stderr = String::from_utf8_lossy(&res.stderr).into_owned();
         return Err(
             `${dir}/build.navi failed (${res.status}):\n--- stdout\n${stdout}--- stderr\n${stderr}`
                 .to_string(),
@@ -235,7 +236,7 @@ fn run(
             }
         }
     }
-    let st = &State {
+    let st = State {
         script,
         target,
         inputs: inputs(dir.as_str(), &rerun, &env),
@@ -243,7 +244,7 @@ fn run(
         rerun,
         env,
     };
-    write_state(work.as_str(), st)?;
+    write_state(work.as_str(), &st)?;
     OUTS.push((dir.clone(), out, st.out.clone()));
     publish();
     done.insert(dir, true);
@@ -271,8 +272,8 @@ fn dirs(dir: &str) -> (String, String) {
 // The script's program (navi macro-build, using the build cache): the
 // crates, then the script's.
 fn build_program(
-    s: &Script,
-    crates: &Vec<&crate::resolve::CrateSpec>,
+    s: Ref<Script>,
+    crates: &Vec<Ref<crate::resolve::CrateSpec>>,
     work: &str,
 ) -> Result<String, String> {
     let mut text = String::new();
@@ -303,11 +304,14 @@ fn build_program(
         Some(p) => p,
         None => return Err("build script: the navi running is not found".to_string()),
     };
-    let st = std::process::Command::new(navi.as_str())
-        .arg("macro-build")
-        .arg(specs.as_str())
-        .arg(exe.as_str())
-        .status();
+    let st = std::task::block_on(async {
+        std::process::Command::new(navi.as_str())
+            .arg("macro-build")
+            .arg(specs.as_str())
+            .arg(exe.as_str())
+            .status()
+            .await
+    });
     match st {
         Ok(s) if s.success() => Ok(exe),
         Ok(_) => Err(`${dir}/build.navi: its program did not build (errors above)`.to_string()),
@@ -329,9 +333,9 @@ struct State {
     out: String,
 }
 
-fn read_state(work: &str) -> Option<&State> {
+fn read_state(work: &str) -> Option<State> {
     let t = std::fs::read_to_string(util::path_join(work, "state").as_str()).ok()?;
-    let st = &mut State {
+    let mut st = State {
         script: String::new(),
         target: String::new(),
         rerun: Vec::new(),
@@ -420,7 +424,7 @@ fn walk(d: &str, pkg: &str, out: &mut Vec<String>, top: bool) {
         let Ok(e) = e else {
             continue;
         };
-        let name: String = e.file_name();
+        let name: String = e.file_name().to_string_lossy().into_owned();
         if name.starts_with(".") || top && d == pkg && name == "target" {
             continue;
         }

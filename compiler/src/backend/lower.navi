@@ -20,9 +20,10 @@
 //! included): the code of each takes its operands from where the
 //! allocator put them.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{boxed::Box, collections::HashMap, sync::Mutex};
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     backend::{fngen::*, machine::*, parallel::*},
     codegen::{Group, Inst, Plan},
     layout::{Computer, Layout},
@@ -126,19 +127,19 @@ pub struct Gen {
 
     /// This thread's reusable SSA values and blocks, and register
     /// allocation.
-    pub ssa_cache: &mut crate::ssa::Cache,
-    pub(crate) ssa_ra: &mut crate::ssa::regalloc::Alloc,
+    pub ssa_cache: Mut<crate::ssa::Cache>,
+    pub(crate) ssa_ra: Mut<crate::ssa::regalloc::Alloc>,
 
-    pub p: &mut Plan,
-    pub(crate) o: &mut Object,
-    pub(crate) m: &mut dyn Machine,
+    pub p: Mut<Plan>,
+    pub(crate) o: Mut<Object>,
+    pub(crate) m: Mut<Box<dyn Machine>>,
     pub(crate) tgt: TargetConv,
     /// The target's facts (m's).
     pub(crate) ti: TargetInfo,
     /// Whether to record DWARF (functions and line rows): navi build -s
     /// leaves it out.
     pub(crate) dwarf: bool,
-    pub(crate) lay: &mut Computer,
+    pub(crate) lay: Mut<Computer>,
     /// The locations merge has named (_navi_loc<n>), for gen_data.
     pub(crate) loc_list: Vec<LocData>,
     // Each source file's module path (built when a location first needs it).
@@ -151,20 +152,20 @@ pub struct Gen {
     pub(crate) errs: Vec<String>,
     /// The current function's line rows (code offset, file, position in
     /// it, inlined call) and file, recorded for DWARF and call stacks.
-    pub(crate) cur_lines: Vec<(usize, &File, Pos, i64)>,
+    pub(crate) cur_lines: Vec<(usize, Ref<File>, Pos, i64)>,
     /// The calls inlined into it (function, parent, file, position).
-    pub(crate) cur_inl: Vec<(String, i64, &File, Pos)>,
-    pub(crate) cur_file: Option<&File>,
+    pub(crate) cur_inl: Vec<(String, i64, Ref<File>, Pos)>,
+    pub(crate) cur_file: Option<Ref<File>>,
     pub(crate) cur_name: String,
     /// Held while lowering uses state shared by the threads: the type
     /// context (concrete types are interned), the layouts and the type
     /// checker's caches.
-    pub(crate) lock: &Mutex,
+    pub(crate) lock: Ref<Mutex<()>>,
     /// The layouts this generator has used (read without the lock).
-    lays: HashMap<u32, &mut Layout>,
+    lays: HashMap<u32, Mut<Layout>>,
     /// Field types by (type id, variant).
-    ftypes: HashMap<u64, Vec<&Type>>,
-    pub(crate) loc_ty: &Type,
+    ftypes: HashMap<u64, Vec<Ref<Type>>>,
+    pub(crate) loc_ty: Ref<Type>,
     /// The current function's strings, locations (named %S<k> and %L<k>
     /// by index), C symbols and their libraries, collected for its FuncOut:
     /// merge names them (the main thread's functions as the workers').
@@ -187,8 +188,8 @@ pub(crate) fn int_min(size: i64) -> i64 {
 }
 
 /// The C symbol of an extern function (#[link_name = "..."]).
-fn link_name(d: &Def) -> String {
-    if let Node::Item(Item::Fn(f)) = &d.node {
+fn link_name(d: Mut<Def>) -> String {
+    if let Node::Item(Item::Fn(f)) = d.node {
         for a in f.base.attrs.iter() {
             if a.path.segments.len() == 1 && a.path.segments[0].name.value == "link_name" {
                 if let Some(v) = a.value {
@@ -208,13 +209,13 @@ fn link_name(d: &Def) -> String {
 }
 
 pub(crate) fn new_gen(
-    p: &mut Plan,
-    m: &mut dyn Machine,
+    p: Mut<Plan>,
+    mut m: Mut<Box<dyn Machine>>,
     tgt: TargetConv,
     dwarf: bool,
-    lock: &Mutex,
-    loc_ty: &Type,
-) -> &mut Gen {
+    lock: Ref<Mutex<()>>,
+    loc_ty: Ref<Type>,
+) -> Mut<Gen> {
     let ti = m.info();
     // (arm64 without static LSE: atomics test std's flag; not with
     // -d llsc, which tests the load-exclusive loops.)
@@ -231,7 +232,7 @@ pub(crate) fn new_gen(
             ));
         }
     }
-    &mut Gen {
+    alloc_mut(Gen {
         p,
         o: obj::new_object(ti.arch.as_str()),
         m,
@@ -307,7 +308,7 @@ pub(crate) fn new_gen(
         ssa_ra: crate::ssa::regalloc::empty(),
         cur_reg_off: 0,
         cur_c_off: -1,
-    }
+    })
 }
 
 /// Lowers the plan into a new object for the machines' architecture: main
@@ -315,34 +316,36 @@ pub(crate) fn new_gen(
 /// new_m makes one for each worker thread; the functions are lowered by as
 /// many threads as can run at once (std::thread::available_parallelism)
 /// and placed in the object in order.
-pub fn generate<M: RtRoutines, F: FnMut() -> &mut dyn Machine>(
-    p: &mut Plan,
-    main: &mut M,
+pub fn generate<M: RtRoutines, F: FnMut() -> Mut<Box<dyn Machine>>>(
+    p: Mut<Plan>,
+    main: Mut<M>,
     mut new_m: F,
     tgt: TargetConv,
     dwarf: bool,
-) -> Result<&mut Object, String> {
-    generate_dyn(p, main, main, &mut new_m, tgt, dwarf)
+) -> Result<Mut<Object>, String> {
+    let m = into_machine(main);
+    let rt: &mut dyn RtRoutines = main.m();
+    generate_dyn(p, m, rt, &mut new_m, tgt, dwarf)
 }
 
 // generate, new_m called through a reference (one copy of it for every
 // target); m and rt are the main thread's machine.
 fn generate_dyn(
-    p: &mut Plan,
-    m: &mut dyn Machine,
+    mut p: Mut<Plan>,
+    m: Mut<Box<dyn Machine>>,
     rt: &mut dyn RtRoutines,
-    new_m: &mut dyn FnMut() -> &mut dyn Machine,
+    new_m: &mut dyn FnMut() -> Mut<Box<dyn Machine>>,
     tgt: TargetConv,
     dwarf: bool,
-) -> Result<&mut Object, String> {
+) -> Result<Mut<Object>, String> {
     if p.errors.len() > 0 {
         return Err(p.errors.join("\n"));
     }
     check_symbols(p)?;
-    let lock = &Mutex::new();
+    let lock = alloc(Mutex::new(()));
     let loc_def = p.info.lang_def("Location").unwrap();
     let loc_ty = p.info.ctx.adt(loc_def, Vec::new());
-    let g = new_gen(p, m, tgt.clone(), dwarf, lock, loc_ty);
+    let mut g = new_gen(p, m, tgt.clone(), dwarf, lock, loc_ty);
     g.name_statics();
     let mut jobs = g.jobs();
     g.number_symbols(&jobs);
@@ -358,7 +361,7 @@ fn generate_dyn(
 
 // The stable names (crate::symbols) of distinct things must differ: a
 // clash would bind references to the wrong definition.
-fn check_symbols(p: &Plan) -> Result<(), String> {
+fn check_symbols(p: Mut<Plan>) -> Result<(), String> {
     let mut seen: HashMap<String, bool> = HashMap::new();
     for g in p.groups.iter() {
         if g.external {
@@ -386,7 +389,7 @@ fn add_symbol(seen: &mut HashMap<String, bool>, s: &String) -> Result<(), String
 // Whether t is its own concrete type in every instance: no type
 // parameters, projections or opaque types in it (read only: types never
 // change).
-fn ground(t: &Type) -> bool {
+fn ground(t: Ref<Type>) -> bool {
     match t.kind {
         types::K_PARAM
         | types::K_PROJ
@@ -404,7 +407,7 @@ fn ground(t: &Type) -> bool {
     }
 }
 
-fn ground_list(ts: &Vec<&Type>) -> bool {
+fn ground_list(ts: &Vec<Ref<Type>>) -> bool {
     for t in ts.iter() {
         if !ground(*t) {
             return false;
@@ -416,7 +419,7 @@ fn ground_list(ts: &Vec<&Type>) -> bool {
 // Records the files of m and the modules below it with their module paths
 // (a file keeps the first, outermost module: those declared inline in it
 // share it).
-fn add_file_mods(m: &Module, out: &mut HashMap<String, String>) {
+fn add_file_mods(m: Mut<Module>, out: &mut HashMap<String, String>) {
     if let Some(f) = m.file {
         if !m.anonymous && !out.contains_key(&f.name) {
             out.insert(f.name.clone(), m.path());
@@ -446,41 +449,43 @@ impl Gen {
 
     /// The layout of t (cached here; computed under the lock: the
     /// workers share the plan's Computer and its caches).
-    pub fn lay_of(&mut self, t: &Type) -> &mut Layout {
+    pub fn lay_of(&mut self, t: Ref<Type>) -> Mut<Layout> {
         if let Some(l) = self.lays.get(&t.id) {
             return *l;
         }
-        self.lock.lock();
-        let l = self.lay.of(t);
-        self.lock.unlock();
+        let l = {
+            let _g = self.lock.lock().unwrap();
+            self.lay.of(t)
+        };
         self.lays.insert(t.id, l);
         l
     }
 
-    pub fn field_types(&mut self, t: &Type, variant: i64) -> Vec<&Type> {
+    pub fn field_types(&mut self, t: Ref<Type>, variant: i64) -> Vec<Ref<Type>> {
         let k = (t.id as u64) << 24 | (variant + 1) as u64;
         if let Some(r) = self.ftypes.get(&k) {
-            return *r;
+            return r.clone();
         }
-        self.lock.lock();
-        let r = self.lay.field_types(t, variant);
-        self.lock.unlock();
-        self.ftypes.insert(k, r);
+        let r = {
+            let _g = self.lock.lock().unwrap();
+            self.lay.field_types(t, variant)
+        };
+        self.ftypes.insert(k, r.clone());
         r
     }
 
-    pub(crate) fn hidden_of(&mut self, t: &Type) -> Option<&Type> {
+    pub(crate) fn hidden_of(&mut self, t: Ref<Type>) -> Option<Ref<Type>> {
         self.p.info.hidden_of(t)
     }
 
-    pub(crate) fn concrete(&mut self, i: &Inst, t: &Type) -> &Type {
+    pub(crate) fn concrete(&mut self, i: Mut<Inst>, t: Ref<Type>) -> Ref<Type> {
         if ground(t) {
             return t;
         }
         i.concrete(self.p.info, t)
     }
 
-    pub(crate) fn fn_sig_of(&mut self, d: &mut Def) -> &mut types::FnSig {
+    pub(crate) fn fn_sig_of(&mut self, d: Mut<Def>) -> Mut<types::FnSig> {
         self.p.info.fn_sig_of(d)
     }
 
@@ -499,7 +504,7 @@ impl Gen {
 
     /// The symbol of an extern function, declared undefined with its
     /// library (as extern_sym).
-    pub(crate) fn extern_def_sym(&mut self, d: &Def) -> String {
+    pub(crate) fn extern_def_sym(&mut self, d: Mut<Def>) -> String {
         let sym = self.extern_sym(link_name(d).as_str());
         // (wasm: an extern block without #[link(wasm_import_module)] imports
         // from env, as Rust's.)
@@ -515,9 +520,8 @@ impl Gen {
     /// Declares the C symbols named since the last function was placed
     /// (gen_data's, for the vtables' extern functions).
     pub(crate) fn declare_externs(&mut self) {
-        let (undef, libs) = (self.fundef, self.flibs);
-        self.fundef = Vec::new();
-        self.flibs = Vec::new();
+        let undef = std::mem::take(&mut self.fundef);
+        let libs = std::mem::take(&mut self.flibs);
         self.declare(&undef, &libs);
     }
 
@@ -534,7 +538,7 @@ impl Gen {
     /// The symbol of a static Location (a placeholder, %L<k>); args: the
     /// source of the call's arguments if it calls a #[caller_args]
     /// function, else "".
-    pub(crate) fn loc(&mut self, file: Option<&File>, pos: Pos, args: &str) -> String {
+    pub(crate) fn loc(&mut self, file: Option<Ref<File>>, pos: Pos, args: &str) -> String {
         match file {
             Some(f) => {
                 // A location found again is not formatted again.
@@ -618,7 +622,7 @@ impl Gen {
             }
             self.file_mods = Some(m);
         }
-        match self.file_mods.unwrap().get(&file.to_string()) {
+        match self.file_mods.as_ref().unwrap().get(&file.to_string()) {
             Some(p) => p.clone(),
             None => String::new(),
         }
@@ -641,7 +645,11 @@ impl Gen {
 
     // %S<k> (kind 1) or %L<k> (2), made once for each k.
     fn placeholder(&mut self, kind: u8, k: usize) -> String {
-        let mut v = if kind == 1 { self.ph_s } else { self.ph_l };
+        let v = if kind == 1 {
+            &mut self.ph_s
+        } else {
+            &mut self.ph_l
+        };
         while v.len() <= k {
             let n = v.len();
             v.push(if kind == 1 {
@@ -650,7 +658,7 @@ impl Gen {
                 `%L${n}`.to_string()
             });
         }
-        v[k]
+        v[k].clone()
     }
 
     fn file_number(&mut self, name: &String) -> u32 {
@@ -662,7 +670,7 @@ impl Gen {
         n
     }
 
-    pub(crate) fn size_of(&mut self, t: Option<&Type>) -> i64 {
+    pub(crate) fn size_of(&mut self, t: Option<Ref<Type>>) -> i64 {
         let ty = match t {
             Some(x) => x,
             None => return 0,
@@ -679,7 +687,7 @@ impl Gen {
     }
 
     /// The symbol of a closure of grp (numbered by generate).
-    pub(crate) fn closure_sym(&mut self, grp: &Group, f: &Func) -> String {
+    pub(crate) fn closure_sym(&mut self, grp: Mut<Group>, f: Mut<Func>) -> String {
         let k = `${grp.sym}/${f.id}`.to_string();
         match self.closure.get(&k) {
             Some(s) => s.clone(),
@@ -691,7 +699,7 @@ impl Gen {
     }
 
     /// A worker's function lowered, to be placed by merge.
-    pub(crate) fn gen_func(&mut self, grp: &mut Group, f: &mut Func, sym: String) -> &mut FuncOut {
+    pub(crate) fn gen_func(&mut self, grp: Mut<Group>, f: Mut<Func>, sym: String) -> Mut<FuncOut> {
         // (A function too long for a conditional branch to reach its
         // label is made again with long ones: making one changes only the
         // current function's state.)
@@ -705,7 +713,7 @@ impl Gen {
         self.func_out(sym.as_str(), false)
     }
 
-    fn gen_func_once(&mut self, grp: &mut Group, f: &mut Func) {
+    fn gen_func_once(&mut self, grp: Mut<Group>, f: Mut<Func>) {
         self.m.begin();
         // (Into the G: ownership semantics has none; its std reads the
         // thread's own, as Rust's.)
@@ -729,8 +737,8 @@ impl Gen {
                 }
             }
         }
-        let fg = &mut FnGen {
-            g: self,
+        let mut fg = alloc_mut(FnGen {
+            g: Mut::from_mut(self),
             m: self.m,
             grp,
             inst: grp.rep,
@@ -772,7 +780,7 @@ impl Gen {
             ssa_chained: Vec::new(),
             ssa_need_carry: Vec::new(),
             sig: crate::backend::abi::empty_sig(),
-        };
+        });
         fg.gen();
         // (Ownership semantics: no collector reads stacks; the unwinder
         // reads the landing pads.)
@@ -790,7 +798,7 @@ impl Gen {
 
 /// Whether d is a navi function with the C ABI (extern "C" fn with a body):
 /// its code gets a C entry (sym.c), which is its value.
-pub(crate) fn c_entry(d: Option<&mut Def>) -> bool {
+pub(crate) fn c_entry(d: Option<Mut<Def>>) -> bool {
     let d = match d {
         Some(d) => d,
         None => return false,
@@ -798,14 +806,14 @@ pub(crate) fn c_entry(d: Option<&mut Def>) -> bool {
     if d.kind != crate::resolve::DEF_FN && d.kind != crate::resolve::DEF_ASSOC_FN {
         return false;
     }
-    match &d.node {
+    match d.node {
         Node::Item(Item::Fn(f)) => f.abi == "C" && f.body.is_some(),
         _ => false,
     }
 }
 
 /// The symbol of an #[asm] function.
-pub fn asm_sym(d: &Def) -> String {
+pub fn asm_sym(d: Mut<Def>) -> String {
     crate::symbols::symbol(
         "_navi_asm_",
         d.name.as_str(),

@@ -1,6 +1,7 @@
 //! The lexer: source bytes to tokens.
 
 use crate::{
+    arena::Mut,
     syntax::{
         source::{Errors, Pos},
         token::*,
@@ -9,15 +10,15 @@ use crate::{
 };
 
 pub struct Lexer {
-    src: &str,
+    src: &'static str,
     pub off: usize,
     base: Pos,
-    errs: &mut Errors,
+    errs: Mut<Errors>,
     prev: Kind,
 }
 
 /// Lexes a whole source text (the file of errs).
-pub fn tokenize(src: &str, errs: &mut Errors) -> Vec<Token> {
+pub fn tokenize(src: &'static str, errs: Mut<Errors>) -> Vec<Token> {
     let mut l = Lexer::new(src, 0, errs);
     let mut toks = Vec::new();
     loop {
@@ -50,7 +51,7 @@ fn is_binary(c: u8) -> bool {
 }
 
 impl Lexer {
-    pub fn new(src: &str, base: Pos, errs: &mut Errors) -> Lexer {
+    pub fn new(src: &'static str, base: Pos, errs: Mut<Errors>) -> Lexer {
         Lexer {
             src,
             off: 0,
@@ -89,11 +90,12 @@ impl Lexer {
         self.b()[self.off]
     }
 
-    fn text(&self, start: usize, end: usize) -> &str {
-        &self.src[start..end]
+    fn text(&self, start: usize, end: usize) -> &'static str {
+        let s = self.src;
+        &s[start..end]
     }
 
-    fn tok(&self, kind: Kind, start: usize, end: usize, text: &str) -> Token {
+    fn tok(&self, kind: Kind, start: usize, end: usize, text: &'static str) -> Token {
         Token {
             kind,
             pos: self.pos(start),

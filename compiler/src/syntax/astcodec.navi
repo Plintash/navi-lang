@@ -4,6 +4,7 @@
 //! node type of ast.navi.
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     navih::{Dec, Enc, dec_val_Token, enc_Token},
     syntax::{ast::*, token::Token},
 };
@@ -14,8 +15,11 @@ pub trait Codec {
     fn codec_dec(d: &mut Dec) -> Self;
     /// The value made on the heap (a node with an id: the one decoded
     /// before, if the data refers to it again).
-    fn codec_dec_ref(d: &mut Dec) -> &mut Self {
-        &mut Self::codec_dec(d)
+    fn codec_dec_ref(d: &mut Dec) -> Mut<Self>
+    where
+        Self: Sized,
+    {
+        alloc_mut(Self::codec_dec(d))
     }
 }
 
@@ -109,20 +113,20 @@ impl<T: Codec> Codec for Vec<T> {
     }
 }
 
-impl<T: Codec> Codec for &T {
+impl<T: Codec> Codec for Ref<T> {
     fn codec_enc(&self, e: &mut Enc) {
         (**self).codec_enc(e);
     }
-    fn codec_dec(d: &mut Dec) -> &T {
-        T::codec_dec_ref(d)
+    fn codec_dec(d: &mut Dec) -> Ref<T> {
+        T::codec_dec_ref(d).as_ref()
     }
 }
 
-impl<T: Codec> Codec for &mut T {
+impl<T: Codec> Codec for Mut<T> {
     fn codec_enc(&self, e: &mut Enc) {
         (**self).codec_enc(e);
     }
-    fn codec_dec(d: &mut Dec) -> &mut T {
+    fn codec_dec(d: &mut Dec) -> Mut<T> {
         T::codec_dec_ref(d)
     }
 }
@@ -131,14 +135,14 @@ impl<T: Codec> Codec for &mut T {
 /// (the kind numbers of #[codec(kind = n)]).
 
 pub struct Seen {
-    pub n_path: Vec<&mut Path>,
-    pub n_generic_param: Vec<&mut GenericParam>,
-    pub n_item_base: Vec<&mut ItemBase>,
-    pub n_field: Vec<&mut Field>,
-    pub n_variant: Vec<&mut Variant>,
-    pub n_type: Vec<&mut Type>,
-    pub n_expr: Vec<&mut Expr>,
-    pub n_pat: Vec<&mut Pat>,
+    pub n_path: Vec<Mut<Path>>,
+    pub n_generic_param: Vec<Mut<GenericParam>>,
+    pub n_item_base: Vec<Mut<ItemBase>>,
+    pub n_field: Vec<Mut<Field>>,
+    pub n_variant: Vec<Mut<Variant>>,
+    pub n_type: Vec<Mut<Type>>,
+    pub n_expr: Vec<Mut<Expr>>,
+    pub n_pat: Vec<Mut<Pat>>,
 }
 
 pub fn new_seen() -> Seen {

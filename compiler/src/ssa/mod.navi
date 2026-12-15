@@ -4,7 +4,12 @@
 //! state is a value too: loads take one, stores and calls take one and make
 //! the next, so two loads with the same address and memory read the same.
 
-use crate::{mir, syntax::source::Pos, types::Type};
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    mir,
+    syntax::source::Pos,
+    types::Type,
+};
 
 pub mod check;
 pub mod dom;
@@ -32,11 +37,11 @@ pub const T_FLAGS: Ty = 10;
 /// Two results (a value and the memory), taken apart with Select0/Select1.
 pub const T_TUPLE: Ty = 11;
 
-const TY_NAMES: [&str; 12] = [
+const TY_NAMES: [&'static str; 12] = [
     "void", "bool", "i8", "i16", "i32", "i64", "f32", "f64", "ptr", "mem", "flags", "tuple",
 ];
 
-pub fn ty_name(t: Ty) -> &str {
+pub fn ty_name(t: Ty) -> &'static str {
     TY_NAMES[t as usize]
 }
 
@@ -237,7 +242,7 @@ pub const OP_ATOMICADD: Op = 85;
 pub const OP_ATOMICCAS: Op = 86;
 pub const NUM_OPS: usize = 87;
 
-const OP_NAMES: [&str; 87] = [
+const OP_NAMES: [&'static str; 87] = [
     "invalid",
     "InitMem",
     "Arg",
@@ -443,7 +448,7 @@ pub fn op_info(op: Op) -> u32 {
     OP_INFO[op as usize]
 }
 
-pub fn op_name(op: Op) -> &str {
+pub fn op_name(op: Op) -> &'static str {
     OP_NAMES[op as usize]
 }
 
@@ -455,7 +460,7 @@ pub fn has_effect(op: Op) -> bool {
 /// Whether v may panic: overflow-checked arithmetic and shifts, a division
 /// or remainder (by zero; signed: MIN / -1). Such a value stays even when
 /// its result is unused (let _ = x + 1 panics on overflow, as in Rust).
-pub fn may_panic(v: &Value) -> bool {
+pub fn may_panic(v: Mut<Value>) -> bool {
     if op_info(v.op) & I_CHECKED != 0 {
         return v.aux_int & 1 != 0;
     }
@@ -471,12 +476,12 @@ pub fn may_panic(v: &Value) -> bool {
 /// Extra data of a value.
 pub enum Aux {
     None,
-    Ty(&Type),
-    Cnst(&mir::Const),
+    Ty(Ref<Type>),
+    Cnst(Ref<mir::Const>),
     /// A call's descriptor: its arguments' slots, its result, its callee.
-    Call(&crate::backend::abi::CallDesc),
+    Call(Ref<crate::backend::abi::CallDesc>),
     /// A defer's record (OP_DEFERREC, OP_DEFER).
-    Defer(&crate::backend::abi::DeferDesc),
+    Defer(Ref<crate::backend::abi::DeferDesc>),
     Str(String),
 }
 
@@ -485,10 +490,10 @@ pub struct Value {
     pub id: u32,
     pub op: Op,
     pub ty: Ty,
-    pub args: Vec<&mut Value>,
+    pub args: Vec<Mut<Value>>,
     pub aux_int: i64,
     pub aux: Aux,
-    pub block: Option<&mut Block>,
+    pub block: Option<Mut<Block>>,
     /// The source position (calls, panics, line tables).
     pub pos: Pos,
     pub uses: i32,
@@ -505,34 +510,34 @@ pub const B_RET: BlockKind = 2;
 /// unreachable (control: the memory).
 pub const B_EXIT: BlockKind = 3;
 
-const BLOCK_NAMES: [&str; 4] = ["Plain", "If", "Ret", "Exit"];
+const BLOCK_NAMES: [&'static str; 4] = ["Plain", "If", "Ret", "Exit"];
 
 pub struct Block {
     /// Index in Func.blocks.
     pub id: u32,
     pub kind: BlockKind,
     /// In order (after scheduling, emission order).
-    pub values: Vec<&mut Value>,
-    pub succs: Vec<&mut Block>,
-    pub preds: Vec<&mut Block>,
-    pub control: Option<&mut Value>,
+    pub values: Vec<Mut<Value>>,
+    pub succs: Vec<Mut<Block>>,
+    pub preds: Vec<Mut<Block>>,
+    pub control: Option<Mut<Value>>,
     pub pos: Pos,
 }
 
 pub struct Func {
     pub name: String,
-    pub blocks: Vec<&mut Block>,
+    pub blocks: Vec<Mut<Block>>,
     /// Every value made, by id (removed ones stay with OP_INVALID).
-    pub values: Vec<&mut Value>,
-    pub entry: Option<&mut Block>,
+    pub values: Vec<Mut<Value>>,
+    pub entry: Option<Mut<Block>>,
     /// By MIR local: whether it is a variable (else it is in its frame
     /// slot).
     pub is_var: Vec<bool>,
     /// Where values and blocks come from and go back to (Go's ssa.Cache).
-    pub cache: Option<&mut Cache>,
+    pub cache: Option<Mut<Cache>>,
     /// The dominator tree and loop depths, until the blocks change
     /// (invalidate_cfg; as Go's Func.cachedIdom).
-    pub dom: Option<&mut dom::Dom>,
+    pub dom: Option<Mut<dom::Dom>>,
     pub depths: Option<Vec<i32>>,
 }
 
@@ -540,24 +545,24 @@ pub struct Func {
 /// their lists' buffers): one per thread, so that making a function
 /// allocates little.
 pub struct Cache {
-    values: Vec<&mut Value>,
-    blocks: Vec<&mut Block>,
+    values: Vec<Mut<Value>>,
+    blocks: Vec<Mut<Block>>,
     /// CSE's buckets and entries.
     pub cse_heads: Vec<u32>,
-    pub cse_entries: Vec<(u32, &mut Value, u32)>,
+    pub cse_entries: Vec<(u32, Mut<Value>, u32)>,
 }
 
-pub fn new_cache() -> &mut Cache {
-    &mut Cache {
+pub fn new_cache() -> Mut<Cache> {
+    alloc_mut(Cache {
         values: Vec::new(),
         blocks: Vec::new(),
         cse_heads: Vec::new(),
         cse_entries: Vec::new(),
-    }
+    })
 }
 
-pub fn new_func(name: String) -> &mut Func {
-    &mut Func {
+pub fn new_func(name: String) -> Mut<Func> {
+    alloc_mut(Func {
         name,
         blocks: Vec::new(),
         values: Vec::new(),
@@ -566,31 +571,31 @@ pub fn new_func(name: String) -> &mut Func {
         cache: None,
         dom: None,
         depths: None,
-    }
+    })
 }
 
 /// A function whose values and blocks come from c.
-pub fn new_func_in(name: String, c: &mut Cache) -> &mut Func {
-    let f = new_func(name);
+pub fn new_func_in(name: String, c: Mut<Cache>) -> Mut<Func> {
+    let mut f = new_func(name);
     f.cache = Some(c);
     f
 }
 
 /// Gives f's values and blocks back to its cache (f is not used after).
-pub fn recycle(f: &mut Func) {
-    let c = match f.cache {
+pub fn recycle(mut f: Mut<Func>) {
+    let mut c = match f.cache {
         Some(c) => c,
         None => return,
     };
     for vv in f.values.iter() {
-        let v = *vv;
+        let mut v = *vv;
         v.args.clear();
         v.aux = Aux::None;
         v.block = None;
         c.values.push(v);
     }
     for bb in f.blocks.iter() {
-        let b = *bb;
+        let mut b = *bb;
         b.values.clear();
         b.succs.clear();
         b.preds.clear();
@@ -608,22 +613,22 @@ impl Func {
         self.depths = None;
     }
 
-    pub fn new_block(&mut self, kind: BlockKind) -> &mut Block {
+    pub fn new_block(&mut self, kind: BlockKind) -> Mut<Block> {
         self.invalidate_cfg();
         let id = self.blocks.len() as u32;
-        let mut reused: Option<&mut Block> = None;
-        if let Some(c) = self.cache {
+        let mut reused: Option<Mut<Block>> = None;
+        if let Some(mut c) = self.cache {
             reused = c.blocks.pop();
         }
         let b = match reused {
-            Some(b) => {
+            Some(mut b) => {
                 b.id = id;
                 b.kind = kind;
                 b.control = None;
                 b.pos = 0;
                 b
             }
-            None => &mut Block {
+            None => alloc_mut(Block {
                 id,
                 kind,
                 values: Vec::new(),
@@ -631,21 +636,21 @@ impl Func {
                 preds: Vec::new(),
                 control: None,
                 pos: 0,
-            },
+            }),
         };
         self.blocks.push(b);
         b
     }
 
     /// A value not yet in a block.
-    pub fn new_value(&mut self, op: Op, ty: Ty, aux_int: i64) -> &mut Value {
+    pub fn new_value(&mut self, op: Op, ty: Ty, aux_int: i64) -> Mut<Value> {
         let id = self.values.len() as u32;
-        let mut reused: Option<&mut Value> = None;
-        if let Some(c) = self.cache {
+        let mut reused: Option<Mut<Value>> = None;
+        if let Some(mut c) = self.cache {
             reused = c.values.pop();
         }
         let v = match reused {
-            Some(v) => {
+            Some(mut v) => {
                 v.id = id;
                 v.op = op;
                 v.ty = ty;
@@ -654,7 +659,7 @@ impl Func {
                 v.uses = 0;
                 v
             }
-            None => &mut Value {
+            None => alloc_mut(Value {
                 id,
                 op,
                 ty,
@@ -664,7 +669,7 @@ impl Func {
                 block: None,
                 pos: 0,
                 uses: 0,
-            },
+            }),
         };
         self.values.push(v);
         v
@@ -673,42 +678,44 @@ impl Func {
 
 impl Block {
     /// Appends v.
-    pub fn add(&mut self, v: &mut Value) {
-        v.block = Some(self);
+    pub fn add(&mut self, v: Mut<Value>) {
+        let me = Mut::from_mut(self);
+        v.m().block = Some(me);
         self.values.push(v);
     }
 
-    pub fn add_succ(&mut self, s: &mut Block) {
+    pub fn add_succ(&mut self, s: Mut<Block>) {
+        let me = Mut::from_mut(self);
         self.succs.push(s);
-        s.preds.push(self);
+        s.m().preds.push(me);
     }
 
-    pub fn set_control(&mut self, v: &mut Value) {
+    pub fn set_control(&mut self, v: Mut<Value>) {
         if let Some(c) = self.control {
-            c.uses -= 1;
+            c.m().uses -= 1;
         }
-        v.uses += 1;
+        v.m().uses += 1;
         self.control = Some(v);
     }
 }
 
 impl Value {
-    pub fn add_arg(&mut self, a: &mut Value) {
-        a.uses += 1;
+    pub fn add_arg(&mut self, a: Mut<Value>) {
+        a.m().uses += 1;
         self.args.push(a);
     }
 
-    pub fn set_arg(&mut self, i: usize, a: &mut Value) {
-        self.args[i].uses -= 1;
-        a.uses += 1;
+    pub fn set_arg(&mut self, i: usize, a: Mut<Value>) {
+        self.args[i].m().uses -= 1;
+        a.m().uses += 1;
         self.args[i] = a;
     }
 
     /// Makes v a copy of a (keeping its id; uses of v see a).
-    pub fn become_copy(&mut self, a: &mut Value) {
+    pub fn become_copy(&mut self, a: Mut<Value>) {
         for x in self.args.iter() {
-            let a = *x;
-            a.uses -= 1;
+            let x = *x;
+            x.m().uses -= 1;
         }
         self.args.clear();
         self.op = OP_COPY;
@@ -721,7 +728,7 @@ impl Value {
 // --- Cleanup passes ----------------------------------------------------------
 
 /// The value v stands for after following copies.
-pub fn copy_source(v: &mut Value) -> &mut Value {
+pub fn copy_source(v: Mut<Value>) -> Mut<Value> {
     let mut w = v;
     let mut n = 0;
     while w.op == OP_COPY && n < 1000 {
@@ -733,18 +740,18 @@ pub fn copy_source(v: &mut Value) -> &mut Value {
 
 /// Removes phis whose inputs are all one value (or the phi itself) and
 /// copies (Go's phielim and copyelim): uses are pointed at the source.
-pub fn copyelim(f: &mut Func) {
+pub fn copyelim(f: Mut<Func>) {
     // Phis made trivial by others becoming copies: repeat.
     let mut changed = true;
     while changed {
         changed = false;
         for bb in f.blocks.iter() {
             for vv in bb.values.iter() {
-                let v = *vv;
+                let mut v = *vv;
                 if v.op != OP_PHI {
                     continue;
                 }
-                let mut same: Option<&mut Value> = None;
+                let mut same: Option<Mut<Value>> = None;
                 let mut trivial = true;
                 for a in v.args.iter() {
                     let s = copy_source(*a);
@@ -771,9 +778,9 @@ pub fn copyelim(f: &mut Func) {
         }
     }
     for bb in f.blocks.iter() {
-        let b = *bb;
+        let mut b = *bb;
         for vv in b.values.iter() {
-            let v = *vv;
+            let mut v = *vv;
             let mut i = 0;
             while i < v.args.len() {
                 let a = v.args[i];
@@ -793,10 +800,10 @@ pub fn copyelim(f: &mut Func) {
 
 /// Removes values nothing needs (Go's deadcode, without unreachable blocks:
 /// construction makes none).
-pub fn deadcode(f: &mut Func) {
+pub fn deadcode(f: Mut<Func>) {
     let mut live: Vec<bool> = Vec::new();
     live.resize(f.values.len(), false);
-    let mut work: Vec<&mut Value> = Vec::new();
+    let mut work: Vec<Mut<Value>> = Vec::new();
     for b in f.blocks.iter() {
         if let Some(c) = b.control {
             if !live[c.id as usize] {
@@ -820,18 +827,18 @@ pub fn deadcode(f: &mut Func) {
         }
     }
     for bb in f.blocks.iter() {
-        let b = *bb;
+        let mut b = *bb;
         let mut kept = 0;
         let mut i = 0;
         while i < b.values.len() {
-            let v = b.values[i];
+            let mut v = b.values[i];
             if live[v.id as usize] {
                 b.values[kept] = v;
                 kept += 1;
             } else {
                 for aa in v.args.iter() {
                     let a = *aa;
-                    a.uses -= 1;
+                    a.m().uses -= 1;
                 }
                 v.args.clear();
                 v.op = OP_INVALID;
@@ -845,7 +852,7 @@ pub fn deadcode(f: &mut Func) {
 
 // --- Printing ----------------------------------------------------------------
 
-pub fn value_string(v: &Value) -> String {
+pub fn value_string(v: Mut<Value>) -> String {
     let mut s = `v${v.id} = ${op_name(v.op)} <${ty_name(v.ty)}>`.to_string();
     if v.aux_int != 0 || v.op == OP_CONST {
         s.push_str(&` [${v.aux_int}]`.to_string());

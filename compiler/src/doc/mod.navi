@@ -89,21 +89,21 @@ pub fn doc_command(a: &crate::cli::DocArgs) -> i32 {
 fn open_page(path: &str) {
     let mut cmd = std::process::Command::new(opener());
     cmd.arg(path);
-    let _ = cmd.status();
+    let _ = std::task::block_on(async { cmd.status().await });
 }
 
 #[cfg(target_os = "macos")]
-fn opener() -> &str {
+fn opener() -> &'static str {
     "open"
 }
 
 #[cfg(target_os = "windows")]
-fn opener() -> &str {
+fn opener() -> &'static str {
     "explorer"
 }
 
 #[cfg(not(target_os = "macos"))]
 #[cfg(not(target_os = "windows"))]
-fn opener() -> &str {
+fn opener() -> &'static str {
     "xdg-open"
 }

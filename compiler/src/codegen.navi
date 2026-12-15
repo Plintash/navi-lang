@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc_mut},
     layout::{self, Computer},
     mir::{
         self, Const, FnRef, Func, Operand, Rvalue, Stmt, Term, build::Program, shims::uses_shim,
@@ -36,14 +37,14 @@ pub const T_VIRTUAL: TargetKind = 2;
 /// A resolved function reference.
 pub struct Target {
     pub kind: TargetKind,
-    pub inst: Option<&mut Inst>,
+    pub inst: Option<Mut<Inst>>,
     pub intrinsic: String,
     /// Concrete type arguments (intrinsics).
-    pub type_args: Vec<&Type>,
+    pub type_args: Vec<Ref<Type>>,
     /// The vtable slot (virtual).
     pub method: usize,
     /// The referenced item.
-    pub def: &mut Def,
+    pub def: Mut<Def>,
 }
 
 impl Target {
@@ -64,51 +65,51 @@ impl Target {
     }
 }
 
-fn inst_target(inst: &mut Inst, def: &mut Def) -> &mut Target {
-    &mut Target {
+fn inst_target(inst: Mut<Inst>, def: Mut<Def>) -> Mut<Target> {
+    alloc_mut(Target {
         kind: T_INST,
         inst: Some(inst),
         intrinsic: String::new(),
         type_args: Vec::new(),
         method: 0,
         def,
-    }
+    })
 }
 
-fn intrinsic_target(name: &str, def: &mut Def) -> &mut Target {
-    &mut Target {
+fn intrinsic_target(name: &str, def: Mut<Def>) -> Mut<Target> {
+    alloc_mut(Target {
         kind: T_INTRINSIC,
         inst: None,
         intrinsic: name.to_string(),
         type_args: Vec::new(),
         method: 0,
         def,
-    }
+    })
 }
 
 /// The key of a function constant site.
-pub fn const_site(c: &Const) -> String {
+pub fn const_site(c: Ref<Const>) -> String {
     `c${c.id}`.to_string()
 }
 
 /// The key of a MakeDyn site: statement si of block bi in f.
-pub fn dyn_site(f: &Func, bi: usize, si: usize) -> String {
+pub fn dyn_site(f: Mut<Func>, bi: usize, si: usize) -> String {
     `d${f.id}.${bi}.${si}`.to_string()
 }
 
 /// One concrete instantiation of a function body.
 pub struct Inst {
     pub key: String,
-    pub func: &mut Func,
-    pub def: Option<&mut Def>,
-    pub args: Vec<&Type>,
+    pub func: Mut<Func>,
+    pub def: Option<Mut<Def>>,
+    pub args: Vec<Ref<Type>>,
     pub subst: ParamMap,
-    pub self_ty: Option<&Type>,
-    pub group: Option<&mut Group>,
+    pub self_ty: Option<Ref<Type>>,
+    pub group: Option<Mut<Group>>,
     /// #[track_caller] functions receive the caller's location.
     pub track_caller: bool,
-    pub targets: HashMap<String, &mut Target>,
-    pub vtables: HashMap<String, &mut Vtable>,
+    pub targets: HashMap<String, Mut<Target>>,
+    pub vtables: HashMap<String, Mut<Vtable>>,
     /// The keys of targets and vtables in walk order (slot assignment
     /// follows it).
     pub sites: Vec<String>,
@@ -125,33 +126,33 @@ pub struct Inst {
 pub struct Static {
     /// The item (an associated constant's: the impl's, or the trait's
     /// default).
-    pub def: &mut Def,
+    pub def: Mut<Def>,
     /// item_key(def) for an item; its initializer's Inst::key for an
     /// associated constant's instance.
     pub key: String,
     /// Its type (an instance's with the type arguments substituted).
-    pub ty: &Type,
+    pub ty: Ref<Type>,
     /// Its symbol (crate::symbols: an item's by its definition, an
     /// instance's by the definition and the type arguments, as a function
     /// instance's; the same in every part).
     pub sym: String,
     /// The instance computing its value (none: one of no initializer).
-    pub init: Option<&mut Inst>,
+    pub init: Option<Mut<Inst>>,
     /// A promoted constant's (crate::mir::promote): def is the function
     /// whose body has it.
     pub promoted: bool,
     /// Its initial value as data, if crate::staticdata computed it.
-    pub data: Option<&mut crate::staticdata::StaticData>,
+    pub data: Option<Mut<crate::staticdata::StaticData>>,
 }
 
 /// The key of a static or constant item's Static.
-pub fn item_key(d: &Def) -> String {
+pub fn item_key(d: Mut<Def>) -> String {
     `#${d.id}`.to_string()
 }
 
 /// The symbol of a static or constant item (this code's, or a crate's
 /// compiled separately).
-pub fn item_sym(d: &Def) -> String {
+pub fn item_sym(d: Mut<Def>) -> String {
     crate::symbols::symbol(
         "_navi_s_",
         d.name.as_str(),
@@ -161,20 +162,20 @@ pub fn item_sym(d: &Def) -> String {
 
 impl Inst {
     /// t with the instance's type arguments substituted.
-    pub fn concrete(&self, info: &mut Info, t: &Type) -> &Type {
+    pub fn concrete(&self, mut info: Mut<Info>, t: Ref<Type>) -> Ref<Type> {
         let s = types::lower::subst(info.ctx, t, &self.subst, self.self_ty);
         let n = info.normalize(None, s);
         info.reveal_all(n)
     }
 
-    pub fn concrete_opt(&self, info: &mut Info, t: Option<&Type>) -> Option<&Type> {
+    pub fn concrete_opt(&self, info: Mut<Info>, t: Option<Ref<Type>>) -> Option<Ref<Type>> {
         match t {
             Some(x) => Some(self.concrete(info, x)),
             None => None,
         }
     }
 
-    pub fn grp(&self) -> &mut Group {
+    pub fn grp(&self) -> Mut<Group> {
         self.group.unwrap()
     }
 }
@@ -191,8 +192,8 @@ pub struct Group {
     /// once, not at each call).
     pub rsym: String,
     pub csym: String,
-    pub rep: &mut Inst,
-    pub insts: Vec<&mut Inst>,
+    pub rep: Mut<Inst>,
+    pub insts: Vec<Mut<Inst>>,
     /// The code symbols of closures defined in the function (by func id).
     pub closure_syms: HashMap<u32, String>,
 }
@@ -200,22 +201,22 @@ pub struct Group {
 /// The vtable of a concrete type for a dyn type.
 pub struct Vtable {
     pub sym: String,
-    pub concrete: &Type,
-    pub dyn_ty: &Type,
-    pub methods: Vec<&mut Target>,
+    pub concrete: Ref<Type>,
+    pub dyn_ty: Ref<Type>,
+    pub methods: Vec<Mut<Target>>,
     /// Each slot's method (dyn_key): crate::merge keeps a slot's code only
     /// if a call through dyn names it.
     pub keys: Vec<String>,
     /// Ownership semantics: the concrete type's drop glue, size and
     /// alignment, the vtable's first three words (as Rust's).
-    pub drop: Option<&mut Target>,
+    pub drop: Option<Mut<Target>>,
     pub size: i64,
     pub align: i64,
 }
 
 /// The name of dyn method m (a trait's method) in obj::DYN_USE and
 /// obj::DYN_SLOT: the same in every crate.
-pub fn dyn_key(m: &Def) -> String {
+pub fn dyn_key(m: Mut<Def>) -> String {
     crate::symbols::symbol(
         "_navi_dm_",
         m.name.as_str(),
@@ -227,14 +228,14 @@ pub fn dyn_key(m: &Def) -> String {
 /// and its address, for std::unique), made for every type type_desc reaches.
 pub struct Desc {
     pub sym: String,
-    pub ty: &Type,
+    pub ty: Ref<Type>,
     /// For type_info::<T>() (std::macros::TypeInfo::of): T's TypeInfo,
     /// encoded (then the data is its pointer and length).
     pub info: String,
 }
 
 /// The key of type t's TypeInfo in Plan.descs (beside its descriptor's).
-pub fn info_key(t: &Type) -> u32 {
+pub fn info_key(t: Ref<Type>) -> u32 {
     t.id | 0x80000000
 }
 
@@ -244,43 +245,45 @@ pub struct Plan {
     /// made for instances (crate::mir::mono's limit).
     depth: usize,
     /// The statics of crates compiled separately this code uses.
-    pub ext_statics: Vec<&mut Def>,
+    pub ext_statics: Vec<Mut<Def>>,
     /// The crates compiled separately whose initializers main runs first
     /// (their statics), in order.
     pub ext_inits: Vec<String>,
     /// Compiling a crate alone (docs/crates.md): its name (no main).
     pub library: String,
-    pub mir: &mut Program,
-    pub info: &mut Info,
-    pub lay: &mut Computer,
-    pub groups: Vec<&mut Group>,
-    pub insts: HashMap<String, &mut Inst>,
-    pub main: Option<&mut Inst>,
+    pub mir: Mut<Program>,
+    pub info: Mut<Info>,
+    pub lay: Mut<Computer>,
+    pub groups: Vec<Mut<Group>>,
+    pub insts: HashMap<String, Mut<Inst>>,
+    /// Shared read-only view of the main plan's insts table (for drafting worker copies).
+    parent_insts: Option<Ref<HashMap<String, Mut<Inst>>>>,
+    pub main: Option<Mut<Inst>>,
     /// The statics this code defines, initialized in this order (after
     /// order_statics).
-    pub statics: Vec<&mut Static>,
+    pub statics: Vec<Mut<Static>>,
     /// Every static by key (those of crates compiled separately are in
     /// ext_statics, not here).
-    pub static_by_key: HashMap<String, &mut Static>,
+    pub static_by_key: HashMap<String, Mut<Static>>,
     // The keys of the statics seen (this code's and others').
     static_ok: HashMap<String, bool>,
-    pub vtables: HashMap<String, &mut Vtable>,
+    pub vtables: HashMap<String, Mut<Vtable>>,
     /// The vtables in creation order.
-    pub vtable_list: Vec<&mut Vtable>,
+    pub vtable_list: Vec<Mut<Vtable>>,
     /// Type descriptors by type id, and in creation order.
-    pub descs: HashMap<u32, &mut Desc>,
-    pub desc_list: Vec<&mut Desc>,
+    pub descs: HashMap<u32, Mut<Desc>>,
+    pub desc_list: Vec<Mut<Desc>>,
     /// String literal -> symbol.
     pub strings: HashMap<Vec<u8>, String>,
     /// The string literals in creation order.
     pub string_list: Vec<Vec<u8>>,
     pub errors: Vec<String>,
     /// The std::rt::native functions the backend calls directly.
-    pub runtime: HashMap<String, &mut Inst>,
-    groups_by_key: HashMap<String, &mut Group>,
-    native: Option<&mut Module>,
+    pub runtime: HashMap<String, Mut<Inst>>,
+    groups_by_key: HashMap<String, Mut<Group>>,
+    native: Option<Mut<Module>>,
     /// The copies warming threads use (one per worker, kept for every level).
-    copies: Vec<&mut Plan>,
+    copies: Vec<Mut<Plan>>,
     /// Set in a copy while it drafts: it resolves function references
     /// without changing the plan, making instances it does not find but not
     /// recording them (see walk_pending).
@@ -293,9 +296,9 @@ pub struct Plan {
     /// The dyn conversion sites the instance has (while drafting).
     dyn_seen: HashMap<String, bool>,
     /// Instances created but not walked yet (see walk_pending).
-    pending: Vec<&mut Inst>,
+    pending: Vec<Mut<Inst>>,
     /// Stable descriptions of types, for symbol names (crate::symbols).
-    canon: &mut crate::symbols::Canon,
+    canon: Mut<crate::symbols::Canon>,
     /// The program has ownership semantics: its code has no runtime beside
     /// it (no G register, stack checks, polls, write barriers or stack
     /// maps; docs/codegen-own.md).
@@ -310,20 +313,20 @@ pub struct Plan {
 /// statics, strings and vtables are numbered in this order).
 enum Ev {
     /// A drafted target: its instance is the plan's (or recorded).
-    Fn(&mut Target),
+    Fn(Mut<Target>),
     /// A reference only the plan may resolve (site key, reference).
-    Ref(String, &FnRef),
-    Static(&mut Def),
+    Ref(String, Ref<FnRef>),
+    Static(Mut<Def>),
     /// An associated constant read at site (key): its instance's target
     /// (drafted), or the reference only the plan may resolve.
-    AssocStatic(String, &mut Target),
-    AssocRef(String, &FnRef),
+    AssocStatic(String, Mut<Target>),
+    AssocRef(String, Ref<FnRef>),
     Str(Vec<u8>),
     /// A dyn conversion (site key, concrete type, dyn type).
-    Dyn(String, &Type, &Type),
+    Dyn(String, Ref<Type>, Ref<Type>),
 }
 
-fn args_key(ts: &Vec<&Type>) -> String {
+fn args_key(ts: &Vec<Ref<Type>>) -> String {
     let mut parts: Vec<String> = Vec::new();
     for t in ts.iter() {
         parts.push(`${t.id}`.to_string());
@@ -331,7 +334,7 @@ fn args_key(ts: &Vec<&Type>) -> String {
     parts.join(",")
 }
 
-fn opt_id(t: Option<&Type>) -> u32 {
+fn opt_id(t: Option<Ref<Type>>) -> u32 {
     match t {
         Some(x) => x.id,
         None => 0,
@@ -340,13 +343,14 @@ fn opt_id(t: Option<&Type>) -> u32 {
 
 /// Plans code generation for the program rooted at main.
 // A plan with the runtime functions generated code calls by name.
-fn new_plan(prog: &mut Program) -> &mut Plan {
-    let p = &mut Plan {
+fn new_plan(mut prog: Mut<Program>) -> Mut<Plan> {
+    let mut p = alloc_mut(Plan {
         mir: prog,
         info: prog.info,
         lay: layout::new_computer(prog.info),
         groups: Vec::new(),
         insts: HashMap::new(),
+        parent_insts: None,
         main: None,
         statics: Vec::new(),
         static_by_key: HashMap::new(),
@@ -374,7 +378,7 @@ fn new_plan(prog: &mut Program) -> &mut Plan {
         depth: 0,
         own: prog.own,
         panic_abort: false,
-    };
+    });
     p.find_native();
     let mut roots: Vec<&str> = Vec::new();
     if p.own {
@@ -403,19 +407,20 @@ fn new_plan(prog: &mut Program) -> &mut Plan {
 }
 
 pub fn build_plan(
-    prog: &mut Program,
-    main: Option<&mut Def>,
-    mf: &mut Func,
-    statics: &Vec<&mut Def>,
-) -> &mut Plan {
-    let p = new_plan(prog);
+    mut prog: Mut<Program>,
+    main: Option<Mut<Def>>,
+    mf: Mut<Func>,
+    statics: &Vec<Mut<Def>>,
+) -> Mut<Plan> {
+    let mut p = new_plan(prog);
     // (Ownership semantics: the entry is rt::lang_start's caller, a function
     // of no definition, not main.)
     let mdef = match prog.own_entry {
-        Some(e) if std::ptr::eq(e, mf) => None,
+        Some(e) if e.is_same(mf) => None,
         _ => main,
     };
-    p.main = Some(p.inst(mdef, Vec::new(), None, mf));
+    let main_inst = p.inst(mdef, Vec::new(), None, mf);
+    p.main = Some(main_inst);
     // (Ownership semantics: the global allocator's functions, the
     // #[global_allocator]'s or std's; the entry defines the symbols std's
     // code calls them by.)
@@ -445,8 +450,8 @@ pub fn build_plan(
 /// The plan of crate name compiled alone (docs/crates.md): roots, its
 /// non-generic functions and its statics; no main (generate makes the
 /// crate's initializer instead).
-pub fn build_library_plan(prog: &mut Program, name: &str, roots: &Vec<&mut Def>) -> &mut Plan {
-    let p = new_plan(prog);
+pub fn build_library_plan(prog: Mut<Program>, name: &str, roots: &Vec<Mut<Def>>) -> Mut<Plan> {
+    let mut p = new_plan(prog);
     p.library = name.to_string();
     for d in roots.iter() {
         if d.kind == resolve::DEF_STATIC {
@@ -467,7 +472,7 @@ impl Plan {
         // (-d mircheck: every function is built and optimized before code
         // generation: docs/refactor.md D3, D4.)
         if crate::dflags::on("mircheck") {
-            let late = self.mir.late_built;
+            let late = &self.mir.late_built;
             let mut i = 0;
             while i < late.len() && i < 50 {
                 eprintln(`mircheck: code generation: built ${late[i]} after the optimizations`);
@@ -478,7 +483,7 @@ impl Plan {
             );
         }
         self.order_statics();
-        crate::staticdata::evaluate(self);
+        crate::staticdata::evaluate(Mut::from_mut(self));
         self.groups.sort_by(|a, b| a.sym.cmp(&b.sym));
         if crate::dflags::on("monostat") {
             let mut shared = 0;
@@ -506,8 +511,8 @@ fn sanitize(s: &str) -> String {
     b
 }
 
-pub fn fn_has_attr(d: &Def, name: &str) -> bool {
-    match &d.node {
+pub fn fn_has_attr(d: Mut<Def>, name: &str) -> bool {
+    match d.node {
         Node::Item(Item::Fn(f)) => has_attr(&f.base.attrs, name),
         _ => false,
     }
@@ -515,7 +520,7 @@ pub fn fn_has_attr(d: &Def, name: &str) -> bool {
 
 impl Plan {
     /// The target of a function constant in inst.
-    pub fn site_target(&self, inst: &Inst, c: &Const) -> &mut Target {
+    pub fn site_target(&self, inst: Mut<Inst>, c: Ref<Const>) -> Mut<Target> {
         inst.targets[&const_site(c)]
     }
 
@@ -523,7 +528,7 @@ impl Plan {
     /// item's, the associated constant's instance read there, or (one with
     /// no reference, in an associated constant's initializer) the
     /// instance's own.
-    pub fn static_key(&self, inst: &Inst, c: &Const) -> String {
+    pub fn static_key(&self, inst: Mut<Inst>, c: Ref<Const>) -> String {
         if c.fn_ref.is_some() {
             inst.static_sites[&const_site(c)].clone()
         } else if c.static_def.unwrap().kind == resolve::DEF_ASSOC_CONST {
@@ -534,12 +539,12 @@ impl Plan {
     }
 
     /// The static (this code's) a C_STATIC constant of inst's names.
-    pub fn site_static(&self, inst: &Inst, c: &Const) -> &mut Static {
+    pub fn site_static(&self, inst: Mut<Inst>, c: Ref<Const>) -> Mut<Static> {
         self.static_by_key[&self.static_key(inst, c)]
     }
 
     /// The vtable for a MakeDyn site.
-    pub fn site_vtable(&self, inst: &Inst, key: &String) -> &mut Vtable {
+    pub fn site_vtable(&self, inst: Mut<Inst>, key: &String) -> Mut<Vtable> {
         inst.vtables[key]
     }
 
@@ -639,7 +644,7 @@ impl Plan {
             self.errors.push("std::rt::sched::G: guard must be the first field (prologues compare with it there)".to_string());
             return;
         }
-        crate::backend::machine::RT_ABI = crate::backend::machine::RtAbi {
+        crate::backend::machine::set_rt_abi(crate::backend::machine::RtAbi {
             g_nopreempt: g_off[1],
             g_need: g_off[2],
             g_entry_sp: g_off[3],
@@ -650,20 +655,20 @@ impl Plan {
             g_last_error: g_off[8],
             m_cb: m_off[0],
             m_gsignal: m_off[1],
-        };
+        });
     }
 
     // The value of integer const name in module m.
-    fn rt_const(&mut self, m: &resolve::Module, name: &str) -> Option<i64> {
+    fn rt_const(&mut self, m: Mut<resolve::Module>, name: &str) -> Option<i64> {
         let d = m.lookup(name, resolve::VALUE_NS)?.res.def?;
-        let c = self.info.c?;
+        let mut c = self.info.c?;
         let (v, ok) = c.const_value(d);
         if ok { Some(v) } else { None }
     }
 
     // The offsets of struct name's fields names in module m (empty, and an
     // error, if one is missing).
-    fn field_offsets(&mut self, m: &resolve::Module, name: &str, names: &[&str]) -> Vec<i64> {
+    fn field_offsets(&mut self, m: Mut<resolve::Module>, name: &str, names: &[&str]) -> Vec<i64> {
         let mut out: Vec<i64> = Vec::new();
         let d = match m.lookup(name, resolve::TYPE_NS) {
             Some(b) => match b.res.def {
@@ -700,7 +705,7 @@ impl Plan {
         out
     }
 
-    fn native_fn(&mut self, name: &str) -> Option<&mut Def> {
+    fn native_fn(&mut self, name: &str) -> Option<Mut<Def>> {
         let m = self.native?;
         let b = m.lookup(name, resolve::VALUE_NS)?;
         let d = b.res.def?;
@@ -714,11 +719,11 @@ impl Plan {
     /// arguments, creating and walking it the first time.
     fn inst(
         &mut self,
-        def: Option<&mut Def>,
-        args: Vec<&Type>,
-        self0: Option<&Type>,
-        f: &mut Func,
-    ) -> &mut Inst {
+        def: Option<Mut<Def>>,
+        args: Vec<Ref<Type>>,
+        self0: Option<Ref<Type>>,
+        f: Mut<Func>,
+    ) -> Mut<Inst> {
         let mut self_ty = self0;
         if let Some(d) = def {
             let in_trait = match d.parent {
@@ -730,10 +735,15 @@ impl Plan {
             }
         }
         let key = `${f.id}<${args_key(&args)}>${opt_id(self_ty)}`.to_string();
+        if let Some(parent) = self.parent_insts {
+            if let Some(i) = parent.get(&key) {
+                return *i;
+            }
+        }
         if let Some(i) = self.insts.get(&key) {
             return *i;
         }
-        let inst = &mut Inst {
+        let mut inst = alloc_mut(Inst {
             key: key.clone(),
             func: f,
             def,
@@ -747,7 +757,7 @@ impl Plan {
             sites: Vec::new(),
             statics: Vec::new(),
             static_sites: HashMap::new(),
-        };
+        });
         if let Some(d) = def {
             let k = d.kind;
             if k == resolve::DEF_FN
@@ -794,13 +804,13 @@ impl Plan {
                 let c = self.warm_copy();
                 self.copies.push(c);
             }
-            let copies = self.copies;
+            let copies = self.copies.clone();
             crate::util::par_for_w(level.len(), 4, |k, i| {
-                let w = copies[k];
+                let mut w = copies[k];
                 w.evs = Vec::new();
                 w.dyn_seen = HashMap::new();
                 w.walk(level[i], level[i].func);
-                evs[i] = w.evs;
+                evs[i] = std::mem::take(&mut w.evs);
             });
             self.info.ctx.leave_threads();
             let mut i = 0;
@@ -814,29 +824,30 @@ impl Plan {
     }
 
     // A copy for a warming thread: its own layouts; the rest is only read.
-    fn warm_copy(&mut self) -> &mut Plan {
-        &mut Plan {
+    fn warm_copy(&mut self) -> Mut<Plan> {
+        alloc_mut(Plan {
             mir: self.mir,
             info: self.info,
             lay: layout::new_computer(self.info),
             groups: Vec::new(),
-            insts: self.insts,
+            insts: HashMap::new(),
+            parent_insts: Some(Ref::from_ref(&self.insts)),
             main: None,
             statics: Vec::new(),
-            static_by_key: self.static_by_key,
+            static_by_key: HashMap::new(),
             ext_statics: Vec::new(),
             ext_inits: Vec::new(),
             library: String::new(),
-            static_ok: self.static_ok,
-            vtables: self.vtables,
+            static_ok: HashMap::new(),
+            vtables: HashMap::new(),
             vtable_list: Vec::new(),
-            descs: self.descs,
+            descs: HashMap::new(),
             desc_list: Vec::new(),
-            strings: self.strings,
+            strings: HashMap::new(),
             string_list: Vec::new(),
             errors: Vec::new(),
-            runtime: self.runtime,
-            groups_by_key: self.groups_by_key,
+            runtime: HashMap::new(),
+            groups_by_key: HashMap::new(),
             native: self.native,
             copies: Vec::new(),
             drafting: true,
@@ -848,10 +859,10 @@ impl Plan {
             depth: 0,
             own: self.own,
             panic_abort: self.panic_abort,
-        }
+        })
     }
 
-    fn visit_op(&mut self, inst: &mut Inst, op: &Operand) {
+    fn visit_op(&mut self, mut inst: Mut<Inst>, op: &Operand) {
         if op.is_place() {
             return;
         }
@@ -891,7 +902,7 @@ impl Plan {
         }
     }
 
-    fn visit_rv(&mut self, inst: &mut Inst, rv: &Rvalue) {
+    fn visit_rv(&mut self, inst: Mut<Inst>, rv: &Rvalue) {
         match rv {
             Rvalue::Use(x) => self.visit_op(inst, x),
             Rvalue::Bin { x, y, .. } => {
@@ -922,7 +933,7 @@ impl Plan {
     /// reference and dyn conversion in f and the closures it defines,
     /// filling the instance's sites and targets, and lists what the walk in
     /// order (replay) does.
-    fn walk(&mut self, inst: &mut Inst, f: &mut Func) {
+    fn walk(&mut self, mut inst: Mut<Inst>, f: Mut<Func>) {
         // (Ownership semantics: the landing pads' drop glue.)
         for u in f.unwinds.iter() {
             for d in u.drops.iter() {
@@ -978,7 +989,7 @@ impl Plan {
         }
     }
 
-    fn static_def(&mut self, d: &mut Def) {
+    fn static_def(&mut self, d: Mut<Def>) {
         let key = item_key(d);
         if self.static_ok.contains_key(&key) {
             return;
@@ -997,27 +1008,28 @@ impl Plan {
             Some(f) => Some(self.inst(Some(d), Vec::new(), None, f)),
             None => None,
         };
-        self.add_static(&mut Static {
+        let ty = self.info.consts[&d.id].ty;
+        self.add_static(alloc_mut(Static {
             def: d,
             key,
-            ty: self.info.consts[&d.id].ty,
+            ty,
             sym: item_sym(d),
             init,
             data: None,
             promoted: false,
-        });
+        }));
     }
 
     // The static of an associated constant's instance i (made where it is
     // used, as a constant: one copy kept when the parts are merged).
     // (A promoted constant's instance: its own static, of its body's type;
     // def the function it is in, its symbol its body's name.)
-    fn static_inst(&mut self, i: &mut Inst, host: &mut Def) -> String {
+    fn static_inst(&mut self, i: Mut<Inst>, host: Mut<Def>) -> String {
         if !self.static_ok.contains_key(&i.key) {
             self.static_ok.insert(i.key.clone(), true);
             if i.func.promoted {
                 let ty = i.concrete(self.info, i.func.locals[0].ty);
-                self.add_static(&mut Static {
+                self.add_static(alloc_mut(Static {
                     def: host,
                     key: i.key.clone(),
                     ty,
@@ -1025,13 +1037,13 @@ impl Plan {
                     init: Some(i),
                     data: None,
                     promoted: true,
-                });
+                }));
                 return i.key.clone();
             }
             let d = i.def.unwrap();
             let ty = i.concrete(self.info, self.info.consts[&d.id].ty);
             let what = self.canon_inst(i);
-            self.add_static(&mut Static {
+            self.add_static(alloc_mut(Static {
                 def: d,
                 key: i.key.clone(),
                 ty,
@@ -1039,19 +1051,19 @@ impl Plan {
                 init: Some(i),
                 data: None,
                 promoted: false,
-            });
+            }));
         }
         i.key.clone()
     }
 
-    fn add_static(&mut self, s: &mut Static) {
+    fn add_static(&mut self, s: Mut<Static>) {
         self.statics.push(s);
         self.static_by_key.insert(s.key.clone(), s);
     }
 
     // The plan's instance of a drafted target (the draft becomes it the
     // first time).
-    fn adopt(&mut self, t: &mut Target) {
+    fn adopt(&mut self, mut t: Mut<Target>) {
         self.note_desc(t);
         if t.kind == T_INST {
             let d = t.inst.unwrap();
@@ -1066,7 +1078,7 @@ impl Plan {
     }
 
     // An associated constant read at site k of inst: its instance's static.
-    fn assoc_static(&mut self, inst: &mut Inst, k: &String, t: &mut Target) {
+    fn assoc_static(&mut self, mut inst: Mut<Inst>, k: &String, t: Mut<Target>) {
         if t.kind != T_INST {
             self.errors
                 .push(`an associated constant read at ${k} is no instance`.to_string());
@@ -1080,7 +1092,7 @@ impl Plan {
     /// Turns a function reference into a concrete target.
     // Does in order what drafting instance inst left to the plan: a drafted
     // instance becomes the plan's (or is recorded, the first time).
-    fn replay(&mut self, inst: &mut Inst, evs: &mut Vec<Ev>) {
+    fn replay(&mut self, mut inst: Mut<Inst>, evs: &mut Vec<Ev>) {
         for e in evs.iter_mut() {
             match e {
                 Ev::Fn(tp) => self.adopt(*tp),
@@ -1122,7 +1134,7 @@ impl Plan {
     }
 
     // The function of def; while drafting only one already built.
-    fn func_of(&mut self, d: &mut Def) -> Option<&mut Func> {
+    fn func_of(&mut self, d: Mut<Def>) -> Option<Mut<Func>> {
         if self.mir.is_external(d) {
             return Some(self.mir.stub(d));
         }
@@ -1138,8 +1150,8 @@ impl Plan {
         }
     }
 
-    fn resolve(&mut self, inst: &mut Inst, r: &FnRef) -> &mut Target {
-        let mut args: Vec<&Type> = Vec::new();
+    fn resolve(&mut self, inst: Mut<Inst>, r: Ref<FnRef>) -> Mut<Target> {
+        let mut args: Vec<Ref<Type>> = Vec::new();
         for a in r.args.iter() {
             args.push(inst.concrete(self.info, *a));
         }
@@ -1194,14 +1206,14 @@ impl Plan {
                 Some(res) => {
                     if res.is_virtual {
                         let m = self.vtable_index(st, def);
-                        let t = &mut Target {
+                        let t = alloc_mut(Target {
                             kind: T_VIRTUAL,
                             inst: None,
                             intrinsic: String::new(),
                             type_args: args,
                             method: m,
                             def,
-                        };
+                        });
                         return t;
                     }
                     return self.resolved(res, def, st, &args);
@@ -1235,7 +1247,7 @@ impl Plan {
                     return inst_target(i, nd);
                 }
             }
-            let t = intrinsic_target(def.name.as_str(), def);
+            let mut t = intrinsic_target(def.name.as_str(), def);
             t.type_args = args;
             return t;
         }
@@ -1259,11 +1271,11 @@ impl Plan {
     // left to the replay); f if d is not generic.
     fn instance_of(
         &mut self,
-        d: &mut Def,
-        args: &Vec<&Type>,
-        self_ty: Option<&Type>,
-        f: &mut Func,
-    ) -> &mut Func {
+        d: Mut<Def>,
+        args: &Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+        f: Mut<Func>,
+    ) -> Mut<Func> {
         if f.mono || crate::dflags::on("nomono") {
             return f;
         }
@@ -1277,7 +1289,7 @@ impl Plan {
             self.bail = true;
             return f;
         }
-        let mut made: Vec<&mut Func> = Vec::new();
+        let mut made: Vec<Mut<Func>> = Vec::new();
         match crate::mir::mono::instance(self.mir, d, args, self_ty, &mut made, self.depth + 1) {
             Some(g) => g,
             None => {
@@ -1289,11 +1301,11 @@ impl Plan {
 
     fn resolved(
         &mut self,
-        r: &mut types::query::Instance,
-        method: &mut Def,
-        self_ty: &Type,
-        args: &Vec<&Type>,
-    ) -> &mut Target {
+        r: Mut<types::query::Instance>,
+        method: Mut<Def>,
+        self_ty: Ref<Type>,
+        args: &Vec<Ref<Type>>,
+    ) -> Mut<Target> {
         let trait_name = r.builtin.clone();
         if trait_name.len() == 0 {
             let f = match self.func_of(r.def) {
@@ -1336,11 +1348,11 @@ impl Plan {
     }
 
     /// The dyn-callable methods of a dyn type's traits, in vtable order.
-    pub fn dyn_methods(&mut self, dyn_ty: &Type) -> Vec<&mut Def> {
+    pub fn dyn_methods(&mut self, dyn_ty: Ref<Type>) -> Vec<Mut<Def>> {
         crate::mir::mono::dyn_methods(self.info, dyn_ty)
     }
 
-    fn vtable_index(&mut self, dyn_ty: &Type, m: &Def) -> usize {
+    fn vtable_index(&mut self, dyn_ty: Ref<Type>, m: Mut<Def>) -> usize {
         let ms = self.dyn_methods(dyn_ty);
         let mut i = 0;
         while i < ms.len() {
@@ -1354,7 +1366,7 @@ impl Plan {
     }
 
     // type_desc::<T>() needs T's descriptor.
-    fn note_desc(&mut self, t: &Target) {
+    fn note_desc(&mut self, t: Mut<Target>) {
         if t.kind == T_INTRINSIC && t.intrinsic == "type_desc" && t.type_args.len() == 1 {
             self.desc(t.type_args[0]);
         }
@@ -1364,16 +1376,16 @@ impl Plan {
     }
 
     /// The descriptor of concrete type t, made the first time.
-    pub fn desc(&mut self, t: &Type) -> &mut Desc {
+    pub fn desc(&mut self, t: Ref<Type>) -> Mut<Desc> {
         if let Some(d) = self.descs.get(&t.id) {
             return *d;
         }
         let what = self.canon.ty(t);
-        let d = &mut Desc {
+        let d = alloc_mut(Desc {
             sym: crate::symbols::symbol("_navi_ty_", "", what.as_str()),
             ty: t,
             info: String::new(),
-        };
+        });
         self.descs.insert(t.id, d);
         self.desc_list.push(d);
         d
@@ -1381,15 +1393,15 @@ impl Plan {
 
     /// The TypeInfo of concrete type t (a struct or enum), made the first
     /// time.
-    pub fn type_info(&mut self, t: &Type) -> &mut Desc {
+    pub fn type_info(&mut self, t: Ref<Type>) -> Mut<Desc> {
         if let Some(d) = self.descs.get(&info_key(t)) {
             return *d;
         }
         let what = self.canon.ty(t);
-        let e = crate::macros::info::Enc::new();
+        let mut e = crate::macros::info::Enc::new();
         if t.kind == types::K_ADT {
             let def = t.d();
-            if let resolve::Node::Item(it) = &def.node {
+            if let resolve::Node::Item(it) = def.node {
                 let mp = match resolve::module_of(def) {
                     Some(m) => m.path(),
                     None => String::new(),
@@ -1398,24 +1410,24 @@ impl Plan {
                     Some(i) => mp[i + 2..].to_string(),
                     None => String::new(),
                 };
-                crate::macros::info::encode(e, it, module.as_str(), "");
+                crate::macros::info::encode(&mut e, &it, module.as_str(), "");
             }
         }
         if e.s.len() == 0 {
             self.error(`TypeInfo::of::<${t}>(): ${t} is not a struct or enum`.to_string());
         }
-        let d = &mut Desc {
+        let d = alloc_mut(Desc {
             sym: crate::symbols::symbol("_navi_ti_", "", what.as_str()),
             ty: t,
             info: e.s.clone(),
-        };
+        });
         self.descs.insert(info_key(t), d);
         self.desc_list.push(d);
         d
     }
 
     /// Whether t is the std type with lang name name.
-    pub fn is_lang(&self, t: &Type, name: &str) -> bool {
+    pub fn is_lang(&self, t: Ref<Type>, name: &str) -> bool {
         if t.kind != types::K_ADT {
             return false;
         }
@@ -1425,14 +1437,14 @@ impl Plan {
         }
     }
 
-    fn vtable(&mut self, concrete: &Type, dyn_ty: &Type) -> &mut Vtable {
+    fn vtable(&mut self, concrete: Ref<Type>, dyn_ty: Ref<Type>) -> Mut<Vtable> {
         self.depth = 0;
         let key = `${concrete.id}/${dyn_ty.id}`.to_string();
         if let Some(v) = self.vtables.get(&key) {
             return *v;
         }
         let what = `${self.canon.ty(concrete)}|${self.canon.ty(dyn_ty)}`.to_string();
-        let v = &mut Vtable {
+        let mut v = alloc_mut(Vtable {
             sym: crate::symbols::symbol("_navi_vt_", "", what.as_str()),
             concrete,
             dyn_ty,
@@ -1441,7 +1453,7 @@ impl Plan {
             drop: None,
             size: 0,
             align: 1,
-        };
+        });
         self.vtables.insert(key, v);
         self.vtable_list.push(v);
         if self.own {
@@ -1472,9 +1484,9 @@ impl Plan {
     // The function's code: every function generic code reaches is an
     // instance of its own (crate::mir::mono), so instances share code only
     // when they run the same function.
-    fn add_to_group(&mut self, inst: &mut Inst) {
+    fn add_to_group(&mut self, mut inst: Mut<Inst>) {
         let key = `${inst.func.id}`.to_string();
-        let g = match self.groups_by_key.get(&key) {
+        let mut g = match self.groups_by_key.get(&key) {
             Some(g) => *g,
             None => {
                 let name = match inst.def {
@@ -1495,7 +1507,7 @@ impl Plan {
                     }
                     None => false,
                 };
-                let g = &mut Group {
+                let g = alloc_mut(Group {
                     external,
                     key: key.clone(),
                     rsym: `${sym}.r`.to_string(),
@@ -1504,7 +1516,7 @@ impl Plan {
                     rep: inst,
                     insts: Vec::new(),
                     closure_syms: HashMap::new(),
-                };
+                });
                 self.groups_by_key.insert(key, g);
                 self.groups.push(g);
                 g
@@ -1524,7 +1536,7 @@ impl Plan {
     // The function inst runs, described stably: its definition, or a
     // closure's or shim's owner, name and signature (shims of one name
     // differ by their types: <str as Index>::index for each index type).
-    fn canon_func(&mut self, inst: &Inst) -> String {
+    fn canon_func(&mut self, inst: Mut<Inst>) -> String {
         match inst.def {
             Some(d) => crate::symbols::def_id(d),
             None => {
@@ -1544,7 +1556,7 @@ impl Plan {
 
     // An instance described stably: its function and concrete type
     // arguments.
-    fn canon_inst(&mut self, inst: &Inst) -> String {
+    fn canon_inst(&mut self, inst: Mut<Inst>) -> String {
         let mut b = self.canon_func(inst);
         for a in inst.args.iter() {
             b.push('<');
@@ -1564,7 +1576,7 @@ impl Plan {
     /// the copy the merging keeps, without the value the other part has as
     /// data, docs/staticdata.md.)
     fn order_statics(&mut self) {
-        let mut order: Vec<&mut Static> = Vec::new();
+        let mut order: Vec<Mut<Static>> = Vec::new();
         let mut state: HashMap<String, i32> = HashMap::new();
         let mut seen: HashMap<String, bool> = HashMap::new();
         let statics = self.statics.clone();
@@ -1579,7 +1591,7 @@ impl Plan {
         key: &str,
         state: &mut HashMap<String, i32>,
         seen: &mut HashMap<String, bool>,
-        order: &mut Vec<&mut Static>,
+        order: &mut Vec<Mut<Static>>,
     ) {
         let k = key.to_string();
         if state.contains_key(&k) {
@@ -1599,10 +1611,10 @@ impl Plan {
 
     fn visit_inst(
         &mut self,
-        inst: &mut Inst,
+        inst: Mut<Inst>,
         state: &mut HashMap<String, i32>,
         seen: &mut HashMap<String, bool>,
-        order: &mut Vec<&mut Static>,
+        order: &mut Vec<Mut<Static>>,
     ) {
         if seen.contains_key(&inst.key) {
             return;

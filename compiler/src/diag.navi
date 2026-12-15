@@ -1,6 +1,9 @@
 //! Diagnostics shared by the compiler phases.
 
-use crate::syntax::source::{File, Pos, Position};
+use crate::{
+    arena::{Mut, Ref, alloc_mut},
+    syntax::source::{File, Pos, Position},
+};
 
 #[derive(Clone, Debug)]
 pub struct Error {
@@ -42,12 +45,12 @@ pub struct Sink {
 }
 
 impl Sink {
-    pub fn new() -> &mut Sink {
-        &mut Sink { list: Vec::new() }
+    pub fn new() -> Mut<Sink> {
+        alloc_mut(Sink { list: Vec::new() })
     }
 
     /// Records a diagnostic at pos in f (f may be absent).
-    pub fn errorf(&mut self, f: Option<&File>, pos: Pos, msg: String) {
+    pub fn errorf(&mut self, f: Option<Ref<File>>, pos: Pos, msg: String) {
         let p = match f {
             Some(file) => file.position(pos),
             None => Position {
@@ -71,7 +74,7 @@ impl Sink {
     /// Records a diagnostic at pos in f with notes (positions in f too).
     pub fn errorf_notes(
         &mut self,
-        f: Option<&File>,
+        f: Option<Ref<File>>,
         pos: Pos,
         msg: String,
         notes: Vec<(Pos, String)>,
@@ -90,7 +93,7 @@ impl Sink {
     }
 
     /// Records a warning at pos in f.
-    pub fn warnf(&mut self, f: Option<&File>, pos: Pos, msg: String) {
+    pub fn warnf(&mut self, f: Option<Ref<File>>, pos: Pos, msg: String) {
         let p = match f {
             Some(file) => file.position(pos),
             None => Position {

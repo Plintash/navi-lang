@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc},
     diag::Sink,
     mir::{cfg::*, *},
     resolve::Def,
@@ -47,7 +48,7 @@ pub struct Regions {
     pub values: Vec<Vec<u64>>,
     pub borrows: Vec<Borrow>,
     /// Each local's type with its regions.
-    pub ltypes: Vec<&Type>,
+    pub ltypes: Vec<Ref<Type>>,
     /// a: b (a outlives b), where.
     pub constraints: Vec<(usize, usize, Pos)>,
 }
@@ -88,42 +89,42 @@ fn union(a: &mut Vec<u64>, b: &Vec<u64>) -> bool {
     changed
 }
 
-struct Nll {
-    info: &mut Info,
-    f: &Func,
-    owner: Option<&mut Def>,
-    variances: &HashMap<u32, Vec<Variance>>,
+struct Nll<'a> {
+    info: Mut<Info>,
+    f: Mut<Func>,
+    owner: Option<Mut<Def>>,
+    variances: &'a HashMap<u32, Vec<Variance>>,
     nvars: usize,
     // The universal regions: by lifetime parameter def id, its variable.
     univ: HashMap<u32, usize>,
     univ_names: Vec<String>,
     // a: b (a outlives b), where.
     constraints: Vec<(usize, usize, Pos)>,
-    ltypes: Vec<&Type>,
+    ltypes: Vec<Ref<Type>>,
     borrows: Vec<Borrow>,
-    errs: &mut Sink,
+    errs: Mut<Sink>,
     // By block: whether its drop may find a value (movecheck::check).
     drop_live: Vec<bool>,
     // Each closure's environment, by its expression's id: a closure value
     // is its environment here.
-    envs: &HashMap<u32, Vec<&Type>>,
+    envs: &'a HashMap<u32, Vec<Ref<Type>>>,
 }
 
 /// Infers f's regions; errors (universal regions' relations) go to errs.
 /// None for what is not checked yet (closures: C5).
 pub fn infer(
-    info: &mut Info,
-    f: &Func,
+    info: Mut<Info>,
+    f: Mut<Func>,
     variances: &HashMap<u32, Vec<Variance>>,
-    envs: &HashMap<u32, Vec<&Type>>,
+    envs: &HashMap<u32, Vec<Ref<Type>>>,
     drop_live: &Vec<bool>,
-    errs: &mut Sink,
-) -> Option<&mut Regions> {
+    errs: Mut<Sink>,
+) -> Option<Regions> {
     let owner = match f.owner {
         Some(o) => Some(o),
         None => f.def,
     };
-    let n = &mut Nll {
+    let mut n = Nll {
         info,
         f,
         owner,
@@ -144,16 +145,16 @@ pub fn infer(
     n.local_types();
     n.typecheck();
     let r = n.solve(nuniv);
-    n.check_universals(r);
+    n.check_universals(&r);
     Some(r)
 }
 
-impl Nll {
-    fn ctx(&mut self) -> &mut types::Ctx {
+impl<'a> Nll<'a> {
+    fn ctx(&mut self) -> Mut<types::Ctx> {
         self.info.ctx
     }
 
-    fn fresh(&mut self) -> &Type {
+    fn fresh(&mut self) -> Ref<Type> {
         let v = self.nvars;
         self.nvars += 1;
         self.ctx().region_var(v as i32)
@@ -173,7 +174,7 @@ impl Nll {
             Some(s) => *s,
             None => return,
         };
-        let mut g: Option<&mut Generics> = Some(fs.generics);
+        let mut g: Option<Mut<Generics>> = Some(fs.generics);
         while let Some(gg) = g {
             for l in gg.lifetimes.iter() {
                 self.univ.insert(l.id, self.nvars);
@@ -185,7 +186,7 @@ impl Nll {
     }
 
     // A region's variable (None: a bound one, not related here).
-    fn var_of(&self, r: &Type) -> Option<usize> {
+    fn var_of(&self, r: Ref<Type>) -> Option<usize> {
         match r.int {
             types::R_STATIC => Some(0),
             types::R_PARAM => self.univ.get(&r.d().id).map(|v| *v),
@@ -195,7 +196,7 @@ impl Nll {
     }
 
     // t with a new variable in each place a region can be.
-    fn renumber(&mut self, t: &Type) -> &Type {
+    fn renumber(&mut self, t: Ref<Type>) -> Ref<Type> {
         match t.kind {
             types::K_REF => {
                 let e = self.renumber(t.el());
@@ -218,14 +219,14 @@ impl Nll {
                 }
             }
             types::K_TUPLE => {
-                let mut es: Vec<&Type> = Vec::new();
+                let mut es: Vec<Ref<Type>> = Vec::new();
                 for e in t.elems.iter() {
                     es.push(self.renumber(*e));
                 }
                 self.ctx().tuple(es)
             }
             types::K_ADT => {
-                let mut args: Vec<&Type> = Vec::new();
+                let mut args: Vec<Ref<Type>> = Vec::new();
                 let nl = match self.info.adts.get(&t.d().id) {
                     Some(ai) => ai.generics.lifetimes.len(),
                     None => 0,
@@ -252,7 +253,7 @@ impl Nll {
                     Some(x) => Some(self.renumber(x)),
                     None => None,
                 };
-                let mut tr_args: Vec<&Type> = Vec::new();
+                let mut tr_args: Vec<Ref<Type>> = Vec::new();
                 let tnl = match self.info.traits.get(&tr.trait_def().id) {
                     Some(ti) => ti.generics.lifetimes.len(),
                     None => 0,
@@ -267,13 +268,13 @@ impl Nll {
                         tr_args.push(self.renumber(*a));
                     }
                 }
-                let tr2 = &types::TraitRef {
+                let tr2 = alloc(types::TraitRef {
                     tdef: tr.tdef,
                     self_ty: s,
                     args: tr_args,
                     bindings: Vec::new(),
-                };
-                let mut gargs: Vec<&Type> = Vec::new();
+                });
+                let mut gargs: Vec<Ref<Type>> = Vec::new();
                 let gnl = match self.info.assoc.get(&t.d().id) {
                     Some(ai) => ai.generics.lifetimes.len(),
                     None => 0,
@@ -314,7 +315,7 @@ impl Nll {
 
     fn local_types(&mut self) {
         let f = self.f;
-        let mut sig: Option<&types::RegionSig> = None;
+        let mut sig: Option<Ref<types::RegionSig>> = None;
         if let Some(d) = f.def {
             if let Some(fs) = self.info.fns.get(&d.id) {
                 sig = fs.rsig;
@@ -323,7 +324,7 @@ impl Nll {
         let mut l = 0;
         while l < f.locals.len() {
             let t = f.locals[l].ty;
-            let mut rt: Option<&Type> = None;
+            let mut rt: Option<Ref<Type>> = None;
             if let Some(s) = sig {
                 // The result and arguments: the signature's regions.
                 if l == 0 && !types::lower::mentions(s.ret, types::K_OPAQUE, false) {
@@ -360,7 +361,7 @@ impl Nll {
 
     // --- Types of places and values ------------------------------------------
 
-    fn place_type(&mut self, p: &Place) -> Option<&Type> {
+    fn place_type(&mut self, p: &Place) -> Option<Ref<Type>> {
         let mut t = self.ltypes[p.local];
         let mut variant: i64 = -1;
         for pr in p.proj.iter() {
@@ -407,7 +408,7 @@ impl Nll {
         Some(t)
     }
 
-    fn operand_type(&mut self, o: &Operand) -> Option<&Type> {
+    fn operand_type(&mut self, o: &Operand) -> Option<Ref<Type>> {
         if o.is_place() {
             return self.place_type(o.place());
         }
@@ -423,7 +424,7 @@ impl Nll {
 
     // --- Constraints ---------------------------------------------------------
 
-    fn outlives(&mut self, a: &Type, b: &Type, pos: Pos) {
+    fn outlives(&mut self, a: Ref<Type>, b: Ref<Type>, pos: Pos) {
         if let (Some(x), Some(y)) = (self.var_of(a), self.var_of(b)) {
             if x != y {
                 self.constraints.push((x, y, pos));
@@ -433,7 +434,7 @@ impl Nll {
 
     // Normalizes a projection <S as Trait<...>>::Assoc<gat_args> with regions
     // when an impl matches, enforcing GAT where-clauses (such as Self: 'a).
-    fn normalize_proj(&mut self, t: &Type, pos: Pos, depth: i32) -> &Type {
+    fn normalize_proj(&mut self, t: Ref<Type>, pos: Pos, depth: i32) -> Ref<Type> {
         if t.kind != types::K_PROJ || depth > 8 {
             return t;
         }
@@ -549,7 +550,7 @@ impl Nll {
     }
 
     // sub <: sup at variance v (COVARIANT: sub's regions outlive sup's).
-    fn relate(&mut self, sub0: &Type, sup0: &Type, v: Variance, pos: Pos) {
+    fn relate(&mut self, sub0: Ref<Type>, sup0: Ref<Type>, v: Variance, pos: Pos) {
         if v == BIVARIANT {
             return;
         }
@@ -668,7 +669,7 @@ impl Nll {
     }
 
     // Every region in t outlives r (T: 'r).
-    fn all_outlive(&mut self, t: &Type, r: &Type, pos: Pos) {
+    fn all_outlive(&mut self, t: Ref<Type>, r: Ref<Type>, pos: Pos) {
         match t.kind {
             types::K_REGION => self.outlives(t, r, pos),
             types::K_REF | types::K_PTR | types::K_SLICE | types::K_ARRAY => {
@@ -765,7 +766,7 @@ impl Nll {
         false
     }
 
-    fn rvalue_type(&mut self, rv: &Rvalue, b: usize, i: usize, pos: Pos) -> Option<&Type> {
+    fn rvalue_type(&mut self, rv: &Rvalue, b: usize, i: usize, pos: Pos) -> Option<Ref<Type>> {
         match rv {
             Rvalue::Use(x) => self.operand_type(x),
             Rvalue::Ref {
@@ -874,7 +875,7 @@ impl Nll {
 
     // A borrow through references: each reference it goes through (up to
     // the first shared one) outlives it.
-    fn reborrow(&mut self, p: &Place, r: &Type, pos: Pos) {
+    fn reborrow(&mut self, p: &Place, r: Ref<Type>, pos: Pos) {
         let mut i = p.proj.len();
         while i > 0 {
             i -= 1;
@@ -929,7 +930,7 @@ impl Nll {
         // (The type arguments as they are, without regions: for selecting
         // the impls the bounds hold by.)
         let mut em: ParamMap = HashMap::new();
-        let mut g: Option<&mut Generics> = Some(fs.generics);
+        let mut g: Option<Mut<Generics>> = Some(fs.generics);
         while let Some(gg) = g {
             for l in gg.lifetimes.iter() {
                 let v = self.fresh();
@@ -950,7 +951,7 @@ impl Nll {
             None => None,
         };
         self.callee_bounds(fs.generics, &m, &em, st, r.self_ty, pos);
-        let mut params: Vec<&Type> = Vec::new();
+        let mut params: Vec<Ref<Type>> = Vec::new();
         if let Some(s) = sig.self_ty {
             params.push(subst(self.ctx(), s, &m, st));
         }
@@ -980,14 +981,14 @@ impl Nll {
     // regions (variables), em: without; st, est: its Self type.
     fn callee_bounds(
         &mut self,
-        g0: &Generics,
+        g0: Mut<Generics>,
         m: &ParamMap,
         em: &ParamMap,
-        st: Option<&Type>,
-        est: Option<&Type>,
+        st: Option<Ref<Type>>,
+        est: Option<Ref<Type>>,
         pos: Pos,
     ) {
-        let mut g: Option<&Generics> = Some(g0);
+        let mut g: Option<Mut<Generics>> = Some(g0);
         while let Some(gg) = g {
             for o in gg.outlives.iter() {
                 let t = subst(self.ctx(), o.ty, m, st);
@@ -999,7 +1000,7 @@ impl Nll {
                     continue;
                 };
                 let rt = subst_trait_ref(self.ctx(), rtr, m, st);
-                let mut tys: Vec<&Type> = Vec::new();
+                let mut tys: Vec<Ref<Type>> = Vec::new();
                 if let Some(s) = rt.self_ty {
                     tys.push(s);
                 }
@@ -1028,10 +1029,7 @@ impl Nll {
                     }
                 }
             }
-            g = match gg.parent {
-                Some(p) => Some(p),
-                None => None,
-            };
+            g = gg.parent;
         }
     }
 
@@ -1042,7 +1040,7 @@ impl Nll {
     // check): none if it needs no drop; a type with Drop, all of its
     // arguments' but those of #[may_dangle] parameters (std's containers),
     // whose own drops count; one without, its fields' (each variant's).
-    fn drop_regions_in(&mut self, t: &Type, out: &mut Vec<usize>, seen: &mut Vec<u32>) {
+    fn drop_regions_in(&mut self, t: Ref<Type>, out: &mut Vec<usize>, seen: &mut Vec<u32>) {
         if !self.info.needs_drop(self.owner, t) {
             return;
         }
@@ -1078,7 +1076,7 @@ impl Nll {
                     }
                 };
                 let m = param_map(Some(ai.generics), &t.args);
-                let mut fts: Vec<&Type> = Vec::new();
+                let mut fts: Vec<Ref<Type>> = Vec::new();
                 for fd in ai.fields.iter() {
                     fts.push(subst(self.ctx(), fd.rty.unwrap_or(fd.ty), &m, None));
                 }
@@ -1098,7 +1096,7 @@ impl Nll {
     // ADT d's Drop impl: by argument (regions first, as the type's), whether
     // its parameter there is #[may_dangle(..)] (std's: the drop does not use
     // what it holds but to drop it); None if d has no Drop impl.
-    fn drop_impl_dangle(&mut self, d: &Def) -> Option<Vec<bool>> {
+    fn drop_impl_dangle(&mut self, d: Mut<Def>) -> Option<Vec<bool>> {
         let drop = self.info.lang_def("Drop")?;
         for ii in self.info.impls_of_trait(drop.id).iter() {
             let st = ii.rself_ty.unwrap_or(ii.self_ty);
@@ -1132,7 +1130,7 @@ impl Nll {
     }
 
     // The region variables in t.
-    fn regions_in(&self, t: &Type, out: &mut Vec<usize>) {
+    fn regions_in(&self, t: Ref<Type>, out: &mut Vec<usize>) {
         match t.kind {
             types::K_REGION => {
                 if let Some(v) = self.var_of(t) {
@@ -1173,7 +1171,7 @@ impl Nll {
         }
     }
 
-    fn solve(&mut self, nuniv: usize) -> &mut Regions {
+    fn solve(&mut self, nuniv: usize) -> Regions {
         let f = self.f;
         let nb = f.blocks.len();
         let mut block_start: Vec<usize> = Vec::new();
@@ -1305,7 +1303,7 @@ impl Nll {
             }
         }
         let borrows = std::mem::take(&mut self.borrows);
-        &mut Regions {
+        Regions {
             nvars: self.nvars,
             nuniv,
             block_start,
@@ -1342,7 +1340,7 @@ impl Nll {
         if let Some(d) = self.f.def {
             if let Some(fsr) = self.info.fns.get(&d.id) {
                 let fs = *fsr;
-                let mut g: Option<&mut Generics> = Some(fs.generics);
+                let mut g: Option<Mut<Generics>> = Some(fs.generics);
                 while let Some(gg) = g {
                     for o in gg.outlives.iter() {
                         if o.ty.kind == types::K_REGION {
@@ -1354,7 +1352,7 @@ impl Nll {
                     g = gg.parent;
                 }
                 if let Some(s) = fs.rsig {
-                    let mut tys: Vec<&Type> = s.params.clone();
+                    let mut tys: Vec<Ref<Type>> = s.params.clone();
                     if let Some(st) = s.self_ty {
                         tys.push(st);
                     }
@@ -1406,7 +1404,7 @@ impl Nll {
     }
 
     // What a type of the signature implies: &'a T has T: 'a.
-    fn implied(&self, t: &Type, known: &mut Vec<Vec<bool>>) {
+    fn implied(&self, t: Ref<Type>, known: &mut Vec<Vec<bool>>) {
         if t.kind == types::K_REF {
             if let Some(ar) = t.ret {
                 if let Some(a) = self.var_of(ar) {
@@ -1494,7 +1492,7 @@ impl Nll {
 // --- Liveness of locals
 // -------------------------------------------------------
 
-fn block_live_out(f: &Func, b: usize, live_in: &Vec<Vec<u64>>, lw: usize) -> Vec<u64> {
+fn block_live_out(f: Mut<Func>, b: usize, live_in: &Vec<Vec<u64>>, lw: usize) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
     let mut w = 0;
     while w < lw {
@@ -1522,7 +1520,7 @@ fn kill_local(live: &mut Vec<u64>, l: usize) {
 
 // Liveness to a fixed point (with or without drops as uses).
 fn fixpoint(
-    f: &Func,
+    f: Mut<Func>,
     nb: usize,
     lw: usize,
     live_in: &mut Vec<Vec<u64>>,
@@ -1548,7 +1546,7 @@ fn fixpoint(
 // (live: what is live after it); at(p, live) sees each; returns what is
 // live at the block's start.
 fn transfer_block(
-    f: &Func,
+    f: Mut<Func>,
     b: usize,
     live0: Vec<u64>,
     drop_live: bool,
@@ -1597,7 +1595,7 @@ fn transfer_block(
         }
         _ => {}
     }
-    if let Some(mut g) = at {
+    if let Some(g) = at {
         g(blk.stmts.len(), &live);
         let mut i = blk.stmts.len();
         while i > 0 {
@@ -1643,7 +1641,7 @@ fn stmt_live(s: &Stmt, live: &mut Vec<u64>) {
 
 // Binds an impl header's region and type parameters from a concrete type
 // (structural match for GAT region normalization).
-fn match_rparams(pat: &Type, actual: &Type, m: &mut ParamMap) {
+fn match_rparams(pat: Ref<Type>, actual: Ref<Type>, m: &mut ParamMap) {
     if pat.kind == types::K_REGION && pat.int == types::R_PARAM {
         if !m.contains_key(&pat.d().id) {
             m.insert(pat.d().id, actual);

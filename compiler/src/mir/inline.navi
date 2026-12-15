@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     mir::{
         visit::{Rewriter, Visitor},
         *,
@@ -43,7 +44,7 @@ const MAX_BLOCKS: usize = 5;
 const HINT_SIZE: usize = 32;
 const HINT_BLOCKS: usize = 10;
 
-fn size(f: &Func) -> usize {
+fn size(f: Mut<Func>) -> usize {
     let mut n = 0;
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
@@ -70,7 +71,7 @@ fn size(f: &Func) -> usize {
 
 /// Whether d is the runtime's: in std::rt or a module of it (not another
 /// module named rt, as std::fmt::rt).
-pub fn in_runtime(d: &Def) -> bool {
+pub fn in_runtime(d: Mut<Def>) -> bool {
     if !d.krate.is_std {
         return false;
     }
@@ -91,7 +92,7 @@ pub fn in_runtime(d: &Def) -> bool {
 /// Whether f is the runtime's: its definition, or for a closure or shim
 /// its owner; for code with neither (generated entry points and the
 /// like), unknown.
-pub fn func_in_runtime(f: &Func, unknown: bool) -> bool {
+pub fn func_in_runtime(f: Mut<Func>, unknown: bool) -> bool {
     match f.def {
         Some(d) => in_runtime(d),
         None => match f.owner {
@@ -104,7 +105,7 @@ pub fn func_in_runtime(f: &Func, unknown: bool) -> bool {
 // Whether d is marked #[inline(always)]: inlined whatever its size (small
 // generic code that is large before its calls become operations, like
 // Range::next).
-fn inline_always(d: &Def) -> bool {
+fn inline_always(d: Mut<Def>) -> bool {
     let attrs = match &d.node {
         Node::Item(Item::Fn(f)) => f.base.attrs.clone(),
         _ => return false,
@@ -123,7 +124,7 @@ fn inline_always(d: &Def) -> bool {
 
 /// Whether d is marked #[inline] (not #[inline(never)]): also what makes a
 /// function's body cross crates (as Rust).
-pub fn inline_hint(d: &Def) -> bool {
+pub fn inline_hint(d: Mut<Def>) -> bool {
     let attrs = match &d.node {
         Node::Item(Item::Fn(f)) => f.base.attrs.clone(),
         _ => return false,
@@ -141,14 +142,14 @@ pub fn inline_hint(d: &Def) -> bool {
     false
 }
 
-fn is_track_caller(d: &Def) -> bool {
+fn is_track_caller(d: Mut<Def>) -> bool {
     match &d.node {
         Node::Item(Item::Fn(f)) => has_attr(&f.base.attrs, "track_caller"),
         _ => false,
     }
 }
 
-fn never_inline(d: &Def) -> bool {
+fn never_inline(d: Mut<Def>) -> bool {
     let attrs = match &d.node {
         Node::Item(Item::Fn(f)) => f.base.attrs.clone(),
         _ => return true,
@@ -171,7 +172,7 @@ fn never_inline(d: &Def) -> bool {
 }
 
 // Whether f calls nothing.
-fn leaf(f: &Func) -> bool {
+fn leaf(f: Mut<Func>) -> bool {
     for b in f.blocks.iter() {
         if let Term::Call { fn_op, .. } = &b.term {
             if !plain_intrinsic(fn_op) {
@@ -209,7 +210,7 @@ fn plain_intrinsic(fn_op: &Operand) -> bool {
 
 // Whether callee may be copied into a runtime function: a leaf, or marked
 // #[inline(always)].
-fn rt_inlinable(callee: &Func) -> bool {
+fn rt_inlinable(callee: Mut<Func>) -> bool {
     leaf(callee)
         || match callee.def {
             Some(d) => inline_always(d),
@@ -218,7 +219,7 @@ fn rt_inlinable(callee: &Func) -> bool {
 }
 
 /// Whether f may be copied into its callers.
-fn inlinable(info: &mut Info, f: &Func) -> bool {
+fn inlinable(mut info: Mut<Info>, f: Mut<Func>) -> bool {
     let d = match f.def {
         Some(d) => d,
         None => return false,
@@ -273,7 +274,7 @@ fn inlinable(info: &mut Info, f: &Func) -> bool {
 
 // By block: how many of f's defers are registered and not yet run as it
 // starts (defers run as their blocks end, so it is the same on every path).
-fn defer_depths(f: &Func) -> Vec<usize> {
+fn defer_depths(f: Mut<Func>) -> Vec<usize> {
     let mut depth: Vec<i64> = Vec::new();
     depth.resize(f.blocks.len(), -1);
     let mut work: Vec<usize> = Vec::new();
@@ -298,7 +299,7 @@ fn defer_depths(f: &Func) -> Vec<usize> {
 }
 
 // The defers a block registers less those it runs.
-fn defer_delta(b: &Block) -> i64 {
+fn defer_delta(b: Mut<Block>) -> i64 {
     let mut n = 0i64;
     for s in b.stmts.iter() {
         match s {
@@ -310,13 +311,38 @@ fn defer_delta(b: &Block) -> i64 {
     n
 }
 
+// State shared across recursive closure instantiations (crate::mir::mono).
+struct InstState {
+    copies: HashMap<u32, Mut<Func>>,
+    made: Vec<Mut<Func>>,
+}
+
+fn subst_type(
+    ctx: Mut<types::Ctx>,
+    info: Option<Mut<Info>>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+    t: Ref<Type>,
+) -> Ref<Type> {
+    if m.len() == 0 && self_ty.is_none() {
+        return t;
+    }
+    let s = subst(ctx, t, m, self_ty);
+    match info {
+        Some(mut info) => {
+            let n = info.normalize(None, s);
+            info.reveal_all(n)
+        }
+        None => s,
+    }
+}
+
 /// Copies a callee's MIR into a caller.
-struct Copier {
-    // Option: a &mut field read through &self would be read-only.
-    ctx: Option<&mut types::Ctx>,
+struct Copier<'a> {
+    ctx: Mut<types::Ctx>,
     m: ParamMap,
     /// Self, for a trait's default method.
-    self_ty: Option<&Type>,
+    self_ty: Option<Ref<Type>>,
     /// For a closure: where its captures are in the caller ((*env).k).
     env: Option<Vec<Place>>,
     base: usize,
@@ -324,11 +350,11 @@ struct Copier {
     pos: Pos,
     /// The callee is #[track_caller]: its positions are the call's.
     track: bool,
-    callee: &Func,
-    caller_file: Option<&File>,
+    callee: Mut<Func>,
+    caller_file: Option<Ref<File>>,
     /// The caller's positions in other files or of inlined code (shared
-    /// with its Body).
-    ext: Vec<(&File, Pos, i64)>,
+    /// with its Body or instantiated Func).
+    ext: &'a mut Vec<(Ref<File>, Pos, i64)>,
     /// Inlining: the inlined call the callee's own code is in (an index
     /// into the caller's inl) and where the callee's inlined calls start
     /// there. -2: copying (instantiating), positions keep theirs.
@@ -337,62 +363,142 @@ struct Copier {
     /// Instantiating (crate::mir::mono): types are made concrete
     /// (projections normalized, opaque types revealed) and the closures the
     /// function makes are copied (by the original's id; the copies go to
-    /// made).
-    info: Option<&mut Info>,
-    copies: HashMap<u32, &mut Func>,
-    made: Vec<&mut Func>,
+    /// state.made).
+    info: Option<Mut<Info>>,
+    inst: Option<&'a mut InstState>,
 }
 
-impl Copier {
-    fn sty(&self, t: &Type) -> &Type {
-        if self.m.len() == 0 && self.self_ty.is_none() {
-            return t;
+// Fills nf with f's body (its own positions and returns), types
+// substituted.
+fn copy_into(
+    info: Mut<Info>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+    f: Mut<Func>,
+    mut nf: Mut<Func>,
+    state: &mut InstState,
+) {
+    nf.nargs = f.nargs;
+    nf.has_defer = f.has_defer;
+    nf.shim = f.shim;
+    nf.mono = true;
+    let mut ext = f.ext.clone();
+    nf.inl = f.inl.clone();
+    nf.arg_texts = f.arg_texts.clone();
+    for t in f.captures.iter() {
+        nf.captures
+            .push(subst_type(info.ctx, Some(info), m, self_ty, *t));
+    }
+    let mut cp = Copier {
+        ctx: info.ctx,
+        m: m.clone(),
+        self_ty,
+        env: None,
+        base: 0,
+        block_base: 0,
+        pos: 0,
+        track: false,
+        callee: f,
+        caller_file: f.file,
+        ext: &mut ext,
+        node: -2,
+        node_base: 0,
+        info: Some(info),
+        inst: Some(state),
+    };
+    for l in f.locals.iter() {
+        nf.locals.push(alloc_mut(Local {
+            ty: cp.sty(l.ty),
+            name: l.name.clone(),
+            boxed: l.boxed,
+            depth: l.depth,
+            mutable: l.mutable,
+        }));
+    }
+    for b in f.blocks.iter() {
+        let mut stmts = Vec::new();
+        for st in b.stmts.iter() {
+            stmts.push(visit::rewrite_stmt(&mut cp, st));
         }
-        let s = subst(self.ctx.unwrap(), t, &self.m, self.self_ty);
-        match self.info {
-            Some(info) => info.reveal_all(info.normalize(None, s)),
-            None => s,
+        let term = match &b.term {
+            Term::Return => Term::Return,
+            t => cp.term(t, 0),
+        };
+        nf.add_block(stmts, term, b.depth);
+    }
+    // (Landing pads planned before: an async block's,
+    // crate::mir::coroutine.)
+    for u in f.unwinds.iter() {
+        let mut drops: Vec<UnwindDrop> = Vec::new();
+        for d in u.drops.iter() {
+            drops.push(UnwindDrop {
+                place: cp.place(&d.place),
+                flag: d.flag,
+                glue: None,
+            });
         }
+        nf.unwinds.push(alloc_mut(Unwind {
+            block: u.block,
+            drops,
+        }));
+    }
+    nf.ext = ext;
+}
+
+impl<'a> Copier<'a> {
+    fn sty(&self, t: Ref<Type>) -> Ref<Type> {
+        subst_type(self.ctx, self.info, &self.m, self.self_ty, t)
     }
 
     // A closure the function being instantiated makes: a copy, types
     // substituted (shared by the copies of the closures nested in it).
-    fn closure_for(&self, cf: &mut Func) -> &mut Func {
-        if self.info.is_none() {
-            return cf;
-        }
-        if let Some(c) = self.copies.get(&cf.id) {
-            return *c;
-        }
-        // (Ownership semantics: a closure is an instance of its own, named
-        // by what its function's instance substitutes: two instances' copies
-        // are two functions.)
-        let mut name = cf.name.clone();
-        if crate::mir::own::is_owned(self.info.unwrap()) && self.m.len() > 0 {
-            let mut keys: Vec<u32> = self.m.keys().map(|k| *k).collect();
-            keys.sort();
-            name.push('<');
-            let mut first = true;
-            for k in keys.iter() {
-                if !first {
-                    name.push_str(", ");
-                }
-                first = false;
-                name.push_str(`${self.m[k]}`.to_string().as_str());
+    fn closure_for(&mut self, cf: Mut<Func>) -> Mut<Func> {
+        let info = match self.info {
+            Some(info) => info,
+            None => return cf,
+        };
+        let mut nf = {
+            let state = match &mut self.inst {
+                Some(s) => &mut **s,
+                None => return cf,
+            };
+            if let Some(c) = state.copies.get(&cf.id) {
+                return *c;
             }
-            name.push('>');
-        }
-        let nf = new_func(name, None, cf.owner, cf.file);
-        let mut copies = self.copies;
-        copies.insert(cf.id, nf);
-        nf.closure = true;
-        nf.closure_id = cf.closure_id;
-        if let Some((t, at, is_fn)) = cf.coroutine {
-            nf.coroutine = Some((self.sty(t), at, is_fn));
-        }
-        let mut made = self.made;
-        made.push(nf);
-        self.copy_into(cf, nf);
+            // (Ownership semantics: a closure is an instance of its own, named
+            // by what its function's instance substitutes: two instances'
+            // copies are two functions.)
+            let mut name = cf.name.clone();
+            if crate::mir::own::is_owned(info) && self.m.len() > 0 {
+                let mut keys: Vec<u32> = self.m.keys().map(|k| *k).collect();
+                keys.sort();
+                let mut canon = crate::symbols::new_canon();
+                name.push('<');
+                let mut first = true;
+                for k in keys.iter() {
+                    if !first {
+                        name.push_str(", ");
+                    }
+                    first = false;
+                    name.push_str(canon.ty(self.m[k]).as_str());
+                }
+                name.push('>');
+            }
+            let mut nf = new_func(name, None, cf.owner, cf.file);
+            state.copies.insert(cf.id, nf);
+            nf.closure = true;
+            nf.closure_id = cf.closure_id;
+            if let Some((t, at, is_fn)) = cf.coroutine {
+                nf.coroutine = Some((
+                    subst_type(self.ctx, Some(info), &self.m, self.self_ty, t),
+                    at,
+                    is_fn,
+                ));
+            }
+            state.made.push(nf);
+            copy_into(info, &self.m, self.self_ty, cf, nf, state);
+            nf
+        };
         if let Some(d) = cf.coroutine_drop {
             nf.coroutine_drop = Some(self.closure_for(d));
         }
@@ -400,75 +506,6 @@ impl Copier {
             nf.async_once = Some(self.closure_for(o));
         }
         nf
-    }
-
-    // Fills nf with f's body (its own positions and returns), types
-    // substituted.
-    fn copy_into(&self, f: &Func, nf: &mut Func) {
-        nf.nargs = f.nargs;
-        nf.has_defer = f.has_defer;
-        nf.shim = f.shim;
-        nf.mono = true;
-        nf.ext = f.ext.clone();
-        nf.inl = f.inl.clone();
-        nf.arg_texts = f.arg_texts.clone();
-        for t in f.captures.iter() {
-            nf.captures.push(self.sty(*t));
-        }
-        let cp = &mut Copier {
-            ctx: self.ctx,
-            m: self.m.clone(),
-            self_ty: self.self_ty,
-            env: None,
-            base: 0,
-            block_base: 0,
-            pos: 0,
-            track: false,
-            callee: f,
-            caller_file: f.file,
-            ext: nf.ext,
-            node: -2,
-            node_base: 0,
-            info: self.info,
-            copies: self.copies,
-            made: self.made,
-        };
-        for l in f.locals.iter() {
-            nf.locals.push(&mut Local {
-                ty: cp.sty(l.ty),
-                name: l.name.clone(),
-                boxed: l.boxed,
-                depth: l.depth,
-                mutable: l.mutable,
-            });
-        }
-        for b in f.blocks.iter() {
-            let mut stmts = Vec::new();
-            for st in b.stmts.iter() {
-                stmts.push(visit::rewrite_stmt(cp, st));
-            }
-            let term = match &b.term {
-                Term::Return => Term::Return,
-                t => cp.term(t, 0),
-            };
-            nf.add_block(stmts, term, b.depth);
-        }
-        // (Landing pads planned before: an async block's,
-        // crate::mir::coroutine.)
-        for u in f.unwinds.iter() {
-            let mut drops: Vec<UnwindDrop> = Vec::new();
-            for d in u.drops.iter() {
-                drops.push(UnwindDrop {
-                    place: cp.place(&d.place),
-                    flag: d.flag,
-                    glue: None,
-                });
-            }
-            nf.unwinds.push(&mut Unwind {
-                block: u.block,
-                drops,
-            });
-        }
     }
 
     fn map_place(&self, p: &Place) -> Place {
@@ -498,11 +535,11 @@ impl Copier {
         Place { local, proj: ps }
     }
 
-    fn cnst(&self, c: &Const) -> &Const {
+    fn cnst(&mut self, c: Ref<Const>) -> Ref<Const> {
         if self.m.len() == 0 && self.self_ty.is_none() {
             return c;
         }
-        let n = cnst(
+        let mut n = cnst(
             c.kind,
             match c.ty {
                 Some(t) => Some(self.sty(t)),
@@ -511,7 +548,7 @@ impl Copier {
         );
         n.int = c.int;
         n.float = c.float;
-        n.bytes = c.bytes;
+        n.bytes = c.bytes.clone();
         n.static_def = c.static_def;
         n.param = match c.param {
             Some(t) => Some(self.sty(t)),
@@ -527,7 +564,7 @@ impl Copier {
                     Some(t) => Some(self.sty(t)),
                     None => None,
                 };
-                Some(&FnRef {
+                Some(alloc(FnRef {
                     def: r.def,
                     args,
                     self_ty: st,
@@ -537,16 +574,16 @@ impl Copier {
                     },
                     ctor: r.ctor,
                     inst: r.inst,
-                })
+                }))
             }
             None => None,
         };
-        n
+        n.as_ref()
     }
 
     // A position of the callee in the caller: inlined, in the inlined
     // call it is (docs/traceback.md).
-    fn at(&self, pos: Pos) -> Pos {
+    fn at(&mut self, pos: Pos) -> Pos {
         if self.track || pos <= 0 {
             return self.pos;
         }
@@ -565,20 +602,19 @@ impl Copier {
         };
         if node < 0 {
             if let Some(cf) = self.caller_file {
-                if std::ptr::eq(cf, f) {
+                if cf.is_same(f) {
                     return p;
                 }
             }
         }
-        let mut ext = self.ext;
         let mut i = 0;
-        while i < ext.len() {
-            if ext[i].1 == p && ext[i].2 == node && std::ptr::eq(ext[i].0, f) {
+        while i < self.ext.len() {
+            if self.ext[i].1 == p && self.ext[i].2 == node && self.ext[i].0.is_same(f) {
                 return EXT_POS + i as Pos;
             }
             i += 1;
         }
-        ext.push((f, p, node));
+        self.ext.push((f, p, node));
         EXT_POS + i as Pos
     }
 
@@ -591,7 +627,7 @@ impl Copier {
     }
 }
 
-impl visit::Rewriter for Copier {
+impl<'a> visit::Rewriter for Copier<'a> {
     fn place(&mut self, p: &Place) -> Place {
         self.map_place(p)
     }
@@ -609,7 +645,7 @@ impl visit::Rewriter for Copier {
         l + self.base
     }
 
-    fn ty(&mut self, t: &Type) -> &Type {
+    fn ty(&mut self, t: Ref<Type>) -> Ref<Type> {
         self.sty(t)
     }
 
@@ -621,7 +657,7 @@ impl visit::Rewriter for Copier {
         b + self.block_base
     }
 
-    fn closure(&mut self, f: &mut Func) -> &mut Func {
+    fn closure(&mut self, f: Mut<Func>) -> Mut<Func> {
         self.closure_for(f)
     }
 }
@@ -630,40 +666,26 @@ impl visit::Rewriter for Copier {
 /// substituted, its types concrete; the closures it makes are copied too
 /// (added to made).
 pub fn instantiate(
-    info: &mut Info,
-    f: &Func,
+    info: Mut<Info>,
+    f: Mut<Func>,
     m: ParamMap,
-    self_ty: Option<&Type>,
-    made: &mut Vec<&mut Func>,
-) -> &mut Func {
-    let nf = new_func(f.name.clone(), f.def, f.owner, f.file);
-    let cp = &mut Copier {
-        ctx: Some(info.ctx),
-        m,
-        self_ty,
-        env: None,
-        base: 0,
-        block_base: 0,
-        pos: 0,
-        track: false,
-        callee: f,
-        caller_file: f.file,
-        ext: nf.ext,
-        node: -2,
-        node_base: 0,
-        info: Some(info),
+    self_ty: Option<Ref<Type>>,
+    made: &mut Vec<Mut<Func>>,
+) -> Mut<Func> {
+    let mut nf = new_func(f.name.clone(), f.def, f.owner, f.file);
+    let mut state = InstState {
         copies: HashMap::new(),
         made: Vec::new(),
     };
-    cp.copy_into(f, nf);
+    copy_into(info, &m, self_ty, f, nf, &mut state);
     nf.closure = f.closure;
-    made.extend(cp.made);
+    made.extend(state.made);
     nf
 }
 
 /// Whether t has no type parameters, inference variables, projections or
 /// opaque types left.
-pub fn concrete(t: &Type) -> bool {
+pub fn concrete(t: Ref<Type>) -> bool {
     let m = crate::types::lower::mentions;
     !(m(t, types::K_INFER, false)
         || m(t, types::K_PARAM, false)
@@ -675,7 +697,10 @@ pub fn concrete(t: &Type) -> bool {
 // The function a call runs, its generic arguments and Self (a trait's
 // default method): a trait method on a concrete type is its impl's method
 // (v[i] is <Vec<T> as Index>::index) or the trait's default.
-fn callee_of(info: &mut Info, t: &Term) -> Option<(&mut Def, Vec<&Type>, Option<&Type>)> {
+fn callee_of(
+    mut info: Mut<Info>,
+    t: &Term,
+) -> Option<(Mut<Def>, Vec<Ref<Type>>, Option<Ref<Type>>)> {
     let fn_op = match t {
         Term::Call { fn_op, .. } => fn_op,
         _ => return None,
@@ -701,13 +726,15 @@ fn callee_of(info: &mut Info, t: &Term) -> Option<(&mut Def, Vec<&Type>, Option<
     }
     // (Inlined generic code has projections and opaque types of concrete
     // types: <Skip<Iter<bool>> as Iterator>::Item.)
-    let st = info.reveal_all(info.normalize(None, r.self_ty?));
+    let norm_st = info.normalize(None, r.self_ty?);
+    let st = info.reveal_all(norm_st);
     if !concrete(st) {
         return None;
     }
-    let mut args: Vec<&Type> = Vec::new();
+    let mut args: Vec<Ref<Type>> = Vec::new();
     for a in r.args.iter() {
-        let x = info.reveal_all(info.normalize(None, *a));
+        let norm_a = info.normalize(None, *a);
+        let x = info.reveal_all(norm_a);
         if !concrete(x) {
             return None;
         }
@@ -725,13 +752,13 @@ fn callee_of(info: &mut Info, t: &Term) -> Option<(&mut Def, Vec<&Type>, Option<
 // (crate::mir::mono) with nothing to substitute, or a definition's body with
 // the call's generic arguments.
 fn plan_calls(
-    info: &mut Info,
-    funcs: &Vec<&mut Func>,
-    by_def: &HashMap<u32, &mut Func>,
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
+    by_def: &HashMap<u32, Mut<Func>>,
     ok: &HashMap<u32, bool>,
     only: Option<&Vec<bool>>,
-) -> HashMap<u64, (&mut Func, Vec<&Type>, Option<&Type>)> {
-    let mut out: HashMap<u64, (&mut Func, Vec<&Type>, Option<&Type>)> = HashMap::new();
+) -> HashMap<u64, (Mut<Func>, Vec<Ref<Type>>, Option<Ref<Type>>)> {
+    let mut out: HashMap<u64, (Mut<Func>, Vec<Ref<Type>>, Option<Ref<Type>>)> = HashMap::new();
     let mut i = 0;
     while i < funcs.len() {
         if let Some(o) = only {
@@ -768,7 +795,7 @@ fn plan_calls(
 }
 
 // The instance a call runs (crate::mir::mono), if it is one.
-fn instance_called(t: &Term) -> Option<&mut Func> {
+fn instance_called(t: &Term) -> Option<Mut<Func>> {
     let fn_op = match t {
         Term::Call { fn_op, .. } => fn_op,
         _ => return None,
@@ -794,11 +821,11 @@ fn instance_called(t: &Term) -> Option<&mut Func> {
 /// got code inlined (for another round: calls in that code may have become
 /// concrete).
 pub fn inline_program(
-    info: &mut Info,
-    funcs: &Vec<&mut Func>,
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
     only: Option<&Vec<bool>>,
 ) -> Vec<bool> {
-    let mut by_def: HashMap<u32, &mut Func> = HashMap::new();
+    let mut by_def: HashMap<u32, Mut<Func>> = HashMap::new();
     let mut index: HashMap<u32, usize> = HashMap::new();
     let mut ok: HashMap<u32, bool> = HashMap::new();
     let mut i = 0;
@@ -883,9 +910,10 @@ pub fn inline_program(
         }
         ci += 1;
     }
-    info.ctx.enter_threads();
+    let mut ctx = info.ctx;
+    ctx.enter_threads();
     for lv in levels.iter() {
-        let mut outs: Vec<Option<&mut Body>> = Vec::new();
+        let mut outs: Vec<Option<Body>> = Vec::new();
         for _ in lv.iter() {
             outs.push(None);
         }
@@ -917,7 +945,7 @@ pub fn inline_program(
         crate::util::par_for(lv.len(), 16, |k| {
             let caller = funcs[lv[k]];
             let rt = func_in_runtime(caller, false);
-            let body = &mut Body {
+            let mut body = Body {
                 blocks: caller.blocks.clone(),
                 locals: caller.locals.clone(),
                 ext: caller.ext.clone(),
@@ -929,7 +957,7 @@ pub fn inline_program(
             while bi < n {
                 if let Some((callee, args, st)) = calls.get(&((lv[k] as u64) << 32 | bi as u64)) {
                     if callee.id != caller.id && now[&callee.id] && (!rt || rt_inlinable(*callee)) {
-                        inline_call(info, body, bi, caller, *callee, args, *st, None);
+                        inline_call(info, &mut body, bi, caller, *callee, args, *st, None);
                     }
                 }
                 bi += 1;
@@ -938,22 +966,23 @@ pub fn inline_program(
         });
         let mut k = 0;
         while k < lv.len() {
-            let b = outs[k].unwrap();
-            funcs[lv[k]].blocks = b.blocks;
-            funcs[lv[k]].locals = b.locals;
-            funcs[lv[k]].ext = b.ext;
-            funcs[lv[k]].inl = b.inl;
-            funcs[lv[k]].arg_texts = b.arg_texts;
+            let b = outs[k].take().unwrap();
+            let mut f = funcs[lv[k]];
+            f.blocks = b.blocks;
+            f.locals = b.locals;
+            f.ext = b.ext;
+            f.inl = b.inl;
+            f.arg_texts = b.arg_texts;
             k += 1;
         }
     }
-    info.ctx.leave_threads();
+    ctx.leave_threads();
     changed
 }
 
 // Whether a closure's body may be copied into a function calling it
 // (devirt): as small as an #[inline] function's, no defers, no closures.
-pub(crate) fn closure_inlinable(cf: &Func) -> bool {
+pub(crate) fn closure_inlinable(cf: Mut<Func>) -> bool {
     if cf.has_defer || cf.blocks.len() > HINT_BLOCKS || size(cf) > HINT_SIZE {
         return false;
     }
@@ -980,17 +1009,18 @@ pub(crate) fn closure_inlinable(cf: &Func) -> bool {
 /// they are called (Iterator::filter's predicate in count's loop). only:
 /// the functions to look at (all if none). Returns those changed.
 pub fn inline_closures(
-    info: &mut Info,
-    funcs: &Vec<&mut Func>,
+    info: Mut<Info>,
+    funcs: &Vec<Mut<Func>>,
     only: Option<&Vec<bool>>,
 ) -> Vec<bool> {
-    let mut outs: Vec<Option<&mut Body>> = Vec::new();
+    let mut outs: Vec<Option<Body>> = Vec::new();
     let mut changed: Vec<bool> = Vec::new();
     for _ in funcs.iter() {
         outs.push(None);
         changed.push(false);
     }
-    info.ctx.enter_threads();
+    let mut ctx = info.ctx;
+    ctx.enter_threads();
     crate::util::par_for(funcs.len(), 16, |i| {
         if let Some(o) = only {
             if !o[i] {
@@ -1008,18 +1038,18 @@ pub fn inline_closures(
         if ks.len() == 0 {
             return;
         }
-        let body = &mut Body {
+        let mut body = Body {
             blocks: caller.blocks.clone(),
             locals: caller.locals.clone(),
             ext: caller.ext.clone(),
             inl: caller.inl.clone(),
             arg_texts: caller.arg_texts.clone(),
         };
-        let none: Vec<&Type> = Vec::new();
+        let none: Vec<Ref<Type>> = Vec::new();
         for k in ks.iter() {
             inline_call(
                 info,
-                body,
+                &mut body,
                 k.block,
                 caller,
                 k.closure,
@@ -1030,15 +1060,16 @@ pub fn inline_closures(
         }
         outs[i] = Some(body);
     });
-    info.ctx.leave_threads();
+    ctx.leave_threads();
     let mut i = 0;
     while i < funcs.len() {
-        if let Some(b) = outs[i] {
-            funcs[i].blocks = b.blocks;
-            funcs[i].locals = b.locals;
-            funcs[i].ext = b.ext;
-            funcs[i].inl = b.inl;
-            funcs[i].arg_texts = b.arg_texts;
+        if let Some(b) = outs[i].take() {
+            let mut f = funcs[i];
+            f.blocks = b.blocks;
+            f.locals = b.locals;
+            f.ext = b.ext;
+            f.inl = b.inl;
+            f.arg_texts = b.arg_texts;
             changed[i] = true;
         }
         i += 1;
@@ -1049,22 +1080,22 @@ pub fn inline_closures(
 // A caller's blocks and locals while calls are inlined (the function
 // itself is left as it is: others copy it meanwhile).
 struct Body {
-    blocks: Vec<&mut Block>,
-    locals: Vec<&mut Local>,
-    ext: Vec<(&File, Pos, i64)>,
+    blocks: Vec<Mut<Block>>,
+    locals: Vec<Mut<Local>>,
+    ext: Vec<(Ref<File>, Pos, i64)>,
     inl: Vec<InlCall>,
-    arg_texts: Vec<(&File, Pos, String)>,
+    arg_texts: Vec<(Ref<File>, Pos, String)>,
 }
 
 /// Replaces the call ending block bi of the body with a copy of callee.
 fn inline_call(
-    info: &mut Info,
+    mut info: Mut<Info>,
     body: &mut Body,
     bi: usize,
-    caller: &Func,
-    callee: &Func,
-    targs: &Vec<&Type>,
-    self_ty: Option<&Type>,
+    caller: Mut<Func>,
+    callee: Mut<Func>,
+    targs: &Vec<Ref<Type>>,
+    self_ty: Option<Ref<Type>>,
     env: Option<Vec<Place>>,
 ) {
     let call = body.blocks[bi];
@@ -1103,16 +1134,15 @@ fn inline_call(
         -1
     };
     let node = body.inl.len() as i64;
-    let mut inl = body.inl;
     if !track {
-        inl.push(InlCall {
+        body.inl.push(InlCall {
             name: callee.name.clone(),
             parent: call_node,
             pos,
         });
     }
-    let cp = &mut Copier {
-        ctx: Some(info.ctx),
+    let mut cp = Copier {
+        ctx: info.ctx,
         m,
         self_ty,
         env,
@@ -1122,12 +1152,11 @@ fn inline_call(
         track,
         callee,
         caller_file: caller.file,
-        ext: body.ext,
+        ext: &mut body.ext,
         node: if track { call_node } else { node },
         node_base: node + 1,
         info: None,
-        copies: HashMap::new(),
-        made: Vec::new(),
+        inst: None,
     };
     // (Their positions are the caller's now: where each call is.)
     if !track {
@@ -1138,7 +1167,7 @@ fn inline_call(
                 node + 1 + c.parent
             };
             let at = cp.at(c.pos);
-            inl.push(InlCall {
+            body.inl.push(InlCall {
                 name: c.name.clone(),
                 parent,
                 pos: at,
@@ -1146,14 +1175,14 @@ fn inline_call(
         }
     }
     for l in callee.locals.iter() {
-        body.locals.push(&mut Local {
+        body.locals.push(alloc_mut(Local {
             ty: cp.sty(l.ty),
             name: l.name.clone(),
             boxed: l.boxed,
             // (Within the call: as deep as the call is, and its own loops.)
             depth: call.depth + l.depth,
             mutable: l.mutable,
-        });
+        }));
     }
     // The continuation: the callee's result goes to dest. Its defers join
     // the caller's frame (their records are its slots): a return runs those
@@ -1177,10 +1206,10 @@ fn inline_call(
     for b in callee.blocks.iter() {
         let mut stmts = Vec::new();
         for s in b.stmts.iter() {
-            stmts.push(visit::rewrite_stmt(cp, s));
+            stmts.push(visit::rewrite_stmt(&mut cp, s));
         }
         if defers {
-            if let Term::Return = b.term {
+            if let Term::Return = &b.term {
                 let mut n = depths[cb] as i64 + defer_delta(*b);
                 while n > 0 {
                     stmts.push(Stmt::PopDefer);
@@ -1189,11 +1218,11 @@ fn inline_call(
             }
         }
         cb += 1;
-        body.blocks.push(&mut Block {
+        body.blocks.push(alloc_mut(Block {
             stmts,
             term: cp.term(&b.term, ret_blk),
             depth: call.depth + b.depth,
-        });
+        }));
     }
     let mut rstmts = Vec::new();
     rstmts.push(Stmt::Assign {
@@ -1205,11 +1234,11 @@ fn inline_call(
     } else {
         Term::Goto(target as usize)
     };
-    body.blocks.push(&mut Block {
+    body.blocks.push(alloc_mut(Block {
         stmts: rstmts,
         term: rterm,
         depth: call.depth,
-    });
+    }));
     // The call becomes the argument moves and a jump to the callee's entry
     // (a new block: the old one may be read as a callee's).
     let mut stmts = call.stmts.clone();
@@ -1229,9 +1258,9 @@ fn inline_call(
         });
         k += 1;
     }
-    body.blocks[bi] = &mut Block {
+    body.blocks[bi] = alloc_mut(Block {
         stmts,
         term: Term::Goto(cp.block_base),
         depth: call.depth,
-    };
+    });
 }

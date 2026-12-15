@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     diag::Sink,
     resolve::{self, Def, Local, Module, Node},
     syntax::{
@@ -15,36 +16,36 @@ use crate::{
 /// The type-checking results of one function, constant or static body.
 /// All types are fully resolved. Maps are keyed by node (or local) id.
 pub struct BodyInfo {
-    pub owner: &mut Def,
-    pub types: HashMap<u32, &Type>,
-    pub locals: HashMap<u32, &Type>,
+    pub owner: Mut<Def>,
+    pub types: HashMap<u32, Ref<Type>>,
+    pub locals: HashMap<u32, Ref<Type>>,
     /// What a path expression or method call refers to.
-    pub callees: HashMap<u32, &mut Callee>,
+    pub callees: HashMap<u32, Mut<Callee>>,
     /// The field index of field expressions (after autoderef).
     pub fields: HashMap<u32, i32>,
-    pub adjust: HashMap<u32, &mut Adjust>,
-    pub pats: HashMap<u32, &Type>,
+    pub adjust: HashMap<u32, Mut<Adjust>>,
+    pub pats: HashMap<u32, Ref<Type>>,
     /// Bindings that bind by reference because a non-reference pattern
     /// matched a reference (match ergonomics).
     pub ref_bindings: HashMap<u32, bool>,
     /// Whether a template string is a String or Arguments.
-    pub templates: HashMap<u32, &Type>,
+    pub templates: HashMap<u32, Ref<Type>>,
     // Recording order (for deterministic diagnostics).
-    pub type_order: Vec<&Expr>,
-    pub local_order: Vec<&mut Local>,
-    pub pat_order: Vec<&Pat>,
-    pub callee_order: Vec<&Expr>,
+    pub type_order: Vec<Ref<Expr>>,
+    pub local_order: Vec<Mut<Local>>,
+    pub pat_order: Vec<Ref<Pat>>,
+    pub callee_order: Vec<Ref<Expr>>,
 }
 
 /// The resolved target of a path or method call.
 pub struct Callee {
-    pub def: &mut Def,
+    pub def: Mut<Def>,
     /// Generic arguments for all generics in scope of def.
-    pub args: Vec<&Type>,
+    pub args: Vec<Ref<Type>>,
     /// The self type for trait items (Trait::f, methods via traits).
-    pub self_ty: Option<&Type>,
+    pub self_ty: Option<Ref<Type>>,
     /// How a method call's receiver is adjusted.
-    pub recv: Option<&mut Adjust>,
+    pub recv: Option<Mut<Adjust>>,
 }
 
 /// Implicit conversions applied to an expression.
@@ -55,53 +56,53 @@ pub struct Adjust {
     pub autoref: i32,
     /// [T; N] to [T] (after autoref).
     pub unsize: bool,
-    pub to_dyn: Option<&Type>,
+    pub to_dyn: Option<Ref<Type>>,
 }
 
-pub fn new_adjust() -> &mut Adjust {
-    &mut Adjust {
+pub fn new_adjust() -> Mut<Adjust> {
+    alloc_mut(Adjust {
         derefs: 0,
         autoref: 0,
         unsize: false,
         to_dyn: None,
-    }
+    })
 }
 
 /// A check that runs once types are resolved: exhaustiveness of a match
 /// (arms set) or irrefutability of a pattern (pat set).
 pub struct Deferred {
     pub pos: Pos,
-    pub arms: Vec<&ast::MatchArm>,
-    pub pat: Option<&Pat>,
-    pub ty: &Type,
+    pub arms: Vec<Ref<ast::MatchArm>>,
+    pub pat: Option<Ref<Pat>>,
+    pub ty: Ref<Type>,
     pub what: String,
 }
 
 pub struct LoopCtx {
     pub node: u32,
     pub is_loop: bool,
-    pub break_ty: Option<&Type>,
+    pub break_ty: Option<Ref<Type>>,
     pub has_break: bool,
 }
 
 /// Type-checks one body.
 pub struct FnCtx {
-    pub c: &mut Collector,
-    pub info: &mut Info,
-    pub inf: &mut Infer,
-    pub file: Option<&File>,
-    pub owner: &mut Def,
-    pub module: Option<&mut Module>,
+    pub c: Mut<Collector>,
+    pub info: Mut<Info>,
+    pub inf: Mut<Infer>,
+    pub file: Option<Ref<File>>,
+    pub owner: Mut<Def>,
+    pub module: Option<Mut<Module>>,
     pub env: Option<Env>,
-    pub preds: Vec<&TraitRef>,
-    pub traits: Vec<&mut Def>,
-    pub body: &mut BodyInfo,
+    pub preds: Vec<Ref<TraitRef>>,
+    pub traits: Vec<Mut<Def>>,
+    pub body: Mut<BodyInfo>,
     /// The return type of the innermost function or closure.
-    pub ret: Option<&Type>,
-    pub loops: Vec<&mut LoopCtx>,
-    pub pending: Vec<&mut Obligation>,
+    pub ret: Option<Ref<Type>>,
+    pub loops: Vec<Mut<LoopCtx>>,
+    pub pending: Vec<Mut<Obligation>>,
     /// The type parameter each inference variable stands for (by variable).
-    pub var_origin: Vec<Option<&mut TypeParam>>,
+    pub var_origin: Vec<Option<Mut<TypeParam>>>,
     pub cur_pos: Pos,
     pub unsafe_depth: i32,
     /// Paths to unsafe functions outside unsafe blocks: an error if called
@@ -109,14 +110,14 @@ pub struct FnCtx {
     pub unsafe_paths: Vec<(u32, Pos, String)>,
     pub in_const: bool,
     /// Opaque return types (by id) -> hidden-type variables.
-    pub opaques: HashMap<u32, &Type>,
-    pub opaque_order: Vec<&Type>,
+    pub opaques: HashMap<u32, Ref<Type>>,
+    pub opaque_order: Vec<Ref<Type>>,
     /// Checks that need resolved types (exhaustiveness).
-    pub deferred: Vec<&Deferred>,
+    pub deferred: Vec<Ref<Deferred>>,
     /// Casts to a type still to be inferred (`x as _`): checked at the end,
     /// once what the cast goes to has fixed it (as rustc's deferred cast
     /// checks).
-    pub casts: Vec<(&ast::Type, &Type, &Type)>,
+    pub casts: Vec<(Ref<ast::Type>, Ref<Type>, Ref<Type>)>,
     /// To suppress follow-on "annotations needed" errors.
     pub errs_at_start: usize,
     /// The closures being checked, innermost last: each one's expression
@@ -133,8 +134,8 @@ pub struct FnCtx {
     pub auto_stack: HashMap<(u32, u32), bool>,
 }
 
-fn new_body(d: &mut Def) -> &mut BodyInfo {
-    &mut BodyInfo {
+fn new_body(d: Mut<Def>) -> Mut<BodyInfo> {
+    alloc_mut(BodyInfo {
         owner: d,
         types: HashMap::new(),
         locals: HashMap::new(),
@@ -148,13 +149,13 @@ fn new_body(d: &mut Def) -> &mut BodyInfo {
         local_order: Vec::new(),
         pat_order: Vec::new(),
         callee_order: Vec::new(),
-    }
+    })
 }
 
 /// A function context for solving outside any body.
-pub fn bare_ctx(c: &mut Collector, owner: &mut Def, file: Option<&File>) -> &mut FnCtx {
+pub fn bare_ctx(c: Mut<Collector>, owner: Mut<Def>, file: Option<Ref<File>>) -> Mut<FnCtx> {
     let inf = new_infer(c.info.ctx);
-    &mut FnCtx {
+    alloc_mut(FnCtx {
         c,
         info: c.info,
         inf,
@@ -182,15 +183,16 @@ pub fn bare_ctx(c: &mut Collector, owner: &mut Def, file: Option<&File>) -> &mut
         in_async: Vec::new(),
         closure_caps: HashMap::new(),
         auto_stack: HashMap::new(),
-    }
+    })
 }
 
 /// A point to undo inference to (FnCtx::snap): the variables bound since
 /// and the obligations added (a probe's would refer to its undone
 /// bindings and the variables it made).
+#[derive(Clone)]
 pub struct Snap {
     n: usize,
-    pending: Vec<&mut Obligation>,
+    pending: Vec<Mut<Obligation>>,
 }
 
 impl FnCtx {
@@ -203,8 +205,7 @@ impl FnCtx {
 
     pub fn undo(&mut self, s: Snap) {
         self.inf.rollback(s.n);
-        // (A copy: a snapshot may be undone to again.)
-        self.pending = s.pending.clone();
+        self.pending = s.pending;
     }
 
     pub fn errorf(&mut self, pos: Pos, msg: String) {
@@ -214,21 +215,21 @@ impl FnCtx {
         self.c.warnf(self.file, pos, msg);
     }
 
-    pub fn ctx(&mut self) -> &mut Ctx {
+    pub fn ctx(&mut self) -> Mut<Ctx> {
         self.inf.ctx
     }
 
-    pub fn lang(&self, name: &str) -> Option<&mut Def> {
+    pub fn lang(&self, name: &str) -> Option<Mut<Def>> {
         self.info.lang_def(name)
     }
 
-    pub fn lang_name(&self, d: &Def) -> String {
+    pub fn lang_name(&self, d: Mut<Def>) -> String {
         self.c.lang_name(d)
     }
 
     /// Reports a call of Drop::drop (or an impl's): only the compiler runs
     /// destructors (Rust's E0040).
-    pub fn no_destructor_call(&mut self, f: &mut Def, pos: Pos) {
+    pub fn no_destructor_call(&mut self, f: Mut<Def>, pos: Pos) {
         if f.name != "drop" || !self.owner.krate.ownership {
             return;
         }
@@ -255,7 +256,7 @@ impl FnCtx {
         }
     }
 
-    pub fn ret_ty(&self) -> &Type {
+    pub fn ret_ty(&self) -> Ref<Type> {
         self.ret.unwrap()
     }
 }
@@ -268,7 +269,7 @@ impl Collector {
     /// the definitions.
     pub fn check_bodies(&mut self) {
         let defs = self.info.res.defs.clone();
-        let mut todo: Vec<&mut Def> = Vec::new();
+        let mut todo: Vec<Mut<Def>> = Vec::new();
         for d in defs.iter() {
             if self.info.lazy_std && d.krate.lazy() {
                 continue;
@@ -279,37 +280,38 @@ impl Collector {
     }
 
     /// Checks the bodies of todo (see check_bodies).
-    pub fn check_defs(&mut self, list: Vec<&mut Def>) {
-        let mut todo = list;
+    pub fn check_defs(&mut self, list: Vec<Mut<Def>>) {
         let mut nw = match std::thread::available_parallelism() {
-            Ok(n) => n,
+            Ok(n) => n.get(),
             Err(_) => 1,
         };
-        if nw > todo.len() / 16 {
-            nw = todo.len() / 16;
+        if nw > list.len() / 16 {
+            nw = list.len() / 16;
         }
         if nw <= 1 {
-            for d in todo.iter() {
+            for d in list.iter() {
                 self.check_body_of(*d);
             }
             return;
         }
         // Built once here: workers only read it.
-        self.inherent_impls(self.info.ctx.unit);
-        let next = &std::sync::atomic::AtomicUsize::new(0);
+        let unit = self.info.ctx.unit;
+        self.inherent_impls(unit);
+        let todo = alloc(list);
+        let next = alloc(std::sync::atomic::AtomicUsize::new(0));
         self.info.ctx.enter_threads();
         let mut hs = Vec::new();
         let mut k = 0;
         while k < nw {
             let w = self.worker();
-            hs.push(std::thread::spawn(|| check_some(w, &mut todo, next)));
+            hs.push(std::thread::spawn(move || check_some(w, todo, next)));
             k += 1;
         }
-        let mut done: Vec<Option<&mut Checked>> = Vec::new();
+        let mut done: Vec<Option<Mut<Checked>>> = Vec::new();
         for _ in todo.iter() {
             done.push(None);
         }
-        for h in hs.iter() {
+        for h in hs {
             for (i, r) in h.join().unwrap().iter() {
                 done[*i] = Some(*r);
             }
@@ -330,7 +332,7 @@ impl Collector {
     }
 
     /// Type-checks the body of d, if it has one.
-    pub fn check_body_of(&mut self, d: &mut Def) {
+    pub fn check_body_of(&mut self, d: Mut<Def>) {
         match &d.node {
             Node::Item(Item::Fn(n)) => {
                 if n.body.is_some()
@@ -356,8 +358,8 @@ impl Collector {
         }
     }
 
-    pub fn new_fn_ctx(&mut self, d: &mut Def) -> &mut FnCtx {
-        let fc = bare_ctx(self, d, d.file);
+    pub fn new_fn_ctx(&mut self, d: Mut<Def>) -> Mut<FnCtx> {
+        let mut fc = bare_ctx(Mut::from_mut(self), d, d.file);
         fc.module = resolve::module_of(d);
         fc.env = Some(self.env_for(d));
         if let Some(m) = fc.module {
@@ -365,7 +367,7 @@ impl Collector {
         }
         fc.errs_at_start = self.errs.len();
         let g = self.generics_of(d);
-        let mut preds: Vec<&TraitRef> = Vec::new();
+        let mut preds: Vec<Ref<TraitRef>> = Vec::new();
         for p in g.all_preds().iter() {
             preds.push(p.trait_ref);
         }
@@ -377,12 +379,12 @@ impl Collector {
         fc
     }
 
-    fn check_fn_body(&mut self, d: &mut Def, n: &mut ast::FnDecl) {
+    fn check_fn_body(&mut self, d: Mut<Def>, n: Mut<ast::FnDecl>) {
         if n.elided {
             panic(`internal error: the body of ${d.name} is not in ${d.krate.name}'s export data`);
         }
         let fs = self.fn_sig(d);
-        let fc = self.new_fn_ctx(d);
+        let mut fc = self.new_fn_ctx(d);
         let body = n.body.unwrap();
         let blk = body.block();
         fc.cur_pos = blk.lbrace;
@@ -399,10 +401,10 @@ impl Collector {
         }
         let ret = fc.replace_opaques(fs.ret);
         fc.ret = Some(fc.normalize(ret));
-        if let Some(l) = self.info.res.self_locals.get(&n.base.id) {
+        if let Some(l) = self.info.res.self_locals.get(&n.base.id).map(|x| *x) {
             if let Some(st) = fs.self_ty {
                 let t = fc.normalize(st);
-                fc.set_local(*l, t);
+                fc.set_local(l, t);
             }
         }
         let mut i = 0;
@@ -421,7 +423,7 @@ impl Collector {
             for b in o.bounds.iter() {
                 // (Without regions, as the type checker's types: an async
                 // fn's Output = G<'_>.)
-                let mut args: Vec<&Type> = Vec::new();
+                let mut args: Vec<Ref<Type>> = Vec::new();
                 for a in b.args.iter() {
                     args.push(crate::types::erased(*a));
                 }
@@ -433,47 +435,50 @@ impl Collector {
                         ty: crate::types::erased(bd.ty),
                     });
                 }
-                let tr = &TraitRef {
+                let tr = alloc(TraitRef {
                     tdef: Some(b.trait_def()),
                     self_ty: Some(v),
                     args,
                     bindings,
-                };
+                });
                 fc.require(tr, n.name.pos);
             }
         }
         // (Recorded: MIR applies the coercion of the block's value, as
         // &T to &dyn Trait, by its type.)
-        let t = fc.check_block(body, fc.ret);
+        let fc_ret = fc.ret;
+        let t = fc.check_block(body, fc_ret);
         fc.record(body, t);
-        fc.coerce_to(body, t, fc.ret_ty(), blk.rbrace);
+        let ret_ty = fc.ret_ty();
+        fc.coerce_to(body, t, ret_ty, blk.rbrace);
         fc.finish();
-        for o in fc.opaque_order.iter() {
-            let h = fc.inf.resolve(fc.opaques[&o.id]);
+        for o in fc.r().opaque_order.iter() {
+            let op = fc.opaques[&o.id];
+            let h = fc.inf.resolve(op);
             self.set_hidden(o.id, h);
         }
     }
 
-    fn check_const_body(&mut self, d: &mut Def, x: &Expr) {
+    fn check_const_body(&mut self, d: Mut<Def>, x: Ref<Expr>) {
         self.check_static_body(d, x, false);
     }
 
     // A const's or static's initializer; sync: its type must be Sync.
-    fn check_static_body(&mut self, d: &mut Def, x: &Expr, sync: bool) {
+    fn check_static_body(&mut self, d: Mut<Def>, x: Ref<Expr>, sync: bool) {
         let ci = self.const_info(d);
-        let fc = self.new_fn_ctx(d);
+        let mut fc = self.new_fn_ctx(d);
         fc.in_const = true;
         fc.cur_pos = x.pos();
         fc.ret = Some(ci.ty);
         fc.check(x, ci.ty);
         if sync {
             if let Some(sd) = fc.lang("Sync") {
-                let tr = &TraitRef {
+                let tr = alloc(TraitRef {
                     tdef: Some(sd),
                     self_ty: Some(ci.ty),
                     args: Vec::new(),
                     bindings: Vec::new(),
-                };
+                });
                 fc.require(tr, x.pos());
             }
         }
@@ -483,8 +488,8 @@ impl Collector {
     /// Adds the predicates implied by preds: supertraits, and the bounds
     /// declared on associated types (I: IntoIterator implies
     /// <I as IntoIterator>::IntoIter: Iterator<Item = I::Item>).
-    pub fn elaborate(&mut self, preds: &Vec<&TraitRef>) -> Vec<&TraitRef> {
-        let mut out: Vec<&TraitRef> = Vec::new();
+    pub fn elaborate(&mut self, preds: &Vec<Ref<TraitRef>>) -> Vec<Ref<TraitRef>> {
+        let mut out: Vec<Ref<TraitRef>> = Vec::new();
         let mut seen: HashMap<String, bool> = HashMap::new();
         for p in preds.iter() {
             self.elaborate_add(*p, 0, &mut seen, &mut out);
@@ -494,10 +499,10 @@ impl Collector {
 
     fn elaborate_add(
         &mut self,
-        tr: &TraitRef,
+        tr: Ref<TraitRef>,
         depth: i32,
         seen: &mut HashMap<String, bool>,
-        out: &mut Vec<&TraitRef>,
+        out: &mut Vec<Ref<TraitRef>>,
     ) {
         for s in self.supertraits(tr).iter() {
             let key = trait_key(Some(*s));
@@ -522,21 +527,21 @@ impl Collector {
                 if ai.bounds.len() == 0 || ai.generics.params.len() > 0 {
                     continue;
                 }
-                let ptr = &TraitRef {
+                let ptr = alloc(TraitRef {
                     tdef: Some(s.trait_def()),
                     self_ty: s.self_ty,
                     args: s.args.clone(),
                     bindings: Vec::new(),
-                };
+                });
                 let self_ty = self.ctx().proj(*it, ptr);
                 for b in ai.bounds.iter() {
                     let nb = subst_trait_ref(self.ctx(), *b, &m, s.self_ty);
-                    let nb2 = &TraitRef {
+                    let nb2 = alloc(TraitRef {
                         tdef: Some(nb.trait_def()),
                         self_ty: Some(self_ty),
                         args: nb.args.clone(),
                         bindings: nb.bindings.clone(),
-                    };
+                    });
                     self.elaborate_add(nb2, depth + 1, seen, out);
                 }
             }
@@ -545,7 +550,7 @@ impl Collector {
 }
 
 /// Replaces every occurrence of old in t by new.
-pub fn replace_type(ctx: &mut Ctx, t: &Type, old: &Type, new: &Type) -> &Type {
+pub fn replace_type(ctx: Mut<Ctx>, t: Ref<Type>, old: Ref<Type>, new: Ref<Type>) -> Ref<Type> {
     crate::types::lower::fold_type(ctx, t, |x| if same(x, old) { Some(new) } else { None })
 }
 
@@ -576,7 +581,7 @@ fn replace_var(s0: &str, name: &str, with: &str) -> String {
 
 impl FnCtx {
     /// Substitutes the hidden-type variables for opaque types.
-    pub fn replace_opaques(&mut self, t0: &Type) -> &Type {
+    pub fn replace_opaques(&mut self, t0: Ref<Type>) -> Ref<Type> {
         let mut t = t0;
         for o in self.opaque_order.iter() {
             // (The same opaque type with its regions or without: an async
@@ -668,7 +673,7 @@ impl FnCtx {
         let f64_ = self.ctx().f64;
         let mut i = 0;
         while i < self.inf.vars.len() {
-            let v = self.inf.vars[i];
+            let mut v = self.inf.vars[i];
             if v.bound.is_none() {
                 match v.kind {
                     VAR_INT => {
@@ -684,10 +689,10 @@ impl FnCtx {
         }
         // A function whose body never returns (todo(), loop {}) leaves its
         // opaque return type undetermined; it is ! then.
+        let nv = self.ctx().never;
         for o in self.opaque_order.iter() {
             let r = self.inf.shallow(self.opaques[&o.id]);
             if r.kind == K_INFER {
-                let nv = self.ctx().never;
                 self.inf.unify(r, nv);
             }
         }
@@ -702,7 +707,7 @@ impl FnCtx {
             if v.diverging {
                 let r = self.inf.shallow(v.t);
                 if r.kind == K_INFER {
-                    let rv = self.inf.vars[r.var as usize];
+                    let mut rv = self.inf.vars[r.var as usize];
                     if rv.bound.is_none() && rv.kind == VAR_GENERAL {
                         rv.bound = Some(unit);
                     }
@@ -737,19 +742,19 @@ impl FnCtx {
             }
         }
         let mut reported = tainted;
-        let body = self.body;
-        for x in body.type_order.iter() {
+        let mut body = self.body;
+        for x in body.r().type_order.iter() {
             let t = self.res_final(body.types[&x.id], x.pos(), &mut reported);
             body.types.insert(x.id, t);
         }
         if !tainted {
             self.check_int_literals();
         }
-        for l in body.local_order.iter() {
+        for l in body.r().local_order.iter() {
             let t = self.res_final(body.locals[&l.id], l.pos, &mut reported);
             body.locals.insert(l.id, t);
         }
-        for p in body.pat_order.iter() {
+        for p in body.r().pat_order.iter() {
             let t = self.res_final(body.pats[&p.id], p.pos(), &mut reported);
             body.pats.insert(p.id, t);
         }
@@ -758,11 +763,12 @@ impl FnCtx {
             let t = self.inf.resolve(body.templates[id]);
             body.templates.insert(*id, t);
         }
-        for x in body.callee_order.iter() {
-            let cl = body.callees[&x.id];
+        for x in body.r().callee_order.iter() {
+            let mut cl = body.callees[&x.id];
             let mut j = 0;
             while j < cl.args.len() {
-                cl.args[j] = self.res_final(cl.args[j], x.pos(), &mut reported);
+                let arg = cl.args[j];
+                cl.args[j] = self.res_final(arg, x.pos(), &mut reported);
                 j += 1;
             }
             if let Some(s) = cl.self_ty {
@@ -780,7 +786,7 @@ impl FnCtx {
         self.c.set_body(self.owner.id, body);
     }
 
-    fn res_final(&mut self, t: &Type, pos: Pos, reported: &mut bool) -> &Type {
+    fn res_final(&mut self, t: Ref<Type>, pos: Pos, reported: &mut bool) -> Ref<Type> {
         let r = self.inf.resolve(t);
         if has_infer(r) {
             if !*reported {
@@ -796,7 +802,7 @@ impl FnCtx {
     }
 
     /// Stores the type of an expression.
-    pub fn record(&mut self, x: &Expr, t: &Type) -> &Type {
+    pub fn record(&mut self, x: Ref<Expr>, t: Ref<Type>) -> Ref<Type> {
         if !self.body.types.contains_key(&x.id) {
             self.body.type_order.push(x);
         }
@@ -805,7 +811,7 @@ impl FnCtx {
     }
 
     /// Stores the type of a local variable.
-    pub fn set_local(&mut self, l: &mut Local, t: &Type) {
+    pub fn set_local(&mut self, l: Mut<Local>, t: Ref<Type>) {
         if !self.body.locals.contains_key(&l.id) {
             self.body.local_order.push(l);
         }
@@ -813,7 +819,7 @@ impl FnCtx {
     }
 
     /// Stores the type of a pattern.
-    pub fn set_pat(&mut self, p: &Pat, t: &Type) {
+    pub fn set_pat(&mut self, p: Ref<Pat>, t: Ref<Type>) {
         if !self.body.pats.contains_key(&p.id) {
             self.body.pat_order.push(p);
         }
@@ -821,7 +827,7 @@ impl FnCtx {
     }
 
     /// Records the callee of a path expression or method call.
-    pub fn set_callee(&mut self, x: &Expr, cl: &mut Callee) {
+    pub fn set_callee(&mut self, x: Ref<Expr>, cl: Mut<Callee>) {
         if !self.body.callees.contains_key(&x.id) {
             self.body.callee_order.push(x);
         }
@@ -831,15 +837,15 @@ impl FnCtx {
     /// Lowers a type written inside the body (let annotations, casts,
     /// turbofish, closure parameters) and normalizes it.
     /// A `_` in it (anywhere) is a fresh variable.
-    pub fn lower(&mut self, t: &ast::Type) -> &Type {
-        let mut e = self.env.unwrap().no_impl("function bodies");
+    pub fn lower(&mut self, t: Ref<ast::Type>) -> Ref<Type> {
+        let mut e = self.env.clone().unwrap().no_impl("function bodies");
         e.holes = Some(self.inf);
         let lt = self.c.lower_type(e, t);
         self.normalize(lt)
     }
 
     /// Lowers t, a missing type being a fresh variable.
-    pub fn lower_or_infer(&mut self, t: Option<&ast::Type>) -> &Type {
+    pub fn lower_or_infer(&mut self, t: Option<Ref<ast::Type>>) -> Ref<Type> {
         match t {
             None => self.inf.fresh(),
             Some(x) => self.lower(x),
@@ -847,7 +853,7 @@ impl FnCtx {
     }
 
     /// Reports a mismatch between expected and found.
-    pub fn mismatch(&mut self, pos: Pos, want: &Type, got: &Type) {
+    pub fn mismatch(&mut self, pos: Pos, want: Ref<Type>, got: Ref<Type>) {
         let w = self.inf.resolve(want);
         let g = self.inf.resolve(got);
         if w.kind == K_ERROR || g.kind == K_ERROR {
@@ -873,7 +879,7 @@ impl FnCtx {
 
     /// Renders a type for messages, writing unresolved literal variables as
     /// {integer} and {float}.
-    pub fn show(&mut self, t: &Type) -> String {
+    pub fn show(&mut self, t: Ref<Type>) -> String {
         let mut s = type_string(self.inf.resolve(t));
         if !s.contains('?') {
             return s;
@@ -901,18 +907,18 @@ impl FnCtx {
 
 /// What checking one body produced (on a worker).
 pub struct Checked {
-    errs: &mut Sink,
-    bodies: Vec<(u32, &mut BodyInfo)>,
-    hidden: Vec<(u32, &Type)>,
+    errs: Mut<Sink>,
+    bodies: Vec<(u32, Mut<BodyInfo>)>,
+    hidden: Vec<(u32, Ref<Type>)>,
 }
 
 // Checks bodies of todo, 8 at a time, until none is left.
 fn check_some(
-    w: &mut Collector,
-    todo: &mut Vec<&mut Def>,
-    next: &std::sync::atomic::AtomicUsize,
-) -> Vec<(usize, &mut Checked)> {
-    let mut res: Vec<(usize, &mut Checked)> = Vec::new();
+    mut w: Mut<Collector>,
+    todo: Ref<Vec<Mut<Def>>>,
+    next: Ref<std::sync::atomic::AtomicUsize>,
+) -> Vec<(usize, Mut<Checked>)> {
+    let mut res: Vec<(usize, Mut<Checked>)> = Vec::new();
     loop {
         let start = next.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
         if start >= todo.len() {
@@ -924,13 +930,15 @@ fn check_some(
             w.new_bodies = Vec::new();
             w.new_hidden = Vec::new();
             w.check_body_of(todo[i]);
+            let bodies = std::mem::replace(&mut w.new_bodies, Vec::new());
+            let hidden = std::mem::replace(&mut w.new_hidden, Vec::new());
             res.push((
                 i,
-                &mut Checked {
+                alloc_mut(Checked {
                     errs: w.errs,
-                    bodies: w.new_bodies,
-                    hidden: w.new_hidden,
-                },
+                    bodies,
+                    hidden,
+                }),
             ));
             i += 1;
         }

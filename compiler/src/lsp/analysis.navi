@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
     diag::Error,
     lsp::{
         Server,
@@ -36,7 +37,7 @@ pub struct Doc {
 pub struct FileData {
     pub path: String,
     pub uri: String,
-    pub sf: &SourceFile,
+    pub sf: Ref<SourceFile>,
     /// Of the analyzed crate (not std).
     pub user: bool,
     pub lines: LineIndex,
@@ -45,16 +46,16 @@ pub struct FileData {
 /// The front end's results for a crate.
 pub struct Analysis {
     pub key: String,
-    pub info: Option<&mut Info>,
+    pub info: Option<Mut<Info>>,
     pub errors: Vec<Error>,
-    pub files: Vec<&mut FileData>,
+    pub files: Vec<Mut<FileData>>,
     /// By the compiler's file name.
     pub by_name: HashMap<String, usize>,
     /// By path.
     pub by_path: HashMap<String, usize>,
     /// The URIs diagnostics were published for.
     pub published: Vec<String>,
-    pub indexes: HashMap<String, &mut FileIndex>,
+    pub indexes: HashMap<String, Mut<FileIndex>>,
 }
 
 // --- Lines and positions -----------------------------------------------------
@@ -175,7 +176,7 @@ pub fn uri_to_path(uri: &str) -> String {
     if out.len() > 0 && out[0] == b'/' && is_drive(&out[1..]) {
         out.remove(0);
     }
-    util::path_clean(String::from_utf8_lossy(out.as_slice()).as_str())
+    util::path_clean(String::from_utf8_lossy(out.as_slice()).as_ref())
 }
 
 // A Windows path's start: a drive letter and a colon.
@@ -301,20 +302,20 @@ impl Server {
         let lines = LineIndex::new(text.as_str());
         self.docs.insert(
             uri.to_string(),
-            &mut Doc {
+            alloc_mut(Doc {
                 uri: uri.to_string(),
                 path,
                 text,
                 version,
                 krate: krate.clone(),
                 lines,
-            },
+            }),
         );
         self.dirty.insert(krate, true);
     }
 
     pub fn change(&mut self, uri: &str, changes: &Vec<Json>, version: i64) {
-        let d = match self.docs.get(&uri.to_string()) {
+        let mut d = match self.docs.get(&uri.to_string()) {
             Some(d) => *d,
             None => return,
         };
@@ -366,7 +367,7 @@ impl Server {
     }
 
     /// The analysis of a document's crate, brought up to date.
-    pub fn analysis_for(&mut self, uri: &str) -> Option<&mut Analysis> {
+    pub fn analysis_for(&mut self, uri: &str) -> Option<Mut<Analysis>> {
         let k = match self.docs.get(&uri.to_string()) {
             Some(d) => d.krate.clone(),
             None => crate_root(uri_to_path(uri).as_str()),
@@ -399,15 +400,15 @@ impl Server {
                 return;
             }
         };
-        let std_spec = &CrateSpec {
+        let std_spec = alloc(CrateSpec {
             name: "std".to_string(),
             display: "std".to_string(),
             fs_root: std_root.clone(),
             root: "src/lib.navi".to_string(),
             deps: Vec::new(),
             dir: String::new(),
-        };
-        let mut specs = Vec::new();
+        });
+        let mut specs: Vec<Ref<CrateSpec>> = Vec::new();
         specs.push(std_spec);
         if util::path_clean(key) != std_root {
             // The crate and its dependencies, only those already fetched
@@ -416,7 +417,7 @@ impl Server {
                 Ok(g) => g,
                 Err(e) => {
                     log(e);
-                    let mut one: Vec<&CrateSpec> = Vec::new();
+                    let mut one: Vec<Ref<CrateSpec>> = Vec::new();
                     match crate::driver::load_crate(key) {
                         Ok(s) => one.push(s),
                         Err(e2) => {
@@ -431,14 +432,14 @@ impl Server {
                 if spec.name == "std" {
                     continue;
                 }
-                specs.push(&CrateSpec {
+                specs.push(alloc(CrateSpec {
                     name: spec.name.clone(),
                     display: spec.display.clone(),
                     fs_root: util::path_clean(spec.fs_root.as_str()),
                     root: spec.root.clone(),
                     deps: spec.deps.clone(),
                     dir: util::path_clean(spec.dir.as_str()),
-                });
+                }));
             }
         }
         let mut cfg = crate::driver::host_config();
@@ -452,7 +453,7 @@ impl Server {
                 (None, Vec::new())
             }
         };
-        let a = &mut Analysis {
+        let mut a = alloc_mut(Analysis {
             key: key.to_string(),
             info,
             errors,
@@ -461,7 +462,7 @@ impl Server {
             by_path: HashMap::new(),
             published: Vec::new(),
             indexes: HashMap::new(),
-        };
+        });
         if let Some(old) = self.analyses.get(&key.to_string()) {
             a.published = old.published.clone();
         }
@@ -482,21 +483,21 @@ impl Server {
                     let mut sfx = *sf;
                     if c.preloaded {
                         if let Ok(text) = crate::cache::read_source(path.as_str()) {
-                            sfx = &SourceFile {
+                            sfx = alloc(SourceFile {
                                 file: File::new(name.as_str(), text),
-                                attrs: sf.attrs,
-                                items: sf.items,
+                                attrs: sf.attrs.clone(),
+                                items: sf.items.clone(),
                                 own_syntax: sf.own_syntax.clone(),
-                            };
+                            });
                         }
                     }
-                    let fd = &mut FileData {
+                    let fd = alloc_mut(FileData {
                         path: path.clone(),
                         uri: path_to_uri(path.as_str()),
                         sf: sfx,
                         user: !c.is_std || specs.len() == 1,
                         lines: LineIndex::new(sfx.file.src.as_str()),
-                    };
+                    });
                     let i = a.files.len();
                     a.files.push(fd);
                     a.by_name.insert(name, i);
@@ -506,7 +507,7 @@ impl Server {
         }
         self.analyses.insert(key.to_string(), a);
         // Keep a few crates' analyses (each holds a whole std).
-        self.order.retain(|x| x != key);
+        self.order.retain(|x| x.as_str() != key);
         self.order.push(key.to_string());
         while self.order.len() > 4 {
             let old = self.order.remove(0);
@@ -523,7 +524,7 @@ impl Server {
             }
             for u in moved.iter() {
                 if let Some(d0) = self.docs.get(u) {
-                    let d = *d0;
+                    let mut d = *d0;
                     d.krate = d.path.clone();
                     let k = d.krate.clone();
                     self.dirty.insert(k, true);
@@ -535,7 +536,7 @@ impl Server {
         log(`analyzed ${key} in ${ms} ms`.to_string());
     }
 
-    fn publish(&mut self, a: &mut Analysis) {
+    fn publish(&mut self, mut a: Mut<Analysis>) {
         let mut by_uri: HashMap<String, Json> = HashMap::new();
         for f in a.files.iter() {
             if f.user {
@@ -562,7 +563,7 @@ impl Server {
                     r
                 }
             };
-            let f = &a.files[i];
+            let f = a.files[i];
             if !f.user {
                 continue;
             }
@@ -582,7 +583,7 @@ impl Server {
             } else {
                 src.len()
             };
-            let hi = whole_token_end(f, lo);
+            let hi = whole_token_end(f.r(), lo);
             let d = obj()
                 .set("range", f.lines.range(src, lo, hi))
                 .set("severity", int(if e.warning { 2 } else { 1 }))
@@ -630,7 +631,7 @@ fn cat(a: &str, b: &str) -> String {
 // The end of the token at lo (a whole string literal, say).
 fn whole_token_end(f: &FileData, lo: usize) -> usize {
     let toks = crate::syntax::lexer::tokenize(
-        f.sf.file.src.as_str(),
+        f.sf.file.r().src.as_str(),
         crate::syntax::source::Errors::new(f.sf.file),
     );
     for t in toks.iter() {
@@ -669,14 +670,14 @@ pub fn token_end(src: &str, lo: usize) -> usize {
 }
 
 impl Analysis {
-    pub fn file_by_path(&self, path: &str) -> Option<&mut FileData> {
+    pub fn file_by_path(&self, path: &str) -> Option<Mut<FileData>> {
         match self.by_path.get(&path.to_string()) {
             Some(i) => Some(self.files[*i]),
             None => None,
         }
     }
 
-    pub fn file_of(&self, f: &File) -> Option<&mut FileData> {
+    pub fn file_of(&self, f: Ref<File>) -> Option<Mut<FileData>> {
         match self.by_name.get(&f.name) {
             Some(i) => Some(self.files[*i]),
             None => None,
@@ -684,7 +685,7 @@ impl Analysis {
     }
 
     /// The location (uri, range) of a definition.
-    pub fn def_location(&self, d: &Def) -> Option<Json> {
+    pub fn def_location(&self, d: Mut<Def>) -> Option<Json> {
         let f = d.file?;
         let fd = self.file_of(f)?;
         let src = fd.sf.file.src.as_str();
@@ -696,7 +697,7 @@ impl Analysis {
         )
     }
 
-    pub fn location(&self, fd: &FileData, lo: Pos, hi: Pos) -> Json {
+    pub fn location(&self, fd: Mut<FileData>, lo: Pos, hi: Pos) -> Json {
         let src = fd.sf.file.src.as_str();
         obj()
             .set("uri", str(fd.uri.as_str()))

@@ -1,8 +1,13 @@
 //! Loading a crate's files and collecting its items into modules.
 
-use std::{collections::HashMap, sync::Mutex, thread};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
 
 use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut, alloc_str},
     resolve::*,
     syntax::{
         ast::*,
@@ -16,8 +21,8 @@ use crate::{
 impl Resolver {
     /// Parses the crate's files and builds its module tree, following Rust's
     /// rules for `mod name;`.
-    pub fn load(&mut self, c: &mut Crate, root: &str) {
-        let mut files: HashMap<String, &SourceFile> = HashMap::new();
+    pub fn load(&mut self, mut c: Mut<Crate>, root: &str) {
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
         match crate::navih::preloaded(c.name.as_str()) {
             Some(f) => {
                 files = f;
@@ -25,10 +30,12 @@ impl Resolver {
             }
             None => self.parse_levels(c, root, util::path_dir(root).as_str(), &mut files),
         }
-        c.sources = files;
         let root_file = match files.get(&root.to_string()) {
             Some(f) => *f,
-            None => return,
+            None => {
+                c.sources = files;
+                return;
+            }
         };
         // The program's semantics, known before items are collected (their
         // derives depend on it): std's says, std is loaded first.
@@ -44,11 +51,11 @@ impl Resolver {
         } else if let Some(s) = self.crates.get(&"std".to_string()) {
             c.ownership = s.ownership;
         }
-        let rm = new_module(c, None, c.name.as_str());
+        let mut rm = new_module(c, None, c.name.as_str());
         c.root = Some(rm);
         rm.dir = util::path_dir(root);
         rm.path_dir = rm.dir.clone();
-        let root_def = self.new_def(
+        let mut root_def = self.new_def(
             DEF_MOD,
             c.name.as_str(),
             Some(root_file.file),
@@ -64,21 +71,22 @@ impl Resolver {
         if self.cfg_enabled(root_file.file, &root_file.attrs) {
             self.collect_items(rm, root_file.file, &root_file.items, &mut files);
         }
+        c.sources = files;
         self.decide_derives();
     }
 
     // parse_tree parses p and every file reachable through mod declarations.
     fn parse_tree(
         &mut self,
-        c: &mut Crate,
+        c: Mut<Crate>,
         p: &str,
         dir: &str,
-        files: &mut HashMap<String, &SourceFile>,
+        files: &mut HashMap<String, Ref<SourceFile>>,
     ) {
         let full = crate_file(c, p);
         let src = match crate::cache::read_source(full.as_str()) {
             Ok(s) => s,
-            Err(e) => {
+            Err(_) => {
                 self.errorf(
                     None,
                     0,
@@ -112,17 +120,17 @@ impl Resolver {
     // and sized by the file, so the ids do not depend on the threads.
     fn parse_levels(
         &mut self,
-        c: &mut Crate,
+        c: Mut<Crate>,
         root: &str,
         dir: &str,
-        files: &mut HashMap<String, &SourceFile>,
+        files: &mut HashMap<String, Ref<SourceFile>>,
     ) {
         let mut level: Vec<(String, String)> = Vec::new();
         level.push((root.to_string(), dir.to_string()));
         let mut queued: HashMap<String, bool> = HashMap::new();
         queued.insert(root.to_string(), true);
         while level.len() > 0 {
-            let mut srcs: Vec<&File> = Vec::new();
+            let mut srcs: Vec<Ref<File>> = Vec::new();
             let mut paths: Vec<(String, String)> = Vec::new();
             let mut bases: Vec<u32> = Vec::new();
             for (p, d) in level.iter() {
@@ -190,7 +198,7 @@ impl Resolver {
     // #[path] there is relative to (Module::path_dir).
     fn find_mod_files(
         &self,
-        c: &Crate,
+        c: Mut<Crate>,
         items: &Vec<Item>,
         dir: &str,
         path_dir: &str,
@@ -226,10 +234,10 @@ impl Resolver {
 
     pub fn collect_items(
         &mut self,
-        m: &mut Module,
-        file: &File,
+        mut m: Mut<Module>,
+        file: Ref<File>,
         items: &Vec<Item>,
-        files: &mut HashMap<String, &SourceFile>,
+        files: &mut HashMap<String, Ref<SourceFile>>,
     ) {
         m.file = Some(file);
         for it in items.iter() {
@@ -239,43 +247,43 @@ impl Resolver {
 
     fn define(
         &mut self,
-        m: &mut Module,
-        file: &File,
+        m: Mut<Module>,
+        file: Ref<File>,
         it: &Item,
         kind: DefKind,
-        name: &Name,
+        name: Ref<Name>,
         vis: &Visibility,
         nss: &[Namespace],
-    ) -> &mut Def {
-        let d = self.new_def(
+    ) -> Mut<Def> {
+        let mut d = self.new_def(
             kind,
             name.value.as_str(),
             Some(file),
-            Node::Item(it.clone()),
+            Node::Item(*it),
             name.pos,
             m.def,
             m.krate,
         );
-        d.vis = vis.clone();
+        d.vis = *vis;
         for ns in nss.iter() {
-            self.bind(m, file, *ns, name, res_def(d), vis.clone());
+            self.bind(m, file, *ns, name, res_def(d), *vis);
         }
         d
     }
 
     pub fn collect_item(
         &mut self,
-        m: &mut Module,
-        file: &File,
+        mut m: Mut<Module>,
+        file: Ref<File>,
         it: &Item,
-        files: &mut HashMap<String, &SourceFile>,
+        files: &mut HashMap<String, Ref<SourceFile>>,
     ) {
         let base = it.base();
         if !self.cfg_enabled(file, &base.attrs) {
             return;
         }
-        m.items.push(it.clone());
-        let c = m.krate;
+        m.items.push(*it);
+        let mut c = m.krate;
         let vis = self.visibility(m, file, base);
         match it {
             Item::Fn(f) => {
@@ -288,10 +296,10 @@ impl Resolver {
                 // #[derive_macro(Name)]: the derive Name (MACRO_NS); as
                 // #[attr_macro(name)], the attribute name.
                 if let Some(md) = crate::macros::macro_decl(&f.base.attrs) {
-                    self.bind(m, file, MACRO_NS, md.name, res_def(d), vis.clone());
+                    self.bind(m, file, MACRO_NS, md.name, res_def(d), vis);
                 }
                 if let Some(md) = crate::macros::attr_macro_decl(&f.base.attrs) {
-                    self.bind(m, file, MACRO_NS, md.name, res_def(d), vis.clone());
+                    self.bind(m, file, MACRO_NS, md.name, res_def(d), vis);
                 }
                 self.attr_macros_of(m, file, it);
             }
@@ -299,20 +307,20 @@ impl Resolver {
                 if s.kind == StructKind::Named {
                     self.define(m, file, it, DEF_STRUCT, s.name, &vis, &[TYPE_NS]);
                 } else {
-                    let d =
+                    let mut d =
                         self.define(m, file, it, DEF_STRUCT, s.name, &vis, &[TYPE_NS, VALUE_NS]);
                     d.ctor = true;
                 }
                 self.derive(m, file, it, files);
             }
             Item::Enum(e) => {
-                let d = self.define(m, file, it, DEF_ENUM, e.name, &vis, &[TYPE_NS]);
-                let em = new_module(c, Some(m), e.name.value.as_str());
+                let mut d = self.define(m, file, it, DEF_ENUM, e.name, &vis, &[TYPE_NS]);
+                let mut em = new_module(c, Some(m), e.name.value.as_str());
                 em.is_enum = true;
                 em.def = Some(d);
                 d.module = Some(em);
                 for v in e.variants.iter() {
-                    let vd = self.new_def(
+                    let mut vd = self.new_def(
                         DEF_VARIANT,
                         v.name.value.as_str(),
                         Some(file),
@@ -321,7 +329,7 @@ impl Resolver {
                         Some(d),
                         c,
                     );
-                    vd.vis = vis.clone();
+                    vd.vis = vis;
                     self.bind(em, file, TYPE_NS, v.name, res_def(vd), public());
                     if v.kind != StructKind::Named {
                         vd.ctor = true;
@@ -343,7 +351,7 @@ impl Resolver {
                         DEF_CONST,
                         "_",
                         Some(file),
-                        Node::Item(it.clone()),
+                        Node::Item(*it),
                         k.name.pos,
                         m.def,
                         c,
@@ -360,11 +368,11 @@ impl Resolver {
                 self.check_link_section(file, it);
             }
             Item::Impl(im) => {
-                let d = self.new_def(
+                let mut d = self.new_def(
                     DEF_IMPL,
                     "",
                     Some(file),
-                    Node::Item(it.clone()),
+                    Node::Item(*it),
                     it.pos(),
                     m.def,
                     c,
@@ -380,11 +388,8 @@ impl Resolver {
                 if eb.abi == "js" {
                     for ei in eb.items.iter() {
                         if self.cfg_enabled(file, &ei.base().attrs) {
-                            self.js_decls.push(&mut expand::JsDecl {
-                                m,
-                                file,
-                                it: ei.clone(),
-                            });
+                            self.js_decls
+                                .push(alloc_mut(expand::JsDecl { m, file, it: *ei }));
                         }
                     }
                     return;
@@ -397,32 +402,32 @@ impl Resolver {
                     let evis = self.visibility(m, file, ei.base());
                     match ei {
                         Item::Fn(f) => {
-                            let d = self.new_def(
+                            let mut d = self.new_def(
                                 DEF_EXTERN_FN,
                                 f.name.value.as_str(),
                                 Some(file),
-                                Node::Item(ei.clone()),
+                                Node::Item(*ei),
                                 f.name.pos,
                                 m.def,
                                 c,
                             );
-                            d.vis = evis.clone();
+                            d.vis = evis;
                             d.nonblocking = attr_named(&eb.base.attrs, "nonblocking")
                                 || attr_named(&f.base.attrs, "nonblocking");
                             d.link = lib.clone();
                             self.bind(m, file, VALUE_NS, f.name, res_def(d), evis);
                         }
                         Item::Static(s) => {
-                            let d = self.new_def(
+                            let mut d = self.new_def(
                                 DEF_EXTERN_STATIC,
                                 s.name.value.as_str(),
                                 Some(file),
-                                Node::Item(ei.clone()),
+                                Node::Item(*ei),
                                 s.name.pos,
                                 m.def,
                                 c,
                             );
-                            d.vis = evis.clone();
+                            d.vis = evis;
                             self.bind(m, file, VALUE_NS, s.name, res_def(d), evis);
                         }
                         _ => {}
@@ -430,8 +435,8 @@ impl Resolver {
                 }
             }
             Item::Mod(md) => {
-                let d = self.define(m, file, it, DEF_MOD, md.name, &vis, &[TYPE_NS]);
-                let child = new_module(c, Some(m), md.name.value.as_str());
+                let mut d = self.define(m, file, it, DEF_MOD, md.name, &vis, &[TYPE_NS]);
+                let mut child = new_module(c, Some(m), md.name.value.as_str());
                 child.def = Some(d);
                 d.module = Some(child);
                 if md.inline {
@@ -495,10 +500,10 @@ impl Resolver {
     // (decide_derives).
     fn derive(
         &mut self,
-        m: &mut Module,
-        file: &File,
+        m: Mut<Module>,
+        file: Ref<File>,
         it: &Item,
-        files: &mut HashMap<String, &SourceFile>,
+        _files: &mut HashMap<String, Ref<SourceFile>>,
     ) {
         let attrs = match it {
             Item::Struct(s) => s.base.attrs.clone(),
@@ -509,14 +514,14 @@ impl Resolver {
         if refs.len() == 0 && !expand::odd_attrs(it) {
             return;
         }
-        self.derives.push(&mut expand::Pending {
+        self.derives.push(alloc_mut(expand::Pending {
             m,
             file,
-            it: it.clone(),
+            it: *it,
             refs,
             done: Vec::new(),
             krate: m.krate.name.clone(),
-        });
+        }));
     }
 
     // The impls the built-in derives (crate::derive) of it expand to
@@ -528,8 +533,8 @@ impl Resolver {
     // to them, the rest to the item.
     pub fn expand_builtin(
         &mut self,
-        m: &mut Module,
-        file: &File,
+        m: Mut<Module>,
+        file: Ref<File>,
         it: &Item,
         names: &Vec<String>,
     ) -> String {
@@ -565,12 +570,12 @@ impl Resolver {
         for sp in code.spans().iter() {
             spans.push((sp.start as Pos, sp.end as Pos, sp.pos as Pos));
         }
-        let origin = &Origin {
+        let origin = alloc(Origin {
             file,
             at: it.pos(),
             spans,
             what,
-        };
+        });
         let (sf, perrs) = parser::parse_file(File::generated(name.as_str(), src, origin));
         for d in perrs.diags.iter() {
             self.errorf(
@@ -580,7 +585,7 @@ impl Resolver {
             );
         }
         self.keep_generated(m, name.as_str(), sf);
-        let mut files: HashMap<String, &SourceFile> = HashMap::new();
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
         for gi in sf.items.iter() {
             self.collect_item(m, sf.file, gi, &mut files);
         }
@@ -589,7 +594,7 @@ impl Resolver {
 
     // The path in its crate of a file named name (as the crate's sources
     // and export data key it).
-    fn crate_path(c: &Crate, name: &str) -> String {
+    fn crate_path(c: Mut<Crate>, name: &str) -> String {
         let prefix = `${c.dir}/`.to_string();
         if name.starts_with(prefix.as_str()) {
             name[prefix.len()..].to_string()
@@ -600,20 +605,21 @@ impl Resolver {
 
     /// Keeps a derive's generated file with the crate's sources (its export
     /// data stores it: a crate read from there does not expand again).
-    pub fn keep_generated(&mut self, m: &mut Module, name: &str, sf: &SourceFile) {
-        let c = m.krate;
-        c.sources.insert(Resolver::crate_path(c, name), sf);
+    pub fn keep_generated(&mut self, m: Mut<Module>, name: &str, sf: Ref<SourceFile>) {
+        let mut c = m.krate;
+        let p = Resolver::crate_path(c, name);
+        c.sources.insert(p, sf);
     }
 
     /// Collects the items of the generated file name from the export data
     /// of m's crate (read from it); false if it has none.
-    pub fn collect_stored(&mut self, m: &mut Module, name: &str) -> bool {
+    pub fn collect_stored(&mut self, m: Mut<Module>, name: &str) -> bool {
         let c = m.krate;
         let sf = match c.sources.get(&Resolver::crate_path(c, name)) {
             Some(s) => *s,
             None => return false,
         };
-        let mut files: HashMap<String, &SourceFile> = HashMap::new();
+        let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
         for gi in sf.items.iter() {
             self.collect_item(m, sf.file, gi, &mut files);
         }
@@ -621,14 +627,20 @@ impl Resolver {
     }
 
     // collect_assoc creates defs for the items of an impl or trait.
-    fn collect_assoc(&mut self, m: &mut Module, parent: &mut Def, file: &File, items: &Vec<Item>) {
+    fn collect_assoc(
+        &mut self,
+        m: Mut<Module>,
+        parent: Mut<Def>,
+        file: Ref<File>,
+        items: &Vec<Item>,
+    ) {
         for it in items.iter() {
             let base = it.base();
             if !self.cfg_enabled(file, &base.attrs) {
                 continue;
             }
             let mut vis = public();
-            if parent.kind == DEF_IMPL && !is_trait_impl(parent) {
+            if parent.kind == DEF_IMPL && !is_trait_impl(parent.r()) {
                 vis = self.visibility(m, file, base);
             }
             if let Item::Fn(f) = it {
@@ -636,12 +648,12 @@ impl Resolver {
                     self.desugar_async_fn(file, *f);
                 }
             }
-            let d = match it {
+            let mut d = match it {
                 Item::Fn(f) => self.new_def(
                     DEF_ASSOC_FN,
                     f.name.value.as_str(),
                     Some(file),
-                    Node::Item(it.clone()),
+                    Node::Item(*it),
                     f.name.pos,
                     Some(parent),
                     parent.krate,
@@ -650,7 +662,7 @@ impl Resolver {
                     DEF_ASSOC_CONST,
                     k.name.value.as_str(),
                     Some(file),
-                    Node::Item(it.clone()),
+                    Node::Item(*it),
                     k.name.pos,
                     Some(parent),
                     parent.krate,
@@ -659,7 +671,7 @@ impl Resolver {
                     DEF_ASSOC_TYPE,
                     t.name.value.as_str(),
                     Some(file),
-                    Node::Item(it.clone()),
+                    Node::Item(*it),
                     t.name.pos,
                     Some(parent),
                     parent.krate,
@@ -673,7 +685,7 @@ impl Resolver {
         }
     }
 
-    pub fn visibility(&mut self, m: &mut Module, file: &File, base: &ItemBase) -> Visibility {
+    pub fn visibility(&mut self, m: Mut<Module>, file: Ref<File>, base: &ItemBase) -> Visibility {
         let named = m.nearest_named();
         match base.vis {
             Vis::Pub => public(),
@@ -703,10 +715,10 @@ impl Resolver {
 
     pub fn bind(
         &mut self,
-        m: &mut Module,
-        file: &File,
+        mut m: Mut<Module>,
+        file: Ref<File>,
         ns: Namespace,
-        name: &Name,
+        name: Ref<Name>,
         res: Res,
         vis: Visibility,
     ) {
@@ -720,24 +732,24 @@ impl Resolver {
         }
         m.bindings[ns].insert(
             name.value.clone(),
-            &mut Binding {
+            alloc_mut(Binding {
                 res,
                 vis,
                 import: None,
-            },
+            }),
         );
     }
 
     // collect_use flattens a use tree into imports.
     fn collect_use(
         &mut self,
-        m: &mut Module,
-        file: &File,
-        t: &UseTree,
-        prefix: &Vec<&Name>,
+        mut m: Mut<Module>,
+        file: Ref<File>,
+        t: Ref<UseTree>,
+        prefix: &Vec<Ref<Name>>,
         vis: &Visibility,
     ) {
-        let mut segs: Vec<&Name> = prefix.clone();
+        let mut segs: Vec<Ref<Name>> = prefix.clone();
         if let Some(p) = t.prefix {
             for s in p.segments.iter() {
                 segs.push(s.name);
@@ -749,16 +761,16 @@ impl Resolver {
                 self.errorf(Some(file), rp, "glob import needs a path".to_string());
                 return;
             }
-            let imp = &mut Import {
+            let imp = alloc_mut(Import {
                 module: m,
                 file,
                 segs: segs.clone(),
                 name: String::new(),
                 pos: segs[0].pos,
                 glob: true,
-                vis: vis.clone(),
+                vis: *vis,
                 done: false,
-            };
+            });
             self.imports.push(imp);
             m.glob_srcs.push(imp);
             return;
@@ -786,16 +798,16 @@ impl Resolver {
             Some(a) => a.value.clone(),
             None => last.value.clone(),
         };
-        self.imports.push(&mut Import {
+        self.imports.push(alloc_mut(Import {
             module: m,
             file,
             segs,
             name,
             pos: last.pos,
             glob: false,
-            vis: vis.clone(),
+            vis: *vis,
             done: false,
-        });
+        }));
     }
 }
 
@@ -806,13 +818,13 @@ pub fn is_trait_impl(d: &Def) -> bool {
     }
 }
 
-fn file_exists(c: &Crate, p: &str) -> bool {
+fn file_exists(c: Mut<Crate>, p: &str) -> bool {
     std::path::Path::new(crate_file(c, p).as_str()).exists()
 }
 
 // Where a crate's file p is on disk (one of its package's build output:
 // $OUT_DIR/x in the crate, crate::buildscript::real_path).
-fn crate_file(c: &Crate, p: &str) -> String {
+fn crate_file(c: Mut<Crate>, p: &str) -> String {
     crate::buildscript::real_path(in_crate(c.fs_root.as_str(), p).as_str())
 }
 
@@ -846,7 +858,7 @@ pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<Strin
         util::path_join(top.as_str(), &base[0..base.len().saturating_sub(5)])
     };
     let f = File::new(file, String::new());
-    let mut lx = crate::syntax::lexer::Lexer::new(src, 0, Errors::new(f));
+    let mut lx = crate::syntax::lexer::Lexer::new(alloc_str(src.to_string()), 0, Errors::new(f));
     let mut toks: Vec<crate::syntax::token::Token> = Vec::new();
     loop {
         let t = lx.next();
@@ -911,7 +923,8 @@ pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<Strin
             && toks[i + 3].kind == EQ
             && toks[i + 4].kind == STRING
         {
-            let v = String::from_utf8_lossy(crate::mir::expr::unquote(toks[i + 4].text).as_slice());
+            let v = String::from_utf8_lossy(crate::mir::expr::unquote(toks[i + 4].text).as_slice())
+                .into_owned();
             if !v.starts_with("$OUT_DIR/") {
                 let mut d = if inline.len() == 0 {
                     top.clone()
@@ -933,7 +946,11 @@ pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<Strin
 // (Module::path_dir) unless absolute; $OUT_DIR/ is the package's build
 // output (crate::buildscript). None without #[path]; the error for one
 // that is not a string, or $OUT_DIR without a build script.
-fn mod_path_attr(c: &Crate, attrs: &Vec<&Attr>, path_dir: &str) -> Option<Result<String, String>> {
+fn mod_path_attr(
+    c: Mut<Crate>,
+    attrs: &Vec<Ref<Attr>>,
+    path_dir: &str,
+) -> Option<Result<String, String>> {
     for a in attrs.iter() {
         if a.path.segments.len() != 1 || a.path.segments[0].name.value != "path" {
             continue;
@@ -961,7 +978,7 @@ fn mod_path_attr(c: &Crate, attrs: &Vec<&Attr>, path_dir: &str) -> Option<Result
 
 // mod_file returns the file holding module name declared in a module whose
 // child directory is dir, or "" and the candidates if none or both exist.
-fn mod_file(c: &Crate, dir: &str, name: &str) -> (String, Vec<String>) {
+fn mod_file(c: Mut<Crate>, dir: &str, name: &str) -> (String, Vec<String>) {
     let a = util::path_join(dir, `${name}.navi`.to_string().as_str());
     let b = util::path_join(util::path_join(dir, name).as_str(), "mod.navi");
     let ea = file_exists(c, a.as_str());
@@ -1001,33 +1018,36 @@ fn id_bound(n: usize) -> u32 {
 
 // Parses srcs[i] with ids from bases[i], on as many threads as can run;
 // (file, errors, the id after its last) in order.
-fn parse_all(srcs: &Vec<&File>, bases: &Vec<u32>) -> Vec<(&SourceFile, &mut Errors, u32)> {
+fn parse_all(srcs: &Vec<Ref<File>>, bases: &Vec<u32>) -> Vec<(Ref<SourceFile>, Mut<Errors>, u32)> {
     let n = srcs.len();
     let mut nw = match thread::available_parallelism() {
-        Ok(k) => k,
+        Ok(k) => k.get(),
         Err(_) => 1,
     };
     if nw > n {
         nw = n;
     }
-    let next = &std::sync::atomic::AtomicUsize::new(0);
-    let mut done: Vec<(usize, &SourceFile, &mut Errors, u32)> = Vec::new();
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, Ref<SourceFile>, Mut<Errors>, u32)> = Vec::new();
     if nw <= 1 {
-        done = parse_some(srcs, bases, next);
+        done = parse_some(srcs, bases, &next);
     } else {
-        let mut hs = Vec::new();
-        let mut k = 0;
-        while k < nw {
-            hs.push(thread::spawn(|| parse_some(srcs, bases, next)));
-            k += 1;
-        }
-        for h in hs.iter() {
-            for d in h.join().unwrap().iter() {
-                done.push(*d);
+        thread::scope(|s| {
+            let next = &next;
+            let mut hs = Vec::new();
+            let mut k = 0;
+            while k < nw {
+                hs.push(s.spawn(move || parse_some(srcs, bases, next)));
+                k += 1;
             }
-        }
+            for h in hs.into_iter() {
+                for d in h.join().unwrap().iter() {
+                    done.push(*d);
+                }
+            }
+        });
     }
-    let mut out: Vec<Option<(&SourceFile, &mut Errors, u32)>> = Vec::new();
+    let mut out: Vec<Option<(Ref<SourceFile>, Mut<Errors>, u32)>> = Vec::new();
     for _ in srcs.iter() {
         out.push(None);
     }
@@ -1042,24 +1062,24 @@ fn parse_all(srcs: &Vec<&File>, bases: &Vec<u32>) -> Vec<(&SourceFile, &mut Erro
 }
 
 fn parse_some(
-    srcs: &Vec<&File>,
+    srcs: &Vec<Ref<File>>,
     bases: &Vec<u32>,
-    next: &std::sync::atomic::AtomicUsize,
-) -> Vec<(usize, &SourceFile, &mut Errors, u32)> {
+    next: &AtomicUsize,
+) -> Vec<(usize, Ref<SourceFile>, Mut<Errors>, u32)> {
     let mut res = Vec::new();
     loop {
-        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let i = next.fetch_add(1, Ordering::Relaxed);
         if i >= srcs.len() {
             return res;
         }
-        let ids = &mut IdGen { next: bases[i] };
-        let (sf, errs) = parser::parse_file_ids(srcs[i], ids);
+        let mut ids = IdGen { next: bases[i] };
+        let (sf, errs) = parser::parse_file_ids(srcs[i], &mut ids);
         res.push((i, sf, errs, ids.next));
     }
 }
 
 // Whether attrs has #[name].
-fn attr_named(attrs: &Vec<&Attr>, name: &str) -> bool {
+fn attr_named(attrs: &Vec<Ref<Attr>>, name: &str) -> bool {
     for a in attrs.iter() {
         if a.path.segments.len() == 1 && a.path.segments[0].name.value == name {
             return true;
@@ -1074,7 +1094,7 @@ impl Resolver {
     /// itself (name "c"). navi links no static libraries. On js-wasm32,
     /// #[link(wasm_import_module = "m")] (Rust's) imports from module m:
     /// "wasm:m".
-    fn link_attr(&mut self, file: &File, attrs: &Vec<&Attr>) -> String {
+    fn link_attr(&mut self, file: Ref<File>, attrs: &Vec<Ref<Attr>>) -> String {
         for a in attrs.iter() {
             if a.path.segments.len() != 1 || a.path.segments[0].name.value != "link" {
                 continue;

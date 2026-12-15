@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use crate::arena::{Mut, alloc_mut};
+
 pub type Section = usize;
 /// Code.
 pub const TEXT: Section = 0;
@@ -141,7 +143,7 @@ pub struct Object {
 }
 
 /// An empty object for arch.
-pub fn new_object(arch: &str) -> &mut Object {
+pub fn new_object(arch: &str) -> Mut<Object> {
     let mut sects = Vec::new();
     let mut i = 0;
     while i < NUM_SECTIONS {
@@ -159,7 +161,7 @@ pub fn new_object(arch: &str) -> &mut Object {
     align.push(3);
     align.push(3);
     align.push(3);
-    &mut Object {
+    alloc_mut(Object {
         arch: arch.to_string(),
         sects,
         align,
@@ -174,17 +176,16 @@ pub fn new_object(arch: &str) -> &mut Object {
         file_ix: HashMap::new(),
         funcs: Vec::new(),
         frames: Vec::new(),
-    }
+    })
 }
 
 impl Object {
     /// Adds a symbol at the current end of sec (after aligning it).
     pub fn define(&mut self, name: &str, sec: Section, align: usize, global: bool) -> u64 {
-        let mut s = self.sects[sec];
-        while s.len() % align != 0 {
-            s.push(0);
+        while self.sects[sec].len() % align != 0 {
+            self.sects[sec].push(0);
         }
-        let off = s.len() as u64;
+        let off = self.sects[sec].len() as u64;
         let id = self.id(name);
         self.syms.push(Symbol {
             name: name.to_string(),
@@ -238,13 +239,12 @@ impl Object {
 
     /// Appends bytes to a section.
     pub fn append(&mut self, sec: Section, b: &[u8]) {
-        let mut s = self.sects[sec];
-        s.extend_from_slice(b);
+        self.sects[sec].extend_from_slice(b);
     }
 
     /// Appends n zero bytes to a section.
     pub fn zeros(&mut self, sec: Section, n: i64) {
-        let mut s = self.sects[sec];
+        let s = &mut self.sects[sec];
         let mut i = 0;
         while i < n {
             s.push(0);
