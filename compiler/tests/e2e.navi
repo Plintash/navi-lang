@@ -522,3 +522,62 @@ fn dyn_unused_method_stripped() {
         "expected unused dyn method string with -d nostrip".to_string(),
     );
 }
+
+#[test]
+fn fast_mode() {
+    let tmp = TempDir::new("fast");
+    let cache = tmp.join_str("cache");
+    let env = [("NAVI_CACHE", cache.as_str())];
+
+    let ovf_src = lines(&[
+        "fn add1(x: i32) -> i32 { x + 1 }",
+        "fn main() {",
+        "    let x = std::hint::black_box(i32::MAX);",
+        "    println(`${add1(x)}`);",
+        "}",
+    ]);
+    tmp.write("ovf.navi", ovf_src.as_str());
+
+    // Default mode panics on integer overflow.
+    let r1 = navi_in(&["run", "ovf.navi"], Some(tmp.path()), &env, None);
+    check(
+        !r1.success() && r1.combined().contains("overflow"),
+        `expected overflow panic in default mode:\n${r1.combined()}`.to_string(),
+    );
+
+    // --fast wraps on overflow without panicking and does not reuse default
+    // cache.
+    let r2 = navi_in(&["run", "--fast", "ovf.navi"], Some(tmp.path()), &env, None);
+    check(
+        r2.success(),
+        `expected --fast wrap without panic:\n${r2.combined()}`.to_string(),
+    );
+    assert_eq(r2.stdout.trim(), "-2147483648");
+
+    // Default mode still panics (cache isolated from --fast).
+    let r3 = navi_in(&["run", "ovf.navi"], Some(tmp.path()), &env, None);
+    check(
+        !r3.success() && r3.combined().contains("overflow"),
+        `expected default cache isolation:\n${r3.combined()}`.to_string(),
+    );
+
+    // Division by zero still panics under --fast.
+    let div_src = lines(&[
+        "fn main() {",
+        "    let a = std::hint::black_box(10i32);",
+        "    let b = std::hint::black_box(0i32);",
+        "    println(`${a / b}`);",
+        "}",
+    ]);
+    tmp.write("div0.navi", div_src.as_str());
+    let r4 = navi_in(
+        &["run", "--fast", "div0.navi"],
+        Some(tmp.path()),
+        &env,
+        None,
+    );
+    check(
+        !r4.success() && r4.combined().contains("divide by zero"),
+        `expected divide-by-zero panic under --fast:\n${r4.combined()}`.to_string(),
+    );
+}

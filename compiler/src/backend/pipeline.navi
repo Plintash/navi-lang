@@ -106,6 +106,13 @@ impl FnGen {
         crate::ssa::opt::cse(sf, d);
         crate::ssa::opt::prove(sf, d);
         crate::ssa::opt::licm(sf);
+        if crate::driver::fast() {
+            if !crate::dflags::on("nofold") {
+                crate::ssa::opt::fold(sf, !self.g.ti.wasm);
+            }
+            let d2 = crate::ssa::dom::dominators(sf);
+            crate::ssa::opt::cse(sf, d2);
+        }
         if !crate::dflags::on("nofuse") {
             crate::ssa::opt::fuse(sf);
         }

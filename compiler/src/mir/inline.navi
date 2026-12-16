@@ -43,6 +43,11 @@ const MAX_BLOCKS: usize = 5;
 /// Filter::next is 18 and 8).
 const HINT_SIZE: usize = 32;
 const HINT_BLOCKS: usize = 10;
+/// Widened limits under --fast.
+const FAST_MAX_SIZE: usize = 48;
+const FAST_MAX_BLOCKS: usize = 12;
+const FAST_HINT_SIZE: usize = 96;
+const FAST_HINT_BLOCKS: usize = 24;
 
 fn size(f: Mut<Func>) -> usize {
     let mut n = 0;
@@ -224,10 +229,17 @@ fn inlinable(mut info: Mut<Info>, f: Mut<Func>) -> bool {
         Some(d) => d,
         None => return false,
     };
+    let fast = crate::driver::fast();
     let (max_size, max_blocks) = if inline_always(d) {
         (1000, 1000)
     } else if inline_hint(d) {
-        (HINT_SIZE, HINT_BLOCKS)
+        if fast {
+            (FAST_HINT_SIZE, FAST_HINT_BLOCKS)
+        } else {
+            (HINT_SIZE, HINT_BLOCKS)
+        }
+    } else if fast {
+        (FAST_MAX_SIZE, FAST_MAX_BLOCKS)
     } else {
         (MAX_SIZE, MAX_BLOCKS)
     };
@@ -1008,7 +1020,12 @@ pub fn inline_program(
 // Whether a closure's body may be copied into a function calling it
 // (devirt): as small as an #[inline] function's, no closures.
 pub(crate) fn closure_inlinable(cf: Mut<Func>) -> bool {
-    if cf.blocks.len() > HINT_BLOCKS || size(cf) > HINT_SIZE {
+    let (max_size, max_blocks) = if crate::driver::fast() {
+        (FAST_HINT_SIZE, FAST_HINT_BLOCKS)
+    } else {
+        (HINT_SIZE, HINT_BLOCKS)
+    };
+    if cf.blocks.len() > max_blocks || size(cf) > max_size {
         return false;
     }
     for b in cf.blocks.iter() {
