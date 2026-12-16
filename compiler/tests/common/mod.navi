@@ -16,14 +16,19 @@ static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 // and each `navi` invocation is itself multithreaded. Limit concurrent `navi`
 // subprocesses within one test binary to avoid OOM on CI runners.
 static NAVI_ACTIVE: Mutex<usize> = Mutex::new(0);
+static NAVI_LIMIT: AtomicUsize = AtomicUsize::new(1);
 static NAVI_CV: Condvar = Condvar::new();
+
+pub fn set_navi_slots(n: usize) {
+    NAVI_LIMIT.store(if n > 0 { n } else { 1 }, Ordering::Release);
+}
 
 struct NaviSlot;
 
 impl NaviSlot {
     fn acquire() -> NaviSlot {
         let mut active = NAVI_ACTIVE.lock().unwrap();
-        while *active >= 1 {
+        while *active >= NAVI_LIMIT.load(Ordering::Acquire) {
             active = NAVI_CV.wait(active).unwrap();
         }
         *active += 1;
