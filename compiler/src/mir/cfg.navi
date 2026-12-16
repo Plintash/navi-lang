@@ -55,6 +55,38 @@ pub fn reachable(f: Mut<Func>) -> Vec<bool> {
     seen
 }
 
+/// Reachable blocks in reverse postorder, and the reachability bitmap.
+pub fn rpo(f: Mut<Func>) -> (Vec<usize>, Vec<bool>) {
+    let n = f.blocks.len();
+    let mut seen: Vec<bool> = Vec::new();
+    seen.resize(n, false);
+    let mut post: Vec<usize> = Vec::new();
+    if n == 0 {
+        return (post, seen);
+    }
+    let mut stack: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    seen[0] = true;
+    stack.push((0, 0, successors(&f.blocks[0].term)));
+    while stack.len() > 0 {
+        let last = stack.len() - 1;
+        let idx = stack[last].1;
+        let slen = stack[last].2.len();
+        if idx < slen {
+            let next = stack[last].2[idx];
+            stack[last].1 = idx + 1;
+            if next < n && !seen[next] {
+                seen[next] = true;
+                stack.push((next, 0, successors(&f.blocks[next].term)));
+            }
+        } else {
+            let (b, _, _) = stack.pop().unwrap();
+            post.push(b);
+        }
+    }
+    post.reverse();
+    (post, seen)
+}
+
 /// By block: whether it is in a cycle of f.
 pub fn loop_blocks(f: Mut<Func>) -> Vec<bool> {
     let mut succ: Vec<Vec<usize>> = Vec::new();

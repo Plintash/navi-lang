@@ -89,11 +89,116 @@ fn union(a: &mut Vec<u64>, b: &Vec<u64>) -> bool {
     changed
 }
 
+/// Read-only tables shared across parallel NLL workers (built once per crate).
+pub struct NllTables {
+    /// Trait def ids with at least one impl mentioning `'static` in its
+    /// rself_ty or rtrait_ref.
+    pub static_traits: HashMap<u32, bool>,
+    /// ADT def id -> per-arg #[may_dangle] flags from its Drop impl.
+    pub drop_dangle: HashMap<u32, Vec<bool>>,
+}
+
+fn mentions_static(t: Ref<Type>) -> bool {
+    if t.kind == types::K_REGION {
+        return t.int == types::R_STATIC;
+    }
+    match t.kind {
+        types::K_REF | types::K_DYN => {
+            if let Some(r) = t.ret {
+                if mentions_static(r) {
+                    return true;
+                }
+            }
+            t.kind == types::K_REF && mentions_static(t.el())
+        }
+        types::K_PTR | types::K_SLICE | types::K_ARRAY => mentions_static(t.el()),
+        types::K_TUPLE => t.elems.iter().any(|e| mentions_static(*e)),
+        types::K_ADT => t.args.iter().any(|a| mentions_static(*a)),
+        types::K_FN => {
+            t.elems.iter().any(|e| mentions_static(*e))
+                || match t.ret {
+                    Some(r) => mentions_static(r),
+                    None => false,
+                }
+        }
+        types::K_PROJ => {
+            (match t.tr().self_ty {
+                Some(s) => mentions_static(s),
+                None => false,
+            }) || t.tr().args.iter().any(|a| mentions_static(*a))
+                || t.args.iter().any(|a| mentions_static(*a))
+        }
+        _ => false,
+    }
+}
+
+pub fn build_tables(info: Mut<Info>) -> NllTables {
+    let mut static_traits: HashMap<u32, bool> = HashMap::new();
+    for (tid, impls) in info.impls_of.iter() {
+        for ii in impls.iter() {
+            let mut has_static = match ii.rself_ty {
+                Some(s) => mentions_static(s),
+                None => false,
+            };
+            if !has_static {
+                if let Some(itr) = ii.rtrait_ref {
+                    for a in itr.args.iter() {
+                        if mentions_static(*a) {
+                            has_static = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if has_static {
+                static_traits.insert(*tid, true);
+                break;
+            }
+        }
+    }
+    let mut drop_dangle: HashMap<u32, Vec<bool>> = HashMap::new();
+    if let Some(drop) = info.lang_def("Drop") {
+        for ii in info.impls_of_trait(drop.id).iter() {
+            let st = ii.rself_ty.unwrap_or(ii.self_ty);
+            if st.kind != types::K_ADT {
+                continue;
+            }
+            let mut names: Vec<String> = Vec::new();
+            if ii.def.krate.is_std {
+                if let crate::resolve::Node::Item(crate::syntax::ast::Item::Impl(x)) = &ii.def.node
+                {
+                    for a in x.base.attrs.iter() {
+                        if a.path.segments.len() == 1
+                            && a.path.segments[0].name.value == "may_dangle"
+                        {
+                            for tk in a.args.iter() {
+                                if tk.kind == crate::syntax::token::IDENT {
+                                    names.push(tk.text.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out: Vec<bool> = Vec::new();
+            for a in st.args.iter() {
+                out.push(a.kind == types::K_PARAM && names.contains(&a.d().name));
+            }
+            drop_dangle.insert(st.d().id, out);
+        }
+    }
+    NllTables {
+        static_traits,
+        drop_dangle,
+    }
+}
+
 struct Nll<'a> {
     info: Mut<Info>,
     f: Mut<Func>,
     owner: Option<Mut<Def>>,
     variances: &'a HashMap<u32, Vec<Variance>>,
+    tables: &'a NllTables,
     nvars: usize,
     // The universal regions: by lifetime parameter def id, its variable.
     univ: HashMap<u32, usize>,
@@ -116,6 +221,7 @@ pub fn infer(
     info: Mut<Info>,
     f: Mut<Func>,
     variances: &HashMap<u32, Vec<Variance>>,
+    tables: &NllTables,
     envs: &HashMap<u32, Vec<Ref<Type>>>,
     drop_live: &Vec<bool>,
     errs: Mut<Sink>,
@@ -129,6 +235,7 @@ pub fn infer(
         f,
         owner,
         variances,
+        tables,
         nvars: 1,
         univ: HashMap::new(),
         univ_names: Vec::new(),
@@ -205,32 +312,56 @@ impl<'a> Nll<'a> {
             }
             types::K_PTR => {
                 let e = self.renumber(t.el());
+                if e.id == t.el().id {
+                    return t;
+                }
                 self.ctx().ptr(t.is_mut, e)
             }
             types::K_SLICE => {
                 let e = self.renumber(t.el());
+                if e.id == t.el().id {
+                    return t;
+                }
                 self.ctx().slice(e)
             }
             types::K_ARRAY => {
                 let e = self.renumber(t.el());
+                if e.id == t.el().id {
+                    return t;
+                }
                 match t.ret {
                     Some(l) => self.ctx().array_n(e, l),
                     None => self.ctx().array(e, t.len),
                 }
             }
             types::K_TUPLE => {
+                if t.elems.len() == 0 {
+                    return t;
+                }
                 let mut es: Vec<Ref<Type>> = Vec::new();
+                let mut changed = false;
                 for e in t.elems.iter() {
-                    es.push(self.renumber(*e));
+                    let re = self.renumber(*e);
+                    if re.id != e.id {
+                        changed = true;
+                    }
+                    es.push(re);
+                }
+                if !changed {
+                    return t;
                 }
                 self.ctx().tuple(es)
             }
             types::K_ADT => {
-                let mut args: Vec<Ref<Type>> = Vec::new();
                 let nl = match self.info.adts.get(&t.d().id) {
                     Some(ai) => ai.generics.lifetimes.len(),
                     None => 0,
                 };
+                if nl == 0 && t.args.len() == 0 {
+                    return t;
+                }
+                let mut args: Vec<Ref<Type>> = Vec::new();
+                let mut changed = nl > 0;
                 let mut i = 0;
                 while i < nl {
                     args.push(self.fresh());
@@ -238,8 +369,17 @@ impl<'a> Nll<'a> {
                 }
                 for a in t.args.iter() {
                     if a.kind != types::K_REGION {
-                        args.push(self.renumber(*a));
+                        let ra = self.renumber(*a);
+                        if ra.id != a.id {
+                            changed = true;
+                        }
+                        args.push(ra);
+                    } else {
+                        changed = true;
                     }
+                }
+                if !changed {
+                    return t;
                 }
                 self.ctx().adt(t.d(), args)
             }
@@ -999,6 +1139,13 @@ impl<'a> Nll<'a> {
                 let Some(rtr) = p.rtrait_ref else {
                     continue;
                 };
+                if !self
+                    .tables
+                    .static_traits
+                    .contains_key(&p.trait_ref.trait_def().id)
+                {
+                    continue;
+                }
                 let rt = subst_trait_ref(self.ctx(), rtr, m, st);
                 let mut tys: Vec<Ref<Type>> = Vec::new();
                 if let Some(s) = rt.self_ty {
@@ -1041,7 +1188,7 @@ impl<'a> Nll<'a> {
     // arguments' but those of #[may_dangle] parameters (std's containers),
     // whose own drops count; one without, its fields' (each variant's).
     fn drop_regions_in(&mut self, t: Ref<Type>, out: &mut Vec<usize>, seen: &mut Vec<u32>) {
-        if !self.info.needs_drop(self.owner, t) {
+        if !self.info.needs_drop(self.owner, types::erased(t)) {
             return;
         }
         match t.kind {
@@ -1056,7 +1203,7 @@ impl<'a> Nll<'a> {
                     return;
                 }
                 seen.push(t.id);
-                if let Some(dangle) = self.drop_impl_dangle(t.d()) {
+                if let Some(dangle) = self.tables.drop_dangle.get(&t.d().id) {
                     let mut k = 0;
                     while k < t.args.len() {
                         if k < dangle.len() && dangle[k] {
@@ -1091,42 +1238,6 @@ impl<'a> Nll<'a> {
             }
             _ => self.regions_in(t, out),
         }
-    }
-
-    // ADT d's Drop impl: by argument (regions first, as the type's), whether
-    // its parameter there is #[may_dangle(..)] (std's: the drop does not use
-    // what it holds but to drop it); None if d has no Drop impl.
-    fn drop_impl_dangle(&mut self, d: Mut<Def>) -> Option<Vec<bool>> {
-        let drop = self.info.lang_def("Drop")?;
-        for ii in self.info.impls_of_trait(drop.id).iter() {
-            let st = ii.rself_ty.unwrap_or(ii.self_ty);
-            if st.kind != types::K_ADT || st.d().id != d.id {
-                continue;
-            }
-            let mut names: Vec<String> = Vec::new();
-            if ii.def.krate.is_std {
-                if let crate::resolve::Node::Item(crate::syntax::ast::Item::Impl(x)) = &ii.def.node
-                {
-                    for a in x.base.attrs.iter() {
-                        if a.path.segments.len() == 1
-                            && a.path.segments[0].name.value == "may_dangle"
-                        {
-                            for tk in a.args.iter() {
-                                if tk.kind == crate::syntax::token::IDENT {
-                                    names.push(tk.text.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let mut out: Vec<bool> = Vec::new();
-            for a in st.args.iter() {
-                out.push(a.kind == types::K_PARAM && names.contains(&a.d().name));
-            }
-            return Some(out);
-        }
-        None
     }
 
     // The region variables in t.
@@ -1216,89 +1327,218 @@ impl<'a> Nll<'a> {
         // its type's regions hold the points it is live at. A local live
         // only for a drop later (drop-live, rustc's) holds only the regions
         // its drop may use (drop_regions_in: #[may_dangle]).
+        let nl = f.locals.len();
+        let lw = (nl + 63) / 64;
         let mut lregs: Vec<Vec<usize>> = Vec::new();
         let mut dregs: Vec<Vec<usize>> = Vec::new();
+        let mut reg_mask: Vec<u64> = Vec::new();
+        reg_mask.resize(lw, 0);
+        let mut has_reg_local = false;
+        let mut drop_diff = false;
+        let mut li = 0;
         for t in self.ltypes.clone().iter() {
             let mut rs: Vec<usize> = Vec::new();
             self.regions_in(*t, &mut rs);
-            lregs.push(rs);
             let mut ds: Vec<usize> = Vec::new();
-            let mut seen: Vec<u32> = Vec::new();
-            self.drop_regions_in(*t, &mut ds, &mut seen);
-            dregs.push(ds);
-        }
-        let nl = f.locals.len();
-        let lw = (nl + 63) / 64;
-        let mut live_in: Vec<Vec<u64>> = Vec::new();
-        let mut b = 0;
-        while b < nb {
-            let mut row: Vec<u64> = Vec::new();
-            let mut w = 0;
-            while w < lw {
-                row.push(0);
-                w += 1;
-            }
-            live_in.push(row);
-            b += 1;
-        }
-        let mut use_in = live_in.clone();
-        fixpoint(f, nb, lw, &mut live_in, &self.drop_live, true);
-        fixpoint(f, nb, lw, &mut use_in, &self.drop_live, false);
-        // The use-live locals at each point.
-        let mut use_at: Vec<Vec<u64>> = Vec::new();
-        let mut p = 0;
-        while p < np {
-            use_at.push(Vec::new());
-            p += 1;
-        }
-        b = 0;
-        while b < nb {
-            let live = block_live_out(f, b, &use_in, lw);
-            let start = block_start[b];
-            transfer_block(
-                f,
-                b,
-                live,
-                false,
-                Some(&mut |p: usize, lv: &Vec<u64>| {
-                    use_at[start + p] = lv.clone();
-                }),
-            );
-            b += 1;
-        }
-        b = 0;
-        while b < nb {
-            let live = block_live_out(f, b, &live_in, lw);
-            let start = block_start[b];
-            transfer_block(
-                f,
-                b,
-                live,
-                self.drop_live[b],
-                Some(&mut |p: usize, lv: &Vec<u64>| {
-                    let used = &use_at[start + p];
-                    let mut l = 0;
-                    while l < nl {
-                        if has(lv, l) {
-                            let rs = if has(used, l) { &lregs[l] } else { &dregs[l] };
-                            for r in rs.iter() {
-                                set(&mut values[*r], start + p);
-                            }
+            if rs.len() > 0 {
+                has_reg_local = true;
+                set(&mut reg_mask, li);
+                let mut seen: Vec<u32> = Vec::new();
+                self.drop_regions_in(*t, &mut ds, &mut seen);
+                if ds.len() != rs.len() {
+                    drop_diff = true;
+                } else {
+                    let mut k = 0;
+                    while k < rs.len() {
+                        if ds[k] != rs[k] {
+                            drop_diff = true;
+                            break;
                         }
-                        l += 1;
+                        k += 1;
                     }
-                }),
-            );
-            b += 1;
+                }
+            }
+            lregs.push(rs);
+            dregs.push(ds);
+            li += 1;
         }
-        // The constraints: a: b makes a hold what b does, to a fixed point.
-        let mut changed = true;
-        while changed {
-            changed = false;
+        if !has_reg_local && self.borrows.len() == 0 && self.constraints.len() == 0 {
+            let borrows = std::mem::take(&mut self.borrows);
+            return Regions {
+                nvars: self.nvars,
+                nuniv,
+                block_start,
+                npoints: np,
+                values,
+                borrows,
+                ltypes: self.ltypes.clone(),
+                constraints: self.constraints.clone(),
+            };
+        }
+        if has_reg_local {
+            let mut live_in: Vec<Vec<u64>> = Vec::new();
+            let mut b = 0;
+            while b < nb {
+                let mut row: Vec<u64> = Vec::new();
+                row.resize(lw, 0);
+                live_in.push(row);
+                b += 1;
+            }
+            fixpoint(f, nb, lw, &mut live_in, &self.drop_live, true);
+            if drop_diff {
+                let mut use_in: Vec<Vec<u64>> = Vec::new();
+                b = 0;
+                while b < nb {
+                    let mut row: Vec<u64> = Vec::new();
+                    row.resize(lw, 0);
+                    use_in.push(row);
+                    b += 1;
+                }
+                fixpoint(f, nb, lw, &mut use_in, &self.drop_live, false);
+                let mut use_at: Vec<Vec<u64>> = Vec::new();
+                let mut p = 0;
+                while p < np {
+                    use_at.push(Vec::new());
+                    p += 1;
+                }
+                b = 0;
+                while b < nb {
+                    let live = block_live_out(f, b, &use_in, lw);
+                    let start = block_start[b];
+                    transfer_block(
+                        f,
+                        b,
+                        live,
+                        false,
+                        Some(&mut |p: usize, lv: &Vec<u64>| {
+                            use_at[start + p] = lv.clone();
+                        }),
+                    );
+                    b += 1;
+                }
+                b = 0;
+                while b < nb {
+                    let live = block_live_out(f, b, &live_in, lw);
+                    let start = block_start[b];
+                    transfer_block(
+                        f,
+                        b,
+                        live,
+                        self.drop_live[b],
+                        Some(&mut |p: usize, lv: &Vec<u64>| {
+                            let used = &use_at[start + p];
+                            let mut wi = 0;
+                            while wi < lw {
+                                let mut bits = lv[wi] & reg_mask[wi];
+                                while bits != 0 {
+                                    let bit = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let l = wi * 64 + bit;
+                                    let rs = if has(used, l) { &lregs[l] } else { &dregs[l] };
+                                    for r in rs.iter() {
+                                        set(&mut values[*r], start + p);
+                                    }
+                                }
+                                wi += 1;
+                            }
+                        }),
+                    );
+                    b += 1;
+                }
+            } else {
+                b = 0;
+                while b < nb {
+                    let live = block_live_out(f, b, &live_in, lw);
+                    let start = block_start[b];
+                    transfer_block(
+                        f,
+                        b,
+                        live,
+                        self.drop_live[b],
+                        Some(&mut |p: usize, lv: &Vec<u64>| {
+                            let mut wi = 0;
+                            while wi < lw {
+                                let mut bits = lv[wi] & reg_mask[wi];
+                                while bits != 0 {
+                                    let bit = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let l = wi * 64 + bit;
+                                    for r in lregs[l].iter() {
+                                        set(&mut values[*r], start + p);
+                                    }
+                                }
+                                wi += 1;
+                            }
+                        }),
+                    );
+                    b += 1;
+                }
+            }
+        }
+        // The constraints: a: b makes a hold what b does, to a fixed point
+        // (worklist over out-edges with in-place bitset union, no cloning).
+        if self.constraints.len() > 0 {
+            let mut out_edges: Vec<Vec<usize>> = Vec::new();
+            let mut k = 0;
+            while k < self.nvars {
+                out_edges.push(Vec::new());
+                k += 1;
+            }
             for (a, bb, _) in self.constraints.iter() {
-                let src = values[*bb].clone();
-                if union(&mut values[*a], &src) {
-                    changed = true;
+                if *a != *bb {
+                    let edges = &mut out_edges[*bb];
+                    if !edges.contains(a) {
+                        edges.push(*a);
+                    }
+                }
+            }
+            let mut queue: Vec<usize> = Vec::new();
+            let mut in_q: Vec<bool> = Vec::new();
+            in_q.resize(self.nvars, false);
+            k = 0;
+            while k < self.nvars {
+                if out_edges[k].len() > 0 {
+                    let mut nonempty = false;
+                    let mut w = 0;
+                    while w < words {
+                        if values[k][w] != 0 {
+                            nonempty = true;
+                            break;
+                        }
+                        w += 1;
+                    }
+                    if nonempty {
+                        queue.push(k);
+                        in_q[k] = true;
+                    }
+                }
+                k += 1;
+            }
+            let mut head = 0;
+            while head < queue.len() {
+                let bb = queue[head];
+                head += 1;
+                in_q[bb] = false;
+                let mut ei = 0;
+                while ei < out_edges[bb].len() {
+                    let a = out_edges[bb][ei];
+                    ei += 1;
+                    let mut changed = false;
+                    let mut w = 0;
+                    while w < words {
+                        let v = values[bb][w];
+                        let cur = values[a][w];
+                        let next = cur | v;
+                        if next != cur {
+                            values[a][w] = next;
+                            changed = true;
+                        }
+                        w += 1;
+                    }
+                    if changed && !in_q[a] && out_edges[a].len() > 0 {
+                        in_q[a] = true;
+                        queue.push(a);
+                    }
                 }
             }
         }
@@ -1518,7 +1758,96 @@ fn kill_local(live: &mut Vec<u64>, l: usize) {
     live[l / 64] = live[l / 64] & !(1u64 << (l % 64));
 }
 
-// Liveness to a fixed point (with or without drops as uses).
+fn gen_place(gen: &mut Vec<u64>, kill: &Vec<u64>, p: &Place) {
+    if !has(kill, p.local) {
+        set(gen, p.local);
+    }
+    for pr in p.proj.iter() {
+        if pr.kind == P_INDEX && !has(kill, pr.index) {
+            set(gen, pr.index);
+        }
+    }
+}
+
+fn gen_op(gen: &mut Vec<u64>, kill: &Vec<u64>, o: &Operand) {
+    if o.is_place() {
+        gen_place(gen, kill, o.place());
+    }
+}
+
+// Precomputes (gen, kill) bitsets for block b in a single forward pass.
+fn block_gen_kill(f: Mut<Func>, b: usize, lw: usize, drop_live: bool) -> (Vec<u64>, Vec<u64>) {
+    let mut gen: Vec<u64> = Vec::new();
+    gen.resize(lw, 0);
+    let mut kill: Vec<u64> = Vec::new();
+    kill.resize(lw, 0);
+    let blk = f.blocks[b];
+    for s in blk.stmts.iter() {
+        match s {
+            Stmt::Assign { place, rv } => {
+                match rv {
+                    Rvalue::Use(o)
+                    | Rvalue::Un { x: o, .. }
+                    | Rvalue::Cast { x: o, .. }
+                    | Rvalue::Unsize { x: o, .. }
+                    | Rvalue::MakeDyn { x: o, .. } => gen_op(&mut gen, &kill, o),
+                    Rvalue::Bin { x, y, .. } => {
+                        gen_op(&mut gen, &kill, x);
+                        gen_op(&mut gen, &kill, y);
+                    }
+                    Rvalue::Aggregate { ops, .. } => {
+                        for o in ops.iter() {
+                            gen_op(&mut gen, &kill, o);
+                        }
+                    }
+                    Rvalue::Ref { place: p, .. } | Rvalue::Discr(p) | Rvalue::Len(p) => {
+                        gen_place(&mut gen, &kill, p);
+                    }
+                }
+                if place.proj.len() == 0 {
+                    set(&mut kill, place.local);
+                } else {
+                    gen_place(&mut gen, &kill, place);
+                }
+            }
+            Stmt::StorageDead(l) => {
+                set(&mut kill, *l);
+            }
+            _ => {}
+        }
+    }
+    match &blk.term {
+        Term::Call {
+            fn_op, args, dest, ..
+        } => {
+            gen_op(&mut gen, &kill, fn_op);
+            for a in args.iter() {
+                gen_op(&mut gen, &kill, a);
+            }
+            if dest.proj.len() == 0 {
+                set(&mut kill, dest.local);
+            } else {
+                gen_place(&mut gen, &kill, dest);
+            }
+        }
+        Term::Switch { x, .. } => gen_op(&mut gen, &kill, x),
+        Term::Assert { cond, .. } => gen_op(&mut gen, &kill, cond),
+        Term::Drop { place, .. } => {
+            if drop_live {
+                gen_place(&mut gen, &kill, place);
+            }
+        }
+        Term::Return => {
+            if !has(&kill, 0) {
+                set(&mut gen, 0);
+            }
+        }
+        _ => {}
+    }
+    (gen, kill)
+}
+
+// Liveness to a fixed point (precomputed gen/kill + backward worklist).
 fn fixpoint(
     f: Mut<Func>,
     nb: usize,
@@ -1527,16 +1856,66 @@ fn fixpoint(
     drop_live: &Vec<bool>,
     drops: bool,
 ) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut bi = nb;
-        while bi > 0 {
-            bi -= 1;
-            let live = block_live_out(f, bi, live_in, lw);
-            let st = transfer_block(f, bi, live, drops && drop_live[bi], None);
-            if union(&mut live_in[bi], &st) {
+    if nb == 0 || lw == 0 {
+        return;
+    }
+    let mut gens: Vec<Vec<u64>> = Vec::new();
+    let mut kills: Vec<Vec<u64>> = Vec::new();
+    let mut succs: Vec<Vec<usize>> = Vec::new();
+    let mut preds: Vec<Vec<usize>> = Vec::new();
+    let mut b = 0;
+    while b < nb {
+        preds.push(Vec::new());
+        b += 1;
+    }
+    b = 0;
+    while b < nb {
+        let (g, k) = block_gen_kill(f, b, lw, drops && drop_live[b]);
+        gens.push(g);
+        kills.push(k);
+        let ss = successors(&f.blocks[b].term);
+        for s in ss.iter() {
+            if *s < nb {
+                preds[*s].push(b);
+            }
+        }
+        succs.push(ss);
+        b += 1;
+    }
+    let mut work: Vec<usize> = Vec::new();
+    let mut in_w: Vec<bool> = Vec::new();
+    in_w.resize(nb, true);
+    b = nb;
+    while b > 0 {
+        b -= 1;
+        work.push(b);
+    }
+    let mut head = 0;
+    while head < work.len() {
+        let bi = work[head];
+        head += 1;
+        in_w[bi] = false;
+        let mut changed = false;
+        let mut w = 0;
+        while w < lw {
+            let mut out_w: u64 = 0;
+            for s in succs[bi].iter() {
+                out_w |= live_in[*s][w];
+            }
+            let cur = live_in[bi][w];
+            let next = cur | gens[bi][w] | (out_w & !kills[bi][w]);
+            if next != cur {
+                live_in[bi][w] = next;
                 changed = true;
+            }
+            w += 1;
+        }
+        if changed {
+            for p in preds[bi].iter() {
+                if !in_w[*p] {
+                    in_w[*p] = true;
+                    work.push(*p);
+                }
             }
         }
     }
@@ -1622,15 +2001,32 @@ fn stmt_live(s: &Stmt, live: &mut Vec<u64>) {
                 use_local(live, place);
             }
             match rv {
-                Rvalue::Ref { place: p, .. } | Rvalue::Discr(p) | Rvalue::Len(p) => {
-                    use_local(live, p)
+                Rvalue::Use(o)
+                | Rvalue::Un { x: o, .. }
+                | Rvalue::Cast { x: o, .. }
+                | Rvalue::Unsize { x: o, .. }
+                | Rvalue::MakeDyn { x: o, .. } => {
+                    if o.is_place() {
+                        use_local(live, o.place());
+                    }
                 }
-                _ => {
-                    for o in crate::mir::movecheck::rvalue_operands(rv).iter() {
+                Rvalue::Bin { x, y, .. } => {
+                    if x.is_place() {
+                        use_local(live, x.place());
+                    }
+                    if y.is_place() {
+                        use_local(live, y.place());
+                    }
+                }
+                Rvalue::Aggregate { ops, .. } => {
+                    for o in ops.iter() {
                         if o.is_place() {
                             use_local(live, o.place());
                         }
                     }
+                }
+                Rvalue::Ref { place: p, .. } | Rvalue::Discr(p) | Rvalue::Len(p) => {
+                    use_local(live, p)
                 }
             }
         }

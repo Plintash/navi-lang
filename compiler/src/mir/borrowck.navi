@@ -34,6 +34,7 @@ struct Checker<'a> {
     // whether it is in use yet.
     dest: Vec<usize>,
     active: Vec<bool>,
+    has_two_phase: bool,
     errs: Mut<Sink>,
     // (One error a place's local, and a borrow's.)
     reported: HashMap<usize, bool>,
@@ -80,6 +81,7 @@ pub fn check(info: Mut<Info>, f: Mut<Func>, r: &Regions, errs: Mut<Sink>) {
         nb: r.borrows.len(),
         dest: Vec::new(),
         active: Vec::new(),
+        has_two_phase: false,
         errs,
         reported: HashMap::new(),
         reported_borrow: HashMap::new(),
@@ -93,6 +95,9 @@ pub fn check(info: Mut<Info>, f: Mut<Func>, r: &Regions, errs: Mut<Sink>) {
             _ => 0,
         };
         c.dest.push(dl);
+        if b.kind == BK_TWO_PHASE {
+            c.has_two_phase = true;
+        }
         c.active.push(b.kind != BK_TWO_PHASE);
         let p = r.point(b.block, b.stmt);
         if !c.taken_at.contains_key(&p) {
@@ -168,35 +173,50 @@ impl<'a> Checker<'a> {
     fn run(&mut self) {
         let f = self.f;
         let nblocks = f.blocks.len();
+        let (order, reach) = rpo(f);
         let mut ins: Vec<Vec<u64>> = Vec::new();
         let mut b = 0;
         while b < nblocks {
             ins.push(self.empty());
             b += 1;
         }
+        let mut dirty: Vec<bool> = Vec::new();
+        dirty.resize(nblocks, false);
+        if nblocks > 0 {
+            dirty[0] = true;
+        }
+        let mut st = self.empty();
         let mut changed = true;
         while changed {
             changed = false;
-            b = 0;
-            while b < nblocks {
-                let mut st = ins[b].clone();
+            for bi in order.iter() {
+                let b = *bi;
+                if !dirty[b] {
+                    continue;
+                }
+                dirty[b] = false;
+                let mut w = 0;
+                while w < st.len() {
+                    st[w] = ins[b][w];
+                    w += 1;
+                }
                 self.block(b, &mut st, false);
                 for s in successors(&f.blocks[b].term).iter() {
                     if union(&mut ins[*s], &st) {
+                        dirty[*s] = true;
                         changed = true;
                     }
                 }
-                b += 1;
             }
         }
-        let reach = reachable(f);
-        b = 0;
-        while b < nblocks {
-            if reach[b] {
-                let mut st = ins[b].clone();
-                self.block(b, &mut st, true);
+        for bi in order.iter() {
+            let b = *bi;
+            let mut w = 0;
+            while w < st.len() {
+                st[w] = ins[b][w];
+                w += 1;
             }
-            b += 1;
+            self.block(b, &mut st, true);
         }
         // A borrow of a local that must outlive the function (its region
         // holds a universal region's end: 'static's, a caller's) where no
@@ -225,12 +245,20 @@ impl<'a> Checker<'a> {
     // ended, as rustc's: its region holding a later point again is another
     // use of a reference made since).
     fn leave_regions(&self, st: &mut Vec<u64>, p: usize) {
-        let mut i = 0;
-        while i < self.nb {
-            if has(st, i) && !self.r.holds(self.r.borrows[i].region, p) {
-                clear(st, i);
+        let mut wi = 0;
+        while wi < st.len() {
+            let mut w = st[wi];
+            let mut keep = w;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                if !self.r.holds(self.r.borrows[i].region, p) {
+                    keep &= !(1u64 << bit);
+                }
             }
-            i += 1;
+            st[wi] = keep;
+            wi += 1;
         }
     }
 
@@ -319,6 +347,20 @@ impl<'a> Checker<'a> {
 
     fn rvalue(&mut self, st: &Vec<u64>, rv: &Rvalue, p: usize, pos: Pos) {
         match rv {
+            Rvalue::Use(o)
+            | Rvalue::Un { x: o, .. }
+            | Rvalue::Cast { x: o, .. }
+            | Rvalue::Unsize { x: o, .. }
+            | Rvalue::MakeDyn { x: o, .. } => self.operand(st, o, p, pos),
+            Rvalue::Bin { x, y, .. } => {
+                self.operand(st, x, p, pos);
+                self.operand(st, y, p, pos);
+            }
+            Rvalue::Aggregate { ops, .. } => {
+                for o in ops.iter() {
+                    self.operand(st, o, p, pos);
+                }
+            }
             Rvalue::Ref {
                 is_mut,
                 place,
@@ -335,11 +377,6 @@ impl<'a> Checker<'a> {
                 self.access(st, place, k, p, pos);
             }
             Rvalue::Discr(pl) | Rvalue::Len(pl) => self.access(st, pl, READ, p, pos),
-            _ => {
-                for o in rvalue_operands(rv).iter() {
-                    self.operand(st, o, p, pos);
-                }
-            }
         }
     }
 
@@ -349,14 +386,22 @@ impl<'a> Checker<'a> {
         }
         let pl = o.place();
         // A two-phase borrow's reference used: it is a &mut from now.
-        let mut i = 0;
-        while i < self.nb {
-            if !self.active[i] && self.dest[i] == pl.local && pl.proj.len() == 0 && has(st, i) {
-                self.active[i] = true;
-                let bp = self.r.borrows[i].place.clone();
-                self.access_except(st, &bp, BORROW_MUT, p, pos, i);
+        if self.has_two_phase && pl.proj.len() == 0 {
+            let mut wi = 0;
+            while wi < st.len() {
+                let mut w = st[wi];
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let i = wi * 64 + bit;
+                    if !self.active[i] && self.dest[i] == pl.local {
+                        self.active[i] = true;
+                        let bp = self.r.borrows[i].place.clone();
+                        self.access_except(st, &bp, BORROW_MUT, p, pos, i);
+                    }
+                }
+                wi += 1;
             }
-            i += 1;
         }
         self.access(st, pl, if o.is_move() { MOVE } else { READ }, p, pos);
     }
@@ -368,23 +413,39 @@ impl<'a> Checker<'a> {
         if place.proj.len() != 0 {
             return;
         }
-        let mut i = 0;
-        while i < self.nb {
-            let bp = &self.r.borrows[i].place;
-            if bp.local == place.local && !through_deref(bp) {
-                clear(st, i);
+        let mut wi = 0;
+        while wi < st.len() {
+            let mut w = st[wi];
+            let mut keep = w;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                let bp = &self.r.borrows[i].place;
+                if bp.local == place.local && !through_deref(bp) {
+                    keep &= !(1u64 << bit);
+                }
             }
-            i += 1;
+            st[wi] = keep;
+            wi += 1;
         }
     }
 
     fn kill_local(&mut self, st: &mut Vec<u64>, l: usize) {
-        let mut i = 0;
-        while i < self.nb {
-            if self.r.borrows[i].place.local == l {
-                clear(st, i);
+        let mut wi = 0;
+        while wi < st.len() {
+            let mut w = st[wi];
+            let mut keep = w;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                if self.r.borrows[i].place.local == l {
+                    keep &= !(1u64 << bit);
+                }
             }
-            i += 1;
+            st[wi] = keep;
+            wi += 1;
         }
     }
 
@@ -407,35 +468,38 @@ impl<'a> Checker<'a> {
             return;
         }
         let r = self.r;
-        let mut i = 0;
-        while i < self.nb {
-            if i == skip || !has(st, i) || !r.holds(r.borrows[i].region, p) {
-                i += 1;
-                continue;
+        let mut wi = 0;
+        while wi < st.len() {
+            let mut w = st[wi];
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let i = wi * 64 + bit;
+                if i == skip || !r.holds(r.borrows[i].region, p) {
+                    continue;
+                }
+                let b = &r.borrows[i];
+                if !overlap(&b.place, place) {
+                    continue;
+                }
+                let bmut = b.is_mut && self.active[i];
+                // (Writing a place or ending a local leaves what it pointed to:
+                // borrows through a deref of it stay good, Rust's shallow
+                // writes.)
+                let shallow = k == WRITE || k == STORAGE_DEAD;
+                if shallow && deref_beyond(&b.place, place) {
+                    continue;
+                }
+                let conflict = match k {
+                    READ | BORROW_SHARED => bmut,
+                    _ => true,
+                };
+                if conflict {
+                    self.report(i, place, k, p, pos);
+                    return;
+                }
             }
-            let b = &r.borrows[i];
-            if !overlap(&b.place, place) {
-                i += 1;
-                continue;
-            }
-            let bmut = b.is_mut && self.active[i];
-            // (Writing a place or ending a local leaves what it pointed to:
-            // borrows through a deref of it stay good, Rust's shallow
-            // writes.)
-            let shallow = k == WRITE || k == STORAGE_DEAD;
-            if shallow && deref_beyond(&b.place, place) {
-                i += 1;
-                continue;
-            }
-            let conflict = match k {
-                READ | BORROW_SHARED => bmut,
-                _ => true,
-            };
-            if conflict {
-                self.report(i, place, k, p, pos);
-                return;
-            }
-            i += 1;
+            wi += 1;
         }
     }
 

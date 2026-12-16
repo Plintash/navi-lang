@@ -50,7 +50,7 @@ pub struct Program {
     pub auto_errs: HashMap<String, bool>,
     /// The instances of generic functions (crate::mir::mono), by
     /// definition and type arguments.
-    pub instances: HashMap<String, Mut<Func>>,
+    pub instances: HashMap<crate::mir::mono::InstKey, Mut<Func>>,
     /// How deep each instance is in a chain of instances made for
     /// instances (by function id).
     pub inst_depth: HashMap<u32, usize>,
@@ -236,6 +236,7 @@ fn build_rest(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
     crate::util::par_for(all.len(), 16, |i| {
         crate::mir::simplify::simplify(all[i]);
     });
+    crate::driver::phase("mir: simplify");
     mircheck(&all, "build");
     let mut conc: Vec<Mut<Func>> = Vec::new();
     for f in all.iter() {
@@ -248,7 +249,7 @@ fn build_rest(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
         conc.push(*f);
     }
     mircheck(&conc, "mono");
-    crate::driver::phase("mir: simplify and mono");
+    crate::driver::phase("mir: mono");
     if let Some(w) = crate::dflags::value("mirdump") {
         for f in conc.iter() {
             if f.name == w

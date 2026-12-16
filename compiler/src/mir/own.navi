@@ -62,6 +62,7 @@ fn check_program_inner(mut info: Mut<Info>, cache: bool) -> (Vec<Mut<Func>>, Vec
         funcs.push(*c);
     }
     let variances = crate::types::variance::compute(info);
+    let nll_tables = crate::mir::nll::build_tables(info);
     // Each closure's environment (by its expression's id): its value is
     // that, for region inference.
     let mut envs: std::collections::HashMap<u32, Vec<Ref<Type>>> = std::collections::HashMap::new();
@@ -83,7 +84,9 @@ fn check_program_inner(mut info: Mut<Info>, cache: bool) -> (Vec<Mut<Func>>, Vec
         let sink = sinks[w];
         mark_moves(info, f);
         let drop_live = crate::mir::movecheck::check(info, f, sink);
-        if let Some(r) = crate::mir::nll::infer(info, f, &variances, &envs, &drop_live, sink) {
+        if let Some(r) =
+            crate::mir::nll::infer(info, f, &variances, &nll_tables, &envs, &drop_live, sink)
+        {
             crate::mir::borrowck::check(info, f, &r, sink);
         }
         crate::mir::movecheck::elaborate(info, f);

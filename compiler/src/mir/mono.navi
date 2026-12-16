@@ -77,15 +77,42 @@ fn special(d: Mut<Def>) -> bool {
     }
 }
 
-fn inst_key(d: Mut<Def>, args: &Vec<Ref<Type>>, self_ty: Option<Ref<Type>>) -> String {
-    let mut b = `${d.id}<`.to_string();
-    for a in args.iter() {
-        b.push_str(`${a.id},`.to_string().as_str());
+/// Key for a monomorphized generic instance (zero heap allocation for <= 2
+/// args).
+#[derive(PartialEq, Eq, Hash)]
+pub struct InstKey {
+    def: u32,
+    self_ty: u32,
+    nargs: u32,
+    a0: u32,
+    a1: u32,
+    rest: Vec<u32>,
+}
+
+fn inst_key(d: Mut<Def>, args: &Vec<Ref<Type>>, self_ty: Option<Ref<Type>>) -> InstKey {
+    let n = args.len();
+    let a0 = if n > 0 { args[0].id } else { 0 };
+    let a1 = if n > 1 { args[1].id } else { 0 };
+    let mut rest = Vec::new();
+    if n > 2 {
+        let mut i = 2;
+        while i < n {
+            rest.push(args[i].id);
+            i += 1;
+        }
     }
-    if let Some(s) = self_ty {
-        b.push_str(`>${s.id}`.to_string().as_str());
+    let st = match self_ty {
+        Some(s) => s.id,
+        None => 0,
+    };
+    InstKey {
+        def: d.id,
+        self_ty: st,
+        nargs: n as u32,
+        a0,
+        a1,
+        rest,
     }
-    b
 }
 
 /// The instance of d for args made already.
@@ -167,9 +194,12 @@ pub fn instance(
 /// Instantiates what the concrete functions in funcs call, transitively;
 /// returns the instances (and their closures) made.
 pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func>> {
+    let drop_in_place = native_def_path(p, "ptr::drop_in_place");
     let mut m = Mono {
         p,
         lay: crate::layout::new_computer(p.info),
+        drop_in_place,
+        seen_vtables: HashMap::new(),
         work: Vec::new(),
         out: Vec::new(),
         made: Vec::new(),
@@ -178,22 +208,35 @@ pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func
         m.work.push((*f, 0));
     }
     p.late = Some(Vec::new());
+    let mut ctx = p.info.ctx;
     loop {
-        while let Some((f, depth)) = m.work.pop() {
-            m.func(f, depth);
+        if m.work.len() == 0 {
+            // Concrete functions built only now (what a shim or a vtable
+            // calls): they go through the optimizations too.
+            let taken: Vec<Mut<Func>> = match &mut p.late {
+                Some(v) => std::mem::take(v),
+                None => Vec::new(),
+            };
+            if taken.len() == 0 {
+                break;
+            }
+            for f in taken.iter() {
+                m.out.push(*f);
+                m.work.push((*f, 0));
+            }
         }
-        // Concrete functions built only now (what a shim or a vtable
-        // calls): they go through the optimizations too.
-        let taken: Vec<Mut<Func>> = match &mut p.late {
-            Some(v) => std::mem::take(v),
-            None => Vec::new(),
-        };
-        if taken.len() == 0 {
-            break;
-        }
-        for f in taken.iter() {
-            m.out.push(*f);
-            m.work.push((*f, 0));
+        let wave = std::mem::take(&mut m.work);
+        ctx.enter_threads();
+        crate::util::par_for(wave.len(), 16, |i| {
+            let mut f = wave[i].0;
+            own_split_checks(f);
+            if f.unwinds.len() == 0 {
+                f.unwinds = crate::mir::movecheck::plan_unwinds(p.info, f);
+            }
+        });
+        ctx.leave_threads();
+        for (f, depth) in wave.iter() {
+            m.func(*f, *depth);
         }
     }
     p.late = None;
@@ -233,15 +276,77 @@ impl<'a> visit::Rewriter for Instances<'a> {
 struct Mono {
     p: Mut<Program>,
     lay: Mut<crate::layout::Computer>,
+    drop_in_place: Option<Mut<Def>>,
+    seen_vtables: HashMap<(u32, u32), bool>,
     work: Vec<(Mut<Func>, usize)>,
     out: Vec<Mut<Func>>,
     made: Vec<Mut<Func>>,
 }
 
+fn scan_op(mut p: Mut<Program>, o: &Operand, has_fn: &mut bool) {
+    if o.is_place() {
+        return;
+    }
+    let c = o.constant();
+    if c.kind == C_STATIC && c.fn_ref.is_none() {
+        if let Some(sd) = c.static_def {
+            p.func(sd);
+        }
+        return;
+    }
+    if (c.kind == C_FN || c.kind == C_STATIC && c.fn_ref.is_some())
+        && c.fn_ref.unwrap().inst.is_none()
+    {
+        *has_fn = true;
+    }
+}
+
+fn scan_stmt_ops(p: Mut<Program>, s: &Stmt) -> bool {
+    let mut has_fn = false;
+    if let Stmt::Assign { rv, .. } = s {
+        match rv {
+            Rvalue::Use(o)
+            | Rvalue::Un { x: o, .. }
+            | Rvalue::Cast { x: o, .. }
+            | Rvalue::Unsize { x: o, .. }
+            | Rvalue::MakeDyn { x: o, .. } => scan_op(p, o, &mut has_fn),
+            Rvalue::Bin { x, y, .. } => {
+                scan_op(p, x, &mut has_fn);
+                scan_op(p, y, &mut has_fn);
+            }
+            Rvalue::Aggregate { ops, .. } => {
+                for o in ops.iter() {
+                    scan_op(p, o, &mut has_fn);
+                }
+            }
+            Rvalue::Ref { .. } | Rvalue::Discr(_) | Rvalue::Len(_) => {}
+        }
+    }
+    has_fn
+}
+
+fn term_has_fn_const(t: &Term) -> bool {
+    match t {
+        Term::Call { fn_op, args, .. } => {
+            if fn_const(fn_op) {
+                return true;
+            }
+            for a in args.iter() {
+                if fn_const(a) {
+                    return true;
+                }
+            }
+            false
+        }
+        Term::Switch { x, .. } => fn_const(x),
+        Term::Assert { cond, .. } => fn_const(cond),
+        _ => false,
+    }
+}
+
 impl Mono {
     fn func(&mut self, f: Mut<Func>, depth: usize) {
         self.closure_auto_bounds(f);
-        own_split_checks(f);
         self.own_unwinds(f, depth);
         self.own_drops(f, depth);
         let mut bi = 0;
@@ -252,20 +357,7 @@ impl Mono {
                 // A static or const a body built while monomorphizing names:
                 // its initializer now, so that it is optimized too (as those
                 // build_reachable reaches).
-                for o in visit::stmt_operands(&b.stmts[si]).iter() {
-                    if !o.is_place() {
-                        let c = o.constant();
-                        if c.kind == C_STATIC && c.fn_ref.is_none() {
-                            if let Some(sd) = c.static_def {
-                                self.p.func(sd);
-                            }
-                        }
-                    }
-                }
-                if visit::stmt_operands(&b.stmts[si])
-                    .iter()
-                    .any(|o| fn_const(o))
-                {
+                if scan_stmt_ops(self.p, &b.stmts[si]) {
                     let mut rw = Instances {
                         m: &mut *self,
                         depth,
@@ -293,7 +385,7 @@ impl Mono {
                 }
                 si += 1;
             }
-            if visit::term_operands(&b.term).iter().any(|o| fn_const(o)) {
+            if term_has_fn_const(&b.term) {
                 let mut rw = Instances {
                     m: &mut *self,
                     depth,
@@ -690,15 +782,13 @@ impl Mono {
         }
     }
 
-    // Ownership semantics: f's landing pads (what unwinding through each
-    // call, drop and assertion drops: movecheck::plan_unwinds), each drop
-    // with its glue; before f's drops become calls.
+    // Ownership semantics: f's landing pads (already planned in parallel per
+    // wave), each drop wired to its glue; before f's drops become calls.
     fn own_unwinds(&mut self, mut f: Mut<Func>, depth: usize) {
-        // (Drop glue has its own, made with it: shims::glue_unwind.)
         if f.unwinds.len() == 0 {
-            f.unwinds = crate::mir::movecheck::plan_unwinds(self.p.info, f);
+            return;
         }
-        let d = match native_def_path(self.p, "ptr::drop_in_place") {
+        let d = match self.drop_in_place {
             Some(d) => d,
             None => return,
         };
@@ -793,7 +883,7 @@ impl Mono {
             }
             f.stmt_pos[bi].push(pos);
             let u = f.add_local(ctx.unit, "", b.depth);
-            let d = match native_def_path(self.p, "ptr::drop_in_place") {
+            let d = match self.drop_in_place {
                 Some(d) => d,
                 None => {
                     bi += 1;
@@ -1273,6 +1363,11 @@ impl Mono {
     // A value of concrete type t made into dyn_ty: the methods of its vtable
     // (the code generator finds them made).
     fn vtable(&mut self, t: Ref<Type>, dyn_ty: Ref<Type>, depth: usize) {
+        let vkey = (t.id, dyn_ty.id);
+        if self.seen_vtables.contains_key(&vkey) {
+            return;
+        }
+        self.seen_vtables.insert(vkey, true);
         let info = self.p.info;
         // The vtable's drop glue.
         let key = `drop.${t.id}`.to_string();
