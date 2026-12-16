@@ -6,10 +6,39 @@
 use std::collections::HashMap;
 
 use crate::{
-    arena::{Mut, Ref, alloc, alloc_mut},
+    arena::{Mut, Ref, alloc, alloc_mut, free_mut},
     resolve::{self, Def},
     types::{body::*, collect::*, solve::*, *},
 };
+
+struct SolverGuard {
+    c: Mut<Collector>,
+    owned: bool,
+}
+
+impl Drop for SolverGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            free_mut(self.c.errs);
+            free_mut(self.c);
+        }
+    }
+}
+
+struct ScratchGuard {
+    fc: Mut<FnCtx>,
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        for v in self.fc.inf.vars.iter() {
+            free_mut(*v);
+        }
+        free_mut(self.fc.inf);
+        free_mut(self.fc.body);
+        free_mut(self.fc);
+    }
+}
 
 /// The resolution of a (possibly trait) function for concrete types.
 pub struct Instance {
@@ -244,19 +273,26 @@ impl Info {
 
     // The Collector a query solves with: while threads share Info, a copy
     // of its own (the caches it reads are complete; its errors are dropped).
-    fn solver(&mut self) -> Mut<Collector> {
+    fn solver(&mut self) -> SolverGuard {
         if self.ctx.shared() {
-            self.col().worker()
+            SolverGuard {
+                c: self.col().worker(),
+                owned: true,
+            }
         } else {
-            self.col()
+            SolverGuard {
+                c: self.col(),
+                owned: false,
+            }
         }
     }
 
-    fn scratch(&mut self, mut c: Mut<Collector>, owner: Option<Mut<Def>>) -> Mut<FnCtx> {
-        match owner {
+    fn scratch(&mut self, mut c: Mut<Collector>, owner: Option<Mut<Def>>) -> ScratchGuard {
+        let fc = match owner {
             Some(o) => c.new_fn_ctx(o),
             None => bare_ctx(c, self.res.defs[0], None),
-        }
+        };
+        ScratchGuard { fc }
     }
 
     /// <t as Deref>::Target, or none if t does not implement Deref.
@@ -278,8 +314,10 @@ impl Info {
         owner: Option<Mut<Def>>,
         t: Ref<Type>,
     ) -> Option<Ref<Type>> {
-        let mut c = self.solver();
-        let mut fc = self.scratch(c, owner);
+        let sg = self.solver();
+        let mut c = sg.c;
+        let fg = self.scratch(c, owner);
+        let mut fc = fg.fc;
         c.quiet += 1;
         let r = match fc.overloaded_deref(t) {
             Some(x) => Some(fc.inf.resolve(x)),
@@ -291,8 +329,10 @@ impl Info {
 
     /// Whether concrete type t implements trait tdef (no arguments).
     pub fn implements(&mut self, t: Ref<Type>, tdef: Mut<Def>) -> bool {
-        let mut c = self.solver();
-        let mut fc = self.scratch(c, None);
+        let sg = self.solver();
+        let mut c = sg.c;
+        let fg = self.scratch(c, None);
+        let mut fc = fg.fc;
         c.quiet += 1;
         let r = fc.holds(trait_ref(tdef, Some(t), Vec::new())) == SEL_YES;
         c.quiet -= 1;
@@ -317,8 +357,10 @@ impl Info {
             Some(c) => c,
             None => return true,
         };
-        let mut c = self.solver();
-        let mut fc = self.scratch(c, owner);
+        let sg = self.solver();
+        let mut c = sg.c;
+        let fg = self.scratch(c, owner);
+        let mut fc = fg.fc;
         c.quiet += 1;
         let tr = trait_ref(copy, Some(t), Vec::new());
         let r = fc.holds(tr) == SEL_YES;
@@ -454,8 +496,10 @@ impl Info {
     }
 
     fn normalize_uncached(&mut self, owner: Option<Mut<Def>>, t: Ref<Type>) -> Ref<Type> {
-        let mut c = self.solver();
-        let mut fc = self.scratch(c, owner);
+        let sg = self.solver();
+        let mut c = sg.c;
+        let fg = self.scratch(c, owner);
+        let mut fc = fg.fc;
         c.quiet += 1;
         let n = fc.normalize(t);
         // The bounds of impls it went through decide their parameters.
@@ -504,7 +548,8 @@ impl Info {
         self_ty: Ref<Type>,
         args: &Vec<Ref<Type>>,
     ) -> Option<Mut<Instance>> {
-        let mut c = self.solver();
+        let sg = self.solver();
+        let mut c = sg.c;
         let trait_def = method.parent.unwrap();
         let ti = self.traits[&trait_def.id];
         let n_trait = ti.generics.params.len();
@@ -533,7 +578,8 @@ impl Info {
                 }
             }
         }
-        let mut fc = self.scratch(c, None);
+        let fg = self.scratch(c, None);
+        let mut fc = fg.fc;
         c.quiet += 1;
         let tr = alloc(TraitRef {
             tdef: Some(trait_def),
@@ -604,8 +650,10 @@ impl Info {
     /// The impl tr (regions erased) holds by, if it is one's (the borrow
     /// checker relates the regions of its header: impl X for &'static str).
     pub fn impl_holding(&mut self, tr: Ref<TraitRef>) -> Option<Mut<ImplInfo>> {
-        let mut c = self.solver();
-        let mut fc = self.scratch(c, None);
+        let sg = self.solver();
+        let mut c = sg.c;
+        let fg = self.scratch(c, None);
+        let mut fc = fg.fc;
         c.quiet += 1;
         let (osel, st) = fc.select_trait(tr, 0);
         c.quiet -= 1;

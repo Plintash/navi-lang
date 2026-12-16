@@ -194,7 +194,7 @@ pub struct Collector {
     /// The generics declaring each type parameter (by parameter def id).
     pub param_owner: Mut<HashMap<u32, Mut<Generics>>>,
     /// Inherent impls by impl_key of the self type.
-    pub inherent: Option<HashMap<String, Vec<Mut<ImplInfo>>>>,
+    pub inherent: Option<Ref<HashMap<String, Vec<Mut<ImplInfo>>>>>,
     next_synth: u32,
     /// A worker checking bodies on its own thread (see check_bodies): the
     /// bodies and hidden types it finds wait in these lists.
@@ -225,7 +225,7 @@ impl Collector {
             consts: self.consts,
             lang_of: self.lang_of,
             param_owner: self.param_owner,
-            inherent: self.inherent.clone(),
+            inherent: self.inherent,
             next_synth: self.next_synth,
             worker: true,
             new_bodies: Vec::new(),
@@ -424,6 +424,8 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
         }
     }
     c.check_overlap();
+    let unit = info.ctx.unit;
+    c.inherent_impls(unit);
     c.check_bodies();
     info
 }
