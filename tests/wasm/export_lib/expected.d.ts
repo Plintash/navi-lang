@@ -41,22 +41,11 @@ export function add(a: number, b: number): number;
  */
 export function after(x: number): Promise<number>;
 export function bump(c: any, by: number): void;
-/**
- * Calls f (a JS function) at once: if it calls an export that blocks,
- * nothing can wake that (JS waits for it, navi for JS) and the program
- * ends with a fatal error.
- */
-export function call_back(f: any): void;
 export function countKeys(m: Record<string, number>): number;
 export function default_or(x: number | undefined): number;
-/**
- * JS gets an Error at once; the call goes on after the sleep, its result
- * dropped.
- */
-export function dozes(ms: number): number;
 export function first_char(s: string): string | undefined;
 /**
- * Many at once: each on its own green thread, meeting on a channel.
+ * Many at once: each on its own async task, joined together.
  */
 export function gather(n: number): Promise<number>;
 /**
@@ -70,7 +59,6 @@ export function half(n: number): number;
 export function imports(): string[];
 export function line(n: number): any[];
 export function moved(p: any, dx: number): any;
-export function napped(): number;
 export function nothing(): void;
 export function refuse(why: string): Promise<number>;
 export function reversed(bytes: Uint8Array): Uint8Array;
@@ -86,10 +74,4 @@ export function started(): number;
 export function sum(xs: number[]): number;
 export function total(cs: any[]): number;
 export function type_name(v: any): string;
-export function waited(): number;
-/**
- * Waits for a JS promise through a function value: the call goes on once
- * it resolves (another G handles the events meanwhile).
- */
-export function waits(x: number): void;
 export function words(s: string): string[];

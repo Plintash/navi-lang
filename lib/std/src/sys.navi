@@ -1,9 +1,31 @@
 //! What std needs of the operating system (C functions of its C library).
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 extern "C" {
     #[link_name = "write"]
     fn c_write(fd: i32, buf: *const u8, n: usize) -> isize;
+}
+
+#[cfg(target_os = "js")]
+#[link(wasm_import_module = "navi")]
+extern "C" {
+    #[link_name = "write"]
+    fn js_write_raw(fd: i32, buf: u32, n: u32) -> i32;
+    #[link_name = "exit"]
+    fn c_exit(code: i32) -> !;
+    #[link_name = "abort"]
+    fn c_abort() -> !;
+    #[link_name = "random"]
+    fn js_random(buf: u32, n: u32);
+    #[link_name = "nanotime"]
+    fn js_nanotime() -> f64;
+    #[link_name = "walltime"]
+    fn js_walltime() -> f64;
+}
+
+#[cfg(target_os = "js")]
+unsafe fn c_write(fd: i32, buf: *const u8, n: usize) -> isize {
+    js_write_raw(fd, buf as usize as u32, n as u32) as isize
 }
 
 // (Windows: the bytes as they are, to the standard handle, as Rust's; the
@@ -26,6 +48,7 @@ unsafe fn c_write(fd: i32, buf: *const u8, n: usize) -> isize {
     done as isize
 }
 
+#[cfg(not(target_os = "js"))]
 extern "C" {
     #[link_name = "exit"]
     fn c_exit(code: i32) -> !;
@@ -107,6 +130,12 @@ fn fill_random(buf: *mut u8, n: usize) -> bool {
     true
 }
 
+#[cfg(target_os = "js")]
+fn fill_random(buf: *mut u8, n: usize) -> bool {
+    unsafe { js_random(buf as usize as u32, n as u32) };
+    true
+}
+
 /// Two random keys for a hash map's SipHash (Rust's
 /// sys::random::hashmap_random_keys).
 pub fn hashmap_random_keys() -> (u64, u64) {
@@ -119,7 +148,7 @@ pub fn hashmap_random_keys() -> (u64, u64) {
 
 // --- Clocks ------------------------------------------------------------------
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 extern "C" {
     fn clock_gettime(clock: i32, ts: *mut i64) -> i32;
 }
@@ -132,11 +161,17 @@ const CLOCK_MONO: i32 = 1;
 const CLOCK_MONO: i32 = 8;
 
 /// The monotonic clock (Instant's).
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn monotonic_now() -> crate::time::Duration {
     let mut ts = [0i64; 2];
     unsafe { clock_gettime(CLOCK_MONO, &mut ts as *mut [i64; 2] as *mut i64) };
     crate::time::Duration::new(ts[0] as u64, ts[1] as u32)
+}
+
+#[cfg(target_os = "js")]
+pub fn monotonic_now() -> crate::time::Duration {
+    let ns = unsafe { js_nanotime() } as u64;
+    crate::time::Duration::new(ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
 }
 
 #[cfg(target_os = "windows")]
@@ -159,12 +194,17 @@ pub fn monotonic_now() -> crate::time::Duration {
 }
 
 /// The system clock (SystemTime's): nanoseconds since the Unix epoch.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn realtime_now() -> i128 {
     let mut ts = [0i64; 2];
     // CLOCK_REALTIME
     unsafe { clock_gettime(0, &mut ts as *mut [i64; 2] as *mut i64) };
     ts[0] as i128 * 1_000_000_000 + ts[1] as i128
+}
+
+#[cfg(target_os = "js")]
+pub fn realtime_now() -> i128 {
+    (unsafe { js_walltime() } as i128) * 1_000_000
 }
 
 #[cfg(target_os = "windows")]
@@ -185,7 +225,7 @@ pub fn realtime_now() -> i128 {
 /// A thread's entry: C's start routine (its argument the thread's data).
 pub type ThreadStart = extern "C" fn(*mut u8) -> *mut u8;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 extern "C" {
     fn pthread_attr_init(a: *mut u8) -> i32;
     fn pthread_attr_setstacksize(a: *mut u8, size: usize) -> i32;
@@ -203,7 +243,7 @@ extern "C" {
 
 /// Starts a thread at start(arg) with a stack of stack bytes: its handle,
 /// or the error.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn thread_create(stack: usize, start: ThreadStart, arg: *mut u8) -> Result<usize, i32> {
     let mut attr = [0u64; 16];
     let a = &mut attr as *mut [u64; 16] as *mut u8;
@@ -226,24 +266,24 @@ pub fn thread_create(stack: usize, start: ThreadStart, arg: *mut u8) -> Result<u
 }
 
 /// Waits for the thread to end.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn thread_join(t: usize) {
     unsafe { pthread_join(t, 0usize as *mut usize) };
 }
 
 /// Lets the thread end by itself (its handle given up).
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn thread_detach(t: usize) {
     unsafe { pthread_detach(t) };
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn thread_yield() {
     unsafe { sched_yield() };
 }
 
 /// Sleeps for d (at least).
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn sleep(d: crate::time::Duration) {
     let mut ts = [d.as_secs() as i64, d.subsec_nanos() as i64];
     loop {
@@ -267,10 +307,58 @@ const SC_NPROCESSORS_ONLN: i32 = 58;
 const SC_NPROCESSORS_ONLN: i32 = 84;
 
 /// How many CPUs the program may use.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn available_parallelism() -> usize {
     let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
     if n < 1 { 1 } else { n as usize }
+}
+
+#[cfg(target_os = "js")]
+pub fn thread_create(_stack: usize, _start: ThreadStart, _arg: *mut u8) -> Result<usize, i32> {
+    Err(38)
+}
+
+#[cfg(target_os = "js")]
+pub fn thread_join(_t: usize) {}
+
+#[cfg(target_os = "js")]
+pub fn thread_detach(_t: usize) {}
+
+#[cfg(target_os = "js")]
+pub fn thread_yield() {}
+
+#[cfg(target_os = "js")]
+extern "C" {
+    fn _navi_idle(ms: i64);
+}
+
+#[cfg(target_os = "js")]
+pub fn js_idle(ms: i64) {
+    unsafe { _navi_idle(ms) };
+}
+
+#[cfg(target_os = "js")]
+pub fn sleep(d: crate::time::Duration) {
+    let deadline = crate::time::Instant::now() + d;
+    loop {
+        let now = crate::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let rem = deadline.duration_since(now).as_millis();
+        let ms = if rem > 2147483647 {
+            2147483647
+        } else {
+            rem as i64
+        };
+        js_idle(ms);
+        crate::js::handle_events();
+    }
+}
+
+#[cfg(target_os = "js")]
+pub fn available_parallelism() -> usize {
+    1
 }
 
 #[cfg(target_os = "windows")]
@@ -406,7 +494,7 @@ impl TlsKey {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 fn tls_create(dtor: usize) -> usize {
     let mut k: u64 = 0;
     if unsafe { pthread_key_create(&mut k as *mut u64, dtor) } != 0 {
@@ -416,14 +504,46 @@ fn tls_create(dtor: usize) -> usize {
     k as usize
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 fn tls_get(k: usize) -> *mut u8 {
     unsafe { pthread_getspecific(k) }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 fn tls_set(k: usize, v: *mut u8) {
     unsafe { pthread_setspecific(k, v) };
+}
+
+#[cfg(target_os = "js")]
+static mut JS_TLS: Vec<*mut u8> = Vec::new();
+
+#[cfg(target_os = "js")]
+fn tls_create(_dtor: usize) -> usize {
+    unsafe {
+        let k = JS_TLS.len();
+        JS_TLS.push(crate::ptr::null_mut());
+        k
+    }
+}
+
+#[cfg(target_os = "js")]
+fn tls_get(k: usize) -> *mut u8 {
+    unsafe {
+        if k < JS_TLS.len() {
+            JS_TLS[k]
+        } else {
+            crate::ptr::null_mut()
+        }
+    }
+}
+
+#[cfg(target_os = "js")]
+fn tls_set(k: usize, v: *mut u8) {
+    unsafe {
+        if k < JS_TLS.len() {
+            JS_TLS[k] = v;
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -658,6 +778,53 @@ pub fn futex_wake_all(a: &crate::sync::atomic::AtomicU32) {
     unsafe { WakeByAddressAll(a.as_ptr() as *mut u8) };
 }
 
+#[cfg(target_os = "js")]
+pub fn futex_wait(
+    a: &crate::sync::atomic::AtomicU32,
+    expected: u32,
+    timeout: crate::option::Option<crate::time::Duration>,
+) -> bool {
+    if a.load(crate::sync::atomic::Ordering::Acquire) != expected {
+        return true;
+    }
+    let deadline = match timeout {
+        crate::option::Option::Some(d) => {
+            crate::option::Option::Some(crate::time::Instant::now() + d)
+        }
+        crate::option::Option::None => crate::option::Option::None,
+    };
+    loop {
+        let ms = match deadline {
+            crate::option::Option::Some(dl) => {
+                let now = crate::time::Instant::now();
+                if now >= dl {
+                    return a.load(crate::sync::atomic::Ordering::Acquire) != expected;
+                }
+                let rem = dl.duration_since(now).as_millis();
+                if rem > 2147483647 {
+                    2147483647
+                } else {
+                    rem as i64
+                }
+            }
+            crate::option::Option::None => -1,
+        };
+        js_idle(ms);
+        crate::js::handle_events();
+        if a.load(crate::sync::atomic::Ordering::Acquire) != expected {
+            return true;
+        }
+    }
+}
+
+#[cfg(target_os = "js")]
+pub fn futex_wake(_a: &crate::sync::atomic::AtomicU32) -> bool {
+    false
+}
+
+#[cfg(target_os = "js")]
+pub fn futex_wake_all(_a: &crate::sync::atomic::AtomicU32) {}
+
 // --- Errors ------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
@@ -688,8 +855,21 @@ pub fn last_errno() -> i32 {
     errno()
 }
 
+#[cfg(target_os = "js")]
+pub fn last_errno() -> i32 {
+    0
+}
+
+#[cfg(target_os = "js")]
+pub fn error_string(code: i32) -> crate::string::String {
+    `os error ${code}`.to_string()
+}
+
+#[cfg(target_os = "js")]
+const ERRNO_KINDS: [(i32, u8); 0] = [];
+
 /// The C library's message for error code (strerror_r).
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub fn error_string(code: i32) -> crate::string::String {
     let mut buf = [0u8; 256];
     let r = unsafe { strerror_r(code, &mut buf as *mut [u8; 256] as *mut u8, 256) } as usize;
@@ -911,14 +1091,18 @@ pub fn error_string(code: i32) -> crate::string::String {
 
 // Each platform's module has the same functions; descriptors and handles
 // are i64 (-1: none).
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 mod unix;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
 pub use self::unix::*;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 pub use self::windows::*;
+#[cfg(target_os = "js")]
+mod js;
+#[cfg(target_os = "js")]
+pub use self::js::*;
 mod poller;
 pub use self::poller::{Event, Poller};
 use crate::{

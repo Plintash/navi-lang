@@ -9,6 +9,8 @@ pub(crate) mod timer;
 
 pub(crate) use self::executor::runtime as executor_runtime;
 pub use self::executor::{AbortHandle, Id, JoinError, JoinHandle};
+#[cfg(target_os = "js")]
+pub(crate) use self::executor::{next_timer_ms, step_js};
 use crate::{
     fmt,
     marker::{Send, Sync, Unpin},
@@ -326,11 +328,26 @@ impl Wake for ThreadWaker {
     }
 }
 
+#[cfg(target_os = "js")]
+struct JsWaker(crate::sync::atomic::AtomicBool);
+
+#[cfg(target_os = "js")]
+impl Wake for JsWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, crate::sync::atomic::Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, crate::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Runs fut to completion on the current thread: polls it, and parks the
 /// thread while it is pending until its waker is woken (spawned tasks,
 /// timers and I/O run on the runtime's workers meanwhile). Panics on one
 /// of the workers (it would hold the worker: await the future instead), as
 /// tokio's.
+#[cfg(not(target_os = "js"))]
 pub fn block_on<F: crate::future::Future>(fut: F) -> F::Output {
     if executor::on_worker() {
         crate::panic::panic(
@@ -347,6 +364,29 @@ pub fn block_on<F: crate::future::Future>(fut: F) -> F::Output {
             Poll::Ready(v) => return v,
             Poll::Pending => crate::thread::park(),
         }
+    }
+}
+
+#[cfg(target_os = "js")]
+pub fn block_on<F: crate::future::Future>(fut: F) -> F::Output {
+    let mut fut = fut;
+    let mut fut = unsafe { crate::pin::Pin::new_unchecked(&mut fut) };
+    let flag = Arc::new(JsWaker(crate::sync::atomic::AtomicBool::new(false)));
+    let waker = Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        flag.0.store(false, crate::sync::atomic::Ordering::Release);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => {}
+        }
+        let ran = executor::step_js();
+        if flag.0.load(crate::sync::atomic::Ordering::Acquire) || ran {
+            continue;
+        }
+        let ms = executor::next_timer_ms();
+        crate::sys::js_idle(ms);
+        crate::js::handle_events();
     }
 }
 

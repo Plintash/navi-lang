@@ -104,7 +104,7 @@ pub struct System;
 // The alignment malloc gives (as Rust's MIN_ALIGN on 64-bit targets).
 const MIN_ALIGN: usize = 16;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 extern "C" {
     #[link_name = "malloc"]
     fn c_malloc(n: usize) -> *mut u8;
@@ -118,7 +118,7 @@ extern "C" {
     fn c_posix_memalign(out: *mut *mut u8, align: usize, n: usize) -> i32;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 unsafe impl GlobalAlloc for System {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.align <= MIN_ALIGN && layout.align <= layout.size {
@@ -205,6 +205,131 @@ unsafe impl GlobalAlloc for System {
             layout.align
         };
         c_aligned_realloc(ptr, new_size, align)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "navi")]
+extern "C" {
+    #[link_name = "grow"]
+    fn wasm_grow(pages: i32) -> i32;
+}
+
+// Single-threaded power-of-two segregated free-list allocator for wasm32,
+// backed by linear memory pages from navi::grow.
+#[cfg(target_arch = "wasm32")]
+const WASM_CLASSES: usize = 13; // 16 ..= 65536
+#[cfg(target_arch = "wasm32")]
+static mut WASM_FREE: [usize; 13] = [0; 13];
+#[cfg(target_arch = "wasm32")]
+static mut WASM_BIG_FREE: usize = 0; // linked list: [0]=size, [8]=next
+#[cfg(target_arch = "wasm32")]
+static mut WASM_BUMP: usize = 0;
+#[cfg(target_arch = "wasm32")]
+static mut WASM_END: usize = 0;
+
+#[cfg(target_arch = "wasm32")]
+fn wasm_class(need: usize) -> usize {
+    let mut cls = 0;
+    let mut sz = 16;
+    while cls + 1 < WASM_CLASSES && sz < need {
+        sz = sz << 1;
+        cls += 1;
+    }
+    cls
+}
+
+#[cfg(target_arch = "wasm32")]
+unsafe fn wasm_carve(size: usize, align: usize) -> *mut u8 {
+    let a = if align < 16 { 16 } else { align };
+    let mut cur = (WASM_BUMP + a - 1) & !(a - 1);
+    if cur + size > WASM_END {
+        let total = size + a;
+        let pages = ((total + 65535) / 65536) as i32;
+        let old = wasm_grow(pages);
+        if old < 0 {
+            return crate::ptr::null_mut();
+        }
+        let base = (old as usize) * 65536;
+        let end = base + (pages as usize) * 65536;
+        if base == WASM_END && WASM_END != 0 {
+            WASM_END = end;
+        } else {
+            WASM_BUMP = base;
+            WASM_END = end;
+        }
+        cur = (WASM_BUMP + a - 1) & !(a - 1);
+    }
+    WASM_BUMP = cur + size;
+    cur as *mut u8
+}
+
+#[cfg(target_arch = "wasm32")]
+unsafe impl GlobalAlloc for System {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let mut need = if layout.size > layout.align {
+            layout.size
+        } else {
+            layout.align
+        };
+        if need < 16 {
+            need = 16;
+        }
+        if need <= 65536 {
+            let cls = wasm_class(need);
+            let head = WASM_FREE[cls];
+            if head != 0 {
+                WASM_FREE[cls] = *(head as *const usize);
+                return head as *mut u8;
+            }
+            let sz = 16usize << cls;
+            return wasm_carve(sz, sz);
+        }
+        // Large allocation (> 64 KiB): first-fit search in WASM_BIG_FREE.
+        let align = if layout.align < 16 { 16 } else { layout.align };
+        let sz = (layout.size + 15) & !15;
+        let mut prev: usize = 0;
+        let mut cur = WASM_BIG_FREE;
+        while cur != 0 {
+            let csz = *(cur as *const usize);
+            let next = *((cur + 8) as *const usize);
+            if csz >= sz && (cur & (align - 1)) == 0 {
+                if prev == 0 {
+                    WASM_BIG_FREE = next;
+                } else {
+                    *((prev + 8) as *mut usize) = next;
+                }
+                return cur as *mut u8;
+            }
+            prev = cur;
+            cur = next;
+        }
+        wasm_carve(sz, align)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
+        let mut need = if layout.size > layout.align {
+            layout.size
+        } else {
+            layout.align
+        };
+        if need < 16 {
+            need = 16;
+        }
+        let p = ptr as usize;
+        if need <= 65536 {
+            let cls = wasm_class(need);
+            *(p as *mut usize) = WASM_FREE[cls];
+            WASM_FREE[cls] = p;
+            return;
+        }
+        let sz = (layout.size + 15) & !15;
+        *(p as *mut usize) = sz;
+        *((p + 8) as *mut usize) = WASM_BIG_FREE;
+        WASM_BIG_FREE = p;
     }
 }
 

@@ -597,6 +597,16 @@ impl Client {
 
     // One request and its response head, bounded by `deadline` (which then
     // bounds reading the response body as well).
+    #[cfg(target_os = "js")]
+    async fn send_once(
+        &self,
+        req: &mut Request,
+        deadline: Option<Instant>,
+    ) -> Result<Response, Error> {
+        super::fetch::round_trip(req, &self.inner.headers, deadline).await
+    }
+
+    #[cfg(not(target_os = "js"))]
     async fn send_once(
         &self,
         req: &mut Request,

@@ -1,11 +1,18 @@
-// std::js in a browser (docs/wasm.md): values, calls, exceptions, and Funcs
-// JS calls from a call to JS (nested) and while the program waits.
-use std::js::{self, Func, Type, Value};
+// std::js in a browser (docs/wasm.md): values, calls, exceptions, Funcs
+// (nested and while waiting), and async Promises / timers.
+use std::js::{self, Func, Promise, Type, Value};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 #[test]
 fn values_and_calls() {
     let g = js::global();
-    assert_eq(g.get("Math").call("max", &[Value::from(3), Value::from(7)]).int(), 7);
+    assert_eq(
+        g.get("Math")
+            .call("max", &[Value::from(3), Value::from(7)])
+            .int(),
+        7,
+    );
     let arr = g.get("Array").new(&[]);
     arr.call("push", &[Value::from("a"), Value::from("b")]);
     assert_eq(arr.length(), 2);
@@ -27,24 +34,30 @@ fn values_and_calls() {
 #[test]
 fn exceptions_panic() {
     let r = std::panic::catch_unwind(|| {
-        js::global().get("JSON").call("parse", &[Value::from("{bad")])
+        js::global()
+            .get("JSON")
+            .call("parse", &[Value::from("{bad")])
     });
     assert(r.is_err());
 }
 
 #[test]
 fn nested_callbacks() {
-    let seen = Vec::new();
-    let f = Func::new(|_this: Value, args: Vec<Value>| -> Value {
-        let mut s = seen;
-        s.push(args[0].int());
+    let seen: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let f = Func::new(move |_this: Value, args: Vec<Value>| -> Value {
+        s.lock().unwrap().push(args[0].int());
         Value::undefined()
     });
-    let nums = js::global().get("Array").call("of", &[Value::from(1), Value::from(2), Value::from(3)]);
+    let nums = js::global()
+        .get("Array")
+        .call("of", &[Value::from(1), Value::from(2), Value::from(3)]);
     nums.call("forEach", &[f.value()]);
-    assert_eq(seen, [1, 2, 3]);
+    assert_eq(seen.lock().unwrap().as_slice(), &[1, 2, 3][..]);
     let dbl = Func::new(|_t: Value, a: Vec<Value>| -> Value { Value::from(a[0].int() * 2) });
-    let joined = nums.call("map", &[dbl.value()]).call("join", &[Value::from(",")]);
+    let joined = nums
+        .call("map", &[dbl.value()])
+        .call("join", &[Value::from(",")]);
     assert_eq(joined.string(), "2,4,6");
     f.release();
     dbl.release();
@@ -52,8 +65,8 @@ fn nested_callbacks() {
 
 #[test]
 fn callback_while_waiting() {
-    let (tx, rx) = std::sync::mpmc::sync_channel::<i64>(1);
-    let t = Func::new(|_t: Value, a: Vec<Value>| -> Value {
+    let (tx, rx) = mpsc::sync_channel::<i64>(1);
+    let t = Func::new(move |_t: Value, a: Vec<Value>| -> Value {
         tx.send(a[0].int()).unwrap();
         Value::undefined()
     });
@@ -62,34 +75,23 @@ fn callback_while_waiting() {
     t.release();
 }
 
-// A Func that blocks when JS calls it (from a timer): JS gets an Error
-// saying where, and another G runs the Funcs after it (docs/effects.md).
 #[test]
-fn blocking_func() {
-    let (tx, rx) = std::sync::mpmc::sync_channel::<String>(1);
-    let report = Func::new(|_t: Value, a: Vec<Value>| -> Value {
-        tx.send(a[0].string()).unwrap();
-        Value::undefined()
+fn async_promise_and_timers() {
+    let sum = std::task::block_on(async {
+        let h1 = std::task::spawn(async {
+            std::time::sleep(Duration::from_millis(10)).await;
+            20i32
+        });
+        let p_val = js::global()
+            .get("Function")
+            .new(&[Value::from("return new Promise((r) => setTimeout(() => r(22), 10));")])
+            .invoke(&[]);
+        let p: Promise<i32> = js::FromJs::from_js(p_val).unwrap();
+        let a = h1.await.unwrap();
+        let b = p.await.unwrap();
+        a + b
     });
-    let nap = Func::new(|_t: Value, _a: Vec<Value>| -> Value {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        Value::undefined()
-    });
-    let run = js::global().get("Function").new(&[
-        Value::from("f"),
-        Value::from("r"),
-        Value::from("setTimeout(() => { try { f(); r('returned'); } catch (e) { r(e.message); } }, 0);"),
-    ]);
-    run.invoke(&[nap.value(), report.value()]);
-    let m = rx.recv().unwrap();
-    assert_msg(
-        m.starts_with("a Func blocked (sleeping) in a call from JS:\nstd::thread::sleep()\n\t"),
-        m,
-    );
-    run.invoke(&[nap.value(), report.value()]);
-    assert(rx.recv().unwrap().starts_with("a Func blocked"));
-    report.release();
-    nap.release();
+    assert_eq(sum, 42);
 }
 
 #[test]

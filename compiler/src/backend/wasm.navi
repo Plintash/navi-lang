@@ -930,7 +930,10 @@ impl Machine for Wasm {
     }
 
     fn entry_args(&mut self) {
-        self.err = "wasm: no C entry".to_string();
+        self.load_sym(lm::V1, &"_navi_argc".to_string());
+        self.store(8, lm::V1, lm::SP, 0);
+        self.load_sym(lm::V1, &"_navi_argv".to_string());
+        self.store(8, lm::V1, lm::SP, 8);
     }
 
     fn mov_imm(&mut self, x: lm::Reg, v: i64) {
@@ -1421,8 +1424,19 @@ impl Machine for Wasm {
     fn call(&mut self, sym: &String) {
         self.call_sym(sym);
     }
-    fn jump_sym(&mut self, _sym: &String) {
-        panic("wasm: no jump to a symbol");
+    fn jump_sym(&mut self, sym: &String) {
+        self.op(0x41); // i32.const the entry block
+        self.reloc(obj::WASM_CALL, sym, 5, 0);
+        self.op(0x10); // call the target function
+        let c = &mut self.b().code;
+        let at = c.len();
+        let mut i = 0;
+        while i < 5 {
+            c.push(0x80);
+            i += 1;
+        }
+        c[at + 4] = 0;
+        self.op(0x0f); // return its status directly
     }
 
     fn call_reg(&mut self, x: lm::Reg) {
@@ -1661,6 +1675,35 @@ impl RtRoutines for Wasm {
         self.mem(0x29, og);
         self.gset(G_G);
         self.i64c(0);
+        self.gset(G_REASON);
+        self.return1();
+    }
+
+    // [SP] = pc, [SP + 8] = fp, [SP + 16] = sp: unwinds to the run loop,
+    // which continues at pc with that frame and stack pointer.
+    fn unw_jump(&mut self) {
+        self.gload(G_SP, 0);
+        self.gset(G_TARGET);
+        self.gload(G_SP, 8);
+        self.gset(G_FP);
+        self.gload(G_SP, 16);
+        self.gset(G_SP);
+        self.i64c(0);
+        self.gset(G_REASON);
+        self.return1();
+    }
+
+    // _navi_idle([SP] = milliseconds): back to JS until resume().
+    fn idle(&mut self) {
+        self.gload(G_SP, 0);
+        self.gset(G_WAIT);
+        self.gget(G_SP);
+        self.gset(G_IDLE_SP);
+        self.gget(G_FP);
+        self.gset(G_IDLE_FP);
+        self.gget(G_RA);
+        self.gset(G_IDLE_PC);
+        self.i64c(1);
         self.gset(G_REASON);
         self.return1();
     }

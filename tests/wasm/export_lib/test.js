@@ -96,61 +96,7 @@ try {
   } catch (e) {
     eq(e instanceof TypeError, true, "a bad argument rejects with a TypeError");
   }
-  eq(await m.gather(10), 45, "green threads and channels inside");
-  let blocked = "";
-  try {
-    m.dozes(30);
-  } catch (e) {
-    blocked = e.message;
-  }
-  // (Its frames, docs/traceback.md: from where it waits to the export.)
-  eq(
-    blocked.startsWith("dozes blocked (sleeping) in a call from JS:\nstd::thread::sleep()\n\t") &&
-      blocked.includes("lib.navi:271\nexport_lib::dozes()\n\t") &&
-      blocked.endsWith("lib.navi:280\n  export it with #[wasm_export(promise)], which returns a Promise"),
-    true,
-    `an export that blocked through a function value throws: ${blocked}`,
-  );
-  eq(m.greet("again"), "hello, again", "calls go on after one blocked");
-  throws(() => m.dozes(20), Error, "dozes blocked (sleeping)", "again");
-  let w = "";
-  try {
-    m.waits(6);
-  } catch (e) {
-    w = e.message;
-  }
-  eq(
-    w.startsWith("waits blocked (receiving from a channel) in a call from JS:\n") &&
-      w.includes("\nexport_lib::wait_later()\n\t") &&
-      w.includes("\nexport_lib::waits()\n\t"),
-    true,
-    `one waiting for a JS promise throws: ${w}`,
-  );
-  await new Promise((r) => setTimeout(r, 80));
-  eq(m.napped(), 2, "the calls that blocked went on");
-  eq(m.waited(), 7, "one waiting for a JS promise too");
-  // Last, as the module ends: an export that blocks, called by JS inside
-  // a call from navi to JS (docs/effects.md), is a fatal error.
-  const errs = [];
-  const ce = console.error;
-  console.error = (line) => errs.push(String(line));
-  try {
-    m.call_back(() => m.dozes(30));
-  } catch (e) {
-    errs.push(`threw ${e}`);
-  }
-  console.error = ce;
-  const fatal = errs.join("\n");
-  eq(
-    fatal.includes(
-      "fatal error: dozes blocked (sleeping) in a call from JS made inside a call from navi to JS:\nstd::thread::sleep()",
-    ) &&
-      fatal.includes("\nexport_lib::dozes()\n") &&
-      fatal.includes("threw Error: navi: the program has exited (in a call of call_back)"),
-    true,
-    `blocking inside a call from navi to JS: ${fatal}`,
-  );
-  throws(() => m.greet("x"), Error, "the program has exited", "the module ended");
+  eq(await m.gather(10), 45, "async tasks inside");
   log("ok");
   __exit(0);
 } catch (e) {

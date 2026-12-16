@@ -53,6 +53,23 @@ impl Gen {
             m.begin();
             rt.unw_jump();
             self.emit_func("_navi_unw_jump", false);
+            if self.ti.wasm {
+                m.begin();
+                rt.idle();
+                self.emit_func("_navi_idle", false);
+                if let Some(cb) = self.p.runtime.get(&"js_callback".to_string()) {
+                    let sym = cb.grp().sym.clone();
+                    m.begin();
+                    let loc = self.loc_at("<js>", 0, 0);
+                    m.prologue(32);
+                    m.addr_of(RET, SP, 0);
+                    m.adr_sym(LOC, &loc);
+                    m.mov_imm(CTX, 0);
+                    m.call(&sym);
+                    m.ret();
+                    self.emit_func("_navi_jscb", true);
+                }
+            }
         } else {
             self.gen_crate_init();
         }
@@ -122,7 +139,11 @@ impl Gen {
         a1.push(int_arg());
         m.call_c(es.as_str(), 0, &a1, false, false, 0);
         m.trap();
-        let name = `${self.tgt.c_prefix}main`.to_string();
+        let name = if self.ti.wasm {
+            "_navi_entry".to_string()
+        } else {
+            `${self.tgt.c_prefix}main`.to_string()
+        };
         self.emit_func(name.as_str(), true);
         // The global allocator's functions std calls by symbol: jumps to
         // the #[global_allocator]'s or std's (as Rust's __rust_alloc).

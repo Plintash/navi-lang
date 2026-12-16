@@ -399,6 +399,7 @@ where
 }
 
 /// Runs f on the blocking pool: its handle (it cannot be aborted).
+#[cfg(not(target_os = "js"))]
 pub(crate) fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
@@ -415,6 +416,27 @@ where
             Err(p) => Err(JoinError { id, panic: Some(p) }),
         });
     }));
+    JoinHandle {
+        join,
+        task: None,
+        id,
+    }
+}
+
+#[cfg(target_os = "js")]
+pub(crate) fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let rt = runtime();
+    let id = rt.ids.fetch_add(1, Ordering::Relaxed);
+    let join = Arc::new(JoinState::new());
+    let r = crate::panic::catch_unwind(AssertUnwindSafe(f));
+    join.complete(match r {
+        Ok(v) => Ok(v),
+        Err(p) => Err(JoinError { id, panic: Some(p) }),
+    });
     JoinHandle {
         join,
         task: None,
@@ -471,6 +493,7 @@ const LIFO_LIMIT: usize = 3;
 const FAIRNESS: usize = 61;
 
 /// The runtime (made, and its workers started, on first use).
+#[cfg(not(target_os = "js"))]
 pub(crate) fn runtime() -> &'static Runtime {
     let rt = RUNTIME.get_or_init(Runtime::new);
     if !STARTED.load(Ordering::Acquire) && !STARTED.swap(true, Ordering::AcqRel) {
@@ -487,6 +510,56 @@ pub(crate) fn runtime() -> &'static Runtime {
         }
     }
     rt
+}
+
+/// On js-wasm32 (single-threaded): no worker threads; block_on and
+/// std::js::lib_main drive ready tasks and timers directly via step_js.
+#[cfg(target_os = "js")]
+pub(crate) fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(Runtime::new)
+}
+
+#[cfg(target_os = "js")]
+pub(crate) fn step_js() -> bool {
+    let rt = runtime();
+    rt.fire_timers();
+    let mut ran = false;
+    let mut k = 0;
+    while k < 64 {
+        let next = if let Some(t) = LIFO.take() {
+            Some(t)
+        } else if let Some(t) = rt.inject.lock().unwrap().pop_front() {
+            Some(t)
+        } else {
+            rt.locals[0].lock().unwrap().pop_front()
+        };
+        match next {
+            Some(t) => {
+                ran = true;
+                run(t);
+                rt.fire_timers();
+            }
+            None => break,
+        }
+        k += 1;
+    }
+    ran
+}
+
+#[cfg(target_os = "js")]
+pub(crate) fn next_timer_ms() -> i64 {
+    let rt = runtime();
+    match rt.timer_timeout() {
+        Some(d) => {
+            let ms = d.as_millis();
+            if ms > 2147483647 {
+                2147483647
+            } else {
+                ms as i64
+            }
+        }
+        None => -1,
+    }
 }
 
 /// Whether this thread is one of the runtime's workers.
@@ -825,7 +898,11 @@ fn run(t: Arc<Task>) {
             {
                 // (After what is queued: it yielded.)
                 let w = WORKER.get();
-                runtime().locals[w - 1].lock().unwrap().push_back(t);
+                if w != 0 {
+                    runtime().locals[w - 1].lock().unwrap().push_back(t);
+                } else {
+                    runtime().inject.lock().unwrap().push_back(t);
+                }
                 return;
             }
         } else if t

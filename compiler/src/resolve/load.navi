@@ -272,6 +272,11 @@ impl Resolver {
         let vis = self.visibility(m, file, base);
         match it {
             Item::Fn(f) => {
+                let orig = if f.is_async {
+                    Item::Fn(alloc_mut((*f).r().clone()))
+                } else {
+                    *it
+                };
                 self.desugar_async_fn(file, *f);
                 let d = self.define(m, file, it, DEF_FN, f.name, &vis, &[VALUE_NS]);
                 // #[derive_macro(Name)]: the derive Name (MACRO_NS); as
@@ -282,7 +287,7 @@ impl Resolver {
                 if let Some(md) = crate::macros::attr_macro_decl(&f.base.attrs) {
                     self.bind(m, file, MACRO_NS, md.name, res_def(d), vis);
                 }
-                self.attr_macros_of(m, file, it);
+                self.attr_macros_of(m, file, &orig);
             }
             Item::Struct(s) => {
                 if s.kind == StructKind::Named {

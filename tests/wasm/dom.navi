@@ -1,6 +1,7 @@
 // The DOM through std::js: elements made and changed, and an event handler
 // (a click, dispatched synchronously: a Func called from a call to JS).
 use std::js::{self, Func, Value};
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn elements_and_events() {
@@ -11,15 +12,15 @@ fn elements_and_events() {
     doc.get("body").call("appendChild", &[p.clone()]);
     let found = doc.call("getElementById", &[Value::from("greeting")]);
     assert_eq(found.get("textContent").string(), "hello");
-    let clicks = Vec::new();
-    let on = Func::new(|_this: Value, args: Vec<Value>| -> Value {
-        let mut c = clicks;
-        c.push(args[0].get("type").string());
+    let clicks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let c = clicks.clone();
+    let on = Func::new(move |_this: Value, args: Vec<Value>| -> Value {
+        c.lock().unwrap().push(args[0].get("type").string());
         Value::undefined()
     });
     p.call("addEventListener", &[Value::from("click"), on.value()]);
     p.call("click", &[]);
     p.call("click", &[]);
-    assert_eq(clicks, ["click", "click"]);
+    assert_eq(clicks.lock().unwrap().as_slice(), &["click".to_string(), "click".to_string()][..]);
     on.release();
 }

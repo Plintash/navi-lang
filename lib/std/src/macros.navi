@@ -2384,6 +2384,7 @@ pub struct FnInfo {
     ret: Option<TypeRef>,
     has_body: bool,
     is_unsafe: bool,
+    is_async: bool,
     // The type of the impl it is in ("" if none).
     owner: String,
 }
@@ -2463,6 +2464,11 @@ impl FnInfo {
     /// Returns `true` if it is an `unsafe fn`.
     pub fn is_unsafe(&self) -> bool {
         self.is_unsafe
+    }
+
+    /// Returns `true` if it is an `async fn`.
+    pub fn is_async(&self) -> bool {
+        self.is_async
     }
 
     /// Returns the path that calls it from code generated in its module:
@@ -3041,6 +3047,11 @@ impl<'a> Dec<'a> {
         let has_body = self.int() != 0;
         let is_unsafe = self.int() != 0;
         let owner = self.str();
+        let is_async = if self.at_close() {
+            false
+        } else {
+            self.int() != 0
+        };
         self.close();
         FnInfo {
             name,
@@ -3053,6 +3064,7 @@ impl<'a> Dec<'a> {
             ret,
             has_body,
             is_unsafe,
+            is_async,
             owner,
         }
     }

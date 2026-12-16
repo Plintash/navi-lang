@@ -296,7 +296,15 @@ impl Builder {
             Some(s) => s,
             None => 2 * 1024 * 1024,
         };
-        match crate::sys::thread_create(stack, thread_start, arg) {
+        #[cfg(target_os = "js")]
+        fn create_thread(_stack: usize, _arg: *mut u8) -> crate::result::Result<usize, i32> {
+            crate::result::Result::Err(0)
+        }
+        #[cfg(not(target_os = "js"))]
+        fn create_thread(stack: usize, arg: *mut u8) -> crate::result::Result<usize, i32> {
+            crate::sys::thread_create(stack, thread_start, arg)
+        }
+        match create_thread(stack, arg) {
             crate::result::Result::Ok(native) => crate::result::Result::Ok(JoinHandle {
                 native,
                 thread,
@@ -326,6 +334,7 @@ struct Start<F, T> {
 
 // The OS thread's start routine: its Local (unwinding stops at this
 // frame), then the body.
+#[cfg(not(target_os = "js"))]
 extern "C" fn thread_start(arg: *mut u8) -> *mut u8 {
     let l = panicking::local();
     l.top = intrinsics::frame_address();

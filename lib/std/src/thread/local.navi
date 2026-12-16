@@ -48,6 +48,7 @@ struct Slot<T: 'static> {
 const DESTROYED: usize = 1;
 
 // The OS's call at a thread's end with its slot (or DESTROYED).
+#[cfg(not(target_os = "js"))]
 extern "C" fn local_dtor(p: *mut u8) {
     if p as usize <= DESTROYED {
         return;
@@ -66,10 +67,20 @@ unsafe fn drop_slot<T: 'static>(p: *mut u8) {
 }
 
 impl<T: 'static> LocalKey<T> {
+    #[cfg(not(target_os = "js"))]
     #[doc(hidden)]
     pub const fn new(init: fn() -> T) -> LocalKey<T> {
         LocalKey {
             key: TlsKey::new_dtor(local_dtor),
+            init,
+        }
+    }
+
+    #[cfg(target_os = "js")]
+    #[doc(hidden)]
+    pub const fn new(init: fn() -> T) -> LocalKey<T> {
+        LocalKey {
+            key: TlsKey::new(0),
             init,
         }
     }

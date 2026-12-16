@@ -176,7 +176,9 @@ fn taken(c: &Option<Capture>) -> Vec<u8> {
     }
 }
 
-// Starts test i (its result k-th) on a thread of its own.
+// Starts test i (its result k-th) on a thread of its own (on js-wasm32,
+// single-threaded, runs it directly on the main thread).
+#[cfg(not(target_os = "js"))]
 fn start(
     k: usize,
     name: &str,
@@ -199,6 +201,23 @@ fn start(
     if let Err(e) = r {
         panic(`failed to start the thread of test ${name}: ${e}`);
     }
+}
+
+#[cfg(target_os = "js")]
+fn start(
+    k: usize,
+    _name: &str,
+    test: fn(),
+    spec: &str,
+    capture: Option<Capture>,
+    done: mpsc::Sender<(usize, Option<String>, Vec<u8>)>,
+) {
+    crate::io::set_output_capture(capture.clone());
+    let r = crate::panic::catch_unwind(test);
+    crate::io::set_output_capture(None);
+    let why = judge(r, spec);
+    let out = taken(&capture);
+    let _ = done.send((k, why, out));
 }
 
 /// Runs the tests (see the module's comment): the exit status, 1 if any
@@ -331,6 +350,17 @@ pub fn test_main(names: &[&str], tests: &[fn()], specs: &[&str]) -> i32 {
 
 // After ns: the tests running and their output so far; exits with 2 (as
 // go test's -test.timeout).
+#[cfg(target_os = "js")]
+fn watchdog(
+    _ns: u64,
+    _names: &[&str],
+    _sel: &Vec<usize>,
+    _caps: &Vec<Option<Capture>>,
+    _running: Arc<Mutex<Vec<bool>>>,
+) {
+}
+
+#[cfg(not(target_os = "js"))]
 fn watchdog(
     ns: u64,
     names: &[&str],

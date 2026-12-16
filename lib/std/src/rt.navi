@@ -68,6 +68,16 @@ pub mod native {
             crate::panic::Location::at(file, line, col),
         )
     }
+
+    /// js-wasm32: runs Funcs and export calls JS invoked from inside a call
+    /// to JS (_navi_jscb).
+    #[cfg(target_os = "js")]
+    pub fn js_callback() {
+        crate::js::handle_events();
+    }
+
+    #[cfg(not(target_os = "js"))]
+    pub fn js_callback() {}
 }
 
 /// What the compiler's builtin impls call by name (comparing strings and
@@ -247,6 +257,7 @@ pub fn slice_from_raw_mut<'a, T>(p: *mut T, n: usize) -> &'a mut [T] {
 
 /// floor (op 0), ceil (1), trunc (2), round (3) or sqrt (4) of x: the C
 /// library's.
+#[cfg(not(target_os = "js"))]
 pub fn float_op(op: u8, x: f64) -> f64 {
     unsafe {
         if op == 0 {
@@ -263,11 +274,46 @@ pub fn float_op(op: u8, x: f64) -> f64 {
     }
 }
 
+#[cfg(target_os = "js")]
+pub fn float_op(op: u8, x: f64) -> f64 {
+    unsafe {
+        if op == 0 {
+            floor(x)
+        } else if op == 1 {
+            ceil(x)
+        } else if op == 2 {
+            trunc(x)
+        } else if op == 3 {
+            let t = trunc(x);
+            let d = x - t;
+            if d >= 0.5 {
+                t + 1.0
+            } else if d <= -0.5 {
+                t - 1.0
+            } else {
+                t
+            }
+        } else {
+            sqrt(x)
+        }
+    }
+}
+
+#[cfg(not(target_os = "js"))]
 extern "C" {
     fn floor(x: f64) -> f64;
     fn ceil(x: f64) -> f64;
     fn trunc(x: f64) -> f64;
     fn round(x: f64) -> f64;
+    fn sqrt(x: f64) -> f64;
+}
+
+#[cfg(target_os = "js")]
+#[link(wasm_import_module = "navi")]
+extern "C" {
+    fn floor(x: f64) -> f64;
+    fn ceil(x: f64) -> f64;
+    fn trunc(x: f64) -> f64;
     fn sqrt(x: f64) -> f64;
 }
 

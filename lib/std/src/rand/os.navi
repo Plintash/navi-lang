@@ -21,6 +21,13 @@ extern "C" {
     fn rand_s(v: *mut u32) -> i32;
 }
 
+#[cfg(target_os = "js")]
+#[link(wasm_import_module = "navi")]
+extern "C" {
+    #[link_name = "random"]
+    fn js_random(buf: u32, n: u32);
+}
+
 /// Fills dest with random bytes from the operating system.
 #[cfg(target_os = "macos")]
 pub fn fill(dest: &mut [u8]) -> Result<(), OsError> {
@@ -116,6 +123,14 @@ pub fn fill(dest: &mut [u8]) -> Result<(), OsError> {
             i += 1;
             k += 1;
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "js")]
+pub fn fill(dest: &mut [u8]) -> Result<(), OsError> {
+    if dest.len() > 0 {
+        unsafe { js_random(dest.as_mut_ptr() as usize as u32, dest.len() as u32) };
     }
     Ok(())
 }

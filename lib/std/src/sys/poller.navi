@@ -891,7 +891,36 @@ impl crate::ops::Drop for Poller {
     }
 }
 
-// (Unix: readiness is edge-triggered, nothing to arm again.)
+#[cfg(target_os = "js")]
+pub struct Poller {}
+
+#[cfg(target_os = "js")]
+impl Poller {
+    pub fn new() -> io::Result<Poller> {
+        Ok(Poller {})
+    }
+
+    pub fn add(&self, _fd: i64, _token: usize, _read: bool, _write: bool) -> io::Result<()> {
+        Err(io::Error::from_static(
+            io::ErrorKind::Unsupported,
+            "polling not supported on js-wasm32",
+        ))
+    }
+
+    pub fn delete(&self, _fd: i64) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn wait(&self, _events: &mut Vec<Event>, _timeout: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn notify(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// (Unix and js: readiness is edge-triggered, nothing to arm again.)
 #[cfg(not(target_os = "windows"))]
 impl Poller {
     /// The driver found fd would block one way (Windows: poll for it again).
