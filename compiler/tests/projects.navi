@@ -536,6 +536,22 @@ fn path_attr_outside_src() {
 #[test]
 fn static_data_readonly_and_smallfn() {
     let root = repo_root();
+    let tmp_sd = TempDir::new("pj-staticdata");
+    let sd_src = read_text(root.join("tests/test/static_data.navi").as_path());
+    let unique = `${sd_src}\n// ${tmp_sd.str()}\n`.to_string();
+    let sd_path = tmp_sd.write("static_data.navi", unique.as_str());
+    let sd_s = to_slash(sd_path.as_path());
+    let res = navi_in(
+        &["test", "--no-run", "-d", "staticdata=", sd_s.as_str()],
+        Some(root.as_path()),
+        &[],
+        None,
+    );
+    check(
+        res.success(),
+        `staticdata= failed:\n${res.combined()}`.to_string(),
+    );
+    let comb = res.combined();
     let cases = [
         ("NAMES", true),
         ("SOME", true),
@@ -545,25 +561,7 @@ fn static_data_readonly_and_smallfn() {
         ("COUNTER", false),
     ];
     for (name, readonly) in cases.iter() {
-        let flag = `staticdata=${*name}`.to_string();
-        let res = navi_in(
-            &[
-                "test",
-                "--no-run",
-                "-d",
-                flag.as_str(),
-                "tests/test/static_data.navi",
-            ],
-            Some(root.as_path()),
-            &[("NAVI_CACHE", "off")],
-            None,
-        );
-        check(
-            res.success(),
-            `staticdata=${*name} failed:\n${res.combined()}`.to_string(),
-        );
         let prefix = `staticdata ${*name}: data`.to_string();
-        let comb = res.combined();
         let line = comb
             .lines()
             .find(|l| l.starts_with(prefix.as_str()) && !l.ends_with("objects"))
