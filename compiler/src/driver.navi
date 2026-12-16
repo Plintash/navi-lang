@@ -27,14 +27,25 @@ fn target_by_id(i: i64) -> &'static str {
 /// The target (an index of target_by_id): --target, else the host.
 static mut TARGET_ID: i64 = -1;
 
+/// Explicit --target argument as written ("" when building for the host).
+static mut TARGET_ARG: String = String::new();
+
 /// --target android-arm64: linux-arm64's code, linked for Android's bionic.
 static mut BIONIC: bool = false;
 
 /// --linker cc: the system linker instead of navi's own.
 static mut LINKER_CC: bool = false;
 
+/// --fast: aggressive optimization for runtime speed (disables integer
+/// overflow checks, widens MIR inlining budgets, runs extra SSA opt passes).
+static mut FAST: bool = false;
+
 pub fn bionic() -> bool {
     BIONIC
+}
+
+pub fn fast() -> bool {
+    FAST
 }
 
 /// Selects the linker (--linker): navi's own or the system's (cc).
@@ -316,6 +327,9 @@ pub(crate) fn crate_specs_text(specs: &Vec<Ref<CrateSpec>>, key: &str) -> String
         target_name()
     };
     let mut out = `target\t${target}\nkey\t${key}\n`.to_string();
+    if FAST {
+        out.push_str("fast\t1\n");
+    }
     for (k, v) in BUILD_VARS.iter() {
         out.push_str(
             `var\t${esc(k.as_str())}\t${esc(v.as_str())}\n`
@@ -417,6 +431,7 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
                 }
             }
             "key" if f.len() == 2 => key = f[1].clone(),
+            "fast" if f.len() == 2 => FAST = f[1] == "1",
             "var" if f.len() == 3 => BUILD_VARS.push((f[1].clone(), f[2].clone())),
             "display-root" if f.len() == 2 => display_root = f[1].clone(),
             "display-dir" if f.len() == 3 => display_dirs.push((f[1].clone(), f[2].clone())),
@@ -1517,7 +1532,7 @@ pub fn native(
 }
 
 // Builds before 0.0.3 had a --release mode.
-const RELEASE_GONE: &str = "navi: there is no --release: navi has one build mode (as Go), with overflow always checked; -s leaves out the debugging information";
+const RELEASE_GONE: &str = "navi: there is no --release: navi optimizes by default with overflow checks; use --fast for aggressive optimization without overflow checks, and -s to strip debug info";
 
 /// What a command builds: a target of a package of the project a directory
 /// is in, its library or one of its programs (docs/packages.md), or one
@@ -1662,7 +1677,7 @@ pub(crate) fn units_bin(
                 tests_specs: tests_specs.clone(),
                 tests_deps: tests_deps.clone(),
                 bin: t.bin,
-                out_dir: util::path_join(p.root.as_str(), "target"),
+                out_dir: project_out_dir(p.root.as_str()),
                 member: Some(*m),
                 rel: relative(p.root.as_str(), m.dir.as_str()),
             }));
@@ -1740,6 +1755,17 @@ fn set_jobs(cmd: &str, jobs: Option<usize>) -> Result<(), i32> {
     }
 }
 
+// Where a project's build outputs go: target/ by default, or target/<target>/
+// when --target was explicitly given (as Cargo).
+fn project_out_dir(root: &str) -> String {
+    let base = util::path_join(root, "target");
+    if TARGET_ARG.len() > 0 {
+        util::path_join(base.as_str(), TARGET_ARG.as_str())
+    } else {
+        base
+    }
+}
+
 fn apply_common(c: &crate::cli::Common) -> Result<(), i32> {
     if c.release {
         eprintln(RELEASE_GONE);
@@ -1750,6 +1776,7 @@ fn apply_common(c: &crate::cli::Common) -> Result<(), i32> {
             eprintln(`navi: unknown target ${t} (${known_targets()})`);
             return Err(2);
         }
+        TARGET_ARG = t.clone();
     }
     if let Some(l) = &c.linker {
         if !set_linker(l.as_str()) {
@@ -1763,6 +1790,9 @@ fn apply_common(c: &crate::cli::Common) -> Result<(), i32> {
     }
     if c.timings {
         TIMINGS = true;
+    }
+    if c.fast {
+        FAST = true;
     }
     Ok(())
 }
@@ -1918,6 +1948,9 @@ fn build_parallel(
     if let Some(l) = &a.common.linker {
         pass.push("--linker".to_string());
         pass.push(l.clone());
+    }
+    if a.common.fast {
+        pass.push("--fast".to_string());
     }
     for v in a.common.var.iter() {
         pass.push("--var".to_string());
@@ -2539,6 +2572,9 @@ pub fn test_command(a: &crate::cli::TestArgs, bench: bool) -> i32 {
     if let Some(l) = &a.common.linker {
         pass.push("--linker".to_string());
         pass.push(l.clone());
+    }
+    if a.common.fast {
+        pass.push("--fast".to_string());
     }
     if let Some(t) = &a.timeout {
         pass.push("--timeout".to_string());

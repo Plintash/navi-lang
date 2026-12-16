@@ -614,3 +614,55 @@ fn static_data_readonly_and_smallfn() {
         );
     }
 }
+
+#[test]
+fn target_subdir_output() {
+    let tmp = TempDir::new("pj-target-dir");
+    let app = tmp.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("navi.toml"), "[package]\nname = \"app\"\n").unwrap();
+    fs::write(app.join("src/main.navi"), "fn main() {}\n").unwrap();
+
+    // Default host build goes to target/app(.exe).
+    let b0 = navi_in(&["build"], Some(app.as_path()), &[], None);
+    check(
+        b0.success(),
+        `default build failed:\n${b0.combined()}`.to_string(),
+    );
+    let default_out = `target/app${exe_ext()}`.to_string();
+    check(
+        app.join(default_out.as_str()).exists(),
+        `expected ${default_out}`.to_string(),
+    );
+
+    // Explicit --target puts output in target/<target>/app(.exe).
+    let b1 = navi_in(
+        &["build", "--target", "linux-x64"],
+        Some(app.as_path()),
+        &[],
+        None,
+    );
+    check(
+        b1.success(),
+        `linux-x64 build failed:\n${b1.combined()}`.to_string(),
+    );
+    check(
+        app.join("target/linux-x64/app").exists(),
+        "expected target/linux-x64/app".to_string(),
+    );
+
+    let b2 = navi_in(
+        &["build", "--target", "windows-x64"],
+        Some(app.as_path()),
+        &[],
+        None,
+    );
+    check(
+        b2.success(),
+        `windows-x64 build failed:\n${b2.combined()}`.to_string(),
+    );
+    check(
+        app.join("target/windows-x64/app.exe").exists(),
+        "expected target/windows-x64/app.exe".to_string(),
+    );
+}
