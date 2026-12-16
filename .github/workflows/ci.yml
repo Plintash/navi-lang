@@ -16,9 +16,8 @@ permissions:
 # On each target, navi is bootstrapped once, natively, from the release in
 # tools/bootstrap-version (tools/bootstrap.sh: stage1, stage2 and stage3,
 # stage2 and stage3 byte for byte the same) and uploaded (navi-TARGET);
-# the target's test jobs download it and run the golden tests in one
-# runtime mode each (tools/ci_tests.sh: a test run takes 10 to 16 minutes
-# on these runners), in parallel. A target's tests wait only for the
+# the target's test jobs download it and run `navi test` on the compiler,
+# language tests, and std doctests. A target's tests wait only for the
 # bootstraps of their runner OS.
 jobs:
   bootstrap-linux:
@@ -111,9 +110,15 @@ jobs:
       - name: Windows compiler (cross-built)
         if: matrix.target == 'linux-x64' && matrix.modes == 'plain'
         run: NAVI_STD=$PWD/lib/std s2/navi build --target windows-x64 -o navi.exe compiler
-      - name: tests (${{ matrix.modes }})
+      - name: compiler tests
         if: matrix.modes != 'determinism'
-        run: NAVI_STD=$PWD/lib/std tools/ci_tests.sh s2/navi ${{ matrix.modes }}
+        run: NAVI_STD=$PWD/lib/std s2/navi test compiler
+      - name: std tests
+        if: matrix.modes != 'determinism'
+        run: NAVI_STD=$PWD/lib/std s2/navi test --timeout 5m tests/test/*.navi
+      - name: std doctests
+        if: matrix.modes != 'determinism'
+        run: NAVI_STD=$PWD/lib/std s2/navi test --doc lib/std
       - name: determinism, std on every target
         if: matrix.modes == 'determinism'
         run: |
@@ -216,8 +221,12 @@ jobs:
         run: |
           printf 'fn main() { println("windows path"); }\n' > "$RUNNER_TEMP/winpath.navi"
           [ "$(NAVI_STD=$(cygpath -m "$PWD/lib/std") ./navi.exe run "$(cygpath -w "$RUNNER_TEMP/winpath.navi")" | tail -1)" = "windows path" ]
-      - name: tests (${{ matrix.modes }})
-        run: NAVI_STD=$(cygpath -m "$PWD/lib/std") tools/ci_tests.sh ./navi.exe ${{ matrix.modes }}
+      - name: compiler tests
+        run: NAVI_STD=$(cygpath -m "$PWD/lib/std") ./navi.exe test compiler
+      - name: std tests
+        run: NAVI_STD=$(cygpath -m "$PWD/lib/std") ./navi.exe test --timeout 5m tests/test/*.navi
+      - name: std doctests
+        run: NAVI_STD=$(cygpath -m "$PWD/lib/std") ./navi.exe test --doc lib/std
       # Crashes: the exception, registers and stack from cdb (addresses
       # are read with a link map: navi build -d linkmap=file ...).
       - name: crash stacks

@@ -1,0 +1,583 @@
+mod common;
+
+use std::fs;
+
+use common::{
+    TempDir, bytes_contains, check, exe_ext, last_non_empty_line, lines, match_diags, navi,
+    navi_in, parse_annotations, parse_diags, read_text, repo_root, run_cmd, run_cmd_merged,
+    sorted_navi_files, to_slash,
+};
+
+#[test]
+fn ui_diagnostics() {
+    let root = repo_root();
+    let tmp = TempDir::new("ui");
+    let files = sorted_navi_files(root.join("tests/ui").as_path());
+    check(
+        files.len() > 0,
+        "expected tests/ui/*.navi files".to_string(),
+    );
+    let mut failures: Vec<String> = Vec::new();
+    for f in files.iter() {
+        let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
+        let out_name = `${stem}${exe_ext()}`.to_string();
+        let out_bin = tmp.join_str(out_name.as_str());
+        let rel = `tests/ui/${stem}.navi`.to_string();
+        let res = navi(&["build", "-o", out_bin.as_str(), rel.as_str()]);
+        let src = read_text(f.as_path());
+        let want = parse_annotations(src.as_str());
+        let got = parse_diags(res.combined().as_str());
+        let want_fail = want.iter().any(|d| d.kind == "ERROR");
+        if want_fail && res.success() {
+            failures.push(`FAIL ${rel} (built)`.to_string());
+        } else if !want_fail && !res.success() {
+            failures.push(`FAIL ${rel} (build):\n${res.combined()}`.to_string());
+        } else if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
+            failures.push(`FAIL ${rel} (diagnostics):\n${diff}`.to_string());
+        }
+    }
+    check(
+        failures.len() == 0,
+        `${failures.len()} ui failures:\n${failures.join("\n")}`.to_string(),
+    );
+}
+
+#[test]
+fn derive_macros() {
+    let root = repo_root();
+    let tmp = TempDir::new("derive");
+    let app_name = `derive-app${exe_ext()}`.to_string();
+    let app_bin = tmp.join_str(app_name.as_str());
+    let app_dir = root.join("tests/derive/app");
+    let build = navi_in(
+        &["build", "-o", app_bin.as_str()],
+        Some(app_dir.as_path()),
+        &[],
+        None,
+    );
+    check(
+        build.success(),
+        `tests/derive/app build failed:\n${build.combined()}`.to_string(),
+    );
+    let run = run_cmd(app_bin.as_str(), &[], Some(app_dir.as_path()), &[], None);
+    check(
+        run.success(),
+        `tests/derive/app run failed (${run.code}):\n${run.combined()}`.to_string(),
+    );
+    let expected = read_text(app_dir.join("expected.out").as_path());
+    assert_eq(run.combined(), expected);
+
+    let bad_name = `derive-bad${exe_ext()}`.to_string();
+    let bad_bin = tmp.join_str(bad_name.as_str());
+    let bad_dir = root.join("tests/derive/bad");
+    let bad = navi_in(
+        &["build", "-o", bad_bin.as_str()],
+        Some(bad_dir.as_path()),
+        &[],
+        None,
+    );
+    check(
+        !bad.success(),
+        "tests/derive/bad unexpectedly built".to_string(),
+    );
+    let src = read_text(bad_dir.join("src/main.navi").as_path());
+    let want = parse_annotations(src.as_str());
+    let got = parse_diags(bad.combined().as_str());
+    if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
+        panic(`tests/derive/bad diagnostics mismatch:\n${diff}`.to_string());
+    }
+}
+
+#[test]
+fn checkstd() {
+    let tmp = TempDir::new("checkstd");
+    let name = `own_check${exe_ext()}`.to_string();
+    let out_bin = tmp.join_str(name.as_str());
+    let res = navi(&[
+        "build",
+        "-d",
+        "checkstd",
+        "-o",
+        out_bin.as_str(),
+        "tests/run/hello.navi",
+    ]);
+    check(
+        res.success(),
+        `checkstd failed:\n${res.combined()}`.to_string(),
+    );
+}
+
+#[test]
+fn run_programs() {
+    let root = repo_root();
+    let tmp = TempDir::new("run");
+    let files = sorted_navi_files(root.join("tests/run").as_path());
+    check(
+        files.len() > 0,
+        "expected tests/run/*.navi files".to_string(),
+    );
+    let mut failures: Vec<String> = Vec::new();
+    for f in files.iter() {
+        let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
+        let rel = `tests/run/${stem}.navi`.to_string();
+        let src = read_text(f.as_path());
+        let mut want_exit: i32 = 0;
+        for line in src.lines() {
+            if let Some(rest) = line.strip_prefix("// exit: ") {
+                want_exit = rest.trim().parse::<i32>().unwrap();
+            }
+        }
+        let exe_name = `${stem}${exe_ext()}`.to_string();
+        let exe = tmp.join_str(exe_name.as_str());
+        let build = navi(&["build", "-o", exe.as_str(), rel.as_str()]);
+        if !build.success() {
+            failures.push(`FAIL ${rel} (build):\n${build.combined()}`.to_string());
+            continue;
+        }
+        let in_rel = `tests/run/${stem}.in`.to_string();
+        let in_path = root.join(in_rel.as_str());
+        let stdin_bytes = if in_path.exists() {
+            Some(fs::read(&in_path).unwrap())
+        } else {
+            None
+        };
+        let run = run_cmd_merged(
+            exe.as_str(),
+            &[],
+            Some(root.as_path()),
+            &[],
+            stdin_bytes.as_deref(),
+        );
+        let out_rel = `tests/run/${stem}.out`.to_string();
+        let want = read_text(root.join(out_rel.as_str()).as_path());
+        if run.code != want_exit {
+            failures.push(
+                `FAIL ${rel} (exit ${run.code}, want ${want_exit}):\n${run.combined()}`.to_string(),
+            );
+        } else if run.combined() != want {
+            failures.push(
+                `FAIL ${rel}:\n--- want ---\n${want}\n--- got ---\n${run.combined()}`.to_string(),
+            );
+        }
+    }
+    check(
+        failures.len() == 0,
+        `${failures.len()} run failures:\n${failures.join("\n")}`.to_string(),
+    );
+}
+
+#[test]
+fn builderr() {
+    let root = repo_root();
+    let tmp = TempDir::new("builderr");
+    let files = sorted_navi_files(root.join("tests/builderr").as_path());
+    check(
+        files.len() > 0,
+        "expected tests/builderr/*.navi files".to_string(),
+    );
+    let mut failures: Vec<String> = Vec::new();
+    for f in files.iter() {
+        let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
+        let rel = `tests/builderr/${stem}.navi`.to_string();
+        let exe_name = `${stem}${exe_ext()}`.to_string();
+        let exe = tmp.join_str(exe_name.as_str());
+        let build = navi(&["build", "-o", exe.as_str(), rel.as_str()]);
+        let out_rel = `tests/builderr/${stem}.out`.to_string();
+        let want = read_text(root.join(out_rel.as_str()).as_path());
+        if build.success() {
+            failures.push(`FAIL ${rel} (built unexpectedly)`.to_string());
+        } else if build.combined() != want {
+            failures.push(
+                `FAIL ${rel}:\n--- want ---\n${want}\n--- got ---\n${build.combined()}`.to_string(),
+            );
+        }
+    }
+    check(
+        failures.len() == 0,
+        `${failures.len()} builderr failures:\n${failures.join("\n")}`.to_string(),
+    );
+}
+
+#[test]
+fn panic_abort() {
+    let root = repo_root();
+    let abort_dir = root.join("tests/abort");
+    let res = navi_in(&["run"], Some(abort_dir.as_path()), &[], None);
+    check(
+        res.code != 0 && res.code != 101,
+        `tests/abort unexpected exit ${res.code}:\n${res.combined()}`.to_string(),
+    );
+    let mut filtered = String::new();
+    for line in res.combined().lines() {
+        if !line.starts_with("navi: ") {
+            filtered.push_str(line);
+            filtered.push('\n');
+        }
+    }
+    let want = read_text(abort_dir.join("want.out").as_path());
+    assert_eq(filtered, want);
+}
+
+#[test]
+fn test_harness() {
+    let root = repo_root();
+    let res = navi(&["test", "tests/harness/harness.navi"]);
+    assert_eq(res.code, 1);
+    let mut filtered = String::new();
+    for line in res.stdout.lines() {
+        if !line.contains(" panicked at ") {
+            filtered.push_str(line);
+            filtered.push('\n');
+        }
+    }
+    let want = read_text(root.join("tests/harness/expected.out").as_path());
+    assert_eq(filtered.trim_end(), want.trim_end());
+}
+
+#[test]
+fn panic_in_c_callback() {
+    let tmp = TempDir::new("cbpanic");
+    let src = lines(&[
+        "struct Guard(&'static str);",
+        "impl Drop for Guard {",
+        "    fn drop(&mut self) { println(self.0); }",
+        "}",
+        "extern \"C\" {",
+        "    fn qsort(base: *mut u8, n: usize, size: usize, cmp: extern \"C\" fn(*const u8, *const u8) -> i32);",
+        "}",
+        "extern \"C\" fn cmp(a: *const u8, b: *const u8) -> i32 {",
+        "    let _g = Guard(\"callback drop\");",
+        "    if unsafe { *(a as *const i32) } == 3 { panic(\"boom in callback\"); }",
+        "    0",
+        "}",
+        "fn main() {",
+        "    let _g = Guard(\"main drop\");",
+        "    let mut v = [5i32, 3, 1, 4];",
+        "    unsafe { qsort(&mut v as *mut [i32; 4] as *mut u8, 4, 4, cmp); }",
+        "    println(\"after\");",
+        "}",
+    ]);
+    tmp.write("main.navi", src.as_str());
+    let res = navi_in(&["run", "main.navi"], Some(tmp.path()), &[], None);
+    let out = res.combined();
+    assert_eq(res.code, 101);
+    check(
+        out.contains("boom in callback"),
+        `missing panic msg: ${out}`.to_string(),
+    );
+    check(
+        !out.contains("main drop"),
+        `unwound past C frame: ${out}`.to_string(),
+    );
+    check(
+        !out.contains("after"),
+        `returned after panic: ${out}`.to_string(),
+    );
+}
+
+#[test]
+fn log_target_module_path() {
+    let tmp = TempDir::new("logdir");
+    let d = tmp.mkdir("not-the-name");
+    tmp.write("not-the-name/navi.toml", "[package]\nname = \"app\"\n");
+    let main_src = lines(&[
+        "mod net;",
+        "use std::log::{self, LevelFilter, Log, Metadata, Record};",
+        "struct P;",
+        "static LOGGER: P = P;",
+        "impl Log for P {",
+        "    fn enabled(&self, m: &Metadata<'_>) -> bool { true }",
+        "    fn log(&self, r: &Record<'_>) { println(r.target()); }",
+        "    fn flush(&self) {}",
+        "}",
+        "fn main() { log::set_logger(&LOGGER).unwrap(); log::set_max_level(LevelFilter::Trace); log::info(\"a\"); net::go(); }",
+    ]);
+    tmp.write("not-the-name/src/main.navi", main_src.as_str());
+    tmp.write(
+        "not-the-name/src/net/mod.navi",
+        "pub fn go() { std::log::info(\"b\"); }\n",
+    );
+    let res = navi_in(&["run"], Some(d.as_path()), &[], None);
+    check(
+        res.success(),
+        `log target run failed:\n${res.combined()}`.to_string(),
+    );
+    assert_eq(res.stdout, "app\napp::net\n");
+}
+
+#[test]
+fn bad_test_signatures() {
+    let tmp = TempDir::new("badtests");
+    let src = lines(&[
+        "#[test]",
+        "fn takes_arg(x: i32) {}",
+        "#[test]",
+        "fn returns() -> i32 { 1 }",
+        "#[test]",
+        "#[should_panic(wrong)]",
+        "fn bad_panic() {}",
+        "#[test]",
+        "#[ignore(why)]",
+        "fn bad_ignore() {}",
+    ]);
+    tmp.write("t.navi", src.as_str());
+    let res = navi_in(&["test", "--no-run", "t.navi"], Some(tmp.path()), &[], None);
+    let out = res.combined();
+    let mut hits = 0;
+    for line in out.lines() {
+        if line.starts_with("t.navi:2:4: ")
+            || line.starts_with("t.navi:4:4: ")
+            || line.starts_with("t.navi:7:4: ")
+            || line.starts_with("t.navi:10:4: ")
+        {
+            hits += 1;
+        }
+    }
+    assert_eq(hits, 4);
+}
+
+#[test]
+fn long_function_branches() {
+    let tmp = TempDir::new("longfn");
+    let mut src = String::from(
+        "fn big(n: i64) -> i64 {\n    let mut s: i64 = 0;\n    let mut i: i64 = 0;\n    while i < n {\n",
+    );
+    let mut k = 0;
+    while k < 4000 {
+        let ln = `        if i % ${k + 2} == ${k % 7} { s += ${k}; }\n`.to_string();
+        src.push_str(ln.as_str());
+        k += 1;
+    }
+    src.push_str("        i += 1;\n    }\n    s\n}\nfn main() { println(`${big(3)}`); }\n");
+    tmp.write("main.navi", src.as_str());
+    let res = navi_in(&["run", "main.navi"], Some(tmp.path()), &[], None);
+    check(
+        res.success(),
+        `longfn failed:\n${res.combined()}`.to_string(),
+    );
+    assert_eq(last_non_empty_line(res.stdout.as_str()), "3431142");
+}
+
+#[test]
+fn warm_cold_std_determinism() {
+    let tmp = TempDir::new("warmcold");
+    tmp.mkdir("a");
+    tmp.mkdir("b");
+    tmp.mkdir("c");
+    let src = lines(&[
+        "#[derive(Clone, Debug, PartialEq)]",
+        "struct P { a: Vec<i32>, b: Option<String> }",
+        "fn main() {",
+        "    let p = P { a: Vec::from([1]), b: Some(\"x\".to_string()) };",
+        "    println(`${p.clone() == p} ${p:?} ${Some(3).clone():?}`);",
+        "}",
+    ]);
+    tmp.write("m.navi", src.as_str());
+    let m = tmp.join_str("m.navi");
+    let a = tmp.join_str(`a/m${exe_ext()}`.to_string().as_str());
+    let b = tmp.join_str(`b/m${exe_ext()}`.to_string().as_str());
+    let c = tmp.join_str(`c/m${exe_ext()}`.to_string().as_str());
+    let cache = tmp.join_str("cache");
+
+    let r1 = navi_in(
+        &["build", "-o", a.as_str(), m.as_str()],
+        None,
+        &[("NAVI_CACHE", "off")],
+        None,
+    );
+    check(
+        r1.success(),
+        `cold build failed:\n${r1.combined()}`.to_string(),
+    );
+    let r2 = navi_in(
+        &["build", "-o", b.as_str(), m.as_str()],
+        None,
+        &[("NAVI_CACHE", cache.as_str())],
+        None,
+    );
+    check(
+        r2.success(),
+        `warm build failed:\n${r2.combined()}`.to_string(),
+    );
+    let r3 = navi_in(
+        &["build", "-a", "-o", c.as_str(), m.as_str()],
+        None,
+        &[("NAVI_CACHE", cache.as_str())],
+        None,
+    );
+    check(
+        r3.success(),
+        `forced build failed:\n${r3.combined()}`.to_string(),
+    );
+
+    let ba = fs::read(&a).unwrap();
+    let bb = fs::read(&b).unwrap();
+    let bc = fs::read(&c).unwrap();
+    check(ba == bb, "cold and cached binaries differ".to_string());
+    check(ba == bc, "cold and -a binaries differ".to_string());
+}
+
+#[test]
+fn navi_clean() {
+    let tmp = TempDir::new("clean");
+    tmp.write("cache/pkg/dep/f", "x\n");
+    let m = tmp.write("m.navi", "fn main() { println(\"hi\"); }\n");
+    let m_str = to_slash(m.as_path());
+    let out_bin = tmp.join_str(`m${exe_ext()}`.to_string().as_str());
+    let cache_dir = tmp.join("cache");
+    let cache_str = to_slash(cache_dir.as_path());
+    let pkg_dir = tmp.join("cache/pkg");
+    let pkg_str = to_slash(pkg_dir.as_path());
+
+    let b = navi_in(
+        &["build", "-o", out_bin.as_str(), m_str.as_str()],
+        None,
+        &[("NAVI_CACHE", cache_str.as_str())],
+        None,
+    );
+    check(b.success(), `build failed:\n${b.combined()}`.to_string());
+    let n1 = fs::read_dir(&cache_dir).unwrap().count();
+    check(
+        n1 > 2,
+        `expected > 2 entries in cache, got ${n1}`.to_string(),
+    );
+
+    let c1 = navi_in(
+        &["clean", "--cache"],
+        None,
+        &[
+            ("NAVI_CACHE", cache_str.as_str()),
+            ("NAVI_PKG", pkg_str.as_str()),
+        ],
+        None,
+    );
+    check(
+        c1.success(),
+        `clean --cache failed:\n${c1.combined()}`.to_string(),
+    );
+    let mut left: Vec<String> = Vec::new();
+    for e in fs::read_dir(&cache_dir).unwrap() {
+        left.push(e.unwrap().file_name().to_string_lossy().into_owned());
+    }
+    assert_eq(left, Vec::from(["pkg".to_string()]));
+
+    let c2 = navi_in(
+        &["clean", "--pkg"],
+        None,
+        &[
+            ("NAVI_CACHE", cache_str.as_str()),
+            ("NAVI_PKG", pkg_str.as_str()),
+        ],
+        None,
+    );
+    check(
+        c2.success(),
+        `clean --pkg failed:\n${c2.combined()}`.to_string(),
+    );
+    check(!pkg_dir.exists(), "cache/pkg should be removed".to_string());
+
+    let c3 = navi(&["clean"]);
+    assert_eq(c3.code, 2);
+}
+
+#[test]
+fn mircheck_compiler() {
+    let root = repo_root();
+    let tmp = TempDir::new("mircheck");
+    let cache = tmp.join_str("cache");
+    let out_bin = tmp.join_str(`navi${exe_ext()}`.to_string().as_str());
+    let res = navi_in(
+        &[
+            "build",
+            "-d",
+            "mircheck",
+            "-o",
+            out_bin.as_str(),
+            "compiler",
+        ],
+        Some(root.as_path()),
+        &[("NAVI_CACHE", cache.as_str())],
+        None,
+    );
+    check(
+        res.success(),
+        `mircheck build failed:\n${res.combined()}`.to_string(),
+    );
+    let mut count = 0;
+    let mut bad: Vec<String> = Vec::new();
+    for line in res.combined().lines() {
+        if line.starts_with("mircheck:") {
+            count += 1;
+            if !line.ends_with(", 0 problems") {
+                bad.push(line.to_string());
+            }
+        }
+    }
+    check(count > 0, "expected mircheck: summary lines".to_string());
+    check(
+        bad.len() == 0,
+        `mircheck problems:\n${bad.join("\n")}`.to_string(),
+    );
+}
+
+#[test]
+fn dyn_unused_method_stripped() {
+    let tmp = TempDir::new("dyn");
+    let src = lines(&[
+        "trait T { fn used(&self) -> i32; fn unused(&self) -> String; }",
+        "struct S;",
+        "impl T for S {",
+        "    fn used(&self) -> i32 { 42 }",
+        "    fn unused(&self) -> String { \"navi-unused-dyn-method\".to_string() }",
+        "}",
+        "fn main() {",
+        "    let t: &dyn T = &S;",
+        "    println(`${t.used()}`);",
+        "}",
+    ]);
+    tmp.write("d.navi", src.as_str());
+    let d_bin = `d${exe_ext()}`.to_string();
+    let dk_bin = `dk${exe_ext()}`.to_string();
+    let b1 = navi_in(
+        &["build", "-o", d_bin.as_str(), "d.navi"],
+        Some(tmp.path()),
+        &[],
+        None,
+    );
+    check(
+        b1.success(),
+        `stripped build failed:\n${b1.combined()}`.to_string(),
+    );
+    let b2 = navi_in(
+        &["build", "-d", "nostrip", "-o", dk_bin.as_str(), "d.navi"],
+        Some(tmp.path()),
+        &[],
+        None,
+    );
+    check(
+        b2.success(),
+        `nostrip build failed:\n${b2.combined()}`.to_string(),
+    );
+
+    let run = run_cmd(
+        tmp.join_str(d_bin.as_str()).as_str(),
+        &[],
+        Some(tmp.path()),
+        &[],
+        None,
+    );
+    check(run.success(), `run failed:\n${run.combined()}`.to_string());
+    assert_eq(run.stdout.trim(), "42");
+
+    let needle = b"navi-unused-dyn-method";
+    let d_bytes = fs::read(tmp.join(d_bin.as_str())).unwrap();
+    let dk_bytes = fs::read(tmp.join(dk_bin.as_str())).unwrap();
+    check(
+        !bytes_contains(d_bytes.as_slice(), needle),
+        "unused dyn method string was not stripped".to_string(),
+    );
+    check(
+        bytes_contains(dk_bytes.as_slice(), needle),
+        "expected unused dyn method string with -d nostrip".to_string(),
+    );
+}

@@ -200,6 +200,7 @@ pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func
         lay: crate::layout::new_computer(p.info),
         drop_in_place,
         seen_vtables: HashMap::new(),
+        reified: HashMap::new(),
         pending: Vec::new(),
         work: Vec::new(),
         out: Vec::new(),
@@ -298,6 +299,7 @@ struct Mono {
     lay: Mut<crate::layout::Computer>,
     drop_in_place: Option<Mut<Def>>,
     seen_vtables: HashMap<(u32, u32), bool>,
+    reified: HashMap<u32, Vec<Mut<Func>>>,
     pending: Vec<PendingInst>,
     work: Vec<(Mut<Func>, usize, bool)>,
     out: Vec<Mut<Func>>,
@@ -1054,6 +1056,12 @@ impl Mono {
                     let dt = self.place_type(f, &place);
                     if dt.map(|t| t.kind == crate::types::K_FN).unwrap_or(false) {
                         let th = self.p.reify_thunk(cf);
+                        match self.reified.get_mut(&f.id) {
+                            Some(v) => v.push(cf),
+                            None => {
+                                self.reified.insert(f.id, Vec::from([cf]));
+                            }
+                        }
                         let mut c = cnst(C_FN, dt);
                         c.fn_ref = Some(alloc(FnRef {
                             def: cf.owner,
@@ -1146,7 +1154,7 @@ impl Mono {
                 None => self.p.func(d)?,
             }
         };
-        closure_in(host, crate::types::closure_env_key(t))
+        closure_in(&self.reified, host, crate::types::closure_env_key(t))
     }
 
     // A function constant naming the instance it runs (none: unchanged).
@@ -1744,26 +1752,45 @@ pub fn own_split_checks(mut f: Mut<Func>) {
     }
 }
 
-fn closure_in(f: Mut<Func>, id: u32) -> Option<Mut<Func>> {
+fn check_closure_cand(
+    reified: &HashMap<u32, Vec<Mut<Func>>>,
+    cf: Mut<Func>,
+    id: u32,
+) -> Option<Mut<Func>> {
+    if cf.closure_id == id {
+        return Some(cf);
+    }
+    if let Some(x) = closure_in(reified, cf, id) {
+        return Some(x);
+    }
+    if let Some(o) = cf.async_once {
+        if o.closure_id == id {
+            return Some(o);
+        }
+        if let Some(x) = closure_in(reified, o, id) {
+            return Some(x);
+        }
+    }
+    None
+}
+
+fn closure_in(reified: &HashMap<u32, Vec<Mut<Func>>>, f: Mut<Func>, id: u32) -> Option<Mut<Func>> {
+    if let Some(rs) = reified.get(&f.id) {
+        for cf in rs.iter() {
+            if let Some(found) = check_closure_cand(reified, *cf, id) {
+                return Some(found);
+            }
+        }
+    }
     for b in f.blocks.iter() {
         for s in b.stmts.iter() {
             if let Stmt::Assign { rv, .. } = s {
-                if let Rvalue::Aggregate { closure, .. } = rv {
-                    if let Some(cf) = closure {
-                        if cf.closure_id == id {
-                            return Some(*cf);
-                        }
-                        if let Some(x) = closure_in(*cf, id) {
-                            return Some(x);
-                        }
-                        if let Some(o) = cf.async_once {
-                            if o.closure_id == id {
-                                return Some(o);
-                            }
-                            if let Some(x) = closure_in(o, id) {
-                                return Some(x);
-                            }
-                        }
+                if let Rvalue::Aggregate {
+                    closure: Some(cf), ..
+                } = rv
+                {
+                    if let Some(found) = check_closure_cand(reified, *cf, id) {
+                        return Some(found);
                     }
                 }
             }

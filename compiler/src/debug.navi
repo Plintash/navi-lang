@@ -604,3 +604,178 @@ pub fn asm_dump(args: &Vec<String>) -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::{
+        arena::{Ref, alloc},
+        driver, resolve,
+        testutil::{
+            check, match_diags, parse_annotations, parse_diags, read_text, repo_root,
+            sorted_navi_files, sorted_subdir_navi_files, to_slash,
+        },
+    };
+
+    static FRONT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn specs_for_file(file: &Path) -> Vec<Ref<resolve::CrateSpec>> {
+        let root = repo_root();
+        let std_spec = alloc(resolve::CrateSpec {
+            name: "std".to_string(),
+            display: "std".to_string(),
+            fs_root: to_slash(root.join("lib/std").as_path()),
+            root: "src/lib.navi".to_string(),
+            deps: Vec::new(),
+            dir: String::new(),
+        });
+        let p = to_slash(file);
+        let user_spec = driver::load_crate(p.as_str()).unwrap();
+        let mut specs: Vec<Ref<resolve::CrateSpec>> = Vec::new();
+        specs.push(std_spec);
+        specs.push(user_spec);
+        specs
+    }
+
+    fn format_errs(errs: &Vec<crate::diag::Error>, check_notes: bool) -> String {
+        let mut out = String::new();
+        for e in errs.iter() {
+            let text = `error ${e}`.to_string();
+            for line in text.lines() {
+                if line.starts_with("error ") {
+                    out.push_str(line);
+                    out.push('\n');
+                } else if check_notes
+                    && line.starts_with("  ")
+                    && !line.starts_with("   ")
+                    && line.contains(": note: ")
+                {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn resolve_tests() {
+        let _g = FRONT_LOCK.lock().unwrap();
+        let root = repo_root();
+        let files = sorted_subdir_navi_files(root.join("tests/resolve").as_path());
+        check(files.len() > 0, "expected resolve test files".to_string());
+        let mut failures: Vec<String> = Vec::new();
+        for f in files.iter() {
+            let src = read_text(f.as_path());
+            let specs = specs_for_file(f.as_path());
+            let (_, errs) = resolve::resolve(driver::host_config(), &specs);
+            let check_notes = src.contains("//~") && src.contains("NOTE");
+            let want = parse_annotations(src.as_str());
+            let got = parse_diags(format_errs(&errs, check_notes).as_str());
+            if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
+                failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
+            }
+        }
+        check(
+            failures.len() == 0,
+            `${failures.len()} resolve failures:\n${failures.join("\n")}`.to_string(),
+        );
+    }
+
+    #[test]
+    fn types_and_borrowck_tests() {
+        let _g = FRONT_LOCK.lock().unwrap();
+        let root = repo_root();
+        let dirs = ["tests/types", "tests/borrowck", "tests/check"];
+        let mut files = Vec::new();
+        for d in dirs.iter() {
+            for f in sorted_subdir_navi_files(root.join(*d).as_path()) {
+                files.push(f);
+            }
+        }
+        check(
+            files.len() > 0,
+            "expected types/borrowck test files".to_string(),
+        );
+        let mut failures: Vec<String> = Vec::new();
+        for f in files.iter() {
+            let src = read_text(f.as_path());
+            let specs = specs_for_file(f.as_path());
+            let (info, errs) = driver::check_specs(driver::host_config(), &specs);
+            let check_notes = src.contains("//~") && src.contains("NOTE");
+            let want = parse_annotations(src.as_str());
+            let got = parse_diags(format_errs(&errs, check_notes).as_str());
+            if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
+                failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
+                continue;
+            }
+            let mut sig_want: Vec<String> = Vec::new();
+            for line in src.lines() {
+                if let Some(pos) = line.find("// sig: ") {
+                    sig_want.push(line[pos + 8..].to_string());
+                }
+            }
+            if sig_want.len() > 0 {
+                let mut sig_got: Vec<String> = Vec::new();
+                for d in info.res.defs.iter() {
+                    let s = info.sig_string(*d);
+                    if s.len() > 0 {
+                        sig_got.push(s);
+                    }
+                }
+                let mut missing = String::new();
+                for w in sig_want.iter() {
+                    if !sig_got.iter().any(|g| g == w) {
+                        missing.push_str(`missing sig: ${w}\n`.to_string().as_str());
+                    }
+                }
+                if missing.len() > 0 {
+                    failures.push(`FAIL ${to_slash(f.as_path())} (sigs):\n${missing}`.to_string());
+                }
+            }
+        }
+        check(
+            failures.len() == 0,
+            `${failures.len()} types/borrowck failures:\n${failures.join("\n")}`.to_string(),
+        );
+    }
+
+    #[test]
+    fn mir_dump_tests() {
+        let _g = FRONT_LOCK.lock().unwrap();
+        let root = repo_root();
+        let files = sorted_navi_files(root.join("tests/mir").as_path());
+        check(
+            files.len() > 0,
+            "expected tests/mir/*.navi files".to_string(),
+        );
+        let mut failures: Vec<String> = Vec::new();
+        for f in files.iter() {
+            let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let specs = specs_for_file(f.as_path());
+            let (info, errs) = driver::check_specs(driver::host_config(), &specs);
+            if errs.iter().any(|e| !e.warning) {
+                failures.push(`FAIL ${to_slash(f.as_path())}: check errors`.to_string());
+                continue;
+            }
+            let (funcs, _) = crate::mir::own::check_program(info);
+            let mut got = String::new();
+            for func in funcs.iter() {
+                got.push_str(func.to_string().as_str());
+            }
+            let want_path = root.join(`tests/mir/${stem}.out`.to_string().as_str());
+            let want = read_text(want_path.as_path());
+            if got != want {
+                failures.push(
+                    `FAIL ${to_slash(f.as_path())}:\n--- want ---\n${want}\n--- got ---\n${got}`
+                        .to_string(),
+                );
+            }
+        }
+        check(
+            failures.len() == 0,
+            `${failures.len()} mir_dump failures:\n${failures.join("\n")}`.to_string(),
+        );
+    }
+}

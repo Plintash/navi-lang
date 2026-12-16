@@ -193,7 +193,23 @@ fn default_std() -> String {
 
 // The running executable, symbolic links resolved (a link in a bin
 // directory still finds std).
+#[cfg(test)]
+fn test_exe_override() -> Option<String> {
+    match std::env::var("NAVI") {
+        Ok(p) if p.len() > 0 => Some(p),
+        _ => None,
+    }
+}
+
+#[cfg(not(test))]
+fn test_exe_override() -> Option<String> {
+    None
+}
+
 pub fn exe_path() -> Option<String> {
+    if let Some(p) = test_exe_override() {
+        return Some(p);
+    }
     let p = std::env::current_exe().ok()?;
     let c = match std::fs::canonicalize(&p) {
         Ok(c) => c,
@@ -1923,11 +1939,13 @@ fn build_parallel(
         }
         runs.push((path.to_string(), args));
     }
+    let empty_env: Vec<(String, String)> = Vec::new();
     run_children(
         "build",
         &runs,
         crate::graph::jobs(),
         true,
+        &empty_env,
         |_: usize, _: i32, text: &str, etext: &str, _: &str, _: f64| {
             eprint(etext);
             print(text);
@@ -2625,11 +2643,13 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
     for p in paths.iter() {
         runs.push((p.clone(), pass.clone()));
     }
+    let empty_env: Vec<(String, String)> = Vec::new();
     run_children(
         "test",
         &runs,
         jobs,
         false,
+        &empty_env,
         |i: usize, c: i32, text: &str, _: &str, how: &str, secs: f64| {
             let t = text.trim_end();
             if c == 0 {
@@ -2659,6 +2679,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
     runs: &Vec<(String, Vec<String>)>,
     jobs: usize,
     apart: bool,
+    extra_env: &Vec<(String, String)>,
     mut show: F,
 ) -> i32 {
     let me = match exe_path() {
@@ -2670,6 +2691,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
     };
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let runs_arc = std::sync::Arc::new(runs.clone());
+    let extra_env_arc = std::sync::Arc::new(extra_env.clone());
     // (Each one's exit code and how it ended: "exit N", or the signal.)
     let (done_tx, done_rx) =
         std::sync::mpsc::channel::<(usize, i32, String, String, String, f64)>();
@@ -2691,6 +2713,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
         let runs_t = runs_arc.clone();
         let done_tx_t = done_tx.clone();
         let dflags_t = dflag_args.clone();
+        let extra_env_t = extra_env_arc.clone();
         handles.push(std::thread::spawn(move || {
             loop {
                 let i = next_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2706,6 +2729,9 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
                 }
                 for a in runs_t[i].1.iter() {
                     cmd.arg(a.as_str());
+                }
+                for (k, v) in extra_env_t.iter() {
+                    cmd.env(k.as_str(), v.as_str());
                 }
                 let (code, text, etext, how) = match run_child_output(&mut cmd, limit, apart) {
                     Ok((s, killed, text, etext)) => {
@@ -2875,8 +2901,26 @@ fn test_path(
         // Its programs for NAVI_BIN_EXE_NAME, each (cached: built once).
         let mut built = true;
         if files.len() > 0 && mine_any {
+            let prebuilt = if PART >= 0 {
+                std::env::var("NAVI_PART_BINS").unwrap_or(String::new())
+            } else {
+                String::new()
+            };
             for pu in pus.iter() {
                 if !pu.bin {
+                    continue;
+                }
+                let mut reused: Option<String> = None;
+                for line in prebuilt.lines() {
+                    if let Some(tab) = line.find('\t') {
+                        if &line[0..tab] == pu.root.as_str() {
+                            reused = Some(line[tab + 1..].to_string());
+                            break;
+                        }
+                    }
+                }
+                if let Some(out) = reused {
+                    env.push((`NAVI_BIN_EXE_${pu.target}`.to_string(), out));
                     continue;
                 }
                 next_unit(&read);
@@ -3012,6 +3056,7 @@ fn test_parts_parallel(path: &str, us: &Vec<Ref<Unit>>, n: i64, pass: &Vec<Strin
         }
     }
     crate::graph::run(&jobs);
+    let mut prebuilt_bins = String::new();
     for u in us.iter() {
         next_unit(&read);
         if let Some(m) = u.member {
@@ -3024,9 +3069,18 @@ fn test_parts_parallel(path: &str, us: &Vec<Ref<Unit>>, n: i64, pass: &Vec<Strin
                     force: false,
                 };
                 // (Its errors are reported by the programs that need it.)
-                let _ = build_unit(*u, &f);
+                if let Ok(out) = build_unit(*u, &f) {
+                    prebuilt_bins.push_str(u.root.as_str());
+                    prebuilt_bins.push('\t');
+                    prebuilt_bins.push_str(out.as_str());
+                    prebuilt_bins.push('\n');
+                }
             }
         }
+    }
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    if prebuilt_bins.len() > 0 {
+        extra_env.push(("NAVI_PART_BINS".to_string(), prebuilt_bins));
     }
     let mut runs: Vec<(String, Vec<String>)> = Vec::new();
     for k in 0..n {
@@ -3046,6 +3100,7 @@ fn test_parts_parallel(path: &str, us: &Vec<Ref<Unit>>, n: i64, pass: &Vec<Strin
         &runs,
         crate::graph::jobs(),
         true,
+        &extra_env,
         |_: usize, _: i32, text: &str, etext: &str, _: &str, _: f64| {
             eprint(etext);
             print(text);
@@ -3318,6 +3373,7 @@ fn run_harness(
         cmd.arg(a.as_str());
     }
     // The tests can build programs with navi (as Cargo sets CARGO).
+    cmd.env_remove("NAVI_PART_BINS");
     for (k, v) in env.iter() {
         cmd.env(k.as_str(), v.as_str());
     }

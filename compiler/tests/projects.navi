@@ -1,0 +1,618 @@
+mod common;
+
+use std::fs;
+
+use common::{
+    TempDir, check, copy_dir_all, exe_ext, last_non_empty_line, lines, navi_in, read_text,
+    repo_root, to_slash,
+};
+
+fn running_lines(output: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in output.lines() {
+        if line.contains("Running") {
+            out.push(line.trim().to_string());
+        }
+    }
+    out
+}
+
+#[test]
+fn navi_new_run_and_no_manifest() {
+    let tmp = TempDir::new("pj-new");
+    let r = navi_in(
+        &["new", "--vcs", "none", "one"],
+        Some(tmp.path()),
+        &[],
+        None,
+    );
+    check(r.success(), `navi new failed:\n${r.combined()}`.to_string());
+    tmp.write(
+        "one/src/main.navi",
+        "fn main() {\n    let a: Vec<String> = std::env::args().collect();\n    println(`args ${a[1..].join(\" \")}`);\n    std::process::exit(3);\n}\n",
+    );
+    let b = navi_in(&["build"], Some(tmp.join("one/src").as_path()), &[], None);
+    check(
+        b.success(),
+        `build below crate failed:\n${b.combined()}`.to_string(),
+    );
+    let one_rel = `one/target/one${exe_ext()}`.to_string();
+    check(
+        tmp.join(one_rel.as_str()).exists(),
+        "expected target/one".to_string(),
+    );
+
+    let run = navi_in(
+        &["run", "--", "x", "y"],
+        Some(tmp.join("one").as_path()),
+        &[],
+        None,
+    );
+    assert_eq(run.code, 3);
+    assert_eq(run.stdout.trim(), "args x y");
+
+    tmp.write("none/src/main.navi", "fn main() {}\n");
+    let nm = navi_in(&["build"], Some(tmp.join("none").as_path()), &[], None);
+    check(
+        nm.combined().contains("could not find navi.toml"),
+        `expected missing navi.toml error:\n${nm.combined()}`.to_string(),
+    );
+}
+
+#[test]
+fn workspace_members_and_tests() {
+    let tmp = TempDir::new("pj-ws");
+    let ws = tmp.mkdir("ws");
+    tmp.write(
+        "ws/navi.toml",
+        "[workspace]\nmembers = [\n    \"app\",\n]\nexclude = [\"crates/old\"]\n\n[workspace.dependencies]\nutil = { path = \"crates/util\" }\n",
+    );
+    let n1 = navi_in(
+        &["new", "--vcs", "none", "app"],
+        Some(ws.as_path()),
+        &[],
+        None,
+    );
+    let n2 = navi_in(
+        &["new", "--vcs", "none", "--lib", "crates/util"],
+        Some(ws.as_path()),
+        &[],
+        None,
+    );
+    check(
+        n1.success() && n2.success(),
+        "navi new in workspace failed".to_string(),
+    );
+    let ws_toml = read_text(ws.join("navi.toml").as_path());
+    check(
+        ws_toml.contains("\"crates/util\","),
+        `workspace navi.toml did not add member:\n${ws_toml}`.to_string(),
+    );
+
+    let mut app_toml = read_text(ws.join("app/navi.toml").as_path());
+    app_toml.push_str("\nutil = { workspace = true }\n");
+    tmp.write("ws/app/navi.toml", app_toml.as_str());
+    tmp.write(
+        "ws/app/src/main.navi",
+        "fn main() { println(`twice ${util::twice(21)}`); }\n#[test]\nfn unit() { assert_eq(util::twice(2), 4); }\n",
+    );
+    let cli_src = lines(&[
+        "#[test]",
+        "fn runs_the_program() {",
+        "    let out = std::task::block_on(async {",
+        "        std::process::Command::new(std::env::var(\"NAVI_BIN_EXE_app\").unwrap()).output().await.unwrap()",
+        "    });",
+        "    assert_eq(String::from_utf8(out.stdout).unwrap(), \"twice 42\\n\");",
+        "}",
+    ]);
+    tmp.write("ws/app/tests/cli.navi", cli_src.as_str());
+    tmp.write(
+        "ws/crates/util/src/lib.navi",
+        "pub fn twice(x: i32) -> i32 { x * 2 }\n",
+    );
+    tmp.write(
+        "ws/crates/util/tests/api.navi",
+        "use util::twice;\n#[test]\nfn from_outside() { assert_eq(twice(5), 10); }\n",
+    );
+    tmp.write("ws/crates/old/navi.toml", "[package]\nname = \"old\"\n");
+    tmp.write("ws/crates/old/src/main.navi", "fn main() {}\n");
+
+    let wb = navi_in(&["build"], Some(ws.as_path()), &[], None);
+    check(
+        wb.success(),
+        `workspace build failed:\n${wb.combined()}`.to_string(),
+    );
+    let wr = navi_in(&["run"], Some(ws.as_path()), &[], None);
+    check(
+        wr.success(),
+        `workspace run failed:\n${wr.combined()}`.to_string(),
+    );
+    assert_eq(wr.stdout.trim(), "twice 42");
+
+    let wt = navi_in(&["test"], Some(ws.as_path()), &[], None);
+    check(
+        wt.success(),
+        `workspace test failed:\n${wt.combined()}`.to_string(),
+    );
+    let combined = wt.combined();
+    let pass_cnt = combined
+        .lines()
+        .filter(|l| l.contains("1 passed, 0 failed"))
+        .count();
+    assert_eq(pass_cnt, 3);
+    let runs = running_lines(combined.as_str());
+    assert_eq(
+        runs,
+        Vec::from([
+            "Running unit tests app/src/main.navi".to_string(),
+            "Running app/tests/cli.navi".to_string(),
+            "Running unit tests crates/util/src/lib.navi".to_string(),
+            "Running crates/util/tests/api.navi".to_string(),
+        ]),
+    );
+
+    let nope = navi_in(&["build", "-p", "nope"], Some(ws.as_path()), &[], None);
+    check(
+        nope.combined().contains("no crate called nope"),
+        `expected -p nope error:\n${nope.combined()}`.to_string(),
+    );
+
+    let old_dir = ws.join("crates/old");
+    let old_b = navi_in(&["build"], Some(old_dir.as_path()), &[], None);
+    check(
+        old_b.success(),
+        `excluded crate build failed:\n${old_b.combined()}`.to_string(),
+    );
+    let old_rel = `crates/old/target/old${exe_ext()}`.to_string();
+    check(
+        ws.join(old_rel.as_str()).exists(),
+        "expected target/old for excluded crate".to_string(),
+    );
+
+    tmp.write("ws/stray/navi.toml", "[package]\nname = \"stray\"\n");
+    tmp.write("ws/stray/src/main.navi", "fn main() {}\n");
+    let stray_dir = ws.join("stray");
+    let stray = navi_in(&["build"], Some(stray_dir.as_path()), &[], None);
+    check(
+        stray.combined().contains("not one of its members"),
+        `expected stray member error:\n${stray.combined()}`.to_string(),
+    );
+}
+
+#[test]
+fn package_targets_kit_user() {
+    let root = repo_root();
+    let tmp = TempDir::new("pj-kit");
+    let kit = tmp.copy_dir(root.join("tests/packages/kit").as_path(), "kit");
+    let user = tmp.copy_dir(root.join("tests/packages/user").as_path(), "user");
+    let _check = tmp.copy_dir(root.join("tests/packages/check").as_path(), "check");
+
+    let kb = navi_in(&["build"], Some(kit.as_path()), &[], None);
+    check(
+        kb.success(),
+        `kit build failed:\n${kb.combined()}`.to_string(),
+    );
+    for b in ["kit", "hello", "tool"].iter() {
+        let rel = `target/${*b}${exe_ext()}`.to_string();
+        check(
+            kit.join(rel.as_str()).exists(),
+            `missing target/${*b}`.to_string(),
+        );
+    }
+    let kr_none = navi_in(&["run"], Some(kit.as_path()), &[], None);
+    check(
+        kr_none
+            .combined()
+            .contains("has 3 programs (kit, hello, tool): choose one with --bin"),
+        `unexpected run output:\n${kr_none.combined()}`.to_string(),
+    );
+    assert_eq(
+        navi_in(&["run", "--bin", "hello"], Some(kit.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "hello 2",
+    );
+    assert_eq(
+        navi_in(&["run", "--bin", "tool"], Some(kit.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "tool opts",
+    );
+    assert_eq(
+        navi_in(&["run", "--bin", "kit"], Some(kit.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "kit 42 2",
+    );
+    let knope = navi_in(&["build", "--bin", "nope"], Some(kit.as_path()), &[], None);
+    check(
+        knope
+            .combined()
+            .contains("no program called nope (kit, hello, tool)"),
+        `unexpected --bin nope output:\n${knope.combined()}`.to_string(),
+    );
+
+    let kt = navi_in(&["test"], Some(kit.as_path()), &[], None);
+    check(
+        kt.success(),
+        `kit test failed:\n${kt.combined()}`.to_string(),
+    );
+    let ktc = kt.combined();
+    assert_eq(
+        running_lines(ktc.as_str()),
+        Vec::from([
+            "Running unit tests src/lib.navi".to_string(),
+            "Running unit tests src/main.navi".to_string(),
+            "Running unit tests src/bin/hello.navi".to_string(),
+            "Running unit tests src/bin/tool/main.navi".to_string(),
+            "Running tests/cli.navi".to_string(),
+            "Running Doc-tests kit".to_string(),
+        ]),
+    );
+    assert_eq(
+        ktc.lines()
+            .filter(|l| l.contains("1 passed, 0 failed"))
+            .count(),
+        4,
+    );
+
+    let kth = navi_in(&["test", "--bin", "hello"], Some(kit.as_path()), &[], None);
+    check(
+        kth.success(),
+        `kit test --bin hello failed:\n${kth.combined()}`.to_string(),
+    );
+    assert_eq(
+        running_lines(kth.combined().as_str()),
+        Vec::from(["Running unit tests src/bin/hello.navi".to_string()]),
+    );
+
+    let ur = navi_in(&["run"], Some(user.as_path()), &[], None);
+    check(
+        ur.success(),
+        `user run failed:\n${ur.combined()}`.to_string(),
+    );
+    assert_eq(ur.stdout.trim(), "8");
+    let user_lock = user.join("navi.lock");
+    if user_lock.exists() {
+        check(
+            !read_text(user_lock.as_path()).contains("nowhere"),
+            "build locked a dev-dependency".to_string(),
+        );
+    }
+
+    let kit2 = tmp.join("kit2");
+    copy_dir_all(kit.as_path(), kit2.as_path());
+    let mut m2 = read_text(kit2.join("src/main.navi").as_path());
+    m2.push_str("\nfn uses_check() -> i64 {\n    check::quadruple(1)\n}\n");
+    fs::write(kit2.join("src/main.navi"), m2).unwrap();
+    let k2b = navi_in(&["build"], Some(kit2.as_path()), &[], None);
+    check(
+        !k2b.success()
+            && k2b.combined().contains("cannot find")
+            && k2b.combined().contains("check"),
+        `expected dev-dependency error:\n${k2b.combined()}`.to_string(),
+    );
+
+    let kf = navi_in(&["fmt", "--check", "."], Some(kit.as_path()), &[], None);
+    check(
+        kf.success(),
+        `kit fmt --check failed:\n${kf.combined()}`.to_string(),
+    );
+
+    let j1_dir = tmp.mkdir("kit-j1");
+    let b_j1 = navi_in(&["build", "-a", "-j", "1"], Some(kit.as_path()), &[], None);
+    check(
+        b_j1.success(),
+        `kit build -a -j 1 failed:\n${b_j1.combined()}`.to_string(),
+    );
+    for b in ["kit", "hello", "tool"].iter() {
+        let fname = `${*b}${exe_ext()}`.to_string();
+        let src_rel = `target/${fname}`.to_string();
+        fs::copy(kit.join(src_rel.as_str()), j1_dir.join(fname.as_str())).unwrap();
+    }
+    let b_par = navi_in(&["build", "-a"], Some(kit.as_path()), &[], None);
+    check(
+        b_par.success(),
+        `kit build -a failed:\n${b_par.combined()}`.to_string(),
+    );
+    for b in ["kit", "hello", "tool"].iter() {
+        let fname = `${*b}${exe_ext()}`.to_string();
+        let src_rel = `target/${fname}`.to_string();
+        let a = fs::read(j1_dir.join(fname.as_str())).unwrap();
+        let c = fs::read(kit.join(src_rel.as_str())).unwrap();
+        check(a == c, `${*b} differs when built in parallel`.to_string());
+    }
+
+    let kit3 = tmp.join("kit3");
+    copy_dir_all(kit.as_path(), kit3.as_path());
+    let mut h3 = read_text(kit3.join("src/bin/hello.navi").as_path());
+    h3.push_str("\nfn broken() -> i64 {\n    \"x\"\n}\n");
+    fs::write(kit3.join("src/bin/hello.navi"), h3).unwrap();
+    let mut t3 = read_text(kit3.join("src/bin/tool/main.navi").as_path());
+    t3.push_str("\nfn broken() -> i64 {\n    \"y\"\n}\n");
+    fs::write(kit3.join("src/bin/tool/main.navi"), t3).unwrap();
+    let k3b = navi_in(&["build"], Some(kit3.as_path()), &[], None);
+    check(!k3b.success(), "expected kit3 build to fail".to_string());
+    let mut files: Vec<String> = Vec::new();
+    for line in k3b.combined().lines() {
+        let norm = line.replace('\\', "/");
+        if let Some(pos) = norm.find("src/bin/") {
+            let rest = &norm[pos..];
+            if let Some(col) = rest.find(':') {
+                files.push(rest[0..col].to_string());
+            }
+        }
+    }
+    assert_eq(
+        files,
+        Vec::from([
+            "src/bin/hello.navi".to_string(),
+            "src/bin/tool/main.navi".to_string(),
+        ]),
+    );
+}
+
+#[test]
+fn workspace_default_members_and_inherit() {
+    let root = repo_root();
+    let tmp = TempDir::new("pj-wsinherit");
+    let ws = tmp.copy_dir(root.join("tests/packages/wsinherit").as_path(), "wsinherit");
+
+    let b = navi_in(&["build"], Some(ws.as_path()), &[], None);
+    check(
+        b.success(),
+        `wsinherit build failed:\n${b.combined()}`.to_string(),
+    );
+    let app_rel = `target/app${exe_ext()}`.to_string();
+    let extra_rel = `target/extra${exe_ext()}`.to_string();
+    check(
+        ws.join(app_rel.as_str()).exists(),
+        "no target/app".to_string(),
+    );
+    check(
+        !ws.join(extra_rel.as_str()).exists(),
+        "extra should not be built".to_string(),
+    );
+
+    let r1 = navi_in(&["run"], Some(ws.as_path()), &[], None);
+    assert_eq(r1.stdout.trim(), "app 2.1.0 Navi, Contributors");
+    let r2 = navi_in(&["run", "-p", "extra"], Some(ws.as_path()), &[], None);
+    assert_eq(r2.stdout.trim(), "extra 0.1.0");
+
+    let mut toml = read_text(ws.join("app/navi.toml").as_path());
+    toml.push_str("description.workspace = true\n");
+    fs::write(ws.join("app/navi.toml"), toml).unwrap();
+    let b2 = navi_in(&["build"], Some(ws.as_path()), &[], None);
+    let out = b2.combined();
+    check(
+        out.contains("description.workspace = true, but")
+            && out.contains("has no description in [workspace.package]"),
+        `unexpected error:\n${out}`.to_string(),
+    );
+}
+
+#[test]
+fn include_str_cache_invalidation() {
+    let root = repo_root();
+    let tmp = TempDir::new("pj-incl");
+    let incl = tmp.copy_dir(root.join("tests/packages/incl").as_path(), "incl");
+
+    assert_eq(
+        navi_in(&["run"], Some(incl.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "v1 hello hello/1",
+    );
+    fs::write(incl.join("src/banner.txt"), "v2\n").unwrap();
+    assert_eq(
+        navi_in(&["run"], Some(incl.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "v2 hello hello/1",
+    );
+    fs::write(incl.join("src/msg.txt"), "bye\n").unwrap();
+    assert_eq(
+        navi_in(&["run"], Some(incl.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "v2 bye bye/1",
+    );
+}
+
+#[test]
+fn build_script_gen() {
+    let root = repo_root();
+    let tmp = TempDir::new("pj-gen");
+    let gen = tmp.copy_dir(root.join("tests/packages/gen").as_path(), "gen");
+    let _help = tmp.copy_dir(root.join("tests/packages/genhelp").as_path(), "genhelp");
+
+    let r1 = navi_in(&["run"], Some(gen.as_path()), &[], None);
+    check(
+        r1.success(),
+        `gen run 1 failed:\n${r1.combined()}`.to_string(),
+    );
+    assert_eq(
+        last_non_empty_line(r1.stdout.as_str()),
+        "7 0 gen 0.3.0 true",
+    );
+    check(
+        r1.combined()
+            .contains("warning: gen (build.navi): generated N = 7"),
+        `missing build script warning:\n${r1.combined()}`.to_string(),
+    );
+
+    fs::write(gen.join("notes.txt"), "note\n").unwrap();
+    let r2 = navi_in(&["run"], Some(gen.as_path()), &[], None);
+    check(
+        r2.success(),
+        `gen run 2 failed:\n${r2.combined()}`.to_string(),
+    );
+    assert_eq(r2.combined().trim(), "7 0 gen 0.3.0 true");
+
+    fs::write(gen.join("input.txt"), "9\n").unwrap();
+    let r3 = navi_in(&["run"], Some(gen.as_path()), &[], None);
+    check(
+        r3.success(),
+        `gen run 3 failed:\n${r3.combined()}`.to_string(),
+    );
+    check(
+        r3.combined().contains("generated N = 9"),
+        `missing rerun warning:\n${r3.combined()}`.to_string(),
+    );
+    assert_eq(
+        last_non_empty_line(r3.stdout.as_str()),
+        "9 0 gen 0.3.0 true",
+    );
+
+    let r4 = navi_in(&["run"], Some(gen.as_path()), &[("GEN_EXTRA", "5")], None);
+    check(
+        r4.success(),
+        `gen run 4 failed:\n${r4.combined()}`.to_string(),
+    );
+    assert_eq(
+        last_non_empty_line(r4.stdout.as_str()),
+        "9 5 gen 0.3.0 true",
+    );
+
+    let r5 = navi_in(&["run"], Some(gen.as_path()), &[("GEN_FAIL", "1")], None);
+    let c5 = r5.combined();
+    check(
+        !r5.success() && c5.contains("build.navi failed") && c5.contains("asked to fail"),
+        `expected build script failure:\n${c5}`.to_string(),
+    );
+
+    let rt = navi_in(&["test"], Some(gen.as_path()), &[], None);
+    check(
+        rt.success(),
+        `gen test failed:\n${rt.combined()}`.to_string(),
+    );
+
+    let ew_gen = tmp.copy_dir(root.join("tests/packages/gen").as_path(), "elsewhere/gen");
+    let _ew_help = tmp.copy_dir(
+        root.join("tests/packages/genhelp").as_path(),
+        "elsewhere/genhelp",
+    );
+    let r6 = navi_in(&["run"], Some(ew_gen.as_path()), &[], None);
+    check(
+        r6.success(),
+        `elsewhere gen run failed:\n${r6.combined()}`.to_string(),
+    );
+    assert_eq(
+        last_non_empty_line(r6.stdout.as_str()),
+        "7 0 gen 0.3.0 true",
+    );
+}
+
+#[test]
+fn path_attr_outside_src() {
+    let root = repo_root();
+    let tmp = TempDir::new("pj-pathmod");
+    let pm = tmp.copy_dir(root.join("tests/packages/pathmod").as_path(), "pathmod");
+
+    assert_eq(
+        navi_in(&["run"], Some(pm.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "hello world",
+    );
+    fs::write(
+        pm.join("shared/greet.navi"),
+        "pub mod inner;\n\npub fn hello() -> &'static str {\n    \"hi\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        pm.join("shared/inner.navi"),
+        "pub fn who() -> &'static str {\n    \"there\"\n}\n",
+    )
+    .unwrap();
+    assert_eq(
+        navi_in(&["run"], Some(pm.as_path()), &[], None)
+            .stdout
+            .trim(),
+        "hi there",
+    );
+}
+
+#[test]
+fn static_data_readonly_and_smallfn() {
+    let root = repo_root();
+    let cases = [
+        ("NAMES", true),
+        ("SOME", true),
+        ("SHOWN", true),
+        ("GREETING", true),
+        ("BOXED", false),
+        ("COUNTER", false),
+    ];
+    for (name, readonly) in cases.iter() {
+        let flag = `staticdata=${*name}`.to_string();
+        let res = navi_in(
+            &[
+                "test",
+                "--no-run",
+                "-d",
+                flag.as_str(),
+                "tests/test/static_data.navi",
+            ],
+            Some(root.as_path()),
+            &[("NAVI_CACHE", "off")],
+            None,
+        );
+        check(
+            res.success(),
+            `staticdata=${*name} failed:\n${res.combined()}`.to_string(),
+        );
+        let prefix = `staticdata ${*name}: data`.to_string();
+        let comb = res.combined();
+        let line = comb
+            .lines()
+            .find(|l| l.starts_with(prefix.as_str()) && !l.ends_with("objects"))
+            .unwrap_or("")
+            .to_string();
+        if *readonly {
+            check(
+                line.ends_with("read-only"),
+                `expected read-only for ${*name}, got: ${line}`.to_string(),
+            );
+        } else {
+            check(
+                line.len() == 0,
+                `expected no data line (written) for ${*name}, got: ${line}`.to_string(),
+            );
+        }
+    }
+
+    let tmp = TempDir::new("pj-smallfn");
+    let sf = tmp.copy_dir(root.join("tests/packages/smallfn").as_path(), "smallfn");
+    let run = navi_in(&["run"], Some(sf.as_path()), &[], None);
+    check(
+        run.success(),
+        `smallfn run failed:\n${run.combined()}`.to_string(),
+    );
+    assert_eq(run.stdout.trim(), "abc 6 42");
+
+    let cache = to_slash(tmp.join("smallfn-cache").as_path());
+    let b = navi_in(
+        &["build", "-d", "staticdata="],
+        Some(sf.as_path()),
+        &[("NAVI_CACHE", cache.as_str())],
+        None,
+    );
+    check(
+        b.success(),
+        `smallfn staticdata build failed:\n${b.combined()}`.to_string(),
+    );
+    let out = b.combined();
+    for want in [
+        "staticdata CFG: data",
+        "staticdata LOCK: data",
+        "staticdata OPAQUE: code",
+    ]
+    .iter()
+    {
+        check(
+            out.lines().any(|l| l.starts_with(*want)),
+            `missing '${*want}' in:\n${out}`.to_string(),
+        );
+    }
+}

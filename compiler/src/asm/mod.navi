@@ -259,3 +259,48 @@ pub fn functions(
     }
     if errs.len() > 0 { Err(errs) } else { Ok(out) }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        asm,
+        cache::hex,
+        testutil::{read_text, repo_root},
+    };
+
+    #[test]
+    fn assemble_golden() {
+        let root = repo_root();
+        for arch in ["arm64", "amd64"].iter() {
+            let txt_path = root.join(`tests/asm/${*arch}.txt`.to_string().as_str());
+            let txt = read_text(txt_path.as_path());
+            let mut src = String::new();
+            let mut idx = 0;
+            for line in txt.lines() {
+                let t = line.trim();
+                if t.len() == 0 || t.starts_with('#') {
+                    continue;
+                }
+                src.push_str(`f${idx}:\n    ${t}\n`.to_string().as_str());
+                idx += 1;
+            }
+            let funcs = match asm::assemble(*arch, src.as_str()) {
+                Ok(fs) => fs,
+                Err(errs) => {
+                    let mut msg = `asm ${*arch} failed:\n`.to_string();
+                    for e in errs.iter() {
+                        msg.push_str(`line ${e.line}: ${e.msg}\n`.to_string().as_str());
+                    }
+                    panic(msg);
+                }
+            };
+            let mut got = String::new();
+            for f in funcs.iter() {
+                got.push_str(`${f.name} ${hex(f.code.as_slice())}\n`.to_string().as_str());
+            }
+            let want_path = root.join(`tests/asm/${*arch}.out`.to_string().as_str());
+            let want = read_text(want_path.as_path());
+            assert_eq(got, want);
+        }
+    }
+}

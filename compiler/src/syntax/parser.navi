@@ -13,9 +13,13 @@ use crate::{
 
 /// Parses one source file; errors are left in the returned Errors.
 pub fn parse_file(f: Ref<File>) -> (Ref<SourceFile>, Mut<Errors>) {
-    let mut ids = IdGen { next: next_id() };
+    let bound = (2 * f.src.len() + 64) as u32;
+    let base = reserve_ids(bound);
+    let mut ids = IdGen { next: base };
     let r = parse_file_ids(f, &mut ids);
-    set_next_id(ids.next);
+    if ids.next > base + bound {
+        panic("parse: more nodes than ids reserved for the file");
+    }
     r
 }
 

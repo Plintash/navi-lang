@@ -1498,6 +1498,13 @@ impl Machine for Amd64 {
             a.sse_mem(0xF2, 0x11, k as R, RSP, (272 + 8 * k) as i64);
             k += 1;
         }
+        // Save C's rbp at rsp + 56 and zero the saved frame pointer at [rbp]
+        // so stack unwinding stops at the C callback boundary (exit 101)
+        // instead of walking into C frames.
+        a.load(8, RAX, RBP, 0);
+        a.store(8, RAX, RSP, 56);
+        a.mov_imm(RAX, 0);
+        a.store(8, RAX, RBP, 0);
         // On C's stack: rbx keeps it.
         a.mov_rr(RBX, RSP);
         let n = if cb.args.len() > 0 { cb.args.len() } else { 1 };
@@ -1658,6 +1665,8 @@ impl Amd64 {
             a.sse_mem(0xF3, 0x6F, (6 + k) as R, RSP, (64 + 16 * k) as i64);
             k += 1;
         }
+        a.load(8, R11, RSP, 56);
+        a.store(8, R11, RBP, 0);
         a.imm81(e::ADD, RSP, 352);
         a.pop(RBP);
         a.ret();
