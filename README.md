@@ -1,6 +1,6 @@
 # navi
 
-navi 是一门语法和 Rust 高度相似、带 GC 的编程语言，AOT 编译为原生二进制，编译速度对标 Go。
+navi 是一门语法和 Rust 高度相似、基于所有权与借用检查（无 GC）的编程语言，支持基于 Future 的异步编程与原生 `select`，AOT 编译为原生二进制或 WebAssembly，编译速度对标 Go。
 
 - 语言规范：[spec/language.md](spec/language.md)
 - 和 Rust std 的差异：[spec/std-diff.md](spec/std-diff.md)
@@ -41,12 +41,14 @@ macOS 上用浏览器手动下载的包带隔离标记（脚本安装的没有�
 用上一个 release 的 navi 引导（同 Go 用旧版 Go 编译自己），不需要 Go 和 C 工具链：
 
 ```sh
-tools/bootstrap.sh build        # 下载 tools/bootstrap-version 指定的 release，自举到定点
-tools/test.sh build/stage2/navi
+tools/bootstrap.sh build                        # 下载 tools/bootstrap-version 指定的 release，自举到定点
+build/stage2/navi test compiler                 # 编译器单元测试与集成测试
+build/stage2/navi test tests/test/*.navi        # 语言与标准库测试
+build/stage2/navi test --doc lib/std            # 标准库文档测试
 ```
 
 所以 `compiler/` 和 `lib/std` 只能使用那个 release 已经支持的语言功能和 intrinsic：新功能要等发布了支持它的版本、`tools/bootstrap-version` 改到那个版本之后才能在这两处使用。也可以用 `NAVI_BOOTSTRAP=某个 navi` 指定引导用的编译器。
 
 ## 目标平台
 
-windows-x64、macos-x64、macos-arm64、linux-x64（glibc）、linux-arm64（glibc）；Android arm64 用 `--target android-arm64`（linux-arm64 的代码，链接到 bionic）。
+windows-x64、macos-x64、macos-arm64、linux-x64（glibc）、linux-arm64（glibc）、js-wasm32（浏览器 WebAssembly）；Android arm64 用 `--target android-arm64`（linux-arm64 的代码，链接到 bionic）。
