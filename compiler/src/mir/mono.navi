@@ -200,16 +200,19 @@ pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func
         lay: crate::layout::new_computer(p.info),
         drop_in_place,
         seen_vtables: HashMap::new(),
+        pending: Vec::new(),
         work: Vec::new(),
         out: Vec::new(),
-        made: Vec::new(),
     };
     for f in funcs.iter() {
-        m.work.push((*f, 0));
+        m.work.push((*f, 0, false));
     }
     p.late = Some(Vec::new());
     let mut ctx = p.info.ctx;
     loop {
+        if m.work.len() == 0 {
+            m.flush_pending();
+        }
         if m.work.len() == 0 {
             // Concrete functions built only now (what a shim or a vtable
             // calls): they go through the optimizations too.
@@ -222,22 +225,31 @@ pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func
             }
             for f in taken.iter() {
                 m.out.push(*f);
-                m.work.push((*f, 0));
+                m.work.push((*f, 0, false));
             }
         }
         let wave = std::mem::take(&mut m.work);
-        ctx.enter_threads();
-        crate::util::par_for(wave.len(), 16, |i| {
-            let mut f = wave[i].0;
-            own_split_checks(f);
-            if f.unwinds.len() == 0 {
-                f.unwinds = crate::mir::movecheck::plan_unwinds(p.info, f);
+        let mut unplanned: Vec<Mut<Func>> = Vec::new();
+        for (f, _, planned) in wave.iter() {
+            if !*planned {
+                unplanned.push(*f);
             }
-        });
-        ctx.leave_threads();
-        for (f, depth) in wave.iter() {
+        }
+        if unplanned.len() > 0 {
+            ctx.enter_threads();
+            crate::util::par_for(unplanned.len(), 16, |i| {
+                let mut f = unplanned[i];
+                own_split_checks(f);
+                if f.unwinds.len() == 0 {
+                    f.unwinds = crate::mir::movecheck::plan_unwinds(p.info, f);
+                }
+            });
+            ctx.leave_threads();
+        }
+        for (f, depth, _) in wave.iter() {
             m.func(*f, *depth);
         }
+        m.flush_pending();
     }
     p.late = None;
     m.out
@@ -273,14 +285,22 @@ impl<'a> visit::Rewriter for Instances<'a> {
     }
 }
 
+struct PendingInst {
+    tmpl: Mut<Func>,
+    nf: Mut<Func>,
+    m: ParamMap,
+    st: Option<Ref<Type>>,
+    depth: usize,
+}
+
 struct Mono {
     p: Mut<Program>,
     lay: Mut<crate::layout::Computer>,
     drop_in_place: Option<Mut<Def>>,
     seen_vtables: HashMap<(u32, u32), bool>,
-    work: Vec<(Mut<Func>, usize)>,
+    pending: Vec<PendingInst>,
+    work: Vec<(Mut<Func>, usize, bool)>,
     out: Vec<Mut<Func>>,
-    made: Vec<Mut<Func>>,
 }
 
 fn scan_op(mut p: Mut<Program>, o: &Operand, has_fn: &mut bool) {
@@ -814,7 +834,7 @@ impl Mono {
                 let g = self.p.drop_glue(t);
                 if fresh {
                     self.out.push(g);
-                    self.work.push((g, depth));
+                    self.work.push((g, depth, false));
                 }
                 let mut targs: Vec<Ref<Type>> = Vec::new();
                 targs.push(t);
@@ -1115,17 +1135,9 @@ impl Mono {
             if in_trait(d) {
                 st = args.pop();
             }
-            let key = inst_key(d, &args, if in_trait(d) { st } else { None });
-            let fresh = !self.p.instances.contains_key(&key);
-            let g = instance(self.p, d, &args, st, &mut self.made, depth + 1)?;
-            if fresh {
-                self.out.push(g);
-                self.work.push((g, depth + 1));
-                for cf in self.made.iter() {
-                    self.out.push(*cf);
-                    self.work.push((*cf, depth + 1));
-                }
-                self.made.clear();
+            let g = self.defer_instance(d, &args, st, depth + 1)?;
+            if !g.mono {
+                self.flush_pending();
             }
             g
         } else {
@@ -1177,7 +1189,7 @@ impl Mono {
                 let g = self.p.drop_glue(args[0]);
                 if fresh {
                     self.out.push(g);
-                    self.work.push((g, depth));
+                    self.work.push((g, depth, false));
                 }
                 return Some(with_ref(
                     c,
@@ -1247,7 +1259,7 @@ impl Mono {
         let g = self.p.shim(trait_name, d, self_ty, &args);
         if fresh {
             self.out.push(g);
-            self.work.push((g, 0));
+            self.work.push((g, 0, false));
         }
         with_ref(
             c,
@@ -1310,6 +1322,117 @@ impl Mono {
         self.call_of(c, nd, args, None, depth)
     }
 
+    // Registers an empty instance shell immediately and queues its body
+    // instantiation for parallel wave execution in flush_pending.
+    fn defer_instance(
+        &mut self,
+        d: Mut<Def>,
+        args: &Vec<Ref<Type>>,
+        self_ty: Option<Ref<Type>>,
+        depth: usize,
+    ) -> Option<Mut<Func>> {
+        if !generic_def(self.p, d) || special(d) || self.p.is_external(d) {
+            return None;
+        }
+        let st = if in_trait(d) { self_ty } else { None };
+        if in_trait(d) && st.is_none() {
+            return None;
+        }
+        let key = inst_key(d, args, st);
+        if let Some(f) = self.p.instances.get(&key) {
+            return Some(*f);
+        }
+        if depth > MAX_DEPTH {
+            if !self.p.inst_depth.contains_key(&0xffffffff) {
+                self.p.inst_depth.insert(0xffffffff, 0);
+                if let Some(mut col) = self.p.info.c {
+                    col.errorf(
+                        d.file,
+                        d.pos,
+                        `instantiating ${d.name} recursively: more than ${MAX_DEPTH} levels deep (each instance needs another with larger types)`.to_string(),
+                    );
+                }
+            }
+            return None;
+        }
+        let tmpl = self.p.func(d)?;
+        if self.p.optimized {
+            self.p
+                .late_built
+                .push(`${d.name} (an instance)`.to_string());
+        }
+        let mut m: ParamMap = HashMap::new();
+        let all = self.p.info.m().generics_of(d).all();
+        let mut i = 0;
+        while i < all.len() && i < args.len() {
+            m.insert(all[i].def.id, args[i]);
+            i += 1;
+        }
+        let mut nf = new_func(tmpl.name.clone(), tmpl.def, tmpl.owner, tmpl.file);
+        nf.closure = tmpl.closure;
+        self.p.instances.insert(key, nf);
+        self.pending.push(PendingInst {
+            tmpl,
+            nf,
+            m,
+            st,
+            depth,
+        });
+        Some(nf)
+    }
+
+    // Materializes all pending generic instances (and their closures, split
+    // checks, and unwind plans) in parallel, then appends them in deterministic
+    // discovery order.
+    fn flush_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.len() == 0 {
+            return;
+        }
+        let mut made_all: Vec<Vec<Mut<Func>>> = Vec::new();
+        let mut i = 0;
+        while i < pending.len() {
+            made_all.push(Vec::new());
+            i += 1;
+        }
+        let p_info = self.p.info;
+        let mut ctx = p_info.ctx;
+        ctx.enter_threads();
+        crate::util::par_for(pending.len(), 4, |idx| {
+            let pi = &pending[idx];
+            let mut made_i: Vec<Mut<Func>> = Vec::new();
+            crate::mir::inline::instantiate_into(p_info, pi.tmpl, pi.nf, &pi.m, pi.st, &mut made_i);
+            let mut nf = pi.nf;
+            own_split_checks(nf);
+            if nf.unwinds.len() == 0 {
+                nf.unwinds = crate::mir::movecheck::plan_unwinds(p_info, nf);
+            }
+            for cf in made_i.iter() {
+                let mut cf = *cf;
+                own_split_checks(cf);
+                if cf.unwinds.len() == 0 {
+                    cf.unwinds = crate::mir::movecheck::plan_unwinds(p_info, cf);
+                }
+            }
+            made_all[idx] = made_i;
+        });
+        ctx.leave_threads();
+        i = 0;
+        while i < pending.len() {
+            let nf = pending[i].nf;
+            let depth = pending[i].depth;
+            self.p.inst_depth.insert(nf.id, depth);
+            self.out.push(nf);
+            self.work.push((nf, depth, true));
+            for cf in made_all[i].iter() {
+                self.p.inst_depth.insert(cf.id, depth);
+                self.out.push(*cf);
+                self.work.push((*cf, depth, true));
+            }
+            i += 1;
+        }
+    }
+
     // A call of d (args for its generic parameters): of its instance for a
     // generic function, made the first time.
     fn call_of(
@@ -1335,18 +1458,7 @@ impl Mono {
             ));
         }
         let sty = if in_trait(d) { st } else { None };
-        let key = inst_key(d, &args, sty);
-        let fresh = !self.p.instances.contains_key(&key);
-        let g = instance(self.p, d, &args, st, &mut self.made, depth + 1)?;
-        if fresh {
-            self.out.push(g);
-            self.work.push((g, depth + 1));
-            for cf in self.made.iter() {
-                self.out.push(*cf);
-                self.work.push((*cf, depth + 1));
-            }
-            self.made.clear();
-        }
+        let g = self.defer_instance(d, &args, st, depth + 1)?;
         Some(with_ref(
             c,
             alloc(FnRef {
@@ -1375,7 +1487,7 @@ impl Mono {
         let g = self.p.drop_glue(t);
         if fresh {
             self.out.push(g);
-            self.work.push((g, depth));
+            self.work.push((g, depth, false));
         }
         for (m, targs) in dyn_methods_args(info, dyn_ty).iter() {
             let r = alloc(FnRef {

@@ -285,7 +285,7 @@ fn subst_type(
     self_ty: Option<Ref<Type>>,
     t: Ref<Type>,
 ) -> Ref<Type> {
-    if m.len() == 0 && self_ty.is_none() {
+    if (m.len() == 0 && self_ty.is_none()) || concrete(t) {
         return t;
     }
     let s = subst(ctx, t, m, self_ty);
@@ -304,6 +304,8 @@ struct Copier<'a> {
     m: ParamMap,
     /// Self, for a trait's default method.
     self_ty: Option<Ref<Type>>,
+    /// Per-Copier memo of substituted types (by original type id).
+    ty_cache: HashMap<u32, Ref<Type>>,
     /// For a closure: where its captures are in the caller ((*env).k).
     env: Option<Vec<Place>>,
     base: usize,
@@ -353,6 +355,7 @@ fn copy_into(
         ctx: info.ctx,
         m: m.clone(),
         self_ty,
+        ty_cache: HashMap::new(),
         env: None,
         base: 0,
         block_base: 0,
@@ -405,8 +408,16 @@ fn copy_into(
 }
 
 impl<'a> Copier<'a> {
-    fn sty(&self, t: Ref<Type>) -> Ref<Type> {
-        subst_type(self.ctx, self.info, &self.m, self.self_ty, t)
+    fn sty(&mut self, t: Ref<Type>) -> Ref<Type> {
+        if (self.m.len() == 0 && self.self_ty.is_none()) || concrete(t) {
+            return t;
+        }
+        if let Some(c) = self.ty_cache.get(&t.id) {
+            return *c;
+        }
+        let r = subst_type(self.ctx, self.info, &self.m, self.self_ty, t);
+        self.ty_cache.insert(t.id, r);
+        r
     }
 
     // A closure the function being instantiated makes: a copy, types
@@ -632,14 +643,27 @@ pub fn instantiate(
     made: &mut Vec<Mut<Func>>,
 ) -> Mut<Func> {
     let mut nf = new_func(f.name.clone(), f.def, f.owner, f.file);
+    nf.closure = f.closure;
+    instantiate_into(info, f, nf, &m, self_ty, made);
+    nf
+}
+
+/// Fills a pre-allocated instance shell nf from template f (safe to call in
+/// parallel across distinct nf shells under ctx.enter_threads()).
+pub fn instantiate_into(
+    info: Mut<Info>,
+    f: Mut<Func>,
+    nf: Mut<Func>,
+    m: &ParamMap,
+    self_ty: Option<Ref<Type>>,
+    made: &mut Vec<Mut<Func>>,
+) {
     let mut state = InstState {
         copies: HashMap::new(),
         made: Vec::new(),
     };
-    copy_into(info, &m, self_ty, f, nf, &mut state);
-    nf.closure = f.closure;
+    copy_into(info, m, self_ty, f, nf, &mut state);
     made.extend(state.made);
-    nf
 }
 
 /// Whether t has no type parameters, inference variables, projections or
@@ -1142,6 +1166,7 @@ fn inline_call(
         ctx: info.ctx,
         m,
         self_ty,
+        ty_cache: HashMap::new(),
         env,
         base: body.locals.len(),
         block_base: body.blocks.len(),
