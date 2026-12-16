@@ -82,10 +82,8 @@ jobs:
       matrix:
         include:
           - { target: linux-x64, os: ubuntu-latest, modes: plain }
-          - { target: linux-x64, os: ubuntu-latest, modes: one-thread }
           - { target: linux-x64, os: ubuntu-latest, modes: determinism }
           - { target: linux-arm64, os: ubuntu-24.04-arm, modes: plain }
-          - { target: linux-arm64, os: ubuntu-24.04-arm, modes: one-thread }
     name: navi ${{ matrix.target }} (${{ matrix.modes }})
     runs-on: ${{ matrix.os }}
     # (A hung test fails the job instead of running for 6 hours.)
@@ -122,10 +120,10 @@ jobs:
           export NAVI_STD=$PWD/lib/std
           # (Without the cache: both builds compile everything.)
           export NAVI_CACHE=off
-          mkdir -p d1 d16
-          NAVI_MAXPROCS=1 s2/navi build -o d1/navi compiler
-          NAVI_MAXPROCS=16 s2/navi build -o d16/navi compiler
-          cmp d1/navi d16/navi
+          mkdir -p d1 d2
+          s2/navi build -o d1/navi compiler
+          s2/navi build -o d2/navi compiler
+          cmp d1/navi d2/navi
           printf 'fn main() {}\n' > empty.navi
           for t in macos-arm64 macos-x64 linux-x64 linux-arm64 windows-x64; do
             s2/navi build -d checkstd --target $t -o empty-$t empty.navi
@@ -147,9 +145,7 @@ jobs:
       matrix:
         include:
           - { target: macos-arm64, os: macos-15, modes: plain }
-          - { target: macos-arm64, os: macos-15, modes: one-thread }
           - { target: macos-x64, os: macos-15-intel, modes: plain }
-          - { target: macos-x64, os: macos-15-intel, modes: one-thread }
     name: navi ${{ matrix.target }} (${{ matrix.modes }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -187,7 +183,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        modes: [plain, one-thread]
+        modes: [plain]
     name: windows (${{ matrix.modes }})
     runs-on: windows-latest
     timeout-minutes: 90

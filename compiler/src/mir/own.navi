@@ -14,21 +14,53 @@ use crate::{
 /// The bodies of a program of ownership semantics, built and checked (those
 /// of std's only with -d checkstd, as their types are), and the errors.
 pub fn check_program(info: Mut<Info>) -> (Vec<Mut<Func>>, Vec<Error>) {
-    let mut p = new_program(info, None);
+    check_program_inner(info, false)
+}
+
+/// Checks every body in parallel and caches the checked, drop-elaborated MIR
+/// on info.checked_mir (when there are no errors) for mir::build to reuse.
+pub fn check_and_cache(info: Mut<Info>) -> Vec<Error> {
+    check_program_inner(info, true).1
+}
+
+fn check_program_inner(mut info: Mut<Info>, cache: bool) -> (Vec<Mut<Func>>, Vec<Error>) {
+    let p = new_program(info, None);
     let defs = info.res.defs.clone();
-    let mut funcs: Vec<Mut<Func>> = Vec::new();
+    let mut todo: Vec<Mut<Def>> = Vec::new();
     for d in defs.iter() {
         if !has_body(*d) || info.lazy_std && d.krate.lazy() {
             continue;
         }
-        if let Some(f) = p.func(*d) {
-            funcs.push(f);
+        todo.push(*d);
+    }
+    let mut built: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
+    for _ in todo.iter() {
+        built.push(None);
+    }
+    let mut ctx = info.ctx;
+    ctx.enter_threads();
+    crate::util::par_for(todo.len(), 4, |i| {
+        let mut w = p.r().worker();
+        if let Some(f) = w.build(todo[i]) {
+            let cs = std::mem::replace(&mut w.closures, Vec::new());
+            built[i] = Some((f, cs));
+        }
+    });
+    ctx.leave_threads();
+
+    let mut funcs: Vec<Mut<Func>> = Vec::new();
+    let mut closures: Vec<Mut<Func>> = Vec::new();
+    for entry in built.iter() {
+        if let Some((f, cs)) = entry {
+            funcs.push(*f);
+            for c in cs.iter() {
+                closures.push(*c);
+            }
         }
     }
-    for c in p.closures.iter() {
+    for c in closures.iter() {
         funcs.push(*c);
     }
-    let sink = crate::diag::Sink::new();
     let variances = crate::types::variance::compute(info);
     // Each closure's environment (by its expression's id): its value is
     // that, for region inference.
@@ -38,16 +70,48 @@ pub fn check_program(info: Mut<Info>) -> (Vec<Mut<Func>>, Vec<Error>) {
             envs.insert(f.closure_id, f.captures.clone());
         }
     }
-    for f in funcs.iter() {
-        mark_moves(info, *f);
-        let drop_live = crate::mir::movecheck::check(info, *f, sink);
-        if let Some(r) = crate::mir::nll::infer(info, *f, &variances, &envs, &drop_live, sink) {
-            crate::mir::borrowck::check(info, *f, &r, sink);
-        }
-        crate::mir::movecheck::elaborate(info, *f);
-        crate::mir::repeat::expand(info, *f);
+    let nw = crate::util::max_workers();
+    let mut sinks: Vec<Mut<crate::diag::Sink>> = Vec::new();
+    let mut k = 0;
+    while k < nw {
+        sinks.push(crate::diag::Sink::new());
+        k += 1;
     }
-    (funcs, sink.sorted())
+    ctx.enter_threads();
+    crate::util::par_for_w(funcs.len(), 4, |w, i| {
+        let f = funcs[i];
+        let sink = sinks[w];
+        mark_moves(info, f);
+        let drop_live = crate::mir::movecheck::check(info, f, sink);
+        if let Some(r) = crate::mir::nll::infer(info, f, &variances, &envs, &drop_live, sink) {
+            crate::mir::borrowck::check(info, f, &r, sink);
+        }
+        crate::mir::movecheck::elaborate(info, f);
+        if !cache {
+            crate::mir::repeat::expand(info, f);
+        }
+    });
+    ctx.leave_threads();
+
+    let mut sink = crate::diag::Sink::new();
+    for s in sinks.iter() {
+        for e in s.sorted().iter() {
+            sink.add(e.clone());
+        }
+    }
+    let errs = sink.sorted();
+    if cache && !errs.iter().any(|e| !e.warning) {
+        let mut i = 0;
+        while i < todo.len() {
+            if let Some((f, cs)) = built[i].take() {
+                if !cs.iter().any(|c| c.coroutine.is_some()) {
+                    info.checked_mir.insert(todo[i].id, (f, cs));
+                }
+            }
+            i += 1;
+        }
+    }
+    (funcs, errs)
 }
 
 // The function whose generic parameters f's types mention.

@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// -j: how many things a build does at once (0: the default, what
-/// std::thread::available_parallelism says: NAVI_MAXPROCS or the CPUs).
+/// std::thread::available_parallelism says).
 pub static mut JOBS: usize = 0;
 
 pub fn jobs() -> usize {
@@ -21,23 +21,6 @@ pub fn jobs() -> usize {
     match std::thread::available_parallelism() {
         Ok(n) => n.get(),
         Err(_) => 1,
-    }
-}
-
-// The threads of a compile's process (its NAVI_MAXPROCS) when k compile
-// at once: this process's shared among them (all with -j 1). (Not Go's
-// compile -c of at most 4: std is large, and compiled alone first.)
-fn compile_threads(k: usize) -> usize {
-    let p = match std::thread::available_parallelism() {
-        Ok(n) => n.get(),
-        Err(_) => 1,
-    };
-    if k <= 1 {
-        p
-    } else if p / k > 0 {
-        p / k
-    } else {
-        1
     }
 }
 
@@ -173,11 +156,6 @@ pub fn run(todo: &Vec<Ref<Job>>) -> bool {
                 ready.push(i);
             }
         }
-        let at_once = if running + ready.len() < limit {
-            running + ready.len()
-        } else {
-            limit
-        };
         for i in ready.iter() {
             let i = *i;
             if running >= limit {
@@ -193,9 +171,8 @@ pub fn run(todo: &Vec<Ref<Job>>) -> bool {
             running += 1;
             let me = me.clone();
             let tx = tx.clone();
-            let threads = compile_threads(at_once);
             std::thread::spawn(move || {
-                let (ok, text) = compile(me.as_str(), file.as_str(), out.as_str(), threads);
+                let (ok, text) = compile(me.as_str(), file.as_str(), out.as_str());
                 let _ = tx.send((i, ok, text));
             });
         }
@@ -243,7 +220,7 @@ pub fn prepare_tests(paths: &Vec<String>, package: &str) {
 
 // navi compile-crate file, its output (stdout and stderr) in out; whether
 // it compiled, and the output.
-fn compile(me: &str, file: &str, out: &str, threads: usize) -> (bool, String) {
+fn compile(me: &str, file: &str, out: &str) -> (bool, String) {
     let mut cmd = std::process::Command::new(me);
     cmd.arg("compile-crate").arg(file);
     if driver::timings() {
@@ -252,7 +229,6 @@ fn compile(me: &str, file: &str, out: &str, threads: usize) -> (bool, String) {
     for a in crate::dflags::args().iter() {
         cmd.arg(a.as_str());
     }
-    cmd.env("NAVI_MAXPROCS", `${threads}`.to_string().as_str());
     cmd.stdin(std::process::Stdio::null());
     let res = std::task::block_on(async { cmd.output().await });
     match res {

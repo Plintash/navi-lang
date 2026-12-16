@@ -104,6 +104,9 @@ pub struct Info {
     /// projections (the same in every body), by trait_key.
     pub sel_cache: Mut<Cache<String, Mut<crate::types::solve::Selection>>>,
     pub sel_cache_n: Mut<Cache<(u64, u64), Mut<crate::types::solve::Selection>>>,
+    /// MIR built, checked and drop-elaborated by mir::own::check_and_cache,
+    /// consumed once by mir::build so bodies are not built and elaborated twice.
+    pub checked_mir: HashMap<u32, (Mut<crate::mir::Func>, Vec<Mut<crate::mir::Func>>)>,
 }
 
 /// A memo table threads share (while ctx.shared()): 16 shards, each a map with
@@ -349,6 +352,7 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
         clock: alloc(Mutex::new(())),
         sel_cache: new_cache(),
         sel_cache_n: new_cache(),
+        checked_mir: HashMap::new(),
     });
     let mut c = alloc_mut(Collector {
         info,

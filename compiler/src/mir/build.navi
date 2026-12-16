@@ -88,6 +88,19 @@ pub fn finish_func(p: Mut<Program>, f: Mut<Func>) {
     crate::mir::buildinfo::rewrite(p.info, f);
 }
 
+/// Finishes a function (and its closures) whose moves were already marked and
+/// drops elaborated by mir::own::check_and_cache.
+pub fn finish_checked(p: Mut<Program>, f: Mut<Func>, cs: &Vec<Mut<Func>>) {
+    for c in cs.iter() {
+        crate::mir::repeat::expand(p.info, *c);
+        crate::mir::int128::lower(p, *c);
+        crate::mir::buildinfo::rewrite(p.info, *c);
+    }
+    crate::mir::repeat::expand(p.info, f);
+    crate::mir::int128::lower(p, f);
+    crate::mir::buildinfo::rewrite(p.info, f);
+}
+
 /// Lowers every body that type-checked.
 /// Builds the MIR of every body, or given roots (main, or the tests) only
 /// of the bodies they can reach (others are still built on first use).
@@ -477,6 +490,10 @@ impl Program {
             if par {
                 self.info.check_lazily(&level);
             }
+            let mut prebuilt: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
+            for d in level.iter() {
+                prebuilt.push(self.info.checked_mir.remove(&d.id));
+            }
             let mut built: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
             for _ in level.iter() {
                 built.push(None);
@@ -488,12 +505,18 @@ impl Program {
             let me = Mut::from_mut(self);
             crate::util::par_for(level.len(), 4, |i| {
                 let mut w = me.r().worker();
-                match w.build(level[i]) {
-                    Some(f) => {
-                        let cs = std::mem::replace(&mut w.closures, Vec::new());
+                match prebuilt[i].take() {
+                    Some((f, cs)) => {
+                        finish_checked(w, f, &cs);
                         built[i] = Some((f, cs));
                     }
-                    None => {}
+                    None => match w.build(level[i]) {
+                        Some(f) => {
+                            let cs = std::mem::replace(&mut w.closures, Vec::new());
+                            built[i] = Some((f, cs));
+                        }
+                        None => {}
+                    },
                 }
             });
             if par {
@@ -573,7 +596,7 @@ impl Program {
 
     // A copy for building one function on a thread: its closures are its
     // own (numbered within the function); the rest is shared, read only.
-    fn worker(&self) -> Mut<Program> {
+    pub fn worker(&self) -> Mut<Program> {
         alloc_mut(Program {
             info: self.info,
             ext: self.ext,
@@ -596,7 +619,7 @@ impl Program {
     }
 
     // The MIR of def's body (not recorded).
-    fn build(&mut self, def: Mut<Def>) -> Option<Mut<Func>> {
+    pub fn build(&mut self, def: Mut<Def>) -> Option<Mut<Func>> {
         let body = match self.info.body(def) {
             Some(b) => b,
             None => return None,
@@ -785,7 +808,14 @@ impl Program {
             return Some(self.stub(def));
         }
         let mut w = self.worker();
-        let f = w.build(def)?;
+        let f = match self.info.checked_mir.remove(&def.id) {
+            Some((f, cs)) => {
+                finish_checked(w, f, &cs);
+                w.closures = cs;
+                f
+            }
+            None => w.build(def)?,
+        };
         if self.optimized {
             self.late_built.push(f.name.clone());
         } else if self.late.is_some() && !crate::dflags::on("noinline") {
