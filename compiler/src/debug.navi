@@ -667,15 +667,18 @@ mod tests {
         check(files.len() > 0, "expected resolve test files".to_string());
         let mut failures: Vec<String> = Vec::new();
         for f in files.iter() {
-            let src = read_text(f.as_path());
-            let specs = specs_for_file(f.as_path());
-            let (_, errs) = resolve::resolve(driver::host_config(), &specs);
-            let check_notes = src.contains("//~") && src.contains("NOTE");
-            let want = parse_annotations(src.as_str());
-            let got = parse_diags(format_errs(&errs, check_notes).as_str());
-            if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
-                failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
-            }
+            crate::cache::READ.clear();
+            crate::arena::scope(|| {
+                let src = read_text(f.as_path());
+                let specs = specs_for_file(f.as_path());
+                let (_, errs) = resolve::resolve(driver::host_config(), &specs);
+                let check_notes = src.contains("//~") && src.contains("NOTE");
+                let want = parse_annotations(src.as_str());
+                let got = parse_diags(format_errs(&errs, check_notes).as_str());
+                if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
+                    failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
+                }
+            });
         }
         check(
             failures.len() == 0,
@@ -700,40 +703,44 @@ mod tests {
         );
         let mut failures: Vec<String> = Vec::new();
         for f in files.iter() {
-            let src = read_text(f.as_path());
-            let specs = specs_for_file(f.as_path());
-            let (info, errs) = driver::check_specs(driver::host_config(), &specs);
-            let check_notes = src.contains("//~") && src.contains("NOTE");
-            let want = parse_annotations(src.as_str());
-            let got = parse_diags(format_errs(&errs, check_notes).as_str());
-            if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
-                failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
-                continue;
-            }
-            let mut sig_want: Vec<String> = Vec::new();
-            for line in src.lines() {
-                if let Some(pos) = line.find("// sig: ") {
-                    sig_want.push(line[pos + 8..].to_string());
+            crate::cache::READ.clear();
+            crate::arena::scope(|| {
+                let src = read_text(f.as_path());
+                let specs = specs_for_file(f.as_path());
+                let (info, errs) = driver::check_specs(driver::host_config(), &specs);
+                let check_notes = src.contains("//~") && src.contains("NOTE");
+                let want = parse_annotations(src.as_str());
+                let got = parse_diags(format_errs(&errs, check_notes).as_str());
+                if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
+                    failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
+                    return;
                 }
-            }
-            if sig_want.len() > 0 {
-                let mut sig_got: Vec<String> = Vec::new();
-                for d in info.res.defs.iter() {
-                    let s = info.sig_string(*d);
-                    if s.len() > 0 {
-                        sig_got.push(s);
+                let mut sig_want: Vec<String> = Vec::new();
+                for line in src.lines() {
+                    if let Some(pos) = line.find("// sig: ") {
+                        sig_want.push(line[pos + 8..].to_string());
                     }
                 }
-                let mut missing = String::new();
-                for w in sig_want.iter() {
-                    if !sig_got.iter().any(|g| g == w) {
-                        missing.push_str(`missing sig: ${w}\n`.to_string().as_str());
+                if sig_want.len() > 0 {
+                    let mut sig_got: Vec<String> = Vec::new();
+                    for d in info.res.defs.iter() {
+                        let s = info.sig_string(*d);
+                        if s.len() > 0 {
+                            sig_got.push(s);
+                        }
+                    }
+                    let mut missing = String::new();
+                    for w in sig_want.iter() {
+                        if !sig_got.iter().any(|g| g == w) {
+                            missing.push_str(`missing sig: ${w}\n`.to_string().as_str());
+                        }
+                    }
+                    if missing.len() > 0 {
+                        failures
+                            .push(`FAIL ${to_slash(f.as_path())} (sigs):\n${missing}`.to_string());
                     }
                 }
-                if missing.len() > 0 {
-                    failures.push(`FAIL ${to_slash(f.as_path())} (sigs):\n${missing}`.to_string());
-                }
-            }
+            });
         }
         check(
             failures.len() == 0,
@@ -752,26 +759,29 @@ mod tests {
         );
         let mut failures: Vec<String> = Vec::new();
         for f in files.iter() {
-            let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
-            let specs = specs_for_file(f.as_path());
-            let (info, errs) = driver::check_specs(driver::host_config(), &specs);
-            if errs.iter().any(|e| !e.warning) {
-                failures.push(`FAIL ${to_slash(f.as_path())}: check errors`.to_string());
-                continue;
-            }
-            let (funcs, _) = crate::mir::own::check_program(info);
-            let mut got = String::new();
-            for func in funcs.iter() {
-                got.push_str(func.to_string().as_str());
-            }
-            let want_path = root.join(`tests/mir/${stem}.out`.to_string().as_str());
-            let want = read_text(want_path.as_path());
-            if got != want {
-                failures.push(
-                    `FAIL ${to_slash(f.as_path())}:\n--- want ---\n${want}\n--- got ---\n${got}`
-                        .to_string(),
-                );
-            }
+            crate::cache::READ.clear();
+            crate::arena::scope(|| {
+                let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
+                let specs = specs_for_file(f.as_path());
+                let (info, errs) = driver::check_specs(driver::host_config(), &specs);
+                if errs.iter().any(|e| !e.warning) {
+                    failures.push(`FAIL ${to_slash(f.as_path())}: check errors`.to_string());
+                    return;
+                }
+                let (funcs, _) = crate::mir::own::check_program(info);
+                let mut got = String::new();
+                for func in funcs.iter() {
+                    got.push_str(func.to_string().as_str());
+                }
+                let want_path = root.join(`tests/mir/${stem}.out`.to_string().as_str());
+                let want = read_text(want_path.as_path());
+                if got != want {
+                    failures.push(
+                        `FAIL ${to_slash(f.as_path())}:\n--- want ---\n${want}\n--- got ---\n${got}`
+                            .to_string(),
+                    );
+                }
+            });
         }
         check(
             failures.len() == 0,

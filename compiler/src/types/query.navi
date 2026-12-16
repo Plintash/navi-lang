@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    arena::{Mut, Ref, alloc, alloc_mut, free_mut},
+    arena::{Mut, Ref, alloc, alloc_mut, free_box},
     resolve::{self, Def},
     types::{body::*, collect::*, solve::*, *},
 };
@@ -19,8 +19,8 @@ struct SolverGuard {
 impl Drop for SolverGuard {
     fn drop(&mut self) {
         if self.owned {
-            free_mut(self.c.errs);
-            free_mut(self.c);
+            free_box(self.c.errs);
+            free_box(self.c);
         }
     }
 }
@@ -32,11 +32,11 @@ struct ScratchGuard {
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
         for v in self.fc.inf.vars.iter() {
-            free_mut(*v);
+            free_box(*v);
         }
-        free_mut(self.fc.inf);
-        free_mut(self.fc.body);
-        free_mut(self.fc);
+        free_box(self.fc.inf);
+        free_box(self.fc.body);
+        free_box(self.fc);
     }
 }
 

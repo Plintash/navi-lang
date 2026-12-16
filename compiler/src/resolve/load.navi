@@ -1016,12 +1016,16 @@ fn parse_all(srcs: &Vec<Ref<File>>, bases: &Vec<u32>) -> Vec<(Ref<SourceFile>, M
     if nw <= 1 {
         done = parse_some(srcs, bases, &next);
     } else {
+        let scope = crate::arena::current_scope();
         thread::scope(|s| {
             let next = &next;
             let mut hs = Vec::new();
             let mut k = 0;
             while k < nw {
-                hs.push(s.spawn(move || parse_some(srcs, bases, next)));
+                hs.push(s.spawn(move || {
+                    let _sg = crate::arena::enter_worker_scope(scope);
+                    parse_some(srcs, bases, next)
+                }));
                 k += 1;
             }
             for h in hs.into_iter() {

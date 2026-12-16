@@ -1,7 +1,7 @@
 //! Inference variables and unification, local to one function body.
 
 use crate::{
-    arena::{Mut, Ref, alloc, alloc_mut},
+    arena::{Mut, Ref, alloc, alloc_box},
     types::{
         lower::{mentions, visit},
         *,
@@ -32,7 +32,7 @@ pub struct Infer {
 }
 
 pub fn new_infer(ctx: Mut<Ctx>) -> Mut<Infer> {
-    alloc_mut(Infer {
+    alloc_box(Infer {
         ctx,
         vars: Vec::new(),
         undo: Vec::new(),
@@ -47,7 +47,7 @@ pub fn has_infer(t: Ref<Type>) -> bool {
 impl Infer {
     pub fn new_var(&mut self, kind: VarKind) -> Ref<Type> {
         let t = self.ctx.infer_var(self.vars.len() as i32);
-        self.vars.push(alloc_mut(VarInfo {
+        self.vars.push(alloc_box(VarInfo {
             t,
             kind,
             bound: None,

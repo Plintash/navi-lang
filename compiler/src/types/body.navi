@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    arena::{Mut, Ref, alloc, alloc_mut},
+    arena::{Mut, Ref, alloc, alloc_box, alloc_mut},
     diag::Sink,
     resolve::{self, Def, Local, Module, Node},
     syntax::{
@@ -135,7 +135,7 @@ pub struct FnCtx {
 }
 
 fn new_body(d: Mut<Def>) -> Mut<BodyInfo> {
-    alloc_mut(BodyInfo {
+    alloc_box(BodyInfo {
         owner: d,
         types: HashMap::new(),
         locals: HashMap::new(),
@@ -155,7 +155,7 @@ fn new_body(d: Mut<Def>) -> Mut<BodyInfo> {
 /// A function context for solving outside any body.
 pub fn bare_ctx(c: Mut<Collector>, owner: Mut<Def>, file: Option<Ref<File>>) -> Mut<FnCtx> {
     let inf = new_infer(c.info.ctx);
-    alloc_mut(FnCtx {
+    alloc_box(FnCtx {
         c,
         info: c.info,
         inf,
@@ -300,11 +300,15 @@ impl Collector {
         let todo = alloc(list);
         let next = alloc(std::sync::atomic::AtomicUsize::new(0));
         self.info.ctx.enter_threads();
+        let scope = crate::arena::current_scope();
         let mut hs = Vec::new();
         let mut k = 0;
         while k < nw {
             let w = self.worker();
-            hs.push(std::thread::spawn(move || check_some(w, todo, next)));
+            hs.push(std::thread::spawn(move || {
+                let _sg = crate::arena::enter_worker_scope(scope);
+                check_some(w, todo, next)
+            }));
             k += 1;
         }
         let mut done: Vec<Option<Mut<Checked>>> = Vec::new();
