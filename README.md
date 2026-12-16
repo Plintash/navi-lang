@@ -2,8 +2,8 @@
 
 navi 是一门语法和 Rust 高度相似、基于所有权与借用检查（无 GC）的编程语言，支持基于 Future 的异步编程与原生 `select`，AOT 编译为原生二进制或 WebAssembly，编译速度对标 Go。
 
-- 语言规范：[spec/language.md](spec/language.md)
-- 和 Rust std 的差异：[spec/std-diff.md](spec/std-diff.md)
+- 语言规范：[docs/spec/language.md](docs/spec/language.md)
+- 和 Rust std 的差异：[docs/spec/std-diff.md](docs/spec/std-diff.md)
 - 实施计划与里程碑：[docs/plan.md](docs/plan.md)，进度：[docs/progress.md](docs/progress.md)
 
 编译器 navi 用 navi 写成（`compiler/`），能编译自身；自研后端和链接器直接生成可执行文件，不需要 C 编译器和系统链接器，任何平台都能生成其余平台的可执行文件。
