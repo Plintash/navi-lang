@@ -458,7 +458,7 @@ thread::scope(|s| {                         // 作用域线程：可以借用外
 - **数据竞争在编译期排除**：跨线程共享要 `Sync`（`&T` 给别的线程），转移所有权要 `Send`。`Rc`、`Cell`、`RefCell`、原始指针不是 `Send`/`Sync`，跨线程用 `Arc`、`Mutex`、`RwLock`、原子类型
 - 同步原语（同 Rust）：`Mutex<T>`、`RwLock<T>`（`lock()` 返回 guard，guard drop 时解锁；持有锁的线程 panic 后锁被"毒化"，`lock()` 返回 `Err`）、`Condvar`、`Barrier`、`Once`、`OnceLock`、`LazyLock`、`atomic`、`mpsc`（`Sender` 可以 `clone`，`Receiver` 只有一个；所有 `Sender` drop 后 channel 关闭）
 - **线程里的 panic 只结束这个线程**：`join()` 返回 `Err`；主线程 panic 时进程以退出码 101 结束（同 Rust）
-- 没有绿色线程、没有调度器、没有 `select` 关键字
+- 没有绿色线程、没有运行时调度器；异步多路等待用上下文关键字 `select { ... }`（仅表达式位置的 `select {` 是语法，别处可作普通名字）
 
 **异步**（同 Rust 的 `async`/`.await`）：
 
@@ -490,7 +490,9 @@ fn main() -> std::io::Result<()> {
   - `task::spawn(fut)`：在执行器的工作线程上并发运行（`fut: Future + Send + 'static`），返回 `JoinHandle`（它本身也是 Future）；`task::spawn_blocking(f)` 把阻塞的调用放到单独的线程池
   - 多线程的工作窃取调度，工作线程数默认是 CPU 数（`NAVI_WORKERS` 可改）；反应器用 epoll（Linux）、kqueue（macOS）、IOCP（Windows）
   - 异步 IO（docs/async.md）：`std::net`（`TcpListener`、`TcpStream`、`UdpSocket`，同 tokio::net）、`std::process`（`Command`，同 tokio::process）、`io::stdin()` 只有异步的；`std::time` 的 `sleep`、`timeout`、`interval` 是异步的；`std::fs` 和标准输出、错误是同步的（同 Rust）；`AsyncRead`/`AsyncWrite` 同 tokio
-  - 组合（同 futures crate 的函数）：`future::join(a, b)`、`join3`、`join_all(iter)`；`future::select(a, b)`（`a`、`b` 要 `Unpin`）返回 `Either`：先完成的那个的值和另一个 future
+  - 组合：
+    - 原生 `select { ... }` 表达式（仅限 `async` 内）：支持 `pat = fut => body`、`fut => body`（等价于 `_ = fut => body`）、`, if cond` 前置守卫（所有守卫先于 future 求值，假时不构造该路 future）、可反驳模式（不匹配时禁用该路）以及可选 `else => body`（全禁用时执行，无 `else` 则 panic）；默认随机起始分支防饥饿，栈上固定零堆分配且不要求 `Unpin`，所有输家在获胜臂运行前 drop；跨循环复用 future 可对 `Unpin` 值直接传 `&mut fut`，非 `Unpin` 值配合 `std::pin::pin(fut)` 再传 `&mut fut`
+    - 函数组合子（`std::future`）：`future::join(a, b)`、`join3`、`join_all(iter)`；`future::select(a, b)`（`a`、`b` 要 `Unpin`）返回 `Either`：先完成的那个的值和另一个 future
 - `async` 的 trait 方法：trait 里可以写 `async fn`（同 Rust 1.75）
 
 ## 1.12 错误处理与 panic

@@ -196,6 +196,9 @@ impl Builder {
                 if let Some(s) = sub {
                     self.test_pat(*s, sp.clone(), fail);
                 }
+                if self.pat_test_only {
+                    return;
+                }
                 let l = match self.info.res.bindings.get(&p.id) {
                     Some(l) => *l,
                     None => return,
@@ -242,7 +245,7 @@ impl Builder {
                 // Every alternative binds the same variables: declare them
                 // once, before branching, and let each
                 // alternative assign them.
-                let outer = self.or_bound.is_some();
+                let outer = self.or_bound.is_some() || self.pat_test_only;
                 if !outer {
                     let mut binds: Vec<Mut<resolve::Local>> = Vec::new();
                     let res = self.info.res;
@@ -639,6 +642,9 @@ impl Builder {
         r: usize,
         nfixed: usize,
     ) {
+        if self.pat_test_only {
+            return;
+        }
         let l = match &p.r().kind {
             PatKind::Ident { .. } => match self.info.res.bindings.get(&p.id) {
                 Some(l) => *l,

@@ -1093,6 +1093,12 @@ impl Builder {
             ExprKind::Closure { .. } => self.own_closure(x, dest),
             ExprKind::Async { .. } => self.own_async(x, dest),
             ExprKind::Await { x: inner, pos } => self.await_expr(x, *inner, *pos, dest),
+            ExprKind::Select {
+                pos,
+                arms,
+                else_body,
+                ..
+            } => self.select_expr(*pos, arms, *else_body, dest),
             _ => {
                 let z = zero_const(self.type_of(x));
                 self.assign(dest, Rvalue::Use(z));
@@ -2117,6 +2123,16 @@ impl Builder {
             ExprKind::Match { arms, .. } => {
                 for a in arms.iter() {
                     self.extending(a.body);
+                }
+            }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    self.extending(a.body);
+                }
+                if let Some(b) = else_body {
+                    self.extending(*b);
                 }
             }
             _ => {}

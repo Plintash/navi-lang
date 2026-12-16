@@ -422,6 +422,12 @@ impl FnCtx {
             ),
             ExprKind::Async { pos, body, .. } => self.async_block(x.id, *pos, *body, h),
             ExprKind::Await { x: inner, pos } => self.await_expr(*inner, *pos),
+            ExprKind::Select {
+                pos,
+                arms,
+                else_body,
+                ..
+            } => self.select_expr(*pos, arms, *else_body, hint),
             ExprKind::Bad(_) => self.ctx().err,
         }
     }
@@ -1899,10 +1905,14 @@ impl FnCtx {
             );
             return self.ctx().err;
         }
+        self.into_future_output(t, x.pos(), pos)
+    }
+
+    fn into_future_output(&mut self, t: Ref<Type>, expr_pos: Pos, err_pos: Pos) -> Ref<Type> {
         let into = match self.lang("IntoFuture") {
             Some(d) => d,
             None => {
-                self.missing_lang("IntoFuture", pos);
+                self.missing_lang("IntoFuture", err_pos);
                 return self.ctx().err;
             }
         };
@@ -1915,18 +1925,93 @@ impl FnCtx {
         let r = self.inf.resolve(t);
         if r.kind != K_ERROR && !has_infer(r) && self.holds(tr) == SEL_NO {
             self.errorf(
-                x.pos(),
+                expr_pos,
                 `${r} is not a future (it does not implement IntoFuture)`.to_string(),
             );
             return self.ctx().err;
         }
-        self.require(tr, x.pos());
+        self.require(tr, expr_pos);
         match self.c.find_own_assoc_type(into, "Output") {
             Some(a) => {
                 let p = self.ctx().proj(a, tr);
                 self.normalize(p)
             }
             None => self.ctx().err,
+        }
+    }
+
+    fn select_expr(
+        &mut self,
+        pos: Pos,
+        arms: &Vec<Ref<ast::SelectArm>>,
+        else_body: Option<Ref<Expr>>,
+        hint: Option<Ref<Type>>,
+    ) -> Ref<Type> {
+        let in_async = match self.in_async.last() {
+            Some(a) => *a,
+            None => false,
+        };
+        if !in_async {
+            self.errorf(
+                pos,
+                "`select` is only allowed inside `async` functions and blocks".to_string(),
+            );
+        }
+        let mut result: Option<Ref<Type>> = None;
+        if let Some(ht) = hint {
+            if self.inf.shallow(ht).kind != K_INFER {
+                result = Some(ht);
+            }
+        }
+        for arm in arms.iter() {
+            if let Some(g) = arm.guard {
+                let b = self.ctx().bool_;
+                self.check(g, b);
+            }
+            let ft = self.infer(arm.fut, None);
+            let out_ty = if in_async {
+                self.into_future_output(ft, arm.fut.pos(), arm.pos)
+            } else {
+                self.ctx().err
+            };
+            if let Some(p) = arm.pat {
+                self.check_pat(p, out_ty, true);
+            }
+            let t = self.infer(arm.body, result);
+            match result {
+                None => {
+                    if self.inf.shallow(t).kind != K_NEVER {
+                        result = Some(t);
+                    }
+                }
+                Some(r) => {
+                    if !self.coerce(Some(arm.body), t, r) {
+                        self.mismatch(arm.body.pos(), r, t);
+                    }
+                }
+            }
+        }
+        if let Some(eb) = else_body {
+            let t = self.infer(eb, result);
+            match result {
+                None => {
+                    if self.inf.shallow(t).kind != K_NEVER {
+                        result = Some(t);
+                    }
+                }
+                Some(r) => {
+                    if !self.coerce(Some(eb), t, r) {
+                        self.mismatch(eb.pos(), r, t);
+                    }
+                }
+            }
+        }
+        if !in_async {
+            return self.ctx().err;
+        }
+        match result {
+            Some(r) => r,
+            None => self.ctx().never,
         }
     }
 
@@ -2344,6 +2429,24 @@ impl FnCtx {
                     }
                 }
                 false
+            }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    if let Some(g) = a.guard {
+                        if self.uses(g, inside) {
+                            return true;
+                        }
+                    }
+                    if self.consumes(a.fut, inside) || self.consumes(a.body, inside) {
+                        return true;
+                    }
+                }
+                match else_body {
+                    Some(b) => self.consumes(*b, inside),
+                    None => false,
+                }
             }
             // A move closure or async block takes its captures by value.
             ExprKind::Closure { is_move, body, .. } | ExprKind::Async { is_move, body, .. } => {

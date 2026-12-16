@@ -290,6 +290,19 @@ fn inspect_expr_dyn(x: Ref<Expr>, f: &mut dyn FnMut(Visit) -> bool) {
                 inspect_expr_dyn(a.body, f);
             }
         }
+        ExprKind::Select {
+            arms, else_body, ..
+        } => {
+            for a in arms.iter() {
+                if let Some(p) = a.pat {
+                    inspect_pat_dyn(p, f);
+                }
+                inspect_expr_dyn(a.fut, f);
+                opt(a.guard, f);
+                inspect_expr_dyn(a.body, f);
+            }
+            opt(*else_body, f);
+        }
         ExprKind::Loop { body, .. } => inspect_expr_dyn(*body, f),
         ExprKind::While { cond, body, .. } => {
             inspect_expr_dyn(*cond, f);

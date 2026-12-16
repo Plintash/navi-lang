@@ -139,6 +139,12 @@ impl Ctx {
             }
             ExprKind::Let { pat, x: init, .. } => self.let_expr(*pat, *init, sh),
             ExprKind::Match { x: cond, arms, .. } => self.match_expr(x, *cond, arms, sh),
+            ExprKind::Select {
+                pos,
+                arms,
+                else_pos,
+                else_body,
+            } => self.select_expr(x, *pos, arms, *else_pos, *else_body, sh),
             ExprKind::Break { label, value, .. } => {
                 let mut kw = s("break");
                 if let Some(l) = label {
@@ -1309,6 +1315,135 @@ impl Ctx {
         Some(out)
     }
 
+    fn select_expr(
+        &self,
+        x: Ref<Expr>,
+        pos: Pos,
+        arms: &Vec<Ref<SelectArm>>,
+        else_pos: Pos,
+        else_body: Option<Ref<Expr>>,
+        sh: Shape,
+    ) -> Option<String> {
+        let open = self.find(pos, L_BRACE);
+        let close = self.expr_end(x) - 1;
+        if arms.len() == 0 && else_body.is_none() {
+            if self.snippet(open + 1, close).trim().len() == 0 {
+                return Some(s("select {}"));
+            }
+            return Some(self.snippet(self.expr_start(x), close + 1).to_string());
+        }
+        let arm_shape = sh.block_indent(TAB).with_max_width();
+        let mut entries: Vec<(Pos, Pos, i32)> = Vec::new();
+        let mut i = 0;
+        while i < arms.len() {
+            let a = arms[i];
+            let lo = match a.pat {
+                Some(p) => self.pat_start(p),
+                None => self.expr_start(a.fut),
+            };
+            let mut hi = self.expr_end(a.body);
+            if self.next_kind(hi) == COMMA {
+                hi = self.next_pos(hi) + 1;
+            }
+            entries.push((lo, hi, i as i32));
+            i += 1;
+        }
+        if let Some(eb) = else_body {
+            let mut hi = self.expr_end(eb);
+            if self.next_kind(hi) == COMMA {
+                hi = self.next_pos(hi) + 1;
+            }
+            entries.push((else_pos, hi, -1));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut spans: Vec<(Pos, Pos)> = Vec::new();
+        for e in entries.iter() {
+            spans.push((e.0, e.1));
+        }
+        let mut items = self.itemize(&spans, open + 1, close);
+        i = 0;
+        while i < entries.len() {
+            let is_last = i + 1 == entries.len();
+            let idx = entries[i].2;
+            if idx >= 0 {
+                items[i].item = self.select_arm(arms[idx as usize], arm_shape.clone(), is_last);
+            } else {
+                let eb = else_body.unwrap();
+                let arrow = self.find(else_pos, FAT_ARROW);
+                let c = if self.has_comment(arrow + 2, self.expr_start(eb)) {
+                    self.snippet(arrow + 2, self.expr_start(eb))
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                items[i].item = self.match_body(eb, "else", arm_shape.clone(), false, c, is_last);
+            }
+            i += 1;
+        }
+        let mut f = ListFormatting::new(arm_shape.clone());
+        f.sep = String::new();
+        f.preserve_newline = true;
+        let body = write_list(&items, &f)?;
+        let mut out = s("select {\n");
+        out.push_str(arm_shape.indent_str().as_str());
+        out.push_str(body.as_str());
+        out.push('\n');
+        out.push_str(sh.indent_str().as_str());
+        out.push('}');
+        Some(out)
+    }
+
+    fn select_arm(&self, a: Ref<SelectArm>, sh: Shape, is_last: bool) -> Option<String> {
+        let psh = sh.sub_width(5)?;
+        let mut lhs = match a.pat {
+            Some(p) => {
+                let ps = self.pat(p, psh.clone())?;
+                let pw = trimmed_last_line_width(ps.as_str());
+                let fsh = match sh.offset_left(pw + 3).and_then(|s1| s1.sub_width(5)) {
+                    Some(s1) => s1,
+                    None => psh.clone(),
+                };
+                let fs = self.expr(a.fut, fsh)?;
+                cat3(ps.as_str(), " = ", fs.as_str())
+            }
+            None => self.expr(a.fut, psh.clone())?,
+        };
+        if let Some(g) = a.guard {
+            let lw = trimmed_last_line_width(lhs.as_str());
+            let gsh = match sh.offset_left(lw + 5).and_then(|s1| s1.sub_width(5)) {
+                Some(s1) => s1,
+                None => psh,
+            };
+            let gs = self.expr(g, gsh)?;
+            lhs.push_str(", if ");
+            lhs.push_str(gs.as_str());
+        }
+        let lo = match a.guard {
+            Some(g) => self.expr_end(g),
+            None => self.expr_end(a.fut),
+        };
+        let mut comment = String::new();
+        if self.has_comment(lo, self.expr_start(a.body)) {
+            let arrow = self.find(lo, FAT_ARROW);
+            if self.has_comment(lo, arrow) {
+                return None;
+            }
+            comment = self
+                .snippet(arrow + 2, self.expr_start(a.body))
+                .trim()
+                .to_string();
+        }
+        self.match_body(
+            a.body,
+            lhs.as_str(),
+            sh,
+            lhs.contains('\n'),
+            comment,
+            is_last,
+        )
+    }
+
     fn arm_start(&self, a: Ref<MatchArm>) -> Pos {
         self.pat_start(a.pat)
     }
@@ -1731,6 +1866,7 @@ fn can_flatten_block_around(x: Ref<Expr>) -> bool {
         ExprKind::If { .. } | ExprKind::For { .. } | ExprKind::While { .. } => false,
         ExprKind::Loop { .. }
         | ExprKind::Match { .. }
+        | ExprKind::Select { .. }
         | ExprKind::Block(_)
         | ExprKind::Closure { .. }
         | ExprKind::Array { .. }

@@ -1,0 +1,32 @@
+// Errors in native `select { ... }` expressions.
+
+use std::future;
+
+fn outside_async() {
+    let _ = select { //~ ERROR `select` is only allowed inside `async` functions and blocks
+        _ = future::ready(1) => 1,
+    };
+}
+
+async fn not_a_future() {
+    let _ = select {
+        _ = 42i32 => 1, //~ ERROR is not a future
+    };
+}
+
+async fn bad_guard() {
+    let _ = select {
+        _ = future::ready(1), if 123 => 1, //~ ERROR expected bool
+    };
+}
+
+async fn mismatched_arm_types() {
+    let _ = select {
+        _ = future::ready(1) => 1i32,
+        _ = future::ready(2) => "two", //~ ERROR expected i32
+    };
+}
+
+async fn empty_select() {
+    let _ = select {}; //~ ERROR `select` requires at least one branch
+}

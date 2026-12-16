@@ -750,6 +750,23 @@ impl W {
                     self.expr(a.body);
                 }
             }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    if let Some(g) = a.guard {
+                        self.expr(g);
+                    }
+                    self.expr(a.fut);
+                    if let Some(p) = a.pat {
+                        self.pat(p);
+                    }
+                    self.expr(a.body);
+                }
+                if let Some(b) = else_body {
+                    self.expr(*b);
+                }
+            }
             ExprKind::Loop { body, .. } => self.expr(*body),
             ExprKind::While { cond, body, .. } => {
                 self.expr(*cond);

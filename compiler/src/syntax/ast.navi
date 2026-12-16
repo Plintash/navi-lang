@@ -690,6 +690,12 @@ pub enum ExprKind {
         x: Ref<Expr>,
         pos: Pos,
     },
+    Select {
+        pos: Pos,
+        arms: Vec<Ref<SelectArm>>,
+        else_pos: Pos,
+        else_body: Option<Ref<Expr>>,
+    },
     Bad(Pos),
 }
 
@@ -754,6 +760,7 @@ impl Expr {
             ExprKind::Closure { pos, .. } => *pos,
             ExprKind::Async { pos, .. } => *pos,
             ExprKind::Await { x, .. } => x.pos(),
+            ExprKind::Select { pos, .. } => *pos,
             ExprKind::Bad(p) => *p,
         }
     }
@@ -784,6 +791,15 @@ pub struct FieldInit {
 #[derive(Codec)]
 pub struct MatchArm {
     pub pat: Ref<Pat>,
+    pub guard: Option<Ref<Expr>>,
+    pub body: Ref<Expr>,
+}
+
+#[derive(Codec)]
+pub struct SelectArm {
+    pub pos: Pos,
+    pub pat: Option<Ref<Pat>>,
+    pub fut: Ref<Expr>,
     pub guard: Option<Ref<Expr>>,
     pub body: Ref<Expr>,
 }

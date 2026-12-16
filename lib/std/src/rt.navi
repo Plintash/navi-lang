@@ -183,6 +183,45 @@ pub mod lang {
         }
         a.len().partial_cmp(&b.len())
     }
+
+    static SELECT_SEED: crate::sync::atomic::AtomicU64 = crate::sync::atomic::AtomicU64::new(0);
+
+    #[thread_local]
+    static SELECT_RNG: crate::cell::Cell<u64> = crate::cell::Cell::new(0);
+
+    /// Random starting branch in `0..n` for `select { ... }`.
+    pub fn select_start(n: usize) -> usize {
+        SELECT_RNG.with(|c| {
+            let mut s = c.get();
+            if s == 0 {
+                let mut seed = SELECT_SEED.fetch_add(1, crate::sync::atomic::Ordering::Relaxed) + 1;
+                let addr = (&seed as *const u64) as u64;
+                seed = seed.wrapping_mul(0x9e3779b97f4a7c15) ^ addr;
+                seed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                seed = (seed ^ (seed >> 27)).wrapping_mul(0x94d049bb133111eb);
+                s = seed ^ (seed >> 31);
+                if s == 0 {
+                    s = 0x9e3779b97f4a7c15;
+                }
+            }
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            c.set(s);
+            let r = s.wrapping_mul(0x2545f4914f6cdd1d);
+            ((r >> 32) as usize) % n
+        })
+    }
+
+    /// Panics when all branches of a `select { ... }` without an `else` arm are
+    /// disabled.
+    #[track_caller]
+    pub fn select_all_disabled() -> ! {
+        crate::panicking::panic_str(
+            "all select branches are disabled and there is no else branch",
+            crate::panic::Location::caller(),
+        )
+    }
 }
 
 /// The program's start (the compiler's entry calls it with main): main's

@@ -65,7 +65,8 @@ docs/ownership.md 的阶段 F。目标：`async fn`/`async {}`/`.await` 同 Rust
 
 - 布局（同 rustc）：状态（u8，挂起点多于 253 个时 u32）、环境、在多个挂起点保存的变量（或与别的挂起点的变量存储冲突的：按 MaybeRequiresStorage，写入或借用起、整体移走/drop/StorageDead 止；两者冲突时冲突多的进前缀，同 rustc 的贪心），按对齐从大到小排；然后每个挂起点独有的变量组成一个元组，各挂起点的元组放在同一偏移（`Ctx::tuple_overlap`：元组类型的末尾 n 个元素共用存储）。`.await` 的值先放进临时变量，被等待的 future 结束后才移进目标，所以目标不与它冲突（同 rustc 的 `match into_future(x) { mut __awaitee => loop {..} }`）。`tests/own/run/async_sizes` 对照 rustc 1.100：add 48/40、twice 88/80、seq 64/56、nested 80/64、big 112/112、after_big 120/128、f 136/152——rustc 把各挂起点的变量摊平、按对齐填进前缀之后的空隙，我们每个挂起点一个元组，多出一个字以内。
 
-- `std::future`：`join`、`join3`、`join_all`、`select`（返回 `Either`，同 futures crate）。`select` 在 navi 里原是关键字（旧语义的 channel select），现在只有表达式位置的 `select {` 是 select 表达式，别处是普通名字（`token::keyword`、parser 的 `at_select`）。
+- 原生 `select { ... }`（`mir::coroutine::select_expr`）：上下文关键字（仅表达式位置的 `select {` 是语法，别处可作普通名字，如 `std::future::select`）。仅允许在 `async` 内使用，支持 `pat = fut => body`、`fut => body`、`, if cond` 前置守卫（所有守卫先于 future 求值）、可反驳模式（不匹配时禁用该路）和可选 `else => body`（全禁用时执行，否则调用 `rt::lang::select_all_disabled` panic）。各分支的 future 以 `Option<Fut>` 存在协程局部变量中栈上固定（不要求 `Unpin`、零堆分配），由 `rt::lang::select_start` 随机选择起始分支防饥饿，获胜后先退出 futures 作用域 drop 所有输家再绑定模式并执行获胜臂；跨循环复用 future 时对 `Unpin` 值直接传 `&mut fut`，非 `Unpin` 值用 `std::pin::pin(fut)` 再传 `&mut fut`。
+- `std::future`：`join`、`join3`、`join_all`、`select`（返回 `Either`，同 futures crate）。
 
 - `pin::pin(v)`（Rust 的 `pin!`）：std2 里的 `#[intrinsic]`，建 MIR 时造成 `Pin { pointer: &mut 临时值 }`；它的参数按“延长的 `&` 的操作数”处理（`Builder::extending`），所以 `let f = pin::pin(fut);` 的临时值活到块结束，语句里的活到语句结束（`mir::coroutine::pin_call`）。
 

@@ -37,7 +37,7 @@ use crate::{
     mir::{build::*, visit::Rewriter, *},
     resolve,
     syntax::{
-        ast::{Expr, ExprKind},
+        ast::{Expr, ExprKind, SelectArm},
         source::Pos,
     },
     types::{self, TraitRef, Type, collect::Info},
@@ -115,6 +115,7 @@ impl Builder {
             extend_scope: 0,
             pos: x.pos(),
             guard_alias: None,
+            pat_test_only: false,
             cap_paths: caps.clone(),
             cap_env: None,
             async_cx: None,
@@ -291,6 +292,615 @@ impl Builder {
         self.pop_scope();
         self.assign(dest, Rvalue::Use(copy(out)));
     }
+
+    /// select { pat = fut, if guard => body, ..., else => else_body } into
+    /// dest.
+    pub fn select_expr(
+        &mut self,
+        pos: Pos,
+        arms: &Vec<Ref<SelectArm>>,
+        else_body: Option<Ref<Expr>>,
+        dest: Place,
+    ) {
+        let cx = match self.async_cx {
+            Some(c) => c,
+            None => {
+                self.terminate(Term::Unreachable);
+                return;
+            }
+        };
+        let n = arms.len();
+        if n == 0 {
+            match else_body {
+                Some(eb) => self.expr_into(eb, dest),
+                None => {
+                    let ad = self.p.std_fn(&["rt", "lang", "select_all_disabled"]);
+                    let nev = self.temp(self.ctx().never);
+                    self.call(self.fn_const(ad, Vec::new()), Vec::new(), nev, pos);
+                    if self.cur >= 0 {
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+            }
+            return;
+        }
+        let usize_ = self.ctx().usize_();
+        let isize_ = self.ctx().int(types::ISIZE);
+        let bool_ = self.ctx().bool_;
+        let into_def = self.info.lang_def("IntoFuture").unwrap();
+        let into_future = self.info.trait_item("IntoFuture", "into_future").unwrap();
+        let poll = self.info.trait_item("Future", "poll").unwrap();
+        let opt_def = self.info.lang_def("Option").unwrap();
+        let pin_def = self.info.lang_def("Pin").unwrap();
+        let some_idx = option_variant(self.info, "Some");
+        let none_idx = option_variant(self.info, "None");
+        let ready_idx = poll_variant(self.info, "Ready");
+        let cx_ty = self.context_ref_type();
+
+        let mut fts: Vec<Ref<Type>> = Vec::new();
+        let mut it_tys: Vec<Ref<Type>> = Vec::new();
+        let mut out_tys: Vec<Ref<Type>> = Vec::new();
+        let mut opt_tys: Vec<Ref<Type>> = Vec::new();
+        for a in arms.iter() {
+            let ft = self.type_of(a.fut);
+            let tr = alloc(TraitRef {
+                tdef: Some(into_def),
+                self_ty: Some(ft),
+                args: Vec::new(),
+                bindings: Vec::new(),
+            });
+            let pr_it = self
+                .ctx()
+                .proj(self.assoc_type("IntoFuture", "IntoFuture"), tr);
+            let it_ty = self.info.normalize(Some(self.body.owner), pr_it);
+            let pr_out = self.ctx().proj(self.assoc_type("IntoFuture", "Output"), tr);
+            let out_ty = self.info.normalize(Some(self.body.owner), pr_out);
+            let mut oargs = Vec::new();
+            oargs.push(it_ty);
+            let opt_ty = self.ctx().adt(opt_def, oargs);
+            fts.push(ft);
+            it_tys.push(it_ty);
+            out_tys.push(out_ty);
+            opt_tys.push(opt_ty);
+        }
+
+        // Outer scope holds the winning value slots so they outlive the futures
+        // scope and can be bound into arm bodies after all futures are dropped.
+        self.push_scope(false);
+        let mut wins: Vec<Option<Place>> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if arms[i].pat.is_some() {
+                wins.push(Some(self.temp(out_tys[i])));
+            } else {
+                wins.push(None);
+            }
+            i += 1;
+        }
+
+        // Futures scope: guards, active futures, loop counters.
+        self.push_scope(false);
+
+        // 1. Evaluate all preconditions first, in order, before any future is
+        // constructed (matching tokio::select!).
+        let mut guards: Vec<Option<Place>> = Vec::new();
+        i = 0;
+        while i < n {
+            match arms[i].guard {
+                Some(g) => {
+                    let gp = self.temp(bool_);
+                    self.push_scope(false);
+                    self.expr_into(g, gp.clone());
+                    self.pop_scope();
+                    guards.push(Some(gp));
+                    if self.cur < 0 {
+                        let _ = self.pop_scope_keep();
+                        let _ = self.pop_scope_keep();
+                        return;
+                    }
+                }
+                None => guards.push(None),
+            }
+            i += 1;
+        }
+
+        // 2. Construct Option<Fut_i> for enabled arms and count remaining.
+        let remaining = self.temp(usize_);
+        self.assign(remaining.clone(), Rvalue::Use(int_const(C_INT, 0, usize_)));
+        let mut futs: Vec<Place> = Vec::new();
+        i = 0;
+        while i < n {
+            let fp = self.temp(opt_tys[i]);
+            futs.push(fp);
+            i += 1;
+        }
+        i = 0;
+        while i < n {
+            let fp = futs[i].clone();
+            match &guards[i] {
+                Some(gp) => {
+                    let en_blk = self.new_block();
+                    let dis_blk = self.new_block();
+                    let done_blk = self.new_block();
+                    let mut vals = Vec::new();
+                    vals.push(0i64);
+                    let mut targets = Vec::new();
+                    targets.push(dis_blk);
+                    self.terminate(Term::Switch {
+                        x: copy(gp.clone()),
+                        ty: bool_,
+                        vals,
+                        targets,
+                        els: en_blk,
+                    });
+                    // Enabled: evaluate arm.fut -> IntoFuture::into_future ->
+                    // Some(it)
+                    self.cur = en_blk as i64;
+                    self.push_scope(false);
+                    let xv = self.operand(arms[i].fut);
+                    if self.cur >= 0 {
+                        let it_loc = self.temp(it_tys[i]);
+                        let mut cargs = Vec::new();
+                        cargs.push(xv);
+                        self.call(
+                            self.trait_fn(into_future, fts[i], Vec::new()),
+                            cargs,
+                            it_loc.clone(),
+                            arms[i].fut.pos(),
+                        );
+                        if self.cur >= 0 {
+                            let mut sops = Vec::new();
+                            sops.push(copy(it_loc));
+                            self.assign(fp.clone(), aggregate(AGG_ADT, opt_tys[i], some_idx, sops));
+                            let inc = self.temp(usize_);
+                            self.assign(
+                                inc.clone(),
+                                Rvalue::Bin {
+                                    op: ADD,
+                                    x: copy(remaining.clone()),
+                                    y: int_const(C_INT, 1, usize_),
+                                    ty: usize_,
+                                    pos: arms[i].pos,
+                                    checked: false,
+                                },
+                            );
+                            self.assign(remaining.clone(), Rvalue::Use(copy(inc)));
+                        }
+                    }
+                    self.pop_scope();
+                    let en_done = self.cur >= 0;
+                    if en_done {
+                        self.terminate(Term::Goto(done_blk));
+                    }
+                    // Disabled: None
+                    self.cur = dis_blk as i64;
+                    self.assign(fp, aggregate(AGG_ADT, opt_tys[i], none_idx, Vec::new()));
+                    self.terminate(Term::Goto(done_blk));
+                    self.cur = done_blk as i64;
+                }
+                None => {
+                    self.push_scope(false);
+                    let xv = self.operand(arms[i].fut);
+                    if self.cur >= 0 {
+                        let it_loc = self.temp(it_tys[i]);
+                        let mut cargs = Vec::new();
+                        cargs.push(xv);
+                        self.call(
+                            self.trait_fn(into_future, fts[i], Vec::new()),
+                            cargs,
+                            it_loc.clone(),
+                            arms[i].fut.pos(),
+                        );
+                        if self.cur >= 0 {
+                            let mut sops = Vec::new();
+                            sops.push(copy(it_loc));
+                            self.assign(fp, aggregate(AGG_ADT, opt_tys[i], some_idx, sops));
+                            let inc = self.temp(usize_);
+                            self.assign(
+                                inc.clone(),
+                                Rvalue::Bin {
+                                    op: ADD,
+                                    x: copy(remaining.clone()),
+                                    y: int_const(C_INT, 1, usize_),
+                                    ty: usize_,
+                                    pos: arms[i].pos,
+                                    checked: false,
+                                },
+                            );
+                            self.assign(remaining.clone(), Rvalue::Use(copy(inc)));
+                        }
+                    }
+                    self.pop_scope();
+                    if self.cur < 0 {
+                        let _ = self.pop_scope_keep();
+                        let _ = self.pop_scope_keep();
+                        return;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        // 3. Random starting branch (fairness, no starvation).
+        let start = self.temp(usize_);
+        if n > 1 {
+            let ss = self.p.std_fn(&["rt", "lang", "select_start"]);
+            let mut sargs = Vec::new();
+            sargs.push(int_const(C_INT, n as i64, usize_));
+            self.call(self.fn_const(ss, Vec::new()), sargs, start.clone(), pos);
+        } else {
+            self.assign(start.clone(), Rvalue::Use(int_const(C_INT, 0, usize_)));
+        }
+
+        let step = self.temp(usize_);
+        let cur_idx = self.temp(usize_);
+        let cmp = self.temp(bool_);
+        let disc = self.temp(isize_);
+        let s1 = self.temp(usize_);
+        let c1 = self.temp(usize_);
+
+        // 4. Poll loop.
+        let mut win_exits: Vec<usize> = Vec::new();
+        i = 0;
+        while i < n {
+            win_exits.push(self.new_block());
+            i += 1;
+        }
+        let all_disabled_exit = self.new_block();
+        let join = self.new_block();
+
+        self.ldepth += 1;
+        let head = self.new_block();
+        let pass_start = self.new_block();
+        let step_head = self.new_block();
+        let step_dispatch = self.new_block();
+        let step_next = self.new_block();
+        let after_pass = self.new_block();
+        let do_yield = self.new_block();
+        let mut poll_blks: Vec<usize> = Vec::new();
+        i = 0;
+        while i < n {
+            poll_blks.push(self.new_block());
+            i += 1;
+        }
+
+        self.goto_block(head);
+        // head: if remaining == 0 -> all_disabled_exit else pass_start
+        {
+            let mut vals = Vec::new();
+            vals.push(0i64);
+            let mut targets = Vec::new();
+            targets.push(all_disabled_exit);
+            self.terminate(Term::Switch {
+                x: copy(remaining.clone()),
+                ty: usize_,
+                vals,
+                targets,
+                els: pass_start,
+            });
+        }
+
+        // pass_start: step = 0; cur_idx = start; goto step_head
+        self.cur = pass_start as i64;
+        self.assign(step.clone(), Rvalue::Use(int_const(C_INT, 0, usize_)));
+        self.assign(cur_idx.clone(), Rvalue::Use(copy(start)));
+        self.terminate(Term::Goto(step_head));
+
+        // step_head: if step < n -> step_dispatch else after_pass
+        self.cur = step_head as i64;
+        {
+            self.assign(
+                cmp.clone(),
+                Rvalue::Bin {
+                    op: LT,
+                    x: copy(step.clone()),
+                    y: int_const(C_INT, n as i64, usize_),
+                    ty: usize_,
+                    pos,
+                    checked: false,
+                },
+            );
+            let mut vals = Vec::new();
+            vals.push(0i64);
+            let mut targets = Vec::new();
+            targets.push(after_pass);
+            self.terminate(Term::Switch {
+                x: copy(cmp),
+                ty: bool_,
+                vals,
+                targets,
+                els: step_dispatch,
+            });
+        }
+
+        // step_dispatch: switch cur_idx { 0 => poll_0, ..., n-1 => poll_{n-1} }
+        self.cur = step_dispatch as i64;
+        {
+            let mut vals = Vec::new();
+            let mut targets = Vec::new();
+            i = 0;
+            while i < n {
+                vals.push(i as i64);
+                targets.push(poll_blks[i]);
+                i += 1;
+            }
+            self.terminate(Term::Switch {
+                x: copy(cur_idx.clone()),
+                ty: usize_,
+                vals,
+                targets,
+                els: step_next,
+            });
+        }
+
+        // poll_i blocks
+        i = 0;
+        while i < n {
+            self.cur = poll_blks[i] as i64;
+            let active_blk = self.new_block();
+            self.assign(disc.clone(), Rvalue::Discr(futs[i].clone()));
+            {
+                let mut vals = Vec::new();
+                vals.push(some_idx as i64);
+                let mut targets = Vec::new();
+                targets.push(active_blk);
+                self.terminate(Term::Switch {
+                    x: copy(disc.clone()),
+                    ty: isize_,
+                    vals,
+                    targets,
+                    els: step_next,
+                });
+            }
+
+            // active_blk: poll Pin { pointer: &mut (fut_i as Some).0 }
+            self.cur = active_blk as i64;
+            self.push_scope(true);
+            let rt = self.ctx().reference(true, it_tys[i]);
+            let r = self.temp(rt);
+            self.assign(
+                r.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: futs[i].downcast(some_idx).field(0),
+                    kind: BK_PLAIN,
+                },
+            );
+            let mut pargs = Vec::new();
+            pargs.push(rt);
+            let pin_ty = self.ctx().adt(pin_def, pargs);
+            let pin = self.temp(pin_ty);
+            let mut pops = Vec::new();
+            pops.push(copy(r));
+            self.assign(pin.clone(), aggregate(AGG_ADT, pin_ty, 0, pops));
+            let cxr = self.temp(cx_ty);
+            self.assign(
+                cxr.clone(),
+                Rvalue::Ref {
+                    is_mut: true,
+                    place: local_place(cx).deref(),
+                    kind: BK_PLAIN,
+                },
+            );
+            let poll_ty = poll_type(self.info, out_tys[i]);
+            let res = self.temp(poll_ty);
+            let mut cargs = Vec::new();
+            cargs.push(copy(pin));
+            cargs.push(copy(cxr));
+            self.call(
+                self.trait_fn(poll, it_tys[i], Vec::new()),
+                cargs,
+                res.clone(),
+                arms[i].pos,
+            );
+
+            let ready_blk = self.new_block();
+            let pending_blk = self.new_block();
+            let pdisc = self.temp(isize_);
+            self.assign(pdisc.clone(), Rvalue::Discr(res.clone()));
+            {
+                let mut vals = Vec::new();
+                vals.push(ready_idx as i64);
+                let mut targets = Vec::new();
+                targets.push(ready_blk);
+                self.terminate(Term::Switch {
+                    x: copy(pdisc),
+                    ty: isize_,
+                    vals,
+                    targets,
+                    els: pending_blk,
+                });
+            }
+
+            // Ready(v): extract v, immediately drop & disable fut_i, test
+            // pattern.
+            self.cur = ready_blk as i64;
+            let v = self.temp(out_tys[i]);
+            self.assign(
+                v.clone(),
+                Rvalue::Use(copy(res.downcast(ready_idx).field(0))),
+            );
+            if self.info.needs_drop(Some(self.body.owner), opt_tys[i]) {
+                self.drop_place(futs[i].clone());
+            }
+            self.assign(
+                futs[i].clone(),
+                aggregate(AGG_ADT, opt_tys[i], none_idx, Vec::new()),
+            );
+            let dec = self.temp(usize_);
+            self.assign(
+                dec.clone(),
+                Rvalue::Bin {
+                    op: SUB,
+                    x: copy(remaining.clone()),
+                    y: int_const(C_INT, 1, usize_),
+                    ty: usize_,
+                    pos: arms[i].pos,
+                    checked: false,
+                },
+            );
+            self.assign(remaining.clone(), Rvalue::Use(copy(dec)));
+
+            let mut mismatch_blk: Option<usize> = None;
+            if let Some(p) = arms[i].pat {
+                let mb = self.new_block();
+                mismatch_blk = Some(mb);
+                let saved_test_only = self.pat_test_only;
+                self.pat_test_only = true;
+                self.test_pat(p, v.clone(), mb);
+                self.pat_test_only = saved_test_only;
+                if self.cur >= 0 {
+                    self.assign(wins[i].clone().unwrap(), Rvalue::Use(copy(v)));
+                }
+            }
+            let ls_round = self.pop_scope_keep();
+            if self.cur >= 0 {
+                self.terminate(Term::Goto(win_exits[i]));
+            }
+
+            if let Some(mb) = mismatch_blk {
+                self.cur = mb as i64;
+                self.leave_locals(&ls_round);
+                self.terminate(Term::Goto(step_next));
+            }
+
+            self.cur = pending_blk as i64;
+            self.leave_locals(&ls_round);
+            self.terminate(Term::Goto(step_next));
+
+            i += 1;
+        }
+
+        // step_next: step += 1; cur_idx += 1; if cur_idx == n { cur_idx = 0; }
+        self.cur = step_next as i64;
+        {
+            self.assign(
+                s1.clone(),
+                Rvalue::Bin {
+                    op: ADD,
+                    x: copy(step.clone()),
+                    y: int_const(C_INT, 1, usize_),
+                    ty: usize_,
+                    pos,
+                    checked: false,
+                },
+            );
+            self.assign(step, Rvalue::Use(copy(s1)));
+            self.assign(
+                c1.clone(),
+                Rvalue::Bin {
+                    op: ADD,
+                    x: copy(cur_idx.clone()),
+                    y: int_const(C_INT, 1, usize_),
+                    ty: usize_,
+                    pos,
+                    checked: false,
+                },
+            );
+            self.assign(cur_idx.clone(), Rvalue::Use(copy(c1)));
+            let wrap = self.new_block();
+            let mut vals = Vec::new();
+            vals.push(n as i64);
+            let mut targets = Vec::new();
+            targets.push(wrap);
+            self.terminate(Term::Switch {
+                x: copy(cur_idx.clone()),
+                ty: usize_,
+                vals,
+                targets,
+                els: step_head,
+            });
+            self.cur = wrap as i64;
+            self.assign(cur_idx, Rvalue::Use(int_const(C_INT, 0, usize_)));
+            self.terminate(Term::Goto(step_head));
+        }
+
+        // after_pass: if remaining == 0 -> head (do not yield!) else do_yield
+        self.cur = after_pass as i64;
+        {
+            let mut vals = Vec::new();
+            vals.push(0i64);
+            let mut targets = Vec::new();
+            targets.push(head);
+            self.terminate(Term::Switch {
+                x: copy(remaining),
+                ty: usize_,
+                vals,
+                targets,
+                els: do_yield,
+            });
+        }
+
+        // do_yield: suspend until woken, then re-poll
+        self.cur = do_yield as i64;
+        {
+            let unit = self.ctx().unit;
+            let u = self.temp(unit);
+            let y = self.p.std_fn(&["intrinsics", "coroutine_yield"]);
+            self.call(self.fn_const(y, Vec::new()), Vec::new(), u, pos);
+            if self.cur >= 0 {
+                self.terminate(Term::Goto(head));
+            }
+        }
+        self.ldepth -= 1;
+
+        // Pop futures scope without emitting yet; each exit path leaves it
+        // BEFORE running the arm/else body so losing futures are dropped first.
+        self.cur = -1;
+        let fut_ls = self.pop_scope_keep();
+
+        // 5. Arm bodies (all futures already dropped).
+        let mut joined = false;
+        i = 0;
+        while i < n {
+            self.cur = win_exits[i] as i64;
+            self.leave_locals(&fut_ls);
+            self.push_scope(true);
+            if let Some(p) = arms[i].pat {
+                self.bind_pattern(p, wins[i].clone().unwrap());
+            }
+            self.expr_into(arms[i].body, dest.clone());
+            self.pop_scope();
+            if self.cur >= 0 {
+                self.terminate(Term::Goto(join));
+                joined = true;
+            }
+            i += 1;
+        }
+
+        // 6. All-disabled exit: else arm or panic.
+        self.cur = all_disabled_exit as i64;
+        self.leave_locals(&fut_ls);
+        match else_body {
+            Some(eb) => {
+                self.push_scope(true);
+                self.expr_into(eb, dest);
+                self.pop_scope();
+                if self.cur >= 0 {
+                    self.terminate(Term::Goto(join));
+                    joined = true;
+                }
+            }
+            None => {
+                let ad = self.p.std_fn(&["rt", "lang", "select_all_disabled"]);
+                let nev = self.temp(self.ctx().never);
+                self.call(self.fn_const(ad, Vec::new()), Vec::new(), nev, pos);
+                if self.cur >= 0 {
+                    self.terminate(Term::Unreachable);
+                }
+            }
+        }
+
+        if joined {
+            self.cur = join as i64;
+            self.pop_scope();
+        } else {
+            self.cur = join as i64;
+            self.terminate(Term::Unreachable);
+            self.cur = -1;
+            let _ = self.pop_scope_keep();
+        }
+    }
 }
 
 /// Whether d is std's pin::pin (Rust's pin!): made by the builder
@@ -358,6 +968,19 @@ fn poll_variant(info: Mut<Info>, name: &str) -> usize {
         i += 1;
     }
     panic(`Poll has no ${name}`)
+}
+
+// The index of Option's variant name.
+fn option_variant(info: Mut<Info>, name: &str) -> usize {
+    let ai = info.adts[&info.lang_def("Option").unwrap().id];
+    let mut i = 0;
+    while i < ai.variants.len() {
+        if ai.variants[i].def.name == name {
+            return i;
+        }
+        i += 1;
+    }
+    panic(`Option has no ${name}`)
 }
 
 // --- What lives across suspensions -------------------------------------------

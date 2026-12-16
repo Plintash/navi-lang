@@ -1288,6 +1288,21 @@ impl Resolver {
                     s.pop();
                 }
             }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    self.opt_expr(s, a.guard);
+                    self.expr(s, a.fut);
+                    s.push();
+                    if let Some(p) = a.pat {
+                        self.bind_pattern(s, p);
+                    }
+                    self.expr(s, a.body);
+                    s.pop();
+                }
+                self.opt_expr(s, *else_body);
+            }
             ExprKind::Loop { label, body, .. } => {
                 self.enter_loop(s, *label, x);
                 self.block(s, *body);

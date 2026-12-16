@@ -400,6 +400,20 @@ impl Builder {
                     self.cap_walk(a.body, mode, inside, once, found);
                 }
             }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                for a in arms.iter() {
+                    if let Some(g) = a.guard {
+                        self.cap_walk(g, CAP_VALUE, inside, once, found);
+                    }
+                    self.cap_walk(a.fut, CAP_VALUE, inside, once, found);
+                    self.cap_walk(a.body, mode, inside, once, found);
+                }
+                if let Some(b) = else_body {
+                    self.cap_walk(*b, mode, inside, once, found);
+                }
+            }
             ExprKind::Let { x: scrut, .. } => {
                 let m = if once { CAP_VALUE } else { CAP_REF };
                 self.cap_walk(*scrut, m, inside, once, found);
@@ -541,6 +555,7 @@ impl Builder {
             extend_scope: 0,
             pos: x.pos(),
             guard_alias: None,
+            pat_test_only: false,
             cap_paths: caps.clone(),
             cap_env: None,
             async_cx: None,
@@ -710,6 +725,7 @@ impl Builder {
             extend_scope: 0,
             pos: x.pos(),
             guard_alias: None,
+            pat_test_only: false,
             cap_paths: caps.clone(),
             cap_env: None,
             async_cx: None,
@@ -770,6 +786,7 @@ impl Builder {
             extend_scope: 0,
             pos: x.pos(),
             guard_alias: None,
+            pat_test_only: false,
             cap_paths: Vec::new(),
             cap_env: None,
             async_cx: None,

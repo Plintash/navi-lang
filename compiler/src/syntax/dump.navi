@@ -400,6 +400,33 @@ impl Dumper {
                 }
                 self.w(")");
             }
+            ExprKind::Select {
+                arms, else_body, ..
+            } => {
+                self.w("(select");
+                for a in arms.iter() {
+                    self.w(" (arm ");
+                    if let Some(p) = a.pat {
+                        self.pat(p);
+                        self.w(" ");
+                    }
+                    self.expr(a.fut);
+                    if let Some(g) = a.guard {
+                        self.w(" (if ");
+                        self.expr(g);
+                        self.w(")");
+                    }
+                    self.w(" ");
+                    self.expr(a.body);
+                    self.w(")");
+                }
+                if let Some(b) = else_body {
+                    self.w(" (else ");
+                    self.expr(*b);
+                    self.w(")");
+                }
+                self.w(")");
+            }
             ExprKind::Loop { label: l, body, .. } => {
                 let t = `loop${label(*l)}`.to_string();
                 self.list1(t.as_str(), *body);
