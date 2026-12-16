@@ -590,10 +590,25 @@ struct AfdState {
     status: i32,
     token: usize,
     base: usize,
-    wanted: u32,
+    want_read: bool,
+    want_write: bool,
     polled: u32,
     active: bool,
     deleted: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl AfdState {
+    fn wanted_events(&self) -> u32 {
+        let mut e = 0;
+        if self.want_read {
+            e |= READ_EVENTS;
+        }
+        if self.want_write {
+            e |= WRITE_EVENTS;
+        }
+        e
+    }
 }
 
 /// The reactor's poller.
@@ -661,14 +676,15 @@ impl Poller {
 
     // Starts st's poll for what it wants (it has none going).
     fn submit(&self, st: &mut AfdState) -> io::Result<()> {
+        let wanted = st.wanted_events();
         st.timeout = i64::MAX;
         st.count = 1;
         st.exclusive = 0;
         st.handle = st.base;
-        st.events = st.wanted | AFD_POLL_LOCAL_CLOSE;
+        st.events = wanted | AFD_POLL_LOCAL_CLOSE;
         st.status = 0;
         st.iosb = [STATUS_PENDING as usize, 0];
-        st.polled = st.wanted;
+        st.polled = wanted;
         st.active = true;
         let p = st as *mut AfdState as *mut u8;
         let info = unsafe { p.add(16) };
@@ -723,13 +739,6 @@ impl Poller {
         if r != 0 {
             base = fd as usize;
         }
-        let mut wanted = 0;
-        if read {
-            wanted |= READ_EVENTS;
-        }
-        if write {
-            wanted |= WRITE_EVENTS;
-        }
         let b = crate::boxed::Box::new(AfdState {
             iosb: [0, 0],
             timeout: 0,
@@ -740,7 +749,8 @@ impl Poller {
             status: 0,
             token,
             base,
-            wanted,
+            want_read: read,
+            want_write: write,
             polled: 0,
             active: false,
             deleted: false,
@@ -760,11 +770,15 @@ impl Poller {
             None => return,
         };
         let st = unsafe { &mut *p };
-        let more = if read { READ_EVENTS } else { WRITE_EVENTS };
-        st.wanted |= more;
+        if read {
+            st.want_read = true;
+        } else {
+            st.want_write = true;
+        }
+        let wanted = st.wanted_events();
         if !st.active {
             let _ = self.submit(st);
-        } else if st.polled & more != more {
+        } else if st.polled & wanted != wanted {
             // (Made again with it when the cancelled one completes.)
             self.cancel(st);
         }
@@ -816,13 +830,13 @@ impl Poller {
             });
             // (Not polled for again until rearmed.)
             if readable {
-                st.wanted &= !READ_EVENTS;
+                st.want_read = false;
             }
             if writable {
-                st.wanted &= !WRITE_EVENTS;
+                st.want_write = false;
             }
         }
-        if st.wanted != 0 {
+        if st.wanted_events() != 0 {
             let _ = self.submit(st);
         }
     }
