@@ -855,10 +855,10 @@ pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<Strin
     }
     let top = util::path_dir(file);
     let base = util::path_base(file);
-    let children = if root || base == "mod.navi" {
+    let children = if root || base == "mod.fr" || base == "mod.navi" {
         top.clone()
     } else {
-        util::path_join(top.as_str(), &base[0..base.len().saturating_sub(5)])
+        util::path_join(top.as_str(), strip_src_ext(base.as_str()))
     };
     let f = File::new(file, String::new());
     let mut lx = crate::syntax::lexer::Lexer::new(alloc_str(src.to_string()), 0, Errors::new(f));
@@ -898,6 +898,11 @@ pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<Strin
                 d = util::path_join(d.as_str(), n.as_str());
             }
             let name = toks[i + 1].text;
+            out.push(util::path_join(d.as_str(), format!("{}.fr", name).as_str()));
+            out.push(util::path_join(
+                util::path_join(d.as_str(), name).as_str(),
+                "mod.fr",
+            ));
             out.push(util::path_join(
                 d.as_str(),
                 format!("{}.navi", name).as_str(),
@@ -970,8 +975,13 @@ fn mod_path_attr(
         };
         // (Named $OUT_DIR/rest in the crate, wherever the output is: the
         // crate's export data and symbols do not depend on where.)
-        let in_pkg = util::path_join(c.fs_root.as_str(), "build.navi");
-        return Some(match crate::buildscript::out_dir(in_pkg.as_str()) {
+        let in_pkg_fr = util::path_join(c.fs_root.as_str(), "build.fr");
+        let in_pkg_nv = util::path_join(c.fs_root.as_str(), "build.navi");
+        let out_d = match crate::buildscript::out_dir(in_pkg_fr.as_str()) {
+            Some(x) => Some(x),
+            None => crate::buildscript::out_dir(in_pkg_nv.as_str()),
+        };
+        return Some(match out_d {
             Some(_) => Ok(util::path_clean(format!("$OUT_DIR/{}", rest).as_str())),
             None => Err("#[path = \"$OUT_DIR/...\"]: the package has no build script (build.navi) to make $OUT_DIR".to_string()),
         });
@@ -979,14 +989,39 @@ fn mod_path_attr(
     None
 }
 
+fn strip_src_ext(base: &str) -> &str {
+    if let Some(s) = base.strip_suffix(".fr") {
+        s
+    } else if let Some(s) = base.strip_suffix(".navi") {
+        s
+    } else {
+        base
+    }
+}
+
 // mod_file returns the file holding module name declared in a module whose
 // child directory is dir, or "" and the candidates if none or both exist.
 fn mod_file(c: Mut<Crate>, dir: &str, name: &str) -> (String, Vec<String>) {
+    let a_fr = util::path_join(dir, format!("{}.fr", name).as_str());
+    let b_fr = util::path_join(util::path_join(dir, name).as_str(), "mod.fr");
+    let ea_fr = file_exists(c, a_fr.as_str());
+    let eb_fr = file_exists(c, b_fr.as_str());
+    let mut cands = Vec::new();
+    if ea_fr && eb_fr {
+        cands.push(a_fr);
+        cands.push(b_fr);
+        return (String::new(), cands);
+    }
+    if ea_fr {
+        return (a_fr, cands);
+    }
+    if eb_fr {
+        return (b_fr, cands);
+    }
     let a = util::path_join(dir, format!("{}.navi", name).as_str());
     let b = util::path_join(util::path_join(dir, name).as_str(), "mod.navi");
     let ea = file_exists(c, a.as_str());
     let eb = file_exists(c, b.as_str());
-    let mut cands = Vec::new();
     if ea && eb {
         cands.push(a);
         cands.push(b);
@@ -1005,11 +1040,11 @@ fn mod_file(c: Mut<Crate>, dir: &str, name: &str) -> (String, Vec<String>) {
 
 // child_dir is the directory for modules declared in the file at p.
 fn child_dir(p: &str, is_root: bool) -> String {
-    if is_root || util::path_base(p) == "mod.navi" {
+    let base = util::path_base(p);
+    if is_root || base == "mod.fr" || base == "mod.navi" {
         return util::path_dir(p);
     }
-    let base = util::path_base(p);
-    let stem = &base[0..base.len() - 5];
+    let stem = strip_src_ext(base.as_str());
     util::path_join(util::path_dir(p).as_str(), stem)
 }
 

@@ -159,35 +159,44 @@ fn host_arch() -> &'static str {
     "x86_64"
 }
 
-/// The std crate, read from $NAVI_STD (default: see default_std).
+/// The std crate, read from $FERO_STD or $NAVI_STD (default: see default_std).
 pub fn std_crate() -> Ref<CrateSpec> {
-    let dir = match std::env::var("NAVI_STD") {
+    let dir = match std::env::var("FERO_STD") {
         Ok(d) => d,
-        Err(_) => default_std(),
+        Err(_) => match std::env::var("NAVI_STD") {
+            Ok(d) => d,
+            Err(_) => default_std(),
+        },
     };
-    if !Path::new(util::path_join(dir.as_str(), "src/lib.navi").as_str()).exists() {
+    let root = if Path::new(util::path_join(dir.as_str(), "src/lib.fr").as_str()).exists() {
+        "src/lib.fr".to_string()
+    } else if Path::new(util::path_join(dir.as_str(), "src/lib.navi").as_str()).exists() {
+        "src/lib.navi".to_string()
+    } else {
         eprintln!("navi: the standard library is not at {} (set NAVI_STD)", dir);
         std::process::exit(2);
-    }
+    };
     alloc(CrateSpec {
         name: "std".to_string(),
         display: "std".to_string(),
         fs_root: dir,
-        root: "src/lib.navi".to_string(),
+        root,
         deps: Vec::new(),
         dir: String::new(),
     })
 }
 
-/// Where std is without NAVI_STD: lib/std next to the directory holding
-/// navi's executable (a release unpacks to bin/navi and lib/std; as Go
+/// Where std is without FERO_STD / NAVI_STD: lib/std next to the directory
+/// holding navi's executable (a release unpacks to bin/navi and lib/std; as Go
 /// finds GOROOT from its binary), else lib/std in the current directory (a
 /// checkout of the repository).
 fn default_std() -> String {
     if let Some(exe) = exe_path() {
         let root = util::path_dir(util::path_dir(util::path_clean(exe.as_str()).as_str()).as_str());
         let d = util::path_join(root.as_str(), "lib/std");
-        if Path::new(util::path_join(d.as_str(), "src/lib.navi").as_str()).exists() {
+        if Path::new(util::path_join(d.as_str(), "src/lib.fr").as_str()).exists()
+            || Path::new(util::path_join(d.as_str(), "src/lib.navi").as_str()).exists()
+        {
             return d;
         }
     }
@@ -505,11 +514,15 @@ pub fn load_crate(path0: &str) -> Result<Ref<CrateSpec>, String> {
         return Err(format!("stat {}: no such file or directory", path));
     }
     if !p.is_dir() {
-        if !path.ends_with(".navi") {
+        let ext_len = if path.ends_with(".fr") {
+            3
+        } else if path.ends_with(".navi") {
+            5
+        } else {
             return Err(format!("{}: not a .navi file or a crate directory", path));
-        }
+        };
         let base = util::path_base(path);
-        let name = crate_name(&base[0..base.len() - 5]);
+        let name = crate_name(&base[0..base.len() - ext_len]);
         let dir = util::path_dir(path);
         return Ok(alloc(CrateSpec {
             display: name.clone(),
@@ -3237,7 +3250,7 @@ fn test_files(dir: &str) -> Vec<String> {
         for e in rd {
             if let Ok(e) = e {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.ends_with(".navi") {
+                if n.ends_with(".fr") || n.ends_with(".navi") {
                     out.push(util::path_join(t.as_str(), n.as_str()));
                 }
             }

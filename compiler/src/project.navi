@@ -293,7 +293,9 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
     let name = m.name.replace("-", "_");
     let exists =
         |rel: &str| -> bool { std::path::Path::new(util::path_join(dir, rel).as_str()).exists() };
-    let lib = if exists("src/lib.navi") {
+    let lib = if exists("src/lib.fr") {
+        "src/lib.fr".to_string()
+    } else if exists("src/lib.navi") {
         "src/lib.navi".to_string()
     } else {
         String::new()
@@ -313,11 +315,17 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
             let f = e.file_name().to_string_lossy().into_owned();
             let p = util::path_join(bin_dir.as_str(), f.as_str());
             let (bn, root) = if std::path::Path::new(p.as_str()).is_dir() {
-                if !std::path::Path::new(util::path_join(p.as_str(), "main.navi").as_str()).exists()
+                if std::path::Path::new(util::path_join(p.as_str(), "main.fr").as_str()).exists() {
+                    (f.clone(), format!("src/bin/{}/main.fr", f))
+                } else if std::path::Path::new(util::path_join(p.as_str(), "main.navi").as_str())
+                    .exists()
                 {
+                    (f.clone(), format!("src/bin/{}/main.navi", f))
+                } else {
                     continue;
                 }
-                (f.clone(), format!("src/bin/{}/main.navi", f))
+            } else if f.ends_with(".fr") {
+                (f[..f.len() - 3].to_string(), format!("src/bin/{}", f))
             } else if f.ends_with(".navi") {
                 (f[..f.len() - 5].to_string(), format!("src/bin/{}", f))
             } else {
@@ -345,17 +353,24 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
     let has_lib = lib.len() > 0;
     let name_ref = name.as_str();
     let krate_of = |bn: &str| -> String { format!("{}__bin__{}", name_ref, bn.replace("-", "_")) };
-    if exists("src/main.navi") {
+    let main_root = if exists("src/main.fr") {
+        "src/main.fr"
+    } else if exists("src/main.navi") {
+        "src/main.navi"
+    } else {
+        ""
+    };
+    if main_root.len() > 0 {
         for (o, oroot) in found.iter() {
             if *o == m.name {
                 return Err(
-                    format!("{}: two programs called {} (src/main.navi and {})", dir, o, oroot),
+                    format!("{}: two programs called {} ({} and {})", dir, o, main_root, oroot),
                 );
             }
         }
         bins.push(Bin {
             name: m.name.clone(),
-            root: "src/main.navi".to_string(),
+            root: main_root.to_string(),
             krate: if has_lib {
                 krate_of(m.name.as_str())
             } else {
@@ -374,7 +389,7 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
         return Err(format!("{}: no src/main.navi, src/lib.navi or src/bin/", dir));
     }
     let info = package_info(dir, m)?;
-    let build = exists("build.navi");
+    let build = exists("build.fr") || exists("build.navi");
     if !build && m.build_deps.len() > 0 {
         return Err(
             format!("{}: [build-dependencies] without a build script (build.navi)", m.file),
@@ -558,7 +573,9 @@ fn expand(root: &str, pattern: &str) -> Result<Vec<String>, String> {
     }
     let mut out: Vec<String> = Vec::new();
     for d in dirs.iter() {
-        if std::path::Path::new(util::path_join(d.as_str(), "navi.toml").as_str()).exists() {
+        if std::path::Path::new(util::path_join(d.as_str(), "fero.toml").as_str()).exists()
+            || std::path::Path::new(util::path_join(d.as_str(), "navi.toml").as_str()).exists()
+        {
             out.push(d.clone());
         }
     }
