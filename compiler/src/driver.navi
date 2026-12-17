@@ -483,7 +483,7 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
         );
         return 1;
     }
-    let (info, errs) = check_specs(host_config(), &specs);
+    let (info, errs) = check_specs_opt(host_config(), &specs, false);
     if report(&errs) || owned_stop() {
         return 1;
     }
@@ -714,6 +714,14 @@ pub fn check_specs(
     cfg: Config,
     specs: &Vec<Ref<CrateSpec>>,
 ) -> (Mut<types::collect::Info>, Vec<Error>) {
+    check_specs_opt(cfg, specs, true)
+}
+
+fn check_specs_opt(
+    cfg: Config,
+    specs: &Vec<Ref<CrateSpec>>,
+    prefetch_libs: bool,
+) -> (Mut<types::collect::Info>, Vec<Error>) {
     phase("start");
     // (The keys, the crates the cache has not compiled, then those read
     // from their export data.)
@@ -722,6 +730,17 @@ pub fn check_specs(
     crate::graph::build_deps(specs);
     preload(&order, false);
     phase("export data");
+    if prefetch_libs {
+        let mut pkeys: Vec<String> = Vec::new();
+        for c in order.iter() {
+            if let Some(k) = SPLIT_KEYS.get(&c.name) {
+                if crate::libcache::exists(k.as_str()) {
+                    pkeys.push(k.clone());
+                }
+            }
+        }
+        crate::libcache::prefetch_start(pkeys);
+    }
     check_prepared(cfg, specs)
 }
 
@@ -734,13 +753,15 @@ pub fn check_specs_for_editor(
 ) -> (Mut<types::collect::Info>, Vec<Error>) {
     split_prepare(specs, true);
     let (info, errs) = check_prepared(cfg, specs);
-    for c in info.res.r().crates.iter() {
-        if c.preloaded {
-            continue;
-        }
-        if let Some(k) = SPLIT_KEYS.get(&c.name) {
-            if !crate::navih::exists(k.as_str()) {
-                crate::navih::store(k.as_str(), &c.sources);
+    if !errs.iter().any(|e| !e.warning) {
+        for c in info.res.r().crates.iter() {
+            if c.preloaded {
+                continue;
+            }
+            if let Some(k) = SPLIT_KEYS.get(&c.name) {
+                if !crate::navih::exists(k.as_str()) {
+                    crate::navih::store_crate(k.as_str(), info, *c);
+                }
             }
         }
     }
@@ -794,7 +815,20 @@ fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool) {
     if crate::dflags::on("checkstd") {
         return;
     }
+    let mut loaded: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for c in order.iter() {
+        // Only preload c if all its dependencies were also preloaded so
+        // cross-crate def/module indices match.
+        let mut deps_ok = true;
+        for dep in spec_deps(*c).iter() {
+            if !loaded.contains_key(dep) {
+                deps_ok = false;
+                break;
+            }
+        }
+        if !deps_ok {
+            continue;
+        }
         let key = match SPLIT_KEYS.get(&c.name) {
             Some(k) => k.clone(),
             None => continue,
@@ -806,8 +840,9 @@ fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool) {
             } else {
                 c.dir.clone()
             };
-            if let Some(files) = crate::navih::load(key.as_str(), dir.as_str()) {
-                crate::navih::preload(c.name.as_str(), files);
+            if let Some(pre) = crate::navih::load_crate(key.as_str(), dir.as_str()) {
+                crate::navih::preload_crate(c.name.as_str(), pre);
+                loaded.insert(c.name.clone(), true);
             }
         }
     }
@@ -818,6 +853,7 @@ fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool) {
 pub(crate) fn split_keys(specs: &Vec<Ref<CrateSpec>>) -> Vec<Ref<CrateSpec>> {
     SPLIT_KEYS = std::collections::HashMap::new();
     crate::navih::clear();
+    crate::libcache::prefetch_clear();
     let mut out: Vec<Ref<CrateSpec>> = Vec::new();
     if specs.len() == 0 {
         return out;
@@ -1236,7 +1272,7 @@ fn code_split(
     for c in order.iter() {
         let key = SPLIT_KEYS.get(&c.name).map(|k| k.clone());
         let cached = match &key {
-            Some(k) => crate::libcache::load(k.as_str()),
+            Some(k) => crate::libcache::load(k.as_str(), dwarf),
             None => None,
         };
         let mut o = match cached {
@@ -1343,7 +1379,7 @@ fn compile_alone(
     let o = backend(plan, true)?;
     if let Some(k) = key {
         crate::libcache::store(k.as_str(), o.r());
-        crate::navih::store(k.as_str(), &c.sources);
+        crate::navih::store_crate(k.as_str(), info, c);
     }
     Ok(o)
 }

@@ -1,0 +1,1782 @@
+//! Export data v2 (docs/navih2.md): serialization and hydration of
+//! crate-level collected type signatures (`types::collect::Info`).
+
+use std::collections::HashMap;
+
+use crate::{
+    arena::{Mut, Ref, alloc, alloc_mut},
+    navih::{Dec, Enc, Preloaded},
+    navih_res::collect_mods,
+    resolve::{self, Crate, Def, Module, Visibility},
+    syntax::{ast::StructKind, source::File},
+    types::{
+        self, AdtInfo, AliasInfo, AssocBinding, AssocTypeInfo, ConstInfo, Ctx, Field, FnSig,
+        Generics, ImplInfo, Outlives, Pred, RegionSig, Repr, TraitInfo, TraitRef, Type, TypeParam,
+        VariantInfo,
+        collect::{Collector, INHERENT, Info},
+    },
+};
+
+struct SynthRec {
+    krate_ref: u32,
+    kind: resolve::DefKind,
+    name: String,
+    file_ref: u32,
+    pos: i32,
+}
+
+struct TypesEnc<'a> {
+    krate_name: String,
+    dep_crates: Vec<String>,
+    dep_idx: HashMap<String, u32>,
+    file_by_name: &'a HashMap<String, u32>,
+    def_loc: &'a HashMap<u32, (String, u32)>,
+    mod_loc: &'a HashMap<u32, (String, u32)>,
+    // Synthetic defs (id >= 0x40000000) referenced in this crate's signatures.
+    synth_defs: Vec<SynthRec>,
+    synth_idx: HashMap<u32, u32>,
+    // Interned Type DAG (topologically ordered: children before parent).
+    type_idx: HashMap<u32, u32>,
+    type_count: u32,
+    types_enc: Enc,
+    body_enc: Enc,
+}
+
+impl<'a> TypesEnc<'a> {
+    fn crate_ref(&mut self, name: &String) -> u32 {
+        if *name == self.krate_name {
+            return 0;
+        }
+        if let Some(i) = self.dep_idx.get(name) {
+            return *i;
+        }
+        let i = self.dep_crates.len() as u32 + 1;
+        self.dep_crates.push(name.clone());
+        self.dep_idx.insert(name.clone(), i);
+        i
+    }
+
+    fn file_ref_of(&self, f: Option<Ref<File>>) -> u32 {
+        match f {
+            None => 0,
+            Some(file) => match self.file_by_name.get(&file.name) {
+                Some(idx) => *idx,
+                None => 0,
+            },
+        }
+    }
+
+    fn intern_synth(&mut self, def: Mut<Def>) -> u32 {
+        if let Some(i) = self.synth_idx.get(&def.id) {
+            return *i;
+        }
+        let ci = self.crate_ref(&def.krate.name);
+        let fr = if ci == 0 {
+            self.file_ref_of(def.file)
+        } else {
+            0
+        };
+        let i = self.synth_defs.len() as u32;
+        self.synth_defs.push(SynthRec {
+            krate_ref: ci,
+            kind: def.kind,
+            name: def.name.clone(),
+            file_ref: fr,
+            pos: def.pos,
+        });
+        self.synth_idx.insert(def.id, i);
+        i
+    }
+
+    // Encodes a DefRef into `out`:
+    //   0 => None
+    //   1 + local_idx => local resolve Def
+    //   2 + dep_idx + local_idx => external crate resolve Def
+    //   3 + synth_idx => synthetic Def (DEF_LIFETIME_PARAM / impl Trait
+    // DEF_TYPE_PARAM)
+    fn write_def_ref(&mut self, to_types: bool, d: Option<Mut<Def>>) {
+        match d {
+            None => {
+                if to_types {
+                    self.types_enc.u(0);
+                } else {
+                    self.body_enc.u(0);
+                }
+            }
+            Some(def) => {
+                if let Some((cname, idx)) = self.def_loc.get(&def.id) {
+                    let ci = self.crate_ref(cname);
+                    let idx_v = *idx;
+                    if ci == 0 {
+                        if to_types {
+                            self.types_enc.u(1);
+                            self.types_enc.u(idx_v);
+                        } else {
+                            self.body_enc.u(1);
+                            self.body_enc.u(idx_v);
+                        }
+                    } else {
+                        if to_types {
+                            self.types_enc.u(2);
+                            self.types_enc.u(ci);
+                            self.types_enc.u(idx_v);
+                        } else {
+                            self.body_enc.u(2);
+                            self.body_enc.u(ci);
+                            self.body_enc.u(idx_v);
+                        }
+                    }
+                } else {
+                    let si = self.intern_synth(def);
+                    if to_types {
+                        self.types_enc.u(3);
+                        self.types_enc.u(si);
+                    } else {
+                        self.body_enc.u(3);
+                        self.body_enc.u(si);
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_mod_ref(&mut self, m: Option<Mut<Module>>) {
+        match m {
+            None => self.body_enc.u(0),
+            Some(mm) => match self.mod_loc.get(&mm.id) {
+                Some((cname, idx)) => {
+                    let ci = self.crate_ref(cname);
+                    if ci == 0 {
+                        self.body_enc.u(1);
+                        self.body_enc.u(*idx);
+                    } else {
+                        self.body_enc.u(2);
+                        self.body_enc.u(ci);
+                        self.body_enc.u(*idx);
+                    }
+                }
+                None => panic(`navih_types: unknown module ${mm.name}`),
+            },
+        }
+    }
+
+    // Interns all Type nodes referenced inside a TraitRef first so their
+    // indices are strictly smaller than any Type containing this TraitRef.
+    fn prep_trait_ref(&mut self, tr: Ref<TraitRef>) {
+        if let Some(s) = tr.self_ty {
+            self.intern_ty(s);
+        }
+        for a in tr.args.iter() {
+            self.intern_ty(*a);
+        }
+        for b in tr.bindings.iter() {
+            for a in b.args.iter() {
+                self.intern_ty(*a);
+            }
+            self.intern_ty(b.ty);
+        }
+    }
+
+    fn write_trait_ref(&mut self, to_types: bool, tr: Ref<TraitRef>) {
+        self.write_def_ref(to_types, tr.tdef);
+        match tr.self_ty {
+            None => {
+                if to_types {
+                    self.types_enc.u(0);
+                } else {
+                    self.body_enc.u(0);
+                }
+            }
+            Some(s) => {
+                let si = self.type_idx[&s.id] + 1;
+                if to_types {
+                    self.types_enc.u(si);
+                } else {
+                    self.body_enc.u(si);
+                }
+            }
+        }
+        if to_types {
+            self.types_enc.u(tr.args.len() as u32);
+            for a in tr.args.iter() {
+                let ai = self.type_idx[&a.id];
+                self.types_enc.u(ai);
+            }
+            self.types_enc.u(tr.bindings.len() as u32);
+            for b in tr.bindings.iter() {
+                self.types_enc.s_str(b.name.as_str());
+                self.types_enc.u(b.args.len() as u32);
+                for a in b.args.iter() {
+                    let ai = self.type_idx[&a.id];
+                    self.types_enc.u(ai);
+                }
+                let bi = self.type_idx[&b.ty.id];
+                self.types_enc.u(bi);
+            }
+        } else {
+            self.body_enc.u(tr.args.len() as u32);
+            for a in tr.args.iter() {
+                let ai = self.type_idx[&a.id];
+                self.body_enc.u(ai);
+            }
+            self.body_enc.u(tr.bindings.len() as u32);
+            for b in tr.bindings.iter() {
+                self.body_enc.s_str(b.name.as_str());
+                self.body_enc.u(b.args.len() as u32);
+                for a in b.args.iter() {
+                    let ai = self.type_idx[&a.id];
+                    self.body_enc.u(ai);
+                }
+                let bi = self.type_idx[&b.ty.id];
+                self.body_enc.u(bi);
+            }
+        }
+    }
+
+    // Interns Type `t` in post-order into `self.types_enc`, returning its
+    // 0-based index.
+    fn intern_ty(&mut self, t: Ref<Type>) -> u32 {
+        if let Some(i) = self.type_idx.get(&t.id) {
+            return *i;
+        }
+        // First intern all children so every referenced type index < idx.
+        match t.kind {
+            types::K_TUPLE => {
+                for e in t.elems.iter() {
+                    self.intern_ty(*e);
+                }
+            }
+            types::K_REF => {
+                self.intern_ty(t.el());
+                if let Some(r) = t.ret {
+                    self.intern_ty(r);
+                }
+            }
+            types::K_PTR | types::K_SLICE => {
+                self.intern_ty(t.el());
+            }
+            types::K_ARRAY => {
+                self.intern_ty(t.el());
+                if let Some(r) = t.ret {
+                    self.intern_ty(r);
+                }
+            }
+            types::K_FN => {
+                for e in t.elems.iter() {
+                    self.intern_ty(*e);
+                }
+                self.intern_ty(t.ret.unwrap());
+            }
+            types::K_ADT => {
+                for a in t.args.iter() {
+                    self.intern_ty(*a);
+                }
+            }
+            types::K_PROJ => {
+                self.prep_trait_ref(t.tr());
+                for a in t.args.iter() {
+                    self.intern_ty(*a);
+                }
+            }
+            types::K_DYN => {
+                for b in t.bounds.iter() {
+                    self.prep_trait_ref(*b);
+                }
+                if let Some(r) = t.ret {
+                    self.intern_ty(r);
+                }
+            }
+            types::K_OPAQUE => {
+                for b in t.bounds.iter() {
+                    self.prep_trait_ref(*b);
+                }
+                for a in t.args.iter() {
+                    self.intern_ty(*a);
+                }
+                if let Some(r) = t.ret {
+                    self.intern_ty(r);
+                }
+            }
+            types::K_CLOSURE => {
+                self.intern_ty(t.el());
+                for a in t.args.iter() {
+                    self.intern_ty(*a);
+                }
+            }
+            _ => {}
+        }
+        // Now emit this type's record into types_enc.
+        self.types_enc.k(t.kind);
+        match t.kind {
+            types::K_ERROR | types::K_BOOL | types::K_CHAR | types::K_STR | types::K_NEVER => {}
+            types::K_INT => {
+                self.types_enc.k(t.int);
+            }
+            types::K_FLOAT => {
+                self.types_enc.b(t.f64);
+            }
+            types::K_TUPLE => {
+                self.types_enc.i64(t.len);
+                self.types_enc.u(t.elems.len() as u32);
+                for e in t.elems.iter() {
+                    let ei = self.type_idx[&e.id];
+                    self.types_enc.u(ei);
+                }
+            }
+            types::K_REF => {
+                self.types_enc.b(t.is_mut);
+                let ei = self.type_idx[&t.el().id];
+                self.types_enc.u(ei);
+                match t.ret {
+                    None => self.types_enc.u(0),
+                    Some(r) => {
+                        let ri = self.type_idx[&r.id];
+                        self.types_enc.u(ri + 1);
+                    }
+                }
+            }
+            types::K_PTR => {
+                self.types_enc.b(t.is_mut);
+                let ei = self.type_idx[&t.el().id];
+                self.types_enc.u(ei);
+            }
+            types::K_SLICE => {
+                let ei = self.type_idx[&t.el().id];
+                self.types_enc.u(ei);
+            }
+            types::K_ARRAY => {
+                let ei = self.type_idx[&t.el().id];
+                self.types_enc.u(ei);
+                self.types_enc.i64(t.len);
+                match t.ret {
+                    None => self.types_enc.u(0),
+                    Some(r) => {
+                        let ri = self.type_idx[&r.id];
+                        self.types_enc.u(ri + 1);
+                    }
+                }
+            }
+            types::K_FN => {
+                self.types_enc.s_str(t.abi.as_str());
+                self.types_enc.u(t.elems.len() as u32);
+                for e in t.elems.iter() {
+                    let ei = self.type_idx[&e.id];
+                    self.types_enc.u(ei);
+                }
+                let ri = self.type_idx[&t.ret.unwrap().id];
+                self.types_enc.u(ri);
+            }
+            types::K_ADT => {
+                self.write_def_ref(true, t.def);
+                self.types_enc.u(t.args.len() as u32);
+                for a in t.args.iter() {
+                    let ai = self.type_idx[&a.id];
+                    self.types_enc.u(ai);
+                }
+            }
+            types::K_PARAM => {
+                self.write_def_ref(true, t.def);
+                self.types_enc.b(t.is_self);
+            }
+            types::K_PROJ => {
+                self.write_def_ref(true, t.def);
+                self.write_trait_ref(true, t.tr());
+                self.types_enc.u(t.args.len() as u32);
+                for a in t.args.iter() {
+                    let ai = self.type_idx[&a.id];
+                    self.types_enc.u(ai);
+                }
+            }
+            types::K_DYN => {
+                self.types_enc.u(t.bounds.len() as u32);
+                for b in t.bounds.iter() {
+                    self.write_trait_ref(true, *b);
+                }
+                match t.ret {
+                    None => self.types_enc.u(0),
+                    Some(r) => {
+                        let ri = self.type_idx[&r.id];
+                        self.types_enc.u(ri + 1);
+                    }
+                }
+            }
+            types::K_OPAQUE => {
+                self.write_def_ref(true, t.def);
+                self.types_enc.i(t.index);
+                self.types_enc.u(t.bounds.len() as u32);
+                for b in t.bounds.iter() {
+                    self.write_trait_ref(true, *b);
+                }
+                self.types_enc.u(t.args.len() as u32);
+                for a in t.args.iter() {
+                    let ai = self.type_idx[&a.id];
+                    self.types_enc.u(ai);
+                }
+                match t.ret {
+                    None => self.types_enc.u(0),
+                    Some(r) => {
+                        let ri = self.type_idx[&r.id];
+                        self.types_enc.u(ri + 1);
+                    }
+                }
+            }
+            types::K_CONST => {
+                self.types_enc.i64(t.len);
+            }
+            types::K_REGION => {
+                self.types_enc.k(t.int);
+                match t.int {
+                    types::R_STATIC => {}
+                    types::R_PARAM => self.write_def_ref(true, t.def),
+                    types::R_BOUND => {
+                        self.types_enc.i64(t.len);
+                        self.types_enc.i(t.index);
+                    }
+                    _ => {
+                        self.types_enc.i(t.index);
+                    }
+                }
+            }
+            types::K_CLOSURE => {
+                self.write_def_ref(true, t.def);
+                self.types_enc.i64(t.len);
+                self.types_enc.i(t.index);
+                self.types_enc.k(t.int);
+                self.types_enc.b(t.is_mut);
+                self.types_enc.b(t.is_self);
+                let ei = self.type_idx[&t.el().id];
+                self.types_enc.u(ei);
+                self.types_enc.u(t.args.len() as u32);
+                for a in t.args.iter() {
+                    let ai = self.type_idx[&a.id];
+                    self.types_enc.u(ai);
+                }
+            }
+            _ => panic(`navih_types: unexpected type kind ${t.kind}`),
+        }
+        let idx = self.type_count;
+        self.type_count += 1;
+        self.type_idx.insert(t.id, idx);
+        idx
+    }
+
+    fn write_body_ty(&mut self, t: Ref<Type>) {
+        let idx = self.intern_ty(t);
+        self.body_enc.u(idx);
+    }
+
+    fn write_body_opt_ty(&mut self, t: Option<Ref<Type>>) {
+        match t {
+            None => self.body_enc.u(0),
+            Some(x) => {
+                let idx = self.intern_ty(x);
+                self.body_enc.u(idx + 1);
+            }
+        }
+    }
+
+    fn write_body_tr(&mut self, tr: Ref<TraitRef>) {
+        self.prep_trait_ref(tr);
+        self.write_trait_ref(false, tr);
+    }
+
+    fn write_body_opt_tr(&mut self, tr: Option<Ref<TraitRef>>) {
+        match tr {
+            None => self.body_enc.b(false),
+            Some(x) => {
+                self.body_enc.b(true);
+                self.write_body_tr(x);
+            }
+        }
+    }
+
+    fn write_field(&mut self, f: Mut<Field>) {
+        self.body_enc.s_str(f.name.as_str());
+        self.write_body_ty(f.ty);
+        self.write_mod_ref(f.vis.restricted);
+        self.body_enc.pos(f.pos);
+        self.write_body_opt_ty(f.rty);
+    }
+}
+
+fn struct_kind_u8(k: StructKind) -> u8 {
+    match k {
+        StructKind::Named => 0,
+        StructKind::Tuple => 1,
+        StructKind::Unit => 2,
+    }
+}
+
+fn u8_struct_kind(v: u8) -> StructKind {
+    match v {
+        0 => StructKind::Named,
+        1 => StructKind::Tuple,
+        _ => StructKind::Unit,
+    }
+}
+
+/// Encodes crate `c`'s collected type signatures from `info`.
+pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
+    let col = info.c.unwrap();
+    let mut file_by_name: HashMap<String, u32> = HashMap::with_capacity(paths.len());
+    let mut i = 0;
+    while i < paths.len() {
+        let sf = c.sources[&paths[i]];
+        file_by_name.insert(sf.file.name.clone(), i as u32 + 1);
+        i += 1;
+    }
+    let mut def_counts: HashMap<String, u32> = HashMap::new();
+    let mut def_loc: HashMap<u32, (String, u32)> = HashMap::with_capacity(info.res.defs.len());
+    let mut c_defs: Vec<(u32, Mut<Def>)> = Vec::new(); // (local_idx, def)
+    for d in info.res.defs.iter() {
+        let cn = d.krate.name.clone();
+        let idx = match def_counts.get(&cn) {
+            Some(n) => *n,
+            None => 0,
+        };
+        def_counts.insert(cn.clone(), idx + 1);
+        def_loc.insert(d.id, (cn, idx));
+        if d.krate.name == c.name {
+            c_defs.push((idx, *d));
+        }
+    }
+    let mut mod_loc: HashMap<u32, (String, u32)> = HashMap::new();
+    for cr in info.res.crates.iter() {
+        if let Some(root) = cr.root {
+            let mut ms: Vec<Mut<Module>> = Vec::new();
+            collect_mods(root, &mut ms);
+            let mut mi = 0;
+            while mi < ms.len() {
+                mod_loc.insert(ms[mi].id, (cr.name.clone(), mi as u32));
+                mi += 1;
+            }
+        }
+    }
+
+    let mut w = TypesEnc {
+        krate_name: c.name.clone(),
+        dep_crates: Vec::new(),
+        dep_idx: HashMap::new(),
+        file_by_name: &file_by_name,
+        def_loc: &def_loc,
+        mod_loc: &mod_loc,
+        synth_defs: Vec::new(),
+        synth_idx: HashMap::new(),
+        type_idx: HashMap::new(),
+        type_count: 0,
+        types_enc: Enc::new(),
+        body_enc: Enc::new(),
+    };
+
+    // 1. Generics (col.gens) for c's defs.
+    let mut gens_list: Vec<(u32, Mut<Def>, Mut<Generics>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(g) = col.gens.get(&d.id) {
+            gens_list.push((*idx, *d, *g));
+        }
+    }
+    w.body_enc.u(gens_list.len() as u32);
+    for (idx, d, g) in gens_list.iter() {
+        w.body_enc.u(*idx);
+        let parent_local = if g.parent.is_some() {
+            match d.parent {
+                Some(pd) => match def_loc.get(&pd.id) {
+                    Some((cn, pi)) if *cn == c.name => *pi + 1,
+                    _ => 0,
+                },
+                None => 0,
+            }
+        } else {
+            0
+        };
+        w.body_enc.u(parent_local);
+        w.write_def_ref(false, g.self_trait);
+        w.body_enc.u(g.lifetimes.len() as u32);
+        for ld in g.lifetimes.iter() {
+            w.write_def_ref(false, Some(*ld));
+        }
+        w.body_enc.u(g.params.len() as u32);
+        for p in g.params.iter() {
+            w.write_def_ref(false, Some(p.def));
+            w.write_body_ty(p.ty);
+            w.write_body_opt_ty(p.default);
+        }
+        w.body_enc.u(g.preds.len() as u32);
+        for pr in g.preds.iter() {
+            w.write_body_tr(pr.trait_ref);
+            w.write_body_opt_tr(pr.rtrait_ref);
+        }
+        w.body_enc.u(g.outlives.len() as u32);
+        for o in g.outlives.iter() {
+            w.write_body_ty(o.ty);
+            w.write_body_ty(o.bound);
+        }
+    }
+
+    // 2. ADTs (info.adts).
+    let mut adts_list: Vec<(u32, Mut<AdtInfo>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(ai) = info.adts.get(&d.id) {
+            adts_list.push((*idx, *ai));
+        }
+    }
+    w.body_enc.u(adts_list.len() as u32);
+    for (idx, ai) in adts_list.iter() {
+        w.body_enc.u(*idx);
+        let mut flags: u8 = 0;
+        if ai.is_enum {
+            flags = flags | 1;
+        }
+        if ai.is_union {
+            flags = flags | 2;
+        }
+        if crate::layout::dst_newtype(ai.def.id) {
+            flags = flags | 4;
+        }
+        w.body_enc.k(flags);
+        let mut rflags: u8 = 0;
+        if ai.repr.c {
+            rflags = rflags | 1;
+        }
+        if ai.repr.transparent {
+            rflags = rflags | 2;
+        }
+        w.body_enc.k(rflags);
+        w.body_enc.i(ai.repr.int as i32);
+        w.body_enc.i64(ai.repr.packed);
+        w.body_enc.i64(ai.repr.align);
+        w.body_enc.k(struct_kind_u8(ai.kind));
+        w.body_enc.u(ai.fields.len() as u32);
+        for f in ai.fields.iter() {
+            w.write_field(*f);
+        }
+        w.body_enc.u(ai.variants.len() as u32);
+        for v in ai.variants.iter() {
+            w.write_def_ref(false, Some(v.def));
+            w.body_enc.k(struct_kind_u8(v.kind));
+            w.body_enc.i64(v.discr);
+            w.body_enc.u(v.fields.len() as u32);
+            for f in v.fields.iter() {
+                w.write_field(*f);
+            }
+        }
+    }
+
+    // 3. Traits (info.traits).
+    let mut traits_list: Vec<(u32, Mut<TraitInfo>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(ti) = info.traits.get(&d.id) {
+            traits_list.push((*idx, *ti));
+        }
+    }
+    w.body_enc.u(traits_list.len() as u32);
+    for (idx, ti) in traits_list.iter() {
+        w.body_enc.u(*idx);
+        w.body_enc.u(ti.supers.len() as u32);
+        for s in ti.supers.iter() {
+            w.write_body_tr(*s);
+        }
+        w.body_enc.u(ti.rsupers.len() as u32);
+        for s in ti.rsupers.iter() {
+            w.write_body_tr(*s);
+        }
+        w.body_enc.u(ti.order.len() as u32);
+        for it in ti.order.iter() {
+            w.write_def_ref(false, Some(*it));
+        }
+    }
+
+    // 4. Impls (info.impls + col.impl_self + col.impl_rself + info.impls_of).
+    let mut impls_list: Vec<(u32, Mut<ImplInfo>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(ii) = info.impls.get(&d.id) {
+            impls_list.push((*idx, *ii));
+        }
+    }
+    w.body_enc.u(impls_list.len() as u32);
+    for (idx, ii) in impls_list.iter() {
+        w.body_enc.u(*idx);
+        w.write_body_opt_tr(ii.trait_ref);
+        w.write_body_ty(ii.self_ty);
+        w.write_body_opt_tr(ii.rtrait_ref);
+        w.write_body_opt_ty(ii.rself_ty);
+        w.body_enc.b(ii.negative);
+        let mut items: Vec<Mut<Def>> = ii.items.values().map(|d| *d).collect();
+        items.sort_by_key(|d| d.id);
+        w.body_enc.u(items.len() as u32);
+        for it in items.iter() {
+            w.write_def_ref(false, Some(*it));
+        }
+    }
+
+    // 5. Functions (info.fns).
+    let mut fns_list: Vec<(u32, Mut<FnSig>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(fs) = info.fns.get(&d.id) {
+            fns_list.push((*idx, *fs));
+        }
+    }
+    w.body_enc.u(fns_list.len() as u32);
+    for (idx, fs) in fns_list.iter() {
+        w.body_enc.u(*idx);
+        w.write_body_opt_ty(fs.self_ty);
+        w.body_enc.u(fs.params.len() as u32);
+        for p in fs.params.iter() {
+            w.write_body_ty(*p);
+        }
+        w.write_body_ty(fs.ret);
+        w.body_enc.s_str(fs.abi.as_str());
+        let mut flags: u8 = 0;
+        if fs.is_const {
+            flags = flags | 1;
+        }
+        if fs.is_unsafe {
+            flags = flags | 2;
+        }
+        if fs.has_body {
+            flags = flags | 4;
+        }
+        if fs.variadic {
+            flags = flags | 8;
+        }
+        w.body_enc.k(flags);
+        w.body_enc.u(fs.opaques.len() as u32);
+        for o in fs.opaques.iter() {
+            w.write_body_ty(*o);
+        }
+        match fs.rsig {
+            None => w.body_enc.b(false),
+            Some(rs) => {
+                w.body_enc.b(true);
+                w.write_body_opt_ty(rs.self_ty);
+                w.body_enc.u(rs.params.len() as u32);
+                for p in rs.params.iter() {
+                    w.write_body_ty(*p);
+                }
+                w.write_body_ty(rs.ret);
+            }
+        }
+    }
+
+    // 6. Associated types (info.assoc).
+    let mut assoc_list: Vec<(u32, Mut<AssocTypeInfo>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(ai) = info.assoc.get(&d.id) {
+            assoc_list.push((*idx, *ai));
+        }
+    }
+    w.body_enc.u(assoc_list.len() as u32);
+    for (idx, ai) in assoc_list.iter() {
+        w.body_enc.u(*idx);
+        w.body_enc.u(ai.bounds.len() as u32);
+        for b in ai.bounds.iter() {
+            w.write_body_tr(*b);
+        }
+        w.write_body_opt_ty(ai.value);
+        w.write_body_opt_ty(ai.rvalue);
+    }
+
+    // 7. Constants & statics (info.consts).
+    let mut consts_list: Vec<(u32, Mut<ConstInfo>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(ci) = info.consts.get(&d.id) {
+            consts_list.push((*idx, *ci));
+        }
+    }
+    w.body_enc.u(consts_list.len() as u32);
+    for (idx, ci) in consts_list.iter() {
+        w.body_enc.u(*idx);
+        w.write_body_ty(ci.ty);
+        w.body_enc.b(ci.is_mut);
+        w.write_body_opt_ty(ci.rty);
+    }
+
+    // 8. Type aliases (info.aliases).
+    let mut aliases_list: Vec<(u32, Mut<AliasInfo>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(ai) = info.aliases.get(&d.id) {
+            aliases_list.push((*idx, *ai));
+        }
+    }
+    w.body_enc.u(aliases_list.len() as u32);
+    for (idx, ai) in aliases_list.iter() {
+        w.body_enc.u(*idx);
+        w.write_body_ty(ai.ty);
+        w.write_body_opt_ty(ai.rty);
+    }
+
+    // 9. Evaluated const values (col.consts).
+    let mut evals_list: Vec<(u32, i64)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(val) = col.consts.get(&d.id) {
+            evals_list.push((*idx, *val));
+        }
+    }
+    w.body_enc.u(evals_list.len() as u32);
+    for (idx, val) in evals_list.iter() {
+        w.body_enc.u(*idx);
+        w.body_enc.i64(*val);
+    }
+
+    // Assemble header: dep_crates, synth_defs, type_count + types_enc,
+    // body_enc.
+    let mut out = Enc::new();
+    out.u(w.dep_crates.len() as u32);
+    for dc in w.dep_crates.iter() {
+        out.s_str(dc.as_str());
+    }
+    out.u(w.synth_defs.len() as u32);
+    for sr in w.synth_defs.iter() {
+        out.u(sr.krate_ref);
+        out.k(sr.kind);
+        out.s_str(sr.name.as_str());
+        out.u(sr.file_ref);
+        out.pos(sr.pos);
+    }
+    out.u(w.type_count);
+    out.b.extend_from_slice(w.types_enc.b.as_slice());
+    out.b.extend_from_slice(w.body_enc.b.as_slice());
+    out.b
+}
+
+struct TypesDec<'a> {
+    d: Dec,
+    dep_crates: Vec<String>,
+    local_defs: &'a Vec<Mut<Def>>,
+    local_mods: &'a Vec<Mut<Module>>,
+    crate_defs: &'a HashMap<String, Vec<Mut<Def>>>,
+    crate_mods: &'a HashMap<String, Vec<Mut<Module>>>,
+    synth_defs: Vec<Mut<Def>>,
+    types: Vec<Ref<Type>>,
+}
+
+impl<'a> TypesDec<'a> {
+    fn def_ref(&mut self) -> Option<Mut<Def>> {
+        match self.d.u() {
+            0 => None,
+            1 => {
+                let idx = self.d.u() as usize;
+                if idx >= self.local_defs.len() {
+                    self.d.bad = true;
+                    return None;
+                }
+                Some(self.local_defs[idx])
+            }
+            2 => {
+                let ci = self.d.u() as usize;
+                let idx = self.d.u() as usize;
+                if ci == 0 || ci > self.dep_crates.len() {
+                    self.d.bad = true;
+                    return None;
+                }
+                match self.crate_defs.get(&self.dep_crates[ci - 1]) {
+                    Some(ds) if idx < ds.len() => Some(ds[idx]),
+                    _ => {
+                        self.d.bad = true;
+                        None
+                    }
+                }
+            }
+            3 => {
+                let si = self.d.u() as usize;
+                if si >= self.synth_defs.len() {
+                    self.d.bad = true;
+                    return None;
+                }
+                Some(self.synth_defs[si])
+            }
+            _ => {
+                self.d.bad = true;
+                None
+            }
+        }
+    }
+
+    fn mod_ref(&mut self) -> Option<Mut<Module>> {
+        match self.d.u() {
+            0 => None,
+            1 => {
+                let idx = self.d.u() as usize;
+                if idx >= self.local_mods.len() {
+                    self.d.bad = true;
+                    return None;
+                }
+                Some(self.local_mods[idx])
+            }
+            2 => {
+                let ci = self.d.u() as usize;
+                let idx = self.d.u() as usize;
+                if ci == 0 || ci > self.dep_crates.len() {
+                    self.d.bad = true;
+                    return None;
+                }
+                match self.crate_mods.get(&self.dep_crates[ci - 1]) {
+                    Some(ms) if idx < ms.len() => Some(ms[idx]),
+                    _ => {
+                        self.d.bad = true;
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.d.bad = true;
+                None
+            }
+        }
+    }
+
+    fn ty(&mut self, err: Ref<Type>) -> Ref<Type> {
+        let idx = self.d.u() as usize;
+        if idx >= self.types.len() {
+            self.d.bad = true;
+            return err;
+        }
+        self.types[idx]
+    }
+
+    fn opt_ty(&mut self) -> Option<Ref<Type>> {
+        let idx = self.d.u() as usize;
+        if idx == 0 {
+            return None;
+        }
+        if idx > self.types.len() {
+            self.d.bad = true;
+            return None;
+        }
+        Some(self.types[idx - 1])
+    }
+
+    fn trait_ref(&mut self, err: Ref<Type>) -> Ref<TraitRef> {
+        let tdef = self.def_ref();
+        let self_ty = self.opt_ty();
+        let na = self.d.u() as usize;
+        let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+        let mut i = 0;
+        while i < na && !self.d.bad {
+            args.push(self.ty(err));
+            i += 1;
+        }
+        let nb = self.d.u() as usize;
+        let mut bindings: Vec<AssocBinding> = Vec::with_capacity(nb);
+        i = 0;
+        while i < nb && !self.d.bad {
+            let name = self.d.s();
+            let nba = self.d.u() as usize;
+            let mut bargs: Vec<Ref<Type>> = Vec::with_capacity(nba);
+            let mut j = 0;
+            while j < nba && !self.d.bad {
+                bargs.push(self.ty(err));
+                j += 1;
+            }
+            let bty = self.ty(err);
+            bindings.push(AssocBinding {
+                name,
+                args: bargs,
+                ty: bty,
+            });
+            i += 1;
+        }
+        alloc(TraitRef {
+            tdef,
+            self_ty,
+            args,
+            bindings,
+        })
+    }
+
+    fn opt_trait_ref(&mut self, err: Ref<Type>) -> Option<Ref<TraitRef>> {
+        if self.d.b() {
+            Some(self.trait_ref(err))
+        } else {
+            None
+        }
+    }
+
+    fn field(&mut self, err: Ref<Type>) -> Mut<Field> {
+        let name = self.d.s();
+        let ty = self.ty(err);
+        let vis = Visibility {
+            restricted: self.mod_ref(),
+        };
+        let pos = self.d.pos();
+        let rty = self.opt_ty();
+        alloc_mut(Field {
+            name,
+            ty,
+            vis,
+            pos,
+            rty,
+        })
+    }
+}
+
+fn decode_type(td: &mut TypesDec, mut ctx: Mut<Ctx>) -> Ref<Type> {
+    let err = ctx.err;
+    let kind = td.d.k();
+    match kind {
+        types::K_ERROR => ctx.err,
+        types::K_BOOL => ctx.bool_,
+        types::K_CHAR => ctx.char_,
+        types::K_STR => ctx.str_,
+        types::K_NEVER => ctx.never,
+        types::K_INT => {
+            let ik = td.d.k();
+            if ik < types::NUM_INTS {
+                ctx.int(ik)
+            } else {
+                td.d.bad = true;
+                err
+            }
+        }
+        types::K_FLOAT => {
+            if td.d.b() {
+                ctx.f64
+            } else {
+                ctx.f32
+            }
+        }
+        types::K_TUPLE => {
+            let len = td.d.i64();
+            let ne = td.d.u() as usize;
+            let mut elems: Vec<Ref<Type>> = Vec::with_capacity(ne);
+            let mut i = 0;
+            while i < ne && !td.d.bad {
+                elems.push(td.ty(err));
+                i += 1;
+            }
+            ctx.tuple_overlap(elems, len)
+        }
+        types::K_REF => {
+            let is_mut = td.d.b();
+            let elem = td.ty(err);
+            let region = td.opt_ty();
+            ctx.reference_r(region, is_mut, elem)
+        }
+        types::K_PTR => {
+            let is_mut = td.d.b();
+            let elem = td.ty(err);
+            ctx.ptr(is_mut, elem)
+        }
+        types::K_SLICE => {
+            let elem = td.ty(err);
+            ctx.slice(elem)
+        }
+        types::K_ARRAY => {
+            let elem = td.ty(err);
+            let len = td.d.i64();
+            let ret = td.opt_ty();
+            match ret {
+                Some(l) => ctx.array_n(elem, l),
+                None => ctx.array(elem, len),
+            }
+        }
+        types::K_FN => {
+            let abi = td.d.s();
+            let ne = td.d.u() as usize;
+            let mut elems: Vec<Ref<Type>> = Vec::with_capacity(ne);
+            let mut i = 0;
+            while i < ne && !td.d.bad {
+                elems.push(td.ty(err));
+                i += 1;
+            }
+            let ret = td.ty(err);
+            ctx.func(elems, ret, abi.as_str())
+        }
+        types::K_ADT => {
+            let def = td.def_ref();
+            let na = td.d.u() as usize;
+            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+            let mut i = 0;
+            while i < na && !td.d.bad {
+                args.push(td.ty(err));
+                i += 1;
+            }
+            match def {
+                Some(d) => ctx.adt(d, args),
+                None => {
+                    td.d.bad = true;
+                    err
+                }
+            }
+        }
+        types::K_PARAM => {
+            let def = td.def_ref();
+            let is_self = td.d.b();
+            match def {
+                Some(d) => {
+                    if is_self {
+                        ctx.self_param(d)
+                    } else {
+                        ctx.param(d)
+                    }
+                }
+                None => {
+                    td.d.bad = true;
+                    err
+                }
+            }
+        }
+        types::K_PROJ => {
+            let def = td.def_ref();
+            let tr = td.trait_ref(err);
+            let na = td.d.u() as usize;
+            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+            let mut i = 0;
+            while i < na && !td.d.bad {
+                args.push(td.ty(err));
+                i += 1;
+            }
+            match def {
+                Some(d) => ctx.proj_args(d, tr, args),
+                None => {
+                    td.d.bad = true;
+                    err
+                }
+            }
+        }
+        types::K_DYN => {
+            let nb = td.d.u() as usize;
+            let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
+            let mut i = 0;
+            while i < nb && !td.d.bad {
+                bounds.push(td.trait_ref(err));
+                i += 1;
+            }
+            let region = td.opt_ty();
+            ctx.dyn_r(bounds, region)
+        }
+        types::K_OPAQUE => {
+            let def = td.def_ref();
+            let index = td.d.i();
+            let nb = td.d.u() as usize;
+            let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
+            let mut i = 0;
+            while i < nb && !td.d.bad {
+                bounds.push(td.trait_ref(err));
+                i += 1;
+            }
+            let na = td.d.u() as usize;
+            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+            i = 0;
+            while i < na && !td.d.bad {
+                args.push(td.ty(err));
+                i += 1;
+            }
+            let region = td.opt_ty();
+            match def {
+                Some(d) => ctx.opaque_full(d, index, bounds, args, region),
+                None => {
+                    td.d.bad = true;
+                    err
+                }
+            }
+        }
+        types::K_CONST => {
+            let len = td.d.i64();
+            ctx.const_val(len)
+        }
+        types::K_REGION => {
+            let rkind = td.d.k();
+            match rkind {
+                types::R_STATIC => ctx.region_static(),
+                types::R_PARAM => match td.def_ref() {
+                    Some(d) => ctx.region_param(d),
+                    None => {
+                        td.d.bad = true;
+                        err
+                    }
+                },
+                types::R_BOUND => {
+                    let depth = td.d.i64() as i32;
+                    let index = td.d.i();
+                    ctx.region_bound(depth, index)
+                }
+                _ => {
+                    let index = td.d.i();
+                    ctx.region_var(index)
+                }
+            }
+        }
+        types::K_CLOSURE => {
+            let def = td.def_ref();
+            let len = td.d.i64();
+            let index = td.d.i();
+            let int = td.d.k();
+            let is_mut = td.d.b();
+            let is_self = td.d.b();
+            let sig = td.ty(err);
+            let na = td.d.u() as usize;
+            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+            let mut i = 0;
+            while i < na && !td.d.bad {
+                args.push(td.ty(err));
+                i += 1;
+            }
+            match def {
+                Some(d) => {
+                    if is_self {
+                        let n = len as usize;
+                        let st = if args.len() > n { Some(args[n]) } else { None };
+                        let gargs = if n <= args.len() {
+                            args[..n].to_vec()
+                        } else {
+                            args
+                        };
+                        ctx.fn_item(d, sig, gargs, st)
+                    } else if int == 2 {
+                        ctx.async_block(d, len as u32, index, sig, args)
+                    } else if int >= 3 && int <= 5 {
+                        ctx.async_closure(d, len as u32, index, sig, args, is_mut, int)
+                    } else {
+                        ctx.closure(d, len as u32, index, sig, args, is_mut, int == 1)
+                    }
+                }
+                None => {
+                    td.d.bad = true;
+                    err
+                }
+            }
+        }
+        _ => {
+            td.d.bad = true;
+            err
+        }
+    }
+}
+
+/// Hydrates crate `cr`'s collected type signatures from `pre.types_bytes`
+/// directly into `col` and `col.info`.
+pub fn hydrate(
+    mut col: Mut<Collector>,
+    mut cr: Mut<Crate>,
+    mut pre: Mut<Preloaded>,
+    crates_by_name: &HashMap<String, Mut<Crate>>,
+    crate_defs: &HashMap<String, Vec<Mut<Def>>>,
+    crate_mods: &HashMap<String, Vec<Mut<Module>>>,
+) -> bool {
+    if pre.types_bytes.len() == 0 {
+        return false;
+    }
+    let local_defs = match crate_defs.get(&cr.name) {
+        Some(v) => v,
+        None => return false,
+    };
+    let local_mods = match crate_mods.get(&cr.name) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut d = Dec::new(std::mem::take(&mut pre.m().types_bytes));
+    let ndep = d.u() as usize;
+    let mut dep_crates: Vec<String> = Vec::with_capacity(ndep);
+    let mut i = 0;
+    while i < ndep && !d.bad {
+        dep_crates.push(d.s());
+        i += 1;
+    }
+    let nsynth = d.u() as usize;
+    let mut synth_defs: Vec<Mut<Def>> = Vec::with_capacity(nsynth);
+    i = 0;
+    while i < nsynth && !d.bad {
+        let kref = d.u() as usize;
+        let kind = d.k();
+        let name = d.s();
+        let fref = d.u() as usize;
+        let pos = d.pos();
+        let skrate = if kref == 0 {
+            cr
+        } else if kref <= dep_crates.len() {
+            match crates_by_name.get(&dep_crates[kref - 1]) {
+                Some(kc) => *kc,
+                None => {
+                    d.bad = true;
+                    cr
+                }
+            }
+        } else {
+            d.bad = true;
+            cr
+        };
+        let file = if fref == 0 {
+            None
+        } else if fref <= pre.files_vec.len() {
+            Some(pre.files_vec[fref - 1].file)
+        } else {
+            d.bad = true;
+            None
+        };
+        synth_defs.push(col.synth_def(kind, name.as_str(), skrate, file, pos));
+        i += 1;
+    }
+    let ntypes = d.u() as usize;
+    let mut td = TypesDec {
+        d,
+        dep_crates,
+        local_defs,
+        local_mods,
+        crate_defs,
+        crate_mods,
+        synth_defs,
+        types: Vec::with_capacity(ntypes),
+    };
+    let ctx = col.ctx();
+    let err = ctx.err;
+    i = 0;
+    while i < ntypes && !td.d.bad {
+        let t = decode_type(&mut td, ctx);
+        td.types.push(t);
+        i += 1;
+    }
+    if td.d.bad {
+        return false;
+    }
+    let mut info = col.info;
+
+    // 1. Generics (2-pass to wire parent pointers).
+    let ng = td.d.u() as usize;
+    col.gens.reserve(ng);
+    col.param_owner.reserve(ng);
+    let mut gen_parents: Vec<(Mut<Generics>, u32)> = Vec::with_capacity(ng);
+    i = 0;
+    while i < ng && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let parent_local = td.d.u();
+        let self_trait = td.def_ref();
+        let nl = td.d.u() as usize;
+        let mut lifetimes: Vec<Mut<Def>> = Vec::with_capacity(nl);
+        let mut k = 0;
+        while k < nl && !td.d.bad {
+            if let Some(ld) = td.def_ref() {
+                lifetimes.push(ld);
+            }
+            k += 1;
+        }
+        let np = td.d.u() as usize;
+        let mut params: Vec<Mut<TypeParam>> = Vec::with_capacity(np);
+        k = 0;
+        while k < np && !td.d.bad {
+            let pdef = match td.def_ref() {
+                Some(pd) => pd,
+                None => {
+                    td.d.bad = true;
+                    break;
+                }
+            };
+            let pty = td.ty(err);
+            let pdef_ty = td.opt_ty();
+            params.push(alloc_mut(TypeParam {
+                def: pdef,
+                ty: pty,
+                default: pdef_ty,
+            }));
+            k += 1;
+        }
+        let npr = td.d.u() as usize;
+        let mut preds: Vec<Ref<Pred>> = Vec::with_capacity(npr);
+        k = 0;
+        while k < npr && !td.d.bad {
+            let tr = td.trait_ref(err);
+            let rtr = td.opt_trait_ref(err);
+            preds.push(alloc(Pred {
+                trait_ref: tr,
+                rtrait_ref: rtr,
+            }));
+            k += 1;
+        }
+        let no = td.d.u() as usize;
+        let mut outlives: Vec<Ref<Outlives>> = Vec::with_capacity(no);
+        k = 0;
+        while k < no && !td.d.bad {
+            let ty = td.ty(err);
+            let bound = td.ty(err);
+            outlives.push(alloc(Outlives { ty, bound }));
+            k += 1;
+        }
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        let g = alloc_mut(Generics {
+            parent: None,
+            params,
+            preds,
+            self_trait,
+            lifetimes,
+            outlives,
+        });
+        col.gens.insert(def.id, g);
+        for p in g.params.iter() {
+            col.param_owner.insert(p.def.id, g);
+        }
+        if parent_local > 0 {
+            gen_parents.push((g, parent_local - 1));
+        }
+        i += 1;
+    }
+    for (mut g, pi) in gen_parents.into_iter() {
+        if (pi as usize) < local_defs.len() {
+            let pd = local_defs[pi as usize];
+            if let Some(pg) = col.gens.get(&pd.id) {
+                g.parent = Some(*pg);
+            }
+        }
+    }
+
+    // 2. ADTs.
+    let na = td.d.u() as usize;
+    info.adts.reserve(na);
+    i = 0;
+    while i < na && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let flags = td.d.k();
+        let rflags = td.d.k();
+        let rint = td.d.i() as i8;
+        let rpacked = td.d.i64();
+        let ralign = td.d.i64();
+        let kind = u8_struct_kind(td.d.k());
+        let nf = td.d.u() as usize;
+        let mut fields: Vec<Mut<Field>> = Vec::with_capacity(nf);
+        let mut k = 0;
+        while k < nf && !td.d.bad {
+            fields.push(td.field(err));
+            k += 1;
+        }
+        let nv = td.d.u() as usize;
+        let mut variants: Vec<Mut<VariantInfo>> = Vec::with_capacity(nv);
+        k = 0;
+        while k < nv && !td.d.bad {
+            let vdef = match td.def_ref() {
+                Some(vd) => vd,
+                None => {
+                    td.d.bad = true;
+                    break;
+                }
+            };
+            let vkind = u8_struct_kind(td.d.k());
+            let discr = td.d.i64();
+            let nvf = td.d.u() as usize;
+            let mut vfields: Vec<Mut<Field>> = Vec::with_capacity(nvf);
+            let mut j = 0;
+            while j < nvf && !td.d.bad {
+                vfields.push(td.field(err));
+                j += 1;
+            }
+            variants.push(alloc_mut(VariantInfo {
+                def: vdef,
+                kind: vkind,
+                fields: vfields,
+                discr,
+            }));
+            k += 1;
+        }
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        if (flags & 4) != 0 {
+            crate::layout::set_dst_newtype(def.id);
+        }
+        let generics = col.gens[&def.id];
+        info.adts.insert(
+            def.id,
+            alloc_mut(AdtInfo {
+                def,
+                generics,
+                is_enum: (flags & 1) != 0,
+                is_union: (flags & 2) != 0,
+                repr: Repr {
+                    c: (rflags & 1) != 0,
+                    transparent: (rflags & 2) != 0,
+                    int: rint,
+                    packed: rpacked,
+                    align: ralign,
+                },
+                kind,
+                fields,
+                variants,
+            }),
+        );
+        i += 1;
+    }
+
+    // 3. Traits.
+    let nt = td.d.u() as usize;
+    info.traits.reserve(nt);
+    i = 0;
+    while i < nt && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let ns = td.d.u() as usize;
+        let mut supers: Vec<Ref<TraitRef>> = Vec::with_capacity(ns);
+        let mut k = 0;
+        while k < ns && !td.d.bad {
+            supers.push(td.trait_ref(err));
+            k += 1;
+        }
+        let nrs = td.d.u() as usize;
+        let mut rsupers: Vec<Ref<TraitRef>> = Vec::with_capacity(nrs);
+        k = 0;
+        while k < nrs && !td.d.bad {
+            rsupers.push(td.trait_ref(err));
+            k += 1;
+        }
+        let no = td.d.u() as usize;
+        let mut order: Vec<Mut<Def>> = Vec::with_capacity(no);
+        let mut items: HashMap<String, Mut<Def>> = HashMap::with_capacity(no);
+        k = 0;
+        while k < no && !td.d.bad {
+            if let Some(ch) = td.def_ref() {
+                items.insert(ch.name.clone(), ch);
+                order.push(ch);
+            }
+            k += 1;
+        }
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        let generics = col.gens[&def.id];
+        info.traits.insert(
+            def.id,
+            alloc_mut(TraitInfo {
+                def,
+                generics,
+                supers,
+                rsupers,
+                items,
+                order,
+            }),
+        );
+        i += 1;
+    }
+
+    // 4. Impls.
+    let nim = td.d.u() as usize;
+    info.impls.reserve(nim);
+    col.impl_self.reserve(nim);
+    col.impl_rself.reserve(nim);
+    i = 0;
+    while i < nim && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let trait_ref = td.opt_trait_ref(err);
+        let self_ty = td.ty(err);
+        let rtrait_ref = td.opt_trait_ref(err);
+        let rself_ty = td.opt_ty();
+        let negative = td.d.b();
+        let ni = td.d.u() as usize;
+        let mut items: HashMap<String, Mut<Def>> = HashMap::with_capacity(ni);
+        let mut k = 0;
+        while k < ni && !td.d.bad {
+            if let Some(ch) = td.def_ref() {
+                items.insert(ch.name.clone(), ch);
+            }
+            k += 1;
+        }
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        let generics = col.gens[&def.id];
+        let ii = alloc_mut(ImplInfo {
+            def,
+            generics,
+            trait_ref,
+            self_ty,
+            rtrait_ref,
+            rself_ty,
+            negative,
+            items,
+        });
+        info.impls.insert(def.id, ii);
+        col.impl_self.insert(def.id, self_ty);
+        if let Some(rs) = rself_ty {
+            col.impl_rself.insert(def.id, rs);
+        }
+        let key = match trait_ref {
+            Some(tr) => tr.trait_def().id,
+            None => INHERENT,
+        };
+        if !info.impls_of.contains_key(&key) {
+            info.impls_of.insert(key, Vec::new());
+        }
+        info.impls_of.get_mut(&key).unwrap().push(ii);
+        i += 1;
+    }
+
+    // 5. Functions.
+    let nfn = td.d.u() as usize;
+    info.fns.reserve(nfn);
+    i = 0;
+    while i < nfn && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let self_ty = td.opt_ty();
+        let np = td.d.u() as usize;
+        let mut params: Vec<Ref<Type>> = Vec::with_capacity(np);
+        let mut k = 0;
+        while k < np && !td.d.bad {
+            params.push(td.ty(err));
+            k += 1;
+        }
+        let ret = td.ty(err);
+        let abi = td.d.s();
+        let flags = td.d.k();
+        let no = td.d.u() as usize;
+        let mut opaques: Vec<Ref<Type>> = Vec::with_capacity(no);
+        k = 0;
+        while k < no && !td.d.bad {
+            opaques.push(td.ty(err));
+            k += 1;
+        }
+        let rsig = if td.d.b() {
+            let rst = td.opt_ty();
+            let nrp = td.d.u() as usize;
+            let mut rparams: Vec<Ref<Type>> = Vec::with_capacity(nrp);
+            k = 0;
+            while k < nrp && !td.d.bad {
+                rparams.push(td.ty(err));
+                k += 1;
+            }
+            let rret = td.ty(err);
+            Some(alloc(RegionSig {
+                self_ty: rst,
+                params: rparams,
+                ret: rret,
+            }))
+        } else {
+            None
+        };
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        let generics = col.gens[&def.id];
+        info.fns.insert(
+            def.id,
+            alloc_mut(FnSig {
+                def,
+                generics,
+                self_ty,
+                params,
+                ret,
+                abi,
+                is_const: (flags & 1) != 0,
+                is_unsafe: (flags & 2) != 0,
+                has_body: (flags & 4) != 0,
+                opaques,
+                variadic: (flags & 8) != 0,
+                rsig,
+            }),
+        );
+        i += 1;
+    }
+
+    // 6. Associated types.
+    let nas = td.d.u() as usize;
+    info.assoc.reserve(nas);
+    i = 0;
+    while i < nas && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let nb = td.d.u() as usize;
+        let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
+        let mut k = 0;
+        while k < nb && !td.d.bad {
+            bounds.push(td.trait_ref(err));
+            k += 1;
+        }
+        let value = td.opt_ty();
+        let rvalue = td.opt_ty();
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        let generics = col.gens[&def.id];
+        info.assoc.insert(
+            def.id,
+            alloc_mut(AssocTypeInfo {
+                def,
+                generics,
+                bounds,
+                value,
+                rvalue,
+            }),
+        );
+        i += 1;
+    }
+
+    // 7. Constants & statics.
+    let nc = td.d.u() as usize;
+    info.consts.reserve(nc);
+    i = 0;
+    while i < nc && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let ty = td.ty(err);
+        let is_mut = td.d.b();
+        let rty = td.opt_ty();
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        info.consts.insert(
+            def.id,
+            alloc_mut(ConstInfo {
+                def,
+                ty,
+                is_mut,
+                rty,
+            }),
+        );
+        i += 1;
+    }
+
+    // 8. Type aliases.
+    let nal = td.d.u() as usize;
+    info.aliases.reserve(nal);
+    i = 0;
+    while i < nal && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let ty = td.ty(err);
+        let rty = td.opt_ty();
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        let def = local_defs[def_idx];
+        let generics = col.gens[&def.id];
+        info.aliases.insert(
+            def.id,
+            alloc_mut(AliasInfo {
+                def,
+                generics,
+                ty,
+                rty,
+            }),
+        );
+        i += 1;
+    }
+
+    // 9. Evaluated consts.
+    let nev = td.d.u() as usize;
+    col.consts.reserve(nev);
+    i = 0;
+    while i < nev && !td.d.bad {
+        let def_idx = td.d.u() as usize;
+        let val = td.d.i64();
+        if def_idx >= local_defs.len() {
+            td.d.bad = true;
+            break;
+        }
+        col.consts.insert(local_defs[def_idx].id, val);
+        i += 1;
+    }
+
+    if td.d.bad || td.d.at != td.d.b.len() {
+        return false;
+    }
+    cr.preloaded_types = true;
+    true
+}

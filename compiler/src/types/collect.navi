@@ -389,10 +389,51 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
         }
     }
     c.find_lang();
-    for d in defs.iter() {
-        c.collect_def(*d);
+    if res.crates.iter().any(|cr| cr.preloaded) {
+        let mut crates_by_name: HashMap<String, Mut<Crate>> = HashMap::new();
+        let mut crate_defs: HashMap<String, Vec<Mut<Def>>> = HashMap::new();
+        let mut crate_mods: HashMap<String, Vec<Mut<Module>>> = HashMap::new();
+        for cr in res.crates.iter() {
+            crates_by_name.insert(cr.name.clone(), *cr);
+            crate_defs.insert(cr.name.clone(), Vec::new());
+            if let Some(root) = cr.root {
+                let mut ms: Vec<Mut<Module>> = Vec::new();
+                crate::navih_res::collect_mods(root, &mut ms);
+                crate_mods.insert(cr.name.clone(), ms);
+            }
+        }
+        for d in defs.iter() {
+            crate_defs.get_mut(&d.krate.name).unwrap().push(*d);
+        }
+        for cr in res.crates.iter() {
+            if !cr.preloaded {
+                continue;
+            }
+            if let Some(pre) = crate::navih::preloaded_crate(cr.name.as_str()) {
+                if pre.types_bytes.len() > 0
+                    && !crate::navih_types::hydrate(
+                        c,
+                        *cr,
+                        pre,
+                        &crates_by_name,
+                        &crate_defs,
+                        &crate_mods,
+                    )
+                {
+                    panic(`navih_types: failed to hydrate types for ${cr.name}`);
+                }
+            }
+        }
     }
     for d in defs.iter() {
+        if !d.krate.preloaded_types {
+            c.collect_def(*d);
+        }
+    }
+    for d in defs.iter() {
+        if info.lazy_std && d.krate.preloaded_types {
+            continue;
+        }
         let k = d.kind;
         // (std's definitions are as they are whatever the program: checked,
         // as its bodies, with -d checkstd; derives make impls.)

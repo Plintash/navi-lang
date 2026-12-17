@@ -472,6 +472,10 @@ pub struct Crate {
     pub sources: HashMap<String, Ref<SourceFile>>,
     /// Its files came from its export data (crate::navih).
     pub preloaded: bool,
+    /// Its name resolution results came from export data (crate::navih_res).
+    pub preloaded_resolve: bool,
+    /// Its collected type signatures came from export data (crate::navih_types).
+    pub preloaded_types: bool,
 }
 
 impl Crate {
@@ -537,6 +541,8 @@ pub struct Resolver {
     pub attr_items: Vec<Mut<expand::AttrItem>>,
     /// The functions extern "js" blocks declare (expand::check_js_decls).
     pub js_decls: Vec<Mut<expand::JsDecl>>,
+    /// Preloaded crates waiting for Phase 2/3 hydration (crate::navih_res).
+    pub hydrated: Vec<Mut<crate::navih_res::Hydrated>>,
 }
 
 impl Resolver {
@@ -641,6 +647,7 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
         pending: Vec::new(),
         attr_items: Vec::new(),
         js_decls: Vec::new(),
+        hydrated: Vec::new(),
     };
     for spec in specs.iter() {
         let dir = if spec.dir.len() == 0 {
@@ -660,6 +667,8 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
             prelude: None,
             sources: HashMap::new(),
             preloaded: false,
+            preloaded_resolve: false,
+            preloaded_types: false,
         });
         r.crates.insert(spec.name.clone(), c);
         r.info.crates.push(c);
@@ -692,6 +701,21 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
             }
         }
     }
+    if r.hydrated.len() > 0 {
+        let mut crate_defs: HashMap<String, Vec<Mut<Def>>> = HashMap::new();
+        for h in r.hydrated.iter() {
+            crate_defs.insert(h.krate.name.clone(), h.defs.clone());
+        }
+        let mut crate_mods: HashMap<String, Vec<Mut<Module>>> = HashMap::new();
+        for h in r.hydrated.iter() {
+            crate_mods.insert(h.krate.name.clone(), h.mods.clone());
+        }
+        for h in r.hydrated.iter() {
+            if !crate::navih_res::hydrate_bindings(*h, &crate_defs, &crate_mods) {
+                panic(`navih_res: failed to hydrate bindings for ${h.krate.name}`);
+            }
+        }
+    }
     r.resolve_imports();
     crate::driver::phase("resolve: imports");
     r.expand_macros();
@@ -707,6 +731,18 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
                         }
                     }
                 }
+            }
+        }
+    }
+    if r.hydrated.len() > 0 {
+        let mut crate_defs: HashMap<String, Vec<Mut<Def>>> = HashMap::new();
+        for h in r.hydrated.iter() {
+            crate_defs.insert(h.krate.name.clone(), h.defs.clone());
+        }
+        let hydrated = std::mem::take(&mut r.hydrated);
+        for h in hydrated.iter() {
+            if !crate::navih_res::hydrate_tables(&mut r, *h, &crate_defs) {
+                panic(`navih_res: failed to hydrate tables for ${h.krate.name}`);
             }
         }
     }

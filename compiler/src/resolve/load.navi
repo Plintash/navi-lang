@@ -23,9 +23,13 @@ impl Resolver {
     /// rules for `mod name;`.
     pub fn load(&mut self, mut c: Mut<Crate>, root: &str) {
         let mut files: HashMap<String, Ref<SourceFile>> = HashMap::new();
-        match crate::navih::preloaded(c.name.as_str()) {
-            Some(f) => {
-                files = f;
+        match crate::navih::preloaded_crate(c.name.as_str()) {
+            Some(pre) => {
+                if let Some(h) = crate::navih_res::hydrate_decls(self, c, pre) {
+                    self.hydrated.push(h);
+                    return;
+                }
+                files = pre.files.clone();
                 c.preloaded = true;
             }
             None => self.parse_levels(c, root, util::path_dir(root).as_str(), &mut files),

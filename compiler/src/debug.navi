@@ -54,13 +54,6 @@ pub fn resolve_dump(args: &Vec<String>) -> i32 {
         println(`error ${e}`);
     }
     let mut lines: Vec<String> = Vec::new();
-    // Paths: the pattern files are found through the paths of the same file.
-    for (id, r) in info.paths.iter() {
-        let f = info.path_files[id];
-        let _ = f;
-        lines.push(`${id}|${desc(r)}`.to_string());
-    }
-    lines.clear();
     resolve_lines(info, &mut lines);
     lines.sort();
     let mut out = lines.join("\n");
@@ -561,16 +554,65 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
         }
     }
     let t0 = std::time::Instant::now();
-    let some = crate::navih::encode(&c.sources);
+    let some = crate::navih::encode_crate(info, c);
     let t1 = t0.elapsed().as_micros();
     let t2 = std::time::Instant::now();
-    let n = match crate::navih::decode(some.clone(), c.dir.as_str()) {
-        Some(f) => f.len(),
-        None => 0,
+    let pre = match crate::navih::decode_crate(some.clone(), c.dir.as_str()) {
+        Some(p) => p,
+        None => {
+            eprintln("navih: v2 crate data does not decode");
+            return 1;
+        }
     };
+    let n = pre.files.len();
+    let res_sz = pre.res_bytes.len();
+    let types_sz = pre.types_bytes.len();
     let t3 = t2.elapsed().as_micros();
+    // Verify std hydrated from v2 export data produces identical signatures
+    // to std collected from source.
+    let mut want_sigs: Vec<String> = Vec::new();
+    for d in info.res.defs.iter() {
+        let s = info.sig_string(*d);
+        if s.len() > 0 {
+            want_sigs.push(`${d.id} ${s}`.to_string());
+        }
+    }
+    crate::navih::clear();
+    crate::navih::preload_crate("std", pre);
+    let (res2, rerrs2) = resolve::resolve(driver::host_config(), &specs);
+    let mut sink2 = crate::diag::Sink::new();
+    for e in rerrs2.iter() {
+        sink2.add(e.clone());
+    }
+    let info2 = crate::types::collect::collect(res2, sink2);
+    crate::navih::clear();
+    let mut got_sigs: Vec<String> = Vec::new();
+    for d in info2.res.defs.iter() {
+        let s = info2.sig_string(*d);
+        if s.len() > 0 {
+            got_sigs.push(`${d.id} ${s}`.to_string());
+        }
+    }
+    if want_sigs.len() != got_sigs.len() {
+        eprintln(`navih: sig count differs: want ${want_sigs.len()}, got ${got_sigs.len()}`);
+        bad += 1;
+    } else {
+        let mut i = 0;
+        while i < want_sigs.len() {
+            if want_sigs[i] != got_sigs[i] {
+                eprintln(
+                    `navih: sig ${i} differs:\n  want: ${want_sigs[i]}\n  got:  ${got_sigs[i]}`,
+                );
+                bad += 1;
+                if bad > 10 {
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
     println(
-        `${c.sources.len()} files, ${bad} differ; every body: ${all.len()} bytes; export data: ${some.len()} bytes (${n} files), encoded in ${t1} us, decoded in ${t3} us`,
+        `${c.sources.len()} files, ${bad} differ; every body: ${all.len()} bytes; export data: ${some.len()} bytes (res ${res_sz}, types ${types_sz}; ${n} files, ${want_sigs.len()} sigs), encoded in ${t1} us, decoded in ${t3} us`,
     );
     if bad > 0 { 1 } else { 0 }
 }

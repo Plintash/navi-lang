@@ -4,8 +4,10 @@
 //! the crate's source files, and taken from there by any later build, of
 //! any program, that has the same key.
 
+use std::{collections::HashMap, sync::Mutex, thread};
+
 use crate::{
-    arena::Mut,
+    arena::{Mut, alloc_mut},
     cache,
     obj::{self, Object},
     sha256, util,
@@ -62,43 +64,72 @@ pub fn key(
     // declare), as the source's are.
     let mut extra: Vec<String> = Vec::new();
     let root_path = util::path_join(root, root_file);
-    for p in paths.iter() {
+    let mut parts_vec: Vec<Option<KeyPart>> = Vec::with_capacity(paths.len());
+    for _ in paths.iter() {
+        parts_vec.push(None);
+    }
+    let parts = alloc_mut(parts_vec);
+    let is_std = name == "std";
+    util::par_for(paths.len(), 1, |i| {
+        let p = &paths[i];
         // (As parsing reads it: an editor's unsaved text counts.)
-        let src = cache::read_source(p.as_str()).ok()?;
-        text.push_str(
-            `${cache::hex(&sha256::sum(src.as_bytes()))} ${p[root.len()..].to_string()}\n`
-                .to_string()
-                .as_str(),
-        );
-        cache::note(p.as_str(), &src);
-        if name != "std" && names_build(src.as_str()) {
-            uses_build = true;
-        }
-        for m in
-            crate::resolve::load::module_paths(p.as_str(), src.as_str(), *p == root_path, false)
-                .iter()
-        {
-            if !paths.contains(m) && !extra.contains(m) {
-                extra.push(m.clone());
-            }
-        }
+        let src = match cache::read_source(p.as_str()) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let rel = p[root.len()..].to_string();
+        let line = `${cache::hex(&sha256::sum(src.as_bytes()))} ${rel}\n`.to_string();
+        let ub = !is_std && names_build(src.as_str());
+        let mods =
+            crate::resolve::load::module_paths(p.as_str(), src.as_str(), *p == root_path, false);
+        let mut inc_lines: Vec<String> = Vec::new();
+        let mut inc_notes: Vec<(String, Vec<u8>)> = Vec::new();
         // The files its include_str and include_bytes calls read (or that
         // one is not there: made later, it changes the key).
         for inc in crate::include::scan(src.as_str()).iter() {
             let ip = crate::include::path_of(p.as_str(), inc.as_str());
             let h = match std::fs::read(ip.as_str()) {
                 Ok(b) => {
-                    cache::note_bytes(ip.as_str(), &b);
-                    cache::hex(&sha256::sum(b.as_slice()))
+                    let hx = cache::hex(&sha256::sum(b.as_slice()));
+                    inc_notes.push((ip, b));
+                    hx
                 }
                 Err(_) => "missing".to_string(),
             };
-            text.push_str(
-                `include ${h} ${inc} from ${p[root.len()..].to_string()}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            inc_lines.push(`include ${h} ${inc} from ${rel}\n`.to_string());
         }
+        parts.m()[i] = Some(KeyPart {
+            src,
+            line,
+            uses_build: ub,
+            mods,
+            inc_lines,
+            inc_notes,
+        });
+    });
+    let mut i = 0;
+    while i < paths.len() {
+        let part = match parts.m()[i].take() {
+            Some(x) => x,
+            None => return None,
+        };
+        text.push_str(part.line.as_str());
+        cache::note(paths[i].as_str(), &part.src);
+        if part.uses_build {
+            uses_build = true;
+        }
+        for m in part.mods.iter() {
+            if !paths.contains(m) && !extra.contains(m) {
+                extra.push(m.clone());
+            }
+        }
+        for (ip, b) in part.inc_notes.iter() {
+            cache::note_bytes(ip.as_str(), b);
+        }
+        for il in part.inc_lines.iter() {
+            text.push_str(il.as_str());
+        }
+        i += 1;
     }
     let mut k = 0;
     while k < extra.len() {
@@ -129,6 +160,15 @@ pub fn key(
     // What its package's build script made (crate::buildscript).
     text.push_str(crate::buildscript::key_line(root).as_str());
     Some(cache::hex(&sha256::sum(text.as_bytes())))
+}
+
+struct KeyPart {
+    src: String,
+    line: String,
+    uses_build: bool,
+    mods: Vec<String>,
+    inc_lines: Vec<String>,
+    inc_notes: Vec<(String, Vec<u8>)>,
 }
 
 // Whether src has the word build (std::build, use std::{build, ..}, a
@@ -194,8 +234,64 @@ pub fn exists(key: &str) -> bool {
     }
 }
 
-/// The crate stored under key.
-pub fn load(key: &str) -> Option<Mut<Object>> {
+static PREFETCH_HANDLE: Mutex<Option<thread::JoinHandle<HashMap<String, Mut<Object>>>>> =
+    Mutex::new(None);
+static PREFETCH_CACHE: Mutex<Option<HashMap<String, Mut<Object>>>> = Mutex::new(None);
+
+/// Clears any prefetched library objects (called before a new front-end run).
+pub fn prefetch_clear() {
+    let h = PREFETCH_HANDLE.lock().unwrap().take();
+    if let Some(jh) = h {
+        let _ = jh.join();
+    }
+    *PREFETCH_CACHE.lock().unwrap() = None;
+}
+
+/// Decodes cached `.lib` objects for `keys` on a background thread so they
+/// overlap with single-threaded front-end phases (`resolve` + `types`).
+pub fn prefetch_start(keys: Vec<String>) {
+    prefetch_clear();
+    if keys.len() == 0 || crate::arena::current_scope() != 0 {
+        return;
+    }
+    let jh = thread::spawn(move || -> HashMap<String, Mut<Object>> {
+        let mut out: HashMap<String, Mut<Object>> = HashMap::new();
+        for k in keys.iter() {
+            if let Some(o) = load_direct(k.as_str(), true) {
+                out.insert(k.clone(), o);
+            }
+        }
+        out
+    });
+    *PREFETCH_HANDLE.lock().unwrap() = Some(jh);
+}
+
+/// The crate stored under key (for merging; debug info omitted if !dwarf).
+pub fn load(key: &str, dwarf: bool) -> Option<Mut<Object>> {
+    let h = PREFETCH_HANDLE.lock().unwrap().take();
+    if let Some(jh) = h {
+        if let Ok(map) = jh.join() {
+            *PREFETCH_CACHE.lock().unwrap() = Some(map);
+        }
+    }
+    let hit = {
+        let mut g = PREFETCH_CACHE.lock().unwrap();
+        match g.as_mut() {
+            Some(m) => m.remove(&key.to_string()),
+            None => None,
+        }
+    };
+    if let Some(mut o) = hit {
+        if !dwarf {
+            o.lines = Vec::new();
+            o.funcs = Vec::new();
+        }
+        return Some(o);
+    }
+    load_direct(key, dwarf)
+}
+
+fn load_direct(key: &str, dwarf: bool) -> Option<Mut<Object>> {
     let p = path(key)?;
     let data = std::fs::read(p.as_str()).ok()?;
     let mut reader = Reader {
@@ -207,7 +303,7 @@ pub fn load(key: &str) -> Option<Mut<Object>> {
     if r.str() != MAGIC {
         return None;
     }
-    let o = decode(r)?;
+    let o = decode(r, dwarf)?;
     if r.bad || r.at != r.b.len() {
         return None;
     }
@@ -361,23 +457,49 @@ impl Reader {
         true
     }
 
+    fn u32_raw(&mut self) -> u32 {
+        let a = self.at;
+        self.at = a + 4;
+        (self.b[a] as u32)
+            | ((self.b[a + 1] as u32) << 8)
+            | ((self.b[a + 2] as u32) << 16)
+            | ((self.b[a + 3] as u32) << 24)
+    }
+
+    fn u64_raw(&mut self) -> u64 {
+        let a = self.at;
+        self.at = a + 8;
+        let lo = (self.b[a] as u32)
+            | ((self.b[a + 1] as u32) << 8)
+            | ((self.b[a + 2] as u32) << 16)
+            | ((self.b[a + 3] as u32) << 24);
+        let hi = (self.b[a + 4] as u32)
+            | ((self.b[a + 5] as u32) << 8)
+            | ((self.b[a + 6] as u32) << 16)
+            | ((self.b[a + 7] as u32) << 24);
+        (lo as u64) | ((hi as u64) << 32)
+    }
+
     fn u32(&mut self) -> u32 {
         if !self.has(4) {
             return 0;
         }
-        let mut v = 0u32;
-        let mut i = 0;
-        while i < 4 {
-            v = v | (self.b[self.at + i] as u32) << (8 * i) as u32;
-            i += 1;
-        }
-        self.at += 4;
-        v
+        self.u32_raw()
     }
 
     fn u64(&mut self) -> u64 {
-        let lo = self.u32() as u64;
-        lo | (self.u32() as u64) << 32
+        if !self.has(8) {
+            return 0;
+        }
+        self.u64_raw()
+    }
+
+    fn skip_bytes(&mut self) {
+        let n = self.u64();
+        if !self.has(n) {
+            return;
+        }
+        self.at += n as usize;
     }
 
     // A count of items of at least min bytes each (bounded by what is
@@ -411,7 +533,7 @@ impl Reader {
     }
 }
 
-fn decode(r: &mut Reader) -> Option<Mut<Object>> {
+fn decode(r: &mut Reader, dwarf: bool) -> Option<Mut<Object>> {
     let arch = r.str();
     let mut o = obj::new_object(arch.as_str());
     let mut s = 0;
@@ -421,19 +543,20 @@ fn decode(r: &mut Reader) -> Option<Mut<Object>> {
         s += 1;
     }
     let nn = r.count(8);
+    o.names = Vec::with_capacity(nn);
     let mut i = 0;
     while i < nn {
-        let n = r.str();
-        o.id_s(&n);
+        o.names.push(r.str());
         i += 1;
     }
     let ns = r.count(20);
+    o.syms = Vec::with_capacity(ns);
     i = 0;
     while i < ns {
-        let id = r.u32();
-        let sec = r.u32() as usize;
-        let off = r.u64();
-        let global = r.u32() == 1;
+        let id = r.u32_raw();
+        let sec = r.u32_raw() as usize;
+        let off = r.u64_raw();
+        let global = r.u32_raw() == 1;
         if id as usize >= o.names.len() || sec >= obj::NUM_SECTIONS {
             return None;
         }
@@ -448,12 +571,13 @@ fn decode(r: &mut Reader) -> Option<Mut<Object>> {
         i += 1;
     }
     let nr = r.count(16);
+    o.relocs = Vec::with_capacity(nr);
     i = 0;
     while i < nr {
-        let sec = r.u32() as usize;
-        let off = r.u32();
-        let kind = r.u32() as u8;
-        let sym = r.u32();
+        let sec = r.u32_raw() as usize;
+        let off = r.u32_raw();
+        let kind = r.u32_raw() as u8;
+        let sym = r.u32_raw();
         if sym as usize >= o.names.len() || sec >= obj::NUM_SECTIONS {
             return None;
         }
@@ -481,69 +605,98 @@ fn decode(r: &mut Reader) -> Option<Mut<Object>> {
         i += 1;
     }
     let nf = r.count(8);
+    o.files = Vec::with_capacity(nf);
     i = 0;
     while i < nf {
-        let f = r.str();
-        o.file_id(&f);
+        o.files.push(r.str());
         i += 1;
     }
-    let nli = r.count(16);
-    i = 0;
-    while i < nli {
-        let off = r.u64();
-        let file = r.u32();
-        let line = r.u32();
-        let inl = r.u64() as i64;
-        if file as usize >= o.files.len() {
-            return None;
-        }
-        o.lines.push(obj::Line {
-            off,
-            file,
-            line,
-            inl,
-        });
-        i += 1;
-    }
-    let nfu = r.count(24);
-    i = 0;
-    while i < nfu {
-        let name = r.str();
-        let off = r.u64();
-        let size = r.u64();
-        let ni = r.count(24);
-        let mut inl: Vec<obj::InlNode> = Vec::with_capacity(ni);
-        let mut j = 0;
-        while j < ni {
-            let n = r.str();
-            let parent = r.u64() as i64;
-            let file = r.u32();
-            let line = r.u32();
+    let nli = r.count(24);
+    if dwarf {
+        o.lines = Vec::with_capacity(nli);
+        i = 0;
+        while i < nli {
+            let off = r.u64_raw();
+            let file = r.u32_raw();
+            let line = r.u32_raw();
+            let inl = r.u64_raw() as i64;
             if file as usize >= o.files.len() {
                 return None;
             }
-            inl.push(obj::InlNode {
-                name: n,
-                parent,
+            o.lines.push(obj::Line {
+                off,
                 file,
                 line,
+                inl,
             });
-            j += 1;
+            i += 1;
         }
-        o.funcs.push(obj::FuncRange {
-            name,
-            off,
-            size,
-            inl,
-        });
-        i += 1;
+    } else {
+        r.at += nli * 24;
+    }
+    let nfu = r.count(24);
+    if dwarf {
+        o.funcs = Vec::with_capacity(nfu);
+        i = 0;
+        while i < nfu {
+            let name = r.str();
+            let off = r.u64();
+            let size = r.u64();
+            let ni = r.count(24);
+            let mut inl: Vec<obj::InlNode> = Vec::with_capacity(ni);
+            let mut j = 0;
+            while j < ni {
+                let n = r.str();
+                let parent = r.u64();
+                let file = r.u32();
+                let line = r.u32();
+                if file as usize >= o.files.len() {
+                    return None;
+                }
+                inl.push(obj::InlNode {
+                    name: n,
+                    parent: parent as i64,
+                    file,
+                    line,
+                });
+                j += 1;
+            }
+            o.funcs.push(obj::FuncRange {
+                name,
+                off,
+                size,
+                inl,
+            });
+            i += 1;
+        }
+    } else {
+        i = 0;
+        while i < nfu {
+            r.skip_bytes();
+            if !r.has(16) {
+                return None;
+            }
+            r.at += 16;
+            let ni = r.count(24);
+            let mut j = 0;
+            while j < ni {
+                r.skip_bytes();
+                if !r.has(16) {
+                    return None;
+                }
+                r.at += 16;
+                j += 1;
+            }
+            i += 1;
+        }
     }
     let nfr = r.count(24);
+    o.frames = Vec::with_capacity(nfr);
     i = 0;
     while i < nfr {
-        let off = r.u64();
-        let size = r.u64();
-        let push = r.u64();
+        let off = r.u64_raw();
+        let size = r.u64_raw();
+        let push = r.u64_raw();
         o.frames.push((off, size, push));
         i += 1;
     }
