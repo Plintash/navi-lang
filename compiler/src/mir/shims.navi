@@ -30,8 +30,8 @@ pub fn uses_shim(trait_name: &str, method: &str) -> bool {
         "PartialOrd" => method == "partial_cmp",
         "Ord" => method == "cmp",
         "Hash" => method == "hash",
-        "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "LowerExp"
-        | "UpperExp" => method == "fmt",
+        "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "Pointer"
+        | "LowerExp" | "UpperExp" => method == "fmt",
         "Deref" => method == "deref",
         "DerefMut" => method == "deref_mut",
         "Index" => method == "index",
@@ -357,8 +357,8 @@ impl Sb {
                 self.assign(ret, Rvalue::Use(unit));
                 self.ret();
             }
-            "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "LowerExp"
-            | "UpperExp" => {
+            "Debug" | "Display" | "LowerHex" | "UpperHex" | "Octal" | "Binary" | "Pointer"
+            | "LowerExp" | "UpperExp" => {
                 self.format(t, self_ty, a1.deref(), copy(a2), ret);
                 self.ret();
             }
@@ -1268,6 +1268,14 @@ impl Sb {
                         args.push(pc);
                         self.rt_call("fmt_radix128", args, f, dest);
                     }
+                    "Debug" => {
+                        let name = if types::int_signed(t.int) {
+                            "fmt_debug_i128"
+                        } else {
+                            "fmt_debug_u128"
+                        };
+                        self.rt_call(name, vec1(copy(p)), f, dest);
+                    }
                     _ => {
                         let name = if types::int_signed(t.int) {
                             "fmt_i128"
@@ -1317,6 +1325,14 @@ impl Sb {
                         args.push(pc);
                         self.rt_call("fmt_radix", args, f, dest);
                     }
+                    "Debug" if types::int_signed(t.int) => {
+                        let v = self.cast_to(p, t, i64_);
+                        self.rt_call("fmt_debug_i64", vec2(v, bits), f, dest);
+                    }
+                    "Debug" => {
+                        let v = self.cast_to(p, t, u64_);
+                        self.rt_call("fmt_debug_u64", vec1(v), f, dest);
+                    }
                     _ if types::int_signed(t.int) => {
                         let v = self.cast_to(p, t, i64_);
                         self.rt_call("fmt_i64", vec1(v), f, dest);
@@ -1364,9 +1380,38 @@ impl Sb {
                     self.call(pad, None, Vec::new(), vec2(f, x), dest);
                 }
             }
+            types::K_PTR => {
+                let usize_ = self.ctx.usize_();
+                let addr = self.local(usize_);
+                self.assign(
+                    addr.clone(),
+                    Rvalue::Cast {
+                        kind: CAST_PTR_INT,
+                        x: copy(p),
+                        from: t,
+                        to: usize_,
+                    },
+                );
+                self.rt_call("fmt_ptr", vec1(copy(addr)), f, dest);
+            }
             types::K_REF => {
-                let m = self.trait_item(trait_name, "fmt");
-                self.call(m, Some(t.el()), Vec::new(), vec2(copy(p), f), dest);
+                if trait_name == "Pointer" {
+                    let usize_ = self.ctx.usize_();
+                    let addr = self.local(usize_);
+                    self.assign(
+                        addr.clone(),
+                        Rvalue::Cast {
+                            kind: CAST_PTR_INT,
+                            x: copy(p),
+                            from: t,
+                            to: usize_,
+                        },
+                    );
+                    self.rt_call("fmt_ptr", vec1(copy(addr)), f, dest);
+                } else {
+                    let m = self.trait_item(trait_name, "fmt");
+                    self.call(m, Some(t.el()), Vec::new(), vec2(copy(p), f), dest);
+                }
             }
             types::K_TUPLE => {
                 if t.elems.len() == 0 {

@@ -3,7 +3,10 @@
 use crate::{
     arena::Ref,
     mir::{build::*, expr::*, *},
-    syntax::{ast::TemplatePart, source::Pos},
+    syntax::{
+        ast::{Expr, FormatPiece, TemplatePart},
+        source::Pos,
+    },
     types::{self, Type},
 };
 
@@ -29,6 +32,163 @@ impl Builder {
         let v = self.temp(spec_ty);
         self.assign(v.clone(), aggregate(AGG_ADT, spec_ty, 0, ops));
         v
+    }
+
+    fn spec_from_piece(&mut self, piece: &FormatPiece, arg_places: &Vec<Place>) -> Place {
+        let spec_ty = self.p.std_type(&["fmt", "Spec"]);
+        let usize_ = self.ctx().usize_();
+        let bool_ = self.ctx().bool_;
+        let char_ = self.ctx().char_;
+        let u8_ = self.ctx().int(types::U8);
+        let flag = |b: bool| -> i64 { if b { 1 } else { 0 } };
+        let sign_plus = (piece.flags & 1) != 0;
+        let sign_minus = (piece.flags & 2) != 0;
+        let alternate = (piece.flags & 4) != 0;
+        let zero = (piece.flags & 8) != 0;
+        let has_width = (piece.flags & 16) != 0 || piece.width_arg >= 0;
+        let has_prec = (piece.flags & 32) != 0 || piece.prec_arg >= 0;
+        let packed_align: i64 = (piece.align as i64 & 3)
+            | (if sign_minus { 4 } else { 0 })
+            | ((piece.debug_hex as i64 & 3) << 3);
+        let width_op = if piece.width_arg >= 0 {
+            copy(arg_places[piece.width_arg as usize].clone())
+        } else {
+            int_const(C_INT, piece.width as i64, usize_)
+        };
+        let prec_op = if piece.prec_arg >= 0 {
+            copy(arg_places[piece.prec_arg as usize].clone())
+        } else {
+            int_const(C_INT, piece.prec as i64, usize_)
+        };
+        let mut ops = Vec::new();
+        ops.push(int_const(C_CHAR, piece.fill as i64, char_));
+        ops.push(int_const(C_INT, packed_align, u8_));
+        ops.push(width_op);
+        ops.push(int_const(C_BOOL, flag(has_width), bool_));
+        ops.push(prec_op);
+        ops.push(int_const(C_BOOL, flag(has_prec), bool_));
+        ops.push(int_const(C_BOOL, flag(alternate), bool_));
+        ops.push(int_const(C_BOOL, flag(sign_plus), bool_));
+        ops.push(int_const(C_BOOL, flag(zero), bool_));
+        let v = self.temp(spec_ty);
+        self.assign(v.clone(), aggregate(AGG_ADT, spec_ty, 0, ops));
+        v
+    }
+
+    pub fn own_format_args(
+        &mut self,
+        args: &Vec<Ref<Expr>>,
+        pieces_ast: &Vec<Ref<FormatPiece>>,
+        pos: Pos,
+        dest: Place,
+    ) {
+        let args_def = self.info.lang_def("Arguments").unwrap();
+        let args_ty = self.ctx().adt(args_def, Vec::new());
+        let piece_ty = self.field_elem_type(args_ty, 0);
+        let str_ty = self.ctx().str_;
+        let ref_str = self.ctx().reference(false, str_ty);
+        let mut arg_places: Vec<Place> = Vec::with_capacity(args.len());
+        let mut arg_tys: Vec<Ref<Type>> = Vec::with_capacity(args.len());
+        for ax in args.iter() {
+            let mut vt = self.type_of(*ax);
+            let mut v = self.place_or_temp(*ax);
+            if is_unsized(vt) {
+                let rt = self.ctx().reference(false, vt);
+                let r = self.temp(rt);
+                self.assign(
+                    r.clone(),
+                    Rvalue::Ref {
+                        is_mut: false,
+                        place: v,
+                        kind: BK_PLAIN,
+                    },
+                );
+                vt = rt;
+                v = r;
+            }
+            arg_places.push(v);
+            arg_tys.push(vt);
+        }
+        let mut pieces: Vec<Operand> = Vec::with_capacity(pieces_ast.len());
+        for part in pieces_ast.iter() {
+            if part.is_lit {
+                let mut c = cnst(C_STR, Some(ref_str));
+                c.bytes = part.text.as_bytes().to_vec();
+                let pv = self.temp(piece_ty);
+                let mut ops = Vec::new();
+                ops.push(const_op(c.as_ref()));
+                self.assign(pv.clone(), aggregate(AGG_ADT, piece_ty, 0, ops));
+                pieces.push(copy(pv));
+                continue;
+            }
+            let ai = part.arg_idx as usize;
+            let vt = arg_tys[ai];
+            let rvt = self.ctx().reference(false, vt);
+            let vr = self.temp(rvt);
+            self.assign(
+                vr.clone(),
+                Rvalue::Ref {
+                    is_mut: false,
+                    place: arg_places[ai].clone(),
+                    kind: BK_PLAIN,
+                },
+            );
+            let name = match part.trait_kind {
+                1 => "new_debug",
+                2 => "new_lower_hex",
+                3 => "new_upper_hex",
+                4 => "new_octal",
+                5 => "new_binary",
+                6 => "new_pointer",
+                7 => "new_lower_exp",
+                8 => "new_upper_exp",
+                _ => "new_display",
+            };
+            let fd = self.p.std_fn(&["fmt", "rt", name]);
+            let arg_ty = self.field_types_of(piece_ty, 1)[0];
+            let a = self.temp(arg_ty);
+            let mut targs = Vec::new();
+            targs.push(vt);
+            let mut cargs = Vec::new();
+            cargs.push(copy(vr));
+            let fn_op = self.fn_const(fd, targs);
+            self.call(fn_op, cargs, a.clone(), pos);
+            let sv = self.spec_from_piece(part.r(), &arg_places);
+            let pv = self.temp(piece_ty);
+            let mut pops = Vec::new();
+            pops.push(copy(a));
+            pops.push(copy(sv));
+            self.assign(pv.clone(), aggregate(AGG_ADT, piece_ty, 1, pops));
+            pieces.push(copy(pv));
+        }
+        let n = pieces.len() as i64;
+        let arr_ty = self.ctx().array(piece_ty, n);
+        let arr = self.temp(arr_ty);
+        self.assign(arr.clone(), aggregate(AGG_ARRAY, arr_ty, 0, pieces));
+        let rat = self.ctx().reference(false, arr_ty);
+        let ar = self.temp(rat);
+        self.assign(
+            ar.clone(),
+            Rvalue::Ref {
+                is_mut: false,
+                place: arr,
+                kind: BK_PLAIN,
+            },
+        );
+        let st = self.ctx().slice(piece_ty);
+        let slice_ty = self.ctx().reference(false, st);
+        let sl = self.temp(slice_ty);
+        self.assign(
+            sl.clone(),
+            Rvalue::Unsize {
+                x: copy(ar),
+                len: n,
+                to: slice_ty,
+            },
+        );
+        let mut aops = Vec::new();
+        aops.push(copy(sl));
+        self.assign(dest, aggregate(AGG_ADT, args_ty, 0, aops));
     }
 
     /// A template string as fmt::Arguments<'a>, as Rust's format_args!: each

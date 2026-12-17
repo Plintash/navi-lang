@@ -587,6 +587,11 @@ pub enum ExprKind {
         pos: Pos,
         parts: Vec<Ref<TemplatePart>>,
     },
+    FormatArgs {
+        pos: Pos,
+        args: Vec<Ref<Expr>>,
+        pieces: Vec<Ref<FormatPiece>>,
+    },
     Path(Ref<Path>),
     Unary {
         op_pos: Pos,
@@ -762,6 +767,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Lit { pos, .. } => *pos,
             ExprKind::Template { pos, .. } => *pos,
+            ExprKind::FormatArgs { pos, .. } => *pos,
             ExprKind::Path(p) => p.pos(),
             ExprKind::Unary { op_pos, .. } => *op_pos,
             ExprKind::Ref { amp, .. } => *amp,
@@ -825,6 +831,31 @@ pub struct TemplatePart {
     pub text: String,
     pub x: Option<Ref<Expr>>,
     pub spec: String,
+}
+
+/// One piece of a `format_args!` / `format_args_nl!` expansion.
+#[derive(Codec)]
+pub struct FormatPiece {
+    pub is_lit: bool,
+    pub text: String,
+    pub arg_idx: u32,
+    pub fill: u32,
+    /// 0 none, 1 left (<), 2 right (>), 3 center (^).
+    pub align: u8,
+    /// bit 0: sign_plus, bit 1: sign_minus, bit 2: alternate (#), bit 3: zero (0),
+    /// bit 4: has_width, bit 5: has_prec.
+    pub flags: u8,
+    /// 0 none, 1 lower-hex debug (x?), 2 upper-hex debug (X?).
+    pub debug_hex: u8,
+    /// 0 Display, 1 Debug, 2 LowerHex, 3 UpperHex, 4 Octal, 5 Binary, 6 Pointer,
+    /// 7 LowerExp, 8 UpperExp.
+    pub trait_kind: u8,
+    pub width: u32,
+    pub prec: u32,
+    /// >= 0: index into FormatArgs.args for dynamic width (usize).
+    pub width_arg: i32,
+    /// >= 0: index into FormatArgs.args for dynamic precision (usize).
+    pub prec_arg: i32,
 }
 
 #[derive(Codec)]

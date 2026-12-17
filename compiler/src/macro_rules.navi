@@ -2645,6 +2645,20 @@ impl<'a> BodyExpander<'a> {
         }
         match lookup_macro(self.r, m, &self.locals, mc.path) {
             LookupResult::Found(md, def_crate) => {
+                if is_builtin_macro(md, def_crate.as_str()) {
+                    match expand_builtin_macro(file, md, mc) {
+                        Ok(nx) => {
+                            self.depth += 1;
+                            let ex = self.expand_expr(m, file, nx);
+                            self.depth -= 1;
+                            out.push(alloc(Stmt::Expr { x: ex, semi }));
+                        }
+                        Err(msg) => {
+                            self.r.errorf(Some(file), mc.path.pos(), msg);
+                        }
+                    }
+                    return;
+                }
                 match expand_call_tokens(file, md, def_crate.as_str(), mc) {
                     Ok(toks) => {
                         let (mut ss, tail, errs) =
@@ -2694,6 +2708,23 @@ impl<'a> BodyExpander<'a> {
                 }
                 match lookup_macro(self.r, m, &self.locals, mc.path) {
                     LookupResult::Found(md, def_crate) => {
+                        if is_builtin_macro(md, def_crate.as_str()) {
+                            return match expand_builtin_macro(file, md, *mc) {
+                                Ok(nx) => {
+                                    self.depth += 1;
+                                    let out = self.expand_expr(m, file, nx);
+                                    self.depth -= 1;
+                                    out
+                                }
+                                Err(msg) => {
+                                    self.r.errorf(Some(file), mc.path.pos(), msg);
+                                    alloc(Expr {
+                                        id: new_id(),
+                                        kind: ExprKind::Bad(mc.path.pos()),
+                                    })
+                                }
+                            };
+                        }
                         match expand_call_tokens(file, md, def_crate.as_str(), *mc) {
                             Ok(toks) => {
                                 let (nx, errs) =
@@ -2764,6 +2795,29 @@ impl<'a> BodyExpander<'a> {
                         kind: ExprKind::Template {
                             pos: *pos,
                             parts: nps,
+                        },
+                    })
+                }
+            }
+            ExprKind::FormatArgs { pos, args, pieces } => {
+                let mut chg = false;
+                let mut nargs: Vec<Ref<Expr>> = Vec::with_capacity(args.len());
+                for a in args.iter() {
+                    let na = self.expand_expr(m, file, *a);
+                    if !na.is_same(*a) {
+                        chg = true;
+                    }
+                    nargs.push(na);
+                }
+                if !chg {
+                    x
+                } else {
+                    alloc(Expr {
+                        id: x.id,
+                        kind: ExprKind::FormatArgs {
+                            pos: *pos,
+                            args: nargs,
+                            pieces: pieces.clone(),
                         },
                     })
                 }
@@ -3410,4 +3464,849 @@ impl<'a> BodyExpander<'a> {
             _ => x,
         }
     }
+}
+
+// --- Built-in macros (`format_args!`, `format_args_nl!`, `quote!`,
+// `stringify!`)
+
+fn is_builtin_macro(md: Mut<MacroDef>, def_crate: &str) -> bool {
+    def_crate == "std" && crate::types::collect::has_attr(&md.base.attrs, "builtin_macro")
+}
+
+fn expand_builtin_macro(
+    file: Ref<File>,
+    md: Mut<MacroDef>,
+    mc: Ref<MacroCall>,
+) -> Result<Ref<Expr>, String> {
+    match md.name.value.as_str() {
+        "format_args" => expand_format_args(file, mc, false),
+        "format_args_nl" => expand_format_args(file, mc, true),
+        "quote" => expand_quote_macro(file, mc),
+        "stringify" => expand_stringify_macro(file, mc),
+        n => Err(`unknown builtin macro ${n}!`.to_string()),
+    }
+}
+
+fn decode_str_literal(tk: Token) -> Result<String, String> {
+    let text = tk.text;
+    if tk.kind == RAW_STRING {
+        let b = text.as_bytes();
+        let mut i = 1usize;
+        while i < b.len() && b[i] == b'#' {
+            i += 1;
+        }
+        let hashes = i - 1;
+        if i >= b.len() || b[i] != b'"' || text.len() < i + 1 + 1 + hashes {
+            return Err("invalid raw string literal".to_string());
+        }
+        return Ok(text[i + 1..text.len() - 1 - hashes].to_string());
+    }
+    if tk.kind != STRING || text.len() < 2 {
+        return Err("format argument must be a string literal".to_string());
+    }
+    let inner = &text[1..text.len() - 1];
+    let b = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let e = b[i + 1];
+            if e == b'\n' || e == b'\r' {
+                i += 2;
+                if e == b'\r' && i < b.len() && b[i] == b'\n' {
+                    i += 1;
+                }
+                while i < b.len()
+                    && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            if e == b'n' {
+                out.push(b'\n');
+                i += 2;
+                continue;
+            }
+            if e == b'r' {
+                out.push(b'\r');
+                i += 2;
+                continue;
+            }
+            if e == b't' {
+                out.push(b'\t');
+                i += 2;
+                continue;
+            }
+            if e == b'0' {
+                out.push(0);
+                i += 2;
+                continue;
+            }
+            if e == b'\\' || e == b'\'' || e == b'"' {
+                out.push(e);
+                i += 2;
+                continue;
+            }
+            if e == b'x' && i + 3 < b.len() {
+                let hi = hex_digit(b[i + 2]);
+                let lo = hex_digit(b[i + 3]);
+                out.push((hi * 16 + lo) as u8);
+                i += 4;
+                continue;
+            }
+            if e == b'u' && i + 3 < b.len() && b[i + 2] == b'{' {
+                let mut end = i + 3;
+                let mut v = 0u32;
+                while end < b.len() && b[end] != b'}' {
+                    if b[end] != b'_' {
+                        v = v * 16 + hex_digit(b[end]);
+                    }
+                    end += 1;
+                }
+                let ch = match char::from_u32(v) {
+                    Some(c) => c,
+                    None => '\u{FFFD}',
+                };
+                let mut tmp = String::new();
+                tmp.push(ch);
+                for x in tmp.bytes() {
+                    out.push(x);
+                }
+                i = if end < b.len() { end + 1 } else { end };
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err("invalid UTF-8 in format string literal".to_string()),
+    }
+}
+
+fn hex_digit(c: u8) -> u32 {
+    if c >= b'0' && c <= b'9' {
+        return (c - b'0') as u32;
+    }
+    if c >= b'a' && c <= b'f' {
+        return (c - b'a' + 10) as u32;
+    }
+    if c >= b'A' && c <= b'F' {
+        return (c - b'A' + 10) as u32;
+    }
+    0
+}
+
+fn fmt_align_of(c: char) -> u8 {
+    if c == '<' {
+        return 1;
+    }
+    if c == '>' {
+        return 2;
+    }
+    if c == '^' {
+        return 3;
+    }
+    0
+}
+
+fn fmt_is_ident_start(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c as u32) >= 0x80
+}
+
+fn fmt_is_ident_cont(c: char) -> bool {
+    fmt_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+fn fmt_is_digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn fmt_lit_piece(text: String) -> Ref<FormatPiece> {
+    alloc(FormatPiece {
+        is_lit: true,
+        text,
+        arg_idx: 0,
+        fill: ' ' as u32,
+        align: 0,
+        flags: 0,
+        debug_hex: 0,
+        trait_kind: 0,
+        width: 0,
+        prec: 0,
+        width_arg: -1,
+        prec_arg: -1,
+    })
+}
+
+struct FmtArgTable {
+    fmt_pos: Pos,
+    args: Vec<Ref<Expr>>,
+    pos_args: Vec<usize>,
+    named_map: HashMap<String, usize>,
+    implicit_map: HashMap<String, usize>,
+    used: Vec<bool>,
+    next_pos: usize,
+}
+
+impl FmtArgTable {
+    fn resolve_num(&mut self, n: usize) -> Result<usize, String> {
+        if n >= self.pos_args.len() {
+            return Err(
+                `invalid reference to positional argument ${n} (there are ${self.pos_args.len()} positional arguments)`
+                    .to_string(),
+            );
+        }
+        let idx = self.pos_args[n];
+        self.used[idx] = true;
+        Ok(idx)
+    }
+
+    fn next_positional(&mut self) -> Result<usize, String> {
+        let n = self.next_pos;
+        self.next_pos += 1;
+        self.resolve_num(n)
+    }
+
+    fn resolve_ident(&mut self, ident: &str) -> Result<usize, String> {
+        let key = ident.to_string();
+        if let Some(idx) = self.named_map.get(&key) {
+            let i = *idx;
+            self.used[i] = true;
+            return Ok(i);
+        }
+        if let Some(idx) = self.implicit_map.get(&key) {
+            return Ok(*idx);
+        }
+        let seg = alloc(PathSegment {
+            name: alloc(Name {
+                pos: self.fmt_pos,
+                value: key.clone(),
+            }),
+            args: None,
+        });
+        let mut segs = Vec::new();
+        segs.push(seg);
+        let p = alloc(Path {
+            id: new_id(),
+            segments: segs,
+            qself: None,
+        });
+        let e = alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Path(p),
+        });
+        let idx = self.args.len();
+        self.args.push(e);
+        self.used.push(true);
+        self.implicit_map.insert(key, idx);
+        Ok(idx)
+    }
+}
+
+fn expand_format_args(
+    file: Ref<File>,
+    mc: Ref<MacroCall>,
+    append_nl: bool,
+) -> Result<Ref<Expr>, String> {
+    if mc.tokens.len() == 0 {
+        return Err("requires at least a format string argument".to_string());
+    }
+    let (fmt_opt, parsed_args, errs) =
+        parser::parse_format_args_tokens(file, &mc.tokens, mc.path.pos());
+    let fmt_tok = match fmt_opt {
+        Some(tk) => tk,
+        None => return Err("format argument must be a string literal".to_string()),
+    };
+    if errs.diags.len() > 0 {
+        return Err(errs.diags[0].msg.clone());
+    }
+    let fmt_str = decode_str_literal(fmt_tok)?;
+    let mut tab = FmtArgTable {
+        fmt_pos: fmt_tok.pos,
+        args: Vec::new(),
+        pos_args: Vec::new(),
+        named_map: HashMap::new(),
+        implicit_map: HashMap::new(),
+        used: Vec::new(),
+        next_pos: 0,
+    };
+    let mut seen_named = false;
+    for (nm_opt, ex) in parsed_args.into_iter() {
+        match nm_opt {
+            Some(name) => {
+                seen_named = true;
+                if tab.named_map.contains_key(&name) {
+                    return Err(`duplicate argument named \`${name}\``.to_string());
+                }
+                let idx = tab.args.len();
+                tab.args.push(ex);
+                tab.used.push(false);
+                tab.named_map.insert(name, idx);
+            }
+            None => {
+                if seen_named {
+                    return Err("positional arguments cannot follow named arguments".to_string());
+                }
+                let idx = tab.args.len();
+                tab.args.push(ex);
+                tab.used.push(false);
+                tab.pos_args.push(idx);
+            }
+        }
+    }
+
+    let cs: Vec<char> = fmt_str.chars().collect();
+    let n = cs.len();
+    let mut pieces: Vec<Ref<FormatPiece>> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    while i < n {
+        if cs[i] == '{' {
+            if i + 1 < n && cs[i + 1] == '{' {
+                lit.push('{');
+                i += 2;
+                continue;
+            }
+            if lit.len() > 0 {
+                pieces.push(fmt_lit_piece(lit));
+                lit = String::new();
+            }
+            i += 1;
+            let arg_start = i;
+            while i < n && cs[i] != ':' && cs[i] != '}' {
+                if cs[i] == '{' {
+                    return Err("invalid format string: expected `}` but found `{`".to_string());
+                }
+                i += 1;
+            }
+            if i >= n {
+                return Err(
+                    "invalid format string: expected `}` but string was terminated".to_string(),
+                );
+            }
+            let mut arg_mode: u8 = 0;
+            let mut arg_num: usize = 0;
+            let mut arg_ident = String::new();
+            if i > arg_start {
+                if fmt_is_digit(cs[arg_start]) {
+                    let mut j = arg_start;
+                    let mut v = 0usize;
+                    while j < i {
+                        if !fmt_is_digit(cs[j]) {
+                            return Err(
+                                "invalid format string: invalid positional argument".to_string()
+                            );
+                        }
+                        v = v * 10 + (cs[j] as usize - '0' as usize);
+                        j += 1;
+                    }
+                    arg_mode = 1;
+                    arg_num = v;
+                } else if fmt_is_ident_start(cs[arg_start]) {
+                    let mut j = arg_start;
+                    while j < i {
+                        if !fmt_is_ident_cont(cs[j]) {
+                            return Err("invalid format string: invalid argument name".to_string());
+                        }
+                        arg_ident.push(cs[j]);
+                        j += 1;
+                    }
+                    if arg_ident == "_" {
+                        return Err("invalid format string: invalid argument name `_`".to_string());
+                    }
+                    arg_mode = 2;
+                } else {
+                    return Err("invalid format string: expected `}` or `:`".to_string());
+                }
+            }
+
+            let mut fill: u32 = ' ' as u32;
+            let mut align: u8 = 0;
+            let mut flags: u8 = 0;
+            let mut debug_hex: u8 = 0;
+            let mut trait_kind: u8 = 0;
+            let mut width: u32 = 0;
+            let mut prec: u32 = 0;
+            let mut width_arg: i32 = -1;
+            let mut prec_arg: i32 = -1;
+
+            if cs[i] == ':' {
+                i += 1;
+                let spec_start = i;
+                while i < n && cs[i] != '}' {
+                    if cs[i] == '{' {
+                        return Err("invalid format string: expected `}` but found `{`".to_string());
+                    }
+                    i += 1;
+                }
+                if i >= n {
+                    return Err(
+                        "invalid format string: expected `}` but string was terminated".to_string(),
+                    );
+                }
+                let end = i;
+                let mut k = spec_start;
+                if k + 1 < end && fmt_align_of(cs[k + 1]) != 0 {
+                    fill = cs[k] as u32;
+                    align = fmt_align_of(cs[k + 1]);
+                    k += 2;
+                } else if k < end && fmt_align_of(cs[k]) != 0 {
+                    align = fmt_align_of(cs[k]);
+                    k += 1;
+                }
+                if k < end && cs[k] == '+' {
+                    flags = flags | 1;
+                    k += 1;
+                } else if k < end && cs[k] == '-' {
+                    flags = flags | 2;
+                    k += 1;
+                }
+                if k < end && cs[k] == '#' {
+                    flags = flags | 4;
+                    k += 1;
+                }
+                if k < end && cs[k] == '0' && !(k + 1 < end && cs[k + 1] == '$') {
+                    flags = flags | 8;
+                    k += 1;
+                }
+                if k < end && fmt_is_digit(cs[k]) {
+                    let mut v = 0usize;
+                    while k < end && fmt_is_digit(cs[k]) {
+                        v = v * 10 + (cs[k] as usize - '0' as usize);
+                        k += 1;
+                    }
+                    if k < end && cs[k] == '$' {
+                        k += 1;
+                        width_arg = tab.resolve_num(v)? as i32;
+                        flags = flags | 16;
+                    } else {
+                        width = v as u32;
+                        flags = flags | 16;
+                    }
+                } else if k < end && fmt_is_ident_start(cs[k]) {
+                    let mut j = k;
+                    let mut nm = String::new();
+                    while j < end && fmt_is_ident_cont(cs[j]) {
+                        nm.push(cs[j]);
+                        j += 1;
+                    }
+                    if j < end && cs[j] == '$' {
+                        if nm == "_" {
+                            return Err(
+                                "invalid format string: invalid width parameter `_`".to_string()
+                            );
+                        }
+                        width_arg = tab.resolve_ident(nm.as_str())? as i32;
+                        flags = flags | 16;
+                        k = j + 1;
+                    }
+                }
+                if k < end && cs[k] == '.' {
+                    k += 1;
+                    if k < end && cs[k] == '*' {
+                        k += 1;
+                        prec_arg = tab.next_positional()? as i32;
+                        flags = flags | 32;
+                    } else if k < end && fmt_is_digit(cs[k]) {
+                        let mut v = 0usize;
+                        while k < end && fmt_is_digit(cs[k]) {
+                            v = v * 10 + (cs[k] as usize - '0' as usize);
+                            k += 1;
+                        }
+                        if k < end && cs[k] == '$' {
+                            k += 1;
+                            prec_arg = tab.resolve_num(v)? as i32;
+                            flags = flags | 32;
+                        } else {
+                            prec = v as u32;
+                            flags = flags | 32;
+                        }
+                    } else if k < end && fmt_is_ident_start(cs[k]) {
+                        let mut j = k;
+                        let mut nm = String::new();
+                        while j < end && fmt_is_ident_cont(cs[j]) {
+                            nm.push(cs[j]);
+                            j += 1;
+                        }
+                        if j < end && cs[j] == '$' {
+                            if nm == "_" {
+                                return Err(
+                                    "invalid format string: invalid precision parameter `_`"
+                                        .to_string(),
+                                );
+                            }
+                            prec_arg = tab.resolve_ident(nm.as_str())? as i32;
+                            flags = flags | 32;
+                            k = j + 1;
+                        } else {
+                            return Err(
+                                "invalid format string: expected precision after `.`".to_string()
+                            );
+                        }
+                    } else {
+                        return Err(
+                            "invalid format string: expected precision after `.`".to_string()
+                        );
+                    }
+                }
+                let mut ty_str = String::new();
+                while k < end {
+                    ty_str.push(cs[k]);
+                    k += 1;
+                }
+                match ty_str.as_str() {
+                    "" => trait_kind = 0,
+                    "?" => trait_kind = 1,
+                    "x?" => {
+                        trait_kind = 1;
+                        debug_hex = 1;
+                    }
+                    "X?" => {
+                        trait_kind = 1;
+                        debug_hex = 2;
+                    }
+                    "x" => trait_kind = 2,
+                    "X" => trait_kind = 3,
+                    "o" => trait_kind = 4,
+                    "b" => trait_kind = 5,
+                    "p" => trait_kind = 6,
+                    "e" => trait_kind = 7,
+                    "E" => trait_kind = 8,
+                    other => {
+                        return Err(`unknown format trait \`${other}\``.to_string());
+                    }
+                }
+            }
+            i += 1;
+
+            let arg_idx = match arg_mode {
+                0 => tab.next_positional()?,
+                1 => tab.resolve_num(arg_num)?,
+                _ => tab.resolve_ident(arg_ident.as_str())?,
+            };
+            pieces.push(alloc(FormatPiece {
+                is_lit: false,
+                text: String::new(),
+                arg_idx: arg_idx as u32,
+                fill,
+                align,
+                flags,
+                debug_hex,
+                trait_kind,
+                width,
+                prec,
+                width_arg,
+                prec_arg,
+            }));
+        } else if cs[i] == '}' {
+            if i + 1 < n && cs[i + 1] == '}' {
+                lit.push('}');
+                i += 2;
+                continue;
+            }
+            return Err("invalid format string: unmatched `}` found".to_string());
+        } else {
+            lit.push(cs[i]);
+            i += 1;
+        }
+    }
+    if append_nl {
+        lit.push('\n');
+    }
+    if lit.len() > 0 {
+        pieces.push(fmt_lit_piece(lit));
+    }
+    for u in tab.used.iter() {
+        if !*u {
+            return Err("argument never used".to_string());
+        }
+    }
+    Ok(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::FormatArgs {
+            pos: mc.path.pos(),
+            args: tab.args,
+            pieces,
+        },
+    }))
+}
+
+fn quote_tok_str(tk: Token) -> String {
+    if tk.text.len() > 0 {
+        return tk.text.to_string();
+    }
+    crate::syntax::token::kind_name(tk.kind).to_string()
+}
+
+fn expand_quote_macro(file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, String> {
+    let toks = &mc.tokens;
+    let src = file.r().src.as_str();
+    let src_len = src.len();
+    let mut use_src = src_len > 0 && toks.len() > 0;
+    if use_src {
+        let mut prev_end = 0usize;
+        for tk in toks.iter() {
+            let p = tk.pos as usize;
+            let e = tk.end as usize;
+            if p < prev_end || e < p || e > src_len {
+                use_src = false;
+                break;
+            }
+            prev_end = e;
+        }
+    }
+    let mut texts: Vec<String> = Vec::new();
+    let mut values: Vec<Ref<Expr>> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut seg_start: usize = if use_src && toks.len() > 0 {
+        toks[0].pos as usize
+    } else {
+        0
+    };
+    let mut seg_has = false;
+    while i < toks.len() {
+        let tk = toks[i];
+        if tk.kind == POUND
+            && i + 1 < toks.len()
+            && toks[i + 1].kind == IDENT
+            && (!use_src || tk.end == toks[i + 1].pos)
+        {
+            if use_src && seg_has {
+                cur.push_str(&src[seg_start..tk.pos as usize]);
+            }
+            texts.push(cur);
+            cur = String::new();
+            let itk = toks[i + 1];
+            let seg = alloc(PathSegment {
+                name: alloc(Name {
+                    pos: itk.pos,
+                    value: itk.text.to_string(),
+                }),
+                args: None,
+            });
+            let mut segs = Vec::new();
+            segs.push(seg);
+            values.push(alloc(Expr {
+                id: new_id(),
+                kind: ExprKind::Path(alloc(Path {
+                    id: new_id(),
+                    segments: segs,
+                    qself: None,
+                })),
+            }));
+            i += 2;
+            if use_src && i < toks.len() {
+                seg_start = itk.end as usize;
+                seg_has = true;
+            } else {
+                seg_has = false;
+            }
+            continue;
+        }
+        if tk.kind == POUND && i + 1 < toks.len() && toks[i + 1].kind == POUND {
+            if use_src && seg_has {
+                cur.push_str(&src[seg_start..tk.pos as usize]);
+            }
+            cur.push('#');
+            let end_p = toks[i + 1].end as usize;
+            i += 2;
+            if use_src && i < toks.len() {
+                seg_start = end_p;
+                seg_has = true;
+            } else {
+                seg_has = false;
+            }
+            continue;
+        }
+        if use_src {
+            if !seg_has {
+                seg_start = tk.pos as usize;
+                seg_has = true;
+            }
+        } else {
+            if cur.len() > 0 {
+                cur.push(' ');
+            }
+            cur.push_str(quote_tok_str(tk).as_str());
+        }
+        i += 1;
+    }
+    if use_src && seg_has && toks.len() > 0 {
+        let last_end = toks[toks.len() - 1].end as usize;
+        if seg_start <= last_end && last_end <= src_len {
+            cur.push_str(&src[seg_start..last_end]);
+        }
+    }
+    texts.push(cur);
+
+    let pos = mc.path.pos();
+    let mut lits: Vec<Ref<Expr>> = Vec::with_capacity(texts.len());
+    for x in texts.iter() {
+        lits.push(alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Lit {
+                pos,
+                kind: LitKind::Str,
+                value: crate::util::quote(x.as_str()),
+            },
+        }));
+    }
+    let mut codes: Vec<Ref<Expr>> = Vec::with_capacity(values.len());
+    for x in values.iter() {
+        let mut segs: Vec<Ref<PathSegment>> = Vec::new();
+        for n in ["std", "macros", "ToCode", "to_code"].iter() {
+            segs.push(alloc(PathSegment {
+                name: alloc(Name {
+                    pos: x.pos(),
+                    value: (*n).to_string(),
+                }),
+                args: None,
+            }));
+        }
+        let f = alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Path(alloc(Path {
+                id: new_id(),
+                segments: segs,
+                qself: None,
+            })),
+        });
+        let r = alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Ref {
+                amp: x.pos(),
+                is_mut: false,
+                x: *x,
+            },
+        });
+        let mut cargs = Vec::new();
+        cargs.push(r);
+        codes.push(alloc(Expr {
+            id: new_id(),
+            kind: ExprKind::Call {
+                fun: f,
+                lparen: x.pos(),
+                args: cargs,
+            },
+        }));
+    }
+    let a = alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Array {
+            lbrack: pos,
+            elems: lits,
+        },
+    });
+    let b = alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Array {
+            lbrack: pos,
+            elems: codes,
+        },
+    });
+    let mut qargs = Vec::new();
+    qargs.push(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Ref {
+            amp: pos,
+            is_mut: false,
+            x: a,
+        },
+    }));
+    qargs.push(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Ref {
+            amp: pos,
+            is_mut: false,
+            x: b,
+        },
+    }));
+    let mut qsegs: Vec<Ref<PathSegment>> = Vec::new();
+    for n in ["std", "macros", "_quote"].iter() {
+        qsegs.push(alloc(PathSegment {
+            name: alloc(Name {
+                pos,
+                value: (*n).to_string(),
+            }),
+            args: None,
+        }));
+    }
+    let fun = alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Path(alloc(Path {
+            id: new_id(),
+            segments: qsegs,
+            qself: None,
+        })),
+    });
+    Ok(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Call {
+            fun,
+            lparen: pos,
+            args: qargs,
+        },
+    }))
+}
+
+fn expand_stringify_macro(file: Ref<File>, mc: Ref<MacroCall>) -> Result<Ref<Expr>, String> {
+    let toks = &mc.tokens;
+    let src = file.r().src.as_str();
+    let src_len = src.len();
+    let mut use_src = src_len > 0 && toks.len() > 0;
+    if use_src {
+        let mut prev_end = 0usize;
+        for tk in toks.iter() {
+            let p = tk.pos as usize;
+            let e = tk.end as usize;
+            if p < prev_end || e < p || e > src_len {
+                use_src = false;
+                break;
+            }
+            prev_end = e;
+        }
+    }
+    let text = if toks.len() == 0 {
+        String::new()
+    } else if use_src {
+        let lo = toks[0].pos as usize;
+        let hi = toks[toks.len() - 1].end as usize;
+        let raw = &src[lo..hi];
+        let mut out = String::new();
+        let mut in_ws = false;
+        for c in raw.chars() {
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                if !in_ws && out.len() > 0 {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(c);
+                in_ws = false;
+            }
+        }
+        out
+    } else {
+        let mut out = String::new();
+        for tk in toks.iter() {
+            if out.len() > 0 {
+                out.push(' ');
+            }
+            out.push_str(quote_tok_str(*tk).as_str());
+        }
+        out
+    };
+    let pos = mc.path.pos();
+    Ok(alloc(Expr {
+        id: new_id(),
+        kind: ExprKind::Lit {
+            pos,
+            kind: LitKind::Str,
+            value: crate::util::quote(text.as_str()),
+        },
+    }))
 }

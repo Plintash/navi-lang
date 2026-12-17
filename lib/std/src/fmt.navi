@@ -89,6 +89,21 @@ pub fn format(args: Arguments) -> crate::string::String {
     s
 }
 
+/// Constructs an [`Arguments`] value for formatting (Rust's `format_args!`).
+#[builtin_macro]
+pub macro_rules! format_args {
+    ($fmt:expr) => {};
+    ($fmt:expr, $($args:tt)*) => {};
+}
+
+/// Constructs an [`Arguments`] value with a trailing newline (internal).
+#[doc(hidden)]
+#[builtin_macro]
+pub macro_rules! format_args_nl {
+    ($fmt:expr) => {};
+    ($fmt:expr, $($args:tt)*) => {};
+}
+
 /// Formats template arguments into a [`String`](crate::string::String) (Rust's
 /// `format!`).
 pub macro_rules! format {
@@ -167,7 +182,9 @@ pub struct Formatter<'a> {
     align: Option<Alignment>,
     alternate: bool,
     sign_plus: bool,
+    sign_minus: bool,
     zero: bool,
+    debug_hex: u8,
 }
 
 impl<'a> Formatter<'a> {
@@ -185,7 +202,7 @@ impl<'a> Formatter<'a> {
                 None
             },
             fill: spec.fill,
-            align: match spec.align {
+            align: match spec.align & 3 {
                 1 => Some(Alignment::Left),
                 2 => Some(Alignment::Right),
                 3 => Some(Alignment::Center),
@@ -193,7 +210,9 @@ impl<'a> Formatter<'a> {
             },
             alternate: spec.alternate,
             sign_plus: spec.sign_plus,
+            sign_minus: (spec.align & 4) != 0,
             zero: spec.zero,
+            debug_hex: (spec.align >> 3) & 3,
         }
     }
 
@@ -207,7 +226,9 @@ impl<'a> Formatter<'a> {
             align: None,
             alternate: false,
             sign_plus: false,
+            sign_minus: false,
             zero: false,
+            debug_hex: 0,
         }
     }
 
@@ -241,9 +262,24 @@ impl<'a> Formatter<'a> {
         self.sign_plus
     }
 
+    /// Whether the - flag was given.
+    pub fn sign_minus(&self) -> bool {
+        self.sign_minus
+    }
+
     /// Whether the 0 flag was given.
     pub fn sign_aware_zero_pad(&self) -> bool {
         self.zero
+    }
+
+    /// Whether lowercase hex debug (`{:x?}`) was requested.
+    pub fn debug_lower_hex(&self) -> bool {
+        self.debug_hex == 1
+    }
+
+    /// Whether uppercase hex debug (`{:X?}`) was requested.
+    pub fn debug_upper_hex(&self) -> bool {
+        self.debug_hex == 2
     }
 
     /// Writes s, ignoring the options.
@@ -283,7 +319,7 @@ impl<'a> Formatter<'a> {
             Some(w) => w,
             None => 0,
         };
-        if self.zero && len < width {
+        if self.zero && self.align.is_none() && len < width {
             self.write_some(sign)?;
             self.write_some(pre)?;
             let mut i = 0;
@@ -453,7 +489,9 @@ fn pretty_entry(
         align: fmt.align,
         alternate: fmt.alternate,
         sign_plus: fmt.sign_plus,
+        sign_minus: fmt.sign_minus,
         zero: fmt.zero,
+        debug_hex: fmt.debug_hex,
     };
     if let Some(k) = key {
         k.fmt(&mut f2)?;
@@ -759,6 +797,11 @@ pub trait Binary {
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
+/// `{:p}`.
+pub trait Pointer {
+    fn fmt(&self, f: &mut Formatter) -> Result;
+}
+
 /// `${x:e}`.
 pub trait LowerExp {
     fn fmt(&self, f: &mut Formatter) -> Result;
@@ -855,6 +898,18 @@ pub mod rt {
     }
 
     fn fmt_binary<T: super::Binary>(p: *const u8, f: &mut Formatter) -> Result {
+        unsafe { (*(p as *const T)).fmt(f) }
+    }
+
+    pub fn new_pointer<'a, T: super::Pointer>(x: &'a T) -> Argument<'a> {
+        Argument {
+            value: x as *const T as *const u8,
+            formatter: fmt_pointer::<T>,
+            _marker: PhantomData,
+        }
+    }
+
+    fn fmt_pointer<T: super::Pointer>(p: *const u8, f: &mut Formatter) -> Result {
         unsafe { (*(p as *const T)).fmt(f) }
     }
 
@@ -958,6 +1013,74 @@ pub mod rt {
 
     pub fn fmt_radix(v: u64, radix: u64, upper: bool, prefix: &str, f: &mut Formatter) -> Result {
         digits(f, true, prefix, v, radix, upper)
+    }
+
+    pub fn fmt_debug_u64(v: u64, f: &mut Formatter) -> Result {
+        if f.debug_lower_hex() {
+            return digits(f, true, "0x", v, 16, false);
+        }
+        if f.debug_upper_hex() {
+            return digits(f, true, "0x", v, 16, true);
+        }
+        fmt_u64(v, f)
+    }
+
+    pub fn fmt_debug_i64(v: i64, bits: u64, f: &mut Formatter) -> Result {
+        if f.debug_lower_hex() {
+            return digits(f, true, "0x", bits, 16, false);
+        }
+        if f.debug_upper_hex() {
+            return digits(f, true, "0x", bits, 16, true);
+        }
+        fmt_i64(v, f)
+    }
+
+    pub fn fmt_debug_u128(v: u128, f: &mut Formatter) -> Result {
+        if f.debug_lower_hex() {
+            return fmt_radix128(v, 16, false, "0x", f);
+        }
+        if f.debug_upper_hex() {
+            return fmt_radix128(v, 16, true, "0x", f);
+        }
+        fmt_u128(v, f)
+    }
+
+    pub fn fmt_debug_i128(v: i128, f: &mut Formatter) -> Result {
+        if f.debug_lower_hex() {
+            return fmt_radix128(v as u128, 16, false, "0x", f);
+        }
+        if f.debug_upper_hex() {
+            return fmt_radix128(v as u128, 16, true, "0x", f);
+        }
+        fmt_i128(v, f)
+    }
+
+    pub fn fmt_ptr(addr: usize, f: &mut Formatter) -> Result {
+        let mut buf = [0u8; 20];
+        let mut i = 20;
+        let mut x = addr as u64;
+        loop {
+            i -= 1;
+            let d = (x % 16) as u8;
+            buf[i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            x = x / 16;
+            if x == 0 {
+                break;
+            }
+        }
+        if f.alternate() {
+            let target = crate::mem::size_of::<usize>() * 2;
+            while 20 - i < target && i > 0 {
+                i -= 1;
+                buf[i] = b'0';
+            }
+        }
+        let s = unsafe { crate::intrinsics::str_from_raw(buf.as_ptr().add(i), 20 - i) };
+        let old_alt = f.alternate;
+        f.alternate = true;
+        let r = f.pad_integral(true, "0x", s);
+        f.alternate = old_alt;
+        r
     }
 
     pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result {

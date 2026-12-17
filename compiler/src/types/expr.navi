@@ -6,7 +6,10 @@ use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def, Node},
     syntax::{
-        ast::{self, Expr, ExprKind, FieldInit, LitKind, MatchArm, Stmt, StructKind, TemplatePart},
+        ast::{
+            self, Expr, ExprKind, FieldInit, FormatPiece, LitKind, MatchArm, Stmt, StructKind,
+            TemplatePart,
+        },
         source::Pos,
         token::{self, kind_name},
     },
@@ -136,6 +139,7 @@ impl FnCtx {
         match &x.kind {
             ExprKind::Lit { kind, value, .. } => self.literal(kind.clone(), value.as_str(), h),
             ExprKind::Template { parts, .. } => self.template(x, parts, hint),
+            ExprKind::FormatArgs { args, pieces, .. } => self.format_args(x, args, pieces),
             ExprKind::Path(p) => {
                 let t = self.value_path(x, *p);
                 self.fn_item_for(x, t, hint)
@@ -557,6 +561,58 @@ impl FnCtx {
         // A template is a lazy fmt::Arguments, whatever the context (a String
         // is made explicitly: .to_string()).
         let _ = hint;
+        let t = self.lang_adt("Arguments", Vec::new(), x.pos());
+        self.body.templates.insert(x.id, t);
+        t
+    }
+
+    fn format_args(
+        &mut self,
+        x: Ref<Expr>,
+        args: &Vec<Ref<Expr>>,
+        pieces: &Vec<Ref<FormatPiece>>,
+    ) -> Ref<Type> {
+        let mut arg_tys: Vec<Ref<Type>> = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            arg_tys.push(self.infer(*a, None));
+        }
+        let usize_ = self.ctx().usize_();
+        for p in pieces.iter() {
+            if p.is_lit {
+                continue;
+            }
+            if p.width_arg >= 0 {
+                let wa = args[p.width_arg as usize];
+                self.coerce_to(wa, arg_tys[p.width_arg as usize], usize_, wa.pos());
+            }
+            if p.prec_arg >= 0 {
+                let pa = args[p.prec_arg as usize];
+                self.coerce_to(pa, arg_tys[p.prec_arg as usize], usize_, pa.pos());
+            }
+            let tname = match p.trait_kind {
+                1 => "Debug",
+                2 => "LowerHex",
+                3 => "UpperHex",
+                4 => "Octal",
+                5 => "Binary",
+                6 => "Pointer",
+                7 => "LowerExp",
+                8 => "UpperExp",
+                _ => "Display",
+            };
+            let ai = p.arg_idx as usize;
+            if let Some(d) = self.lang(tname) {
+                self.require(
+                    alloc(TraitRef {
+                        tdef: Some(d),
+                        self_ty: Some(arg_tys[ai]),
+                        args: Vec::new(),
+                        bindings: Vec::new(),
+                    }),
+                    args[ai].pos(),
+                );
+            }
+        }
         let t = self.lang_adt("Arguments", Vec::new(), x.pos());
         self.body.templates.insert(x.id, t);
         t
@@ -2462,6 +2518,7 @@ impl FnCtx {
             | ExprKind::Index { .. }
             | ExprKind::Lit { .. }
             | ExprKind::Template { .. }
+            | ExprKind::FormatArgs { .. }
             | ExprKind::Let { .. }
             | ExprKind::Loop { .. }
             | ExprKind::While { .. }
@@ -2490,6 +2547,14 @@ impl FnCtx {
                 self.uses(*base, inside) || self.consumes(*index, inside)
             }
             ExprKind::Lit { .. } | ExprKind::Template { .. } => false,
+            ExprKind::FormatArgs { args, .. } => {
+                for a in args.iter() {
+                    if self.uses(*a, inside) {
+                        return true;
+                    }
+                }
+                false
+            }
             ExprKind::Let { x: init, .. } => self.uses(*init, inside),
             ExprKind::Loop { body, .. } => self.consumes(*body, inside),
             ExprKind::While { cond, body, .. } => {

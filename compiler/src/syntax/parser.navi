@@ -4023,6 +4023,80 @@ pub fn parse_tokens_expr(
     (x, errs)
 }
 
+/// Parses `format_args!(fmt, arg1, name = arg2, ...)` arguments using the full
+/// expression parser (handles turbofish `::<A, B>`, closures, comparisons,
+/// etc.).
+pub fn parse_format_args_tokens(
+    f: Ref<File>,
+    toks: &Vec<Token>,
+    end_pos: Pos,
+) -> (Option<Token>, Vec<(Option<String>, Ref<Expr>)>, Mut<Errors>) {
+    let errs = Errors::new(f);
+    let mut ids = IdGen {
+        next: reserve_ids(id_budget(toks.len())),
+    };
+    let mut p = Parser {
+        file: f,
+        toks: with_eof(toks, end_pos),
+        i: 0,
+        errs,
+        no_struct_lit: false,
+        last_err_pos: NO_POS,
+        ids: &mut ids,
+    };
+    let mut parens = 0usize;
+    while p.kind() == L_PAREN {
+        p.next();
+        parens += 1;
+    }
+    let fmt_tok = if p.kind() == STRING || p.kind() == RAW_STRING {
+        let tk = p.next();
+        let mut ok = true;
+        let mut k = 0;
+        while k < parens {
+            if !p.got(R_PAREN) {
+                ok = false;
+                break;
+            }
+            k += 1;
+        }
+        if ok && (p.kind() == COMMA || p.kind() == EOF) {
+            Some(tk)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut args: Vec<(Option<String>, Ref<Expr>)> = Vec::new();
+    if fmt_tok.is_none() {
+        return (None, args, errs);
+    }
+    while p.got(COMMA) {
+        if p.kind() == EOF {
+            break;
+        }
+        if p.kind() == IDENT && p.peek(1).kind == EQ {
+            let nm = p.next().text.to_string();
+            p.next();
+            let ex = p.expr();
+            args.push((Some(nm), ex));
+        } else {
+            let ex = p.expr();
+            args.push((None, ex));
+        }
+    }
+    if p.kind() != EOF {
+        let t = p.tok();
+        let d = p.describe(&t);
+        p.errorf(
+            t.pos,
+            `expected ',' or end of format_args!, found ${d}`.to_string(),
+        );
+    }
+    (fmt_tok, args, errs)
+}
+
 /// Parses a macro expansion's tokens as a single type.
 pub fn parse_tokens_type(
     f: Ref<File>,
