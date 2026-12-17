@@ -222,6 +222,11 @@ impl Dumper {
             TypeKind::Never(_) => self.w("!"),
             TypeKind::Infer(_) => self.w("_"),
             TypeKind::Const(x) => self.list1("const", *x),
+            TypeKind::MacroCall(mc) => {
+                self.w("(macro-ty ");
+                self.path(mc.path);
+                self.w(")");
+            }
         }
     }
 
@@ -506,6 +511,11 @@ impl Dumper {
                 self.list1(if *is_move { "async-move" } else { "async" }, *body)
             }
             ExprKind::Await { x, .. } => self.list1("await", *x),
+            ExprKind::MacroCall(mc) => {
+                self.w("(macro ");
+                self.path(mc.path);
+                self.w(")");
+            }
             ExprKind::Bad(_) => self.w("BAD"),
         }
     }
@@ -619,6 +629,11 @@ impl Dumper {
                 self.w(")");
             }
             PatKind::Or(alts) => self.pats("|", alts),
+            PatKind::MacroCall(mc) => {
+                self.w("(macro-pat ");
+                self.path(mc.path);
+                self.w(")");
+            }
         }
     }
 
@@ -873,6 +888,14 @@ impl Dumper {
             Item::Extern(e) => {
                 self.w(&`(extern ${e.abi}`.to_string());
                 self.items(&e.items);
+                self.w(")");
+            }
+            Item::MacroDef(m) => {
+                self.w(&`(macro_rules ${m.name.value})`.to_string());
+            }
+            Item::MacroCall(m) => {
+                self.w("(macro-item ");
+                self.path(m.call.path);
                 self.w(")");
             }
         }

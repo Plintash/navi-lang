@@ -41,8 +41,10 @@ pub const DEF_EXTERN_FN: DefKind = 14;
 pub const DEF_EXTERN_STATIC: DefKind = 15;
 /// A lifetime parameter (made by the type checker, docs/ownership.md B3).
 pub const DEF_LIFETIME_PARAM: DefKind = 16;
+/// A declarative macro (`macro_rules!`).
+pub const DEF_MACRO: DefKind = 17;
 
-const DEF_KIND_NAMES: [&'static str; 17] = [
+const DEF_KIND_NAMES: [&'static str; 18] = [
     "module",
     "struct",
     "enum",
@@ -60,6 +62,7 @@ const DEF_KIND_NAMES: [&'static str; 17] = [
     "extern function",
     "extern static",
     "lifetime parameter",
+    "macro",
 ];
 
 pub fn def_kind_name(k: DefKind) -> &'static str {
@@ -716,6 +719,32 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
             }
         }
     }
+    // Fixed-point: resolve imports + expand item-level macro_rules! calls
+    // (which may generate items, imports, or more macros).
+    let mut iter = 0;
+    while iter < 64 {
+        let imp_changed = r.resolve_imports_step();
+        // Set std prelude as soon as std's root has prelude bound so prelude
+        // macros are visible during item-level expansion.
+        if let Some(s) = std {
+            if let Some(root) = s.root {
+                if let Some(b) = root.bindings[TYPE_NS].get(&"prelude".to_string()) {
+                    if let Some(d) = b.res.def {
+                        if let Some(pm) = d.module {
+                            for c in r.info.crates.iter_mut() {
+                                c.prelude = Some(pm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mac_changed = crate::macro_rules::expand_item_macros(&mut r);
+        if !imp_changed && !mac_changed {
+            break;
+        }
+        iter += 1;
+    }
     r.resolve_imports();
     crate::driver::phase("resolve: imports");
     r.expand_macros();
@@ -734,6 +763,9 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
             }
         }
     }
+    // Expand remaining item-level macro calls (e.g. from derives) and all
+    // body/signature macro calls before name resolution.
+    crate::macro_rules::expand_all_macros(&mut r);
     if r.hydrated.len() > 0 {
         let mut crate_defs: HashMap<String, Vec<Mut<Def>>> = HashMap::new();
         for h in r.hydrated.iter() {

@@ -446,6 +446,7 @@ impl Ctx {
             TypeKind::Never(p) => *p + 1,
             TypeKind::Infer(p) => *p + 1,
             TypeKind::Const(x) => self.expr_end(*x),
+            TypeKind::MacroCall(mc) => self.macro_call_end(*mc),
         }
     }
 
@@ -553,6 +554,7 @@ impl Ctx {
             ExprKind::Closure { body, .. } => self.expr_end(*body),
             ExprKind::Async { body, .. } => self.expr_end(*body),
             ExprKind::Await { pos, .. } => self.tok_end(*pos),
+            ExprKind::MacroCall(mc) => self.macro_call_end(*mc),
             ExprKind::Bad(p) => *p,
         }
     }
@@ -640,6 +642,7 @@ impl Ctx {
             PatKind::Slice { lbrack, .. } => self.close_end(*lbrack),
             PatKind::Ref { pat, .. } => self.pat_end(*pat),
             PatKind::Or(alts) => self.pat_end(alts[alts.len() - 1]),
+            PatKind::MacroCall(mc) => self.macro_call_end(*mc),
         }
     }
 
@@ -697,8 +700,26 @@ impl Ctx {
             Item::Mod(m) => self.tok_end(m.name.pos),
             Item::Use(u) => self.use_end(u.tree),
             Item::Extern(e) => e.base.start,
+            Item::MacroDef(m) => self.tok_end(m.name.pos),
+            Item::MacroCall(m) => {
+                let end = self.macro_call_end(m.call);
+                let i = self.tok_index(end);
+                if i < self.toks.len() && self.toks[i].kind == SEMI {
+                    return self.toks[i].end;
+                }
+                return end;
+            }
         };
         self.item_close(from)
+    }
+
+    pub fn macro_call_end(&self, mc: Ref<MacroCall>) -> Pos {
+        let open = match mc.delim {
+            0 => L_PAREN,
+            1 => L_BRACKET,
+            _ => L_BRACE,
+        };
+        self.close_end(self.find(mc.bang, open))
     }
 
     // The end of the ; or block that ends an item whose last part before it

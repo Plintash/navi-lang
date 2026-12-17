@@ -483,6 +483,10 @@ impl Resolver {
             Item::Use(u) => {
                 self.collect_use(m, file, u.tree, &Vec::new(), &vis);
             }
+            Item::MacroDef(md) => {
+                self.define(m, file, it, DEF_MACRO, md.name, &vis, &[MACRO_NS]);
+            }
+            Item::MacroCall(_) => {}
         }
     }
 
@@ -617,6 +621,16 @@ impl Resolver {
     }
 
     // collect_assoc creates defs for the items of an impl or trait.
+    pub fn collect_assoc_items(
+        &mut self,
+        m: Mut<Module>,
+        parent: Mut<Def>,
+        file: Ref<File>,
+        items: &Vec<Item>,
+    ) {
+        self.collect_assoc(m, parent, file, items);
+    }
+
     fn collect_assoc(
         &mut self,
         m: Mut<Module>,
@@ -664,6 +678,7 @@ impl Resolver {
                     Some(parent),
                     parent.krate,
                 ),
+                Item::MacroCall(_) => continue,
                 _ => {
                     self.errorf(Some(file), it.pos(), `only functions, constants and types are allowed in ${def_kind_name(parent.kind)} blocks`.to_string());
                     continue;

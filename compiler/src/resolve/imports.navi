@@ -252,6 +252,33 @@ impl Resolver {
         self.resolve_import_list(imports, true);
     }
 
+    /// Resolves currently resolvable use declarations without reporting errors;
+    /// returns true if any new import or glob binding was added.
+    pub fn resolve_imports_step(&mut self) -> bool {
+        let imports = self.imports.clone();
+        let mut any = false;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for imp in imports.iter() {
+                if imp.glob {
+                    if self.propagate_glob(*imp) {
+                        changed = true;
+                        any = true;
+                    }
+                    continue;
+                }
+                if !imp.done && self.try_single_import(*imp) {
+                    let mut mimp = *imp;
+                    mimp.done = true;
+                    changed = true;
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
     pub fn resolve_import_list(&mut self, mut imports: Vec<Mut<Import>>, report_globs: bool) {
         let mut changed = true;
         while changed {

@@ -666,3 +666,123 @@ fn target_subdir_output() {
         "expected target/windows-x64/app.exe".to_string(),
     );
 }
+
+#[test]
+fn macro_rules_cross_crate() {
+    let tmp = TempDir::new("pj-macro-rules");
+    let cache = to_slash(tmp.join("cache").as_path());
+    let env = [("NAVI_CACHE", cache.as_str())];
+
+    tmp.write("kit/navi.toml", "[package]\nname = \"kit\"\n");
+    tmp.write(
+        "kit/src/lib.navi",
+        lines(&[
+            "pub mod helper {",
+            "    pub fn base() -> i32 { 40 }",
+            "}",
+            "",
+            "macro_rules! gen_internal {",
+            "    ($name:ident, $val:expr) => {",
+            "        pub fn $name() -> i32 { $val }",
+            "    };",
+            "}",
+            "gen_internal!(from_kit_macro, 99);",
+            "",
+            "pub mod m {",
+            "    pub macro_rules! make_val {",
+            "        ($x:expr) => { $crate::helper::base() + $x };",
+            "    }",
+            "    pub macro_rules! define_const {",
+            "        ($name:ident = $v:expr) => {",
+            "            const $name: i32 = $v;",
+            "        };",
+            "    }",
+            "    pub(crate) macro_rules! crate_only {",
+            "        () => { 1 };",
+            "    }",
+            "    macro_rules! priv_only {",
+            "        () => { 2 };",
+            "    }",
+            "    pub fn check_internal() -> i32 {",
+            "        crate_only!() + priv_only!()",
+            "    }",
+            "}",
+            "",
+            "pub use m::make_val as reexported_val;",
+        ])
+        .as_str(),
+    );
+
+    tmp.write(
+        "app/navi.toml",
+        "[package]\nname = \"app\"\n\n[dependencies]\nkit = { path = \"../kit\" }\n",
+    );
+    tmp.write(
+        "app/src/main.navi",
+        lines(&[
+            "use kit::m::{define_const, make_val};",
+            "use kit::reexported_val;",
+            "",
+            "define_const!(OFFSET = 2);",
+            "",
+            "fn main() {",
+            "    println(`${make_val!(OFFSET)} ${reexported_val!(7)} ${kit::from_kit_macro()} ${kit::m::check_internal()}`);",
+            "}",
+        ])
+        .as_str(),
+    );
+
+    let app_dir = tmp.join("app");
+    // Cold cache: compiles kit to .navih + .lib, then app.
+    let r1 = navi_in(&["run"], Some(app_dir.as_path()), &env, None);
+    check(
+        r1.success(),
+        `cold run failed:\n${r1.combined()}`.to_string(),
+    );
+    assert_eq(r1.stdout.trim(), "42 47 99 3");
+
+    // Warm cache: touch app so app recompiles while loading kit from .navih!
+    tmp.write(
+        "app/src/main.navi",
+        lines(&[
+            "use kit::m::{define_const, make_val};",
+            "use kit::reexported_val;",
+            "",
+            "define_const!(OFFSET = 3);",
+            "",
+            "fn main() {",
+            "    println(`${make_val!(OFFSET)} ${reexported_val!(8)} ${kit::from_kit_macro()} ${kit::m::check_internal()}`);",
+            "}",
+        ])
+        .as_str(),
+    );
+    let r2 = navi_in(&["run"], Some(app_dir.as_path()), &env, None);
+    check(
+        r2.success(),
+        `warm run failed:\n${r2.combined()}`.to_string(),
+    );
+    assert_eq(r2.stdout.trim(), "43 48 99 3");
+
+    // Visibility check across crates: pub(crate) and private macros must be
+    // rejected.
+    tmp.write(
+        "app/src/main.navi",
+        lines(&[
+            "fn main() {",
+            "    let _ = kit::m::crate_only!();",
+            "    let _ = kit::m::priv_only!();",
+            "}",
+        ])
+        .as_str(),
+    );
+    let r3 = navi_in(&["build"], Some(app_dir.as_path()), &env, None);
+    check(
+        !r3.success(),
+        `expected cross-crate visibility failure:\n${r3.combined()}`.to_string(),
+    );
+    check(
+        r3.combined().contains("crate_only is private")
+            && r3.combined().contains("priv_only is private"),
+        `unexpected visibility error:\n${r3.combined()}`.to_string(),
+    );
+}

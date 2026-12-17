@@ -477,7 +477,7 @@ impl<'a> Parser<'a> {
             let n = self.peek(1).kind;
             return n == KW_FN || n == KW_UNSAFE;
         }
-        if self.at_union() {
+        if self.at_union() || self.at_macro_rules() {
             return true;
         }
         if k == POUND {
@@ -578,6 +578,12 @@ impl<'a> Parser<'a> {
         if self.at_union() {
             return Some(Item::Struct(self.struct_decl(base)));
         }
+        if self.at_macro_rules() {
+            return Some(Item::MacroDef(self.macro_def(base)));
+        }
+        if vis == Vis::Private && self.at_item_macro_call() {
+            return Some(Item::MacroCall(self.macro_call_item(base)));
+        }
         if has_attrs || vis != Vis::Private {
             let t = self.tok();
             let d = self.describe(&t);
@@ -594,6 +600,185 @@ impl<'a> Parser<'a> {
     fn at_union(&self) -> bool {
         let t = &self.toks[self.i];
         t.kind == IDENT && t.text == "union" && self.peek(1).kind == IDENT
+    }
+
+    // macro_rules! name { ... }
+    fn at_macro_rules(&self) -> bool {
+        let t = &self.toks[self.i];
+        t.kind == IDENT && t.text == "macro_rules" && self.peek(1).kind == NOT
+    }
+
+    // Checks whether the upcoming tokens are a macro call `path! (|[|{ ...`.
+    // Returns the delimiter kind (L_PAREN / L_BRACKET / L_BRACE) or 0 if not.
+    fn macro_call_delim_ahead(&self) -> Kind {
+        let mut j = self.i;
+        let n = self.toks.len();
+        if j >= n {
+            return 0;
+        }
+        if self.toks[j].kind == PATH_SEP {
+            j += 1;
+        }
+        let mut segs = 0;
+        loop {
+            if j >= n {
+                return 0;
+            }
+            let k = self.toks[j].kind;
+            if k == IDENT || k == KW_SELF_VALUE || k == KW_SUPER || k == KW_CRATE {
+                segs += 1;
+                j += 1;
+            } else {
+                return 0;
+            }
+            if j < n && self.toks[j].kind == PATH_SEP {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        if segs == 0 || j + 1 >= n || self.toks[j].kind != NOT {
+            return 0;
+        }
+        let d = self.toks[j + 1].kind;
+        if d == L_PAREN || d == L_BRACKET || d == L_BRACE {
+            d
+        } else {
+            0
+        }
+    }
+
+    fn at_item_macro_call(&self) -> bool {
+        self.macro_call_delim_ahead() != 0
+    }
+
+    fn at_brace_macro_call(&self) -> bool {
+        self.macro_call_delim_ahead() == L_BRACE
+    }
+
+    // Reads balanced tokens inside the opening delimiter at self.i ((), [] or
+    // {}), returning (delim_code, inner_tokens).
+    fn balanced_tokens(&mut self) -> (u8, Vec<Token>) {
+        let open = self.kind();
+        let (delim, close) = match open {
+            L_PAREN => (0u8, R_PAREN),
+            L_BRACKET => (1u8, R_BRACKET),
+            L_BRACE => (2u8, R_BRACE),
+            _ => {
+                let t = self.tok();
+                let d = self.describe(&t);
+                self.errorf(t.pos, `expected '(', '[' or '{', found ${d}`.to_string());
+                return (0, Vec::new());
+            }
+        };
+        let start_pos = self.next().pos;
+        let mut toks: Vec<Token> = Vec::new();
+        let mut stack: Vec<Kind> = Vec::new();
+        stack.push(close);
+        while self.kind() != EOF {
+            let tk = self.next();
+            match tk.kind {
+                L_PAREN => {
+                    stack.push(R_PAREN);
+                    toks.push(tk);
+                }
+                L_BRACKET => {
+                    stack.push(R_BRACKET);
+                    toks.push(tk);
+                }
+                L_BRACE => {
+                    stack.push(R_BRACE);
+                    toks.push(tk);
+                }
+                R_PAREN | R_BRACKET | R_BRACE => {
+                    let want = stack.pop().unwrap();
+                    if tk.kind != want {
+                        self.errorf(
+                            tk.pos,
+                            `mismatched closing delimiter '${kind_name(tk.kind)}'`.to_string(),
+                        );
+                    }
+                    if stack.len() == 0 {
+                        return (delim, toks);
+                    }
+                    toks.push(tk);
+                }
+                _ => toks.push(tk),
+            }
+        }
+        self.errorf(
+            start_pos,
+            `unclosed delimiter '${kind_name(open)}'`.to_string(),
+        );
+        (delim, toks)
+    }
+
+    fn macro_def(&mut self, base: ItemBase) -> Mut<MacroDef> {
+        self.next(); // macro_rules
+        self.expect(NOT);
+        let nm = self.name();
+        let open = self.kind();
+        let (delim, close) = match open {
+            L_BRACE => (2u8, R_BRACE),
+            L_PAREN => (0u8, R_PAREN),
+            L_BRACKET => (1u8, R_BRACKET),
+            _ => {
+                let t = self.tok();
+                let d = self.describe(&t);
+                self.errorf(
+                    t.pos,
+                    `expected '{', '(' or '[' after macro_rules! ${nm.value}, found ${d}`
+                        .to_string(),
+                );
+                return alloc_mut(MacroDef {
+                    base,
+                    name: nm,
+                    rules: Vec::new(),
+                });
+            }
+        };
+        self.next();
+        let mut rules: Vec<Ref<MacroRule>> = Vec::new();
+        while self.kind() != close && self.kind() != EOF {
+            let (_, pat) = self.balanced_tokens();
+            self.expect(FAT_ARROW);
+            let (tdelim, tmpl) = self.balanced_tokens();
+            rules.push(alloc(MacroRule { pat, tmpl }));
+            if !self.got(SEMI) && tdelim != 2 && self.kind() != close {
+                self.expect(SEMI);
+            }
+        }
+        self.expect(close);
+        if delim != 2 {
+            self.expect(SEMI);
+        }
+        alloc_mut(MacroDef {
+            base,
+            name: nm,
+            rules,
+        })
+    }
+
+    fn macro_call_after(&mut self, path: Ref<Path>) -> Ref<MacroCall> {
+        let bang = self.expect(NOT);
+        let (delim, tokens) = self.balanced_tokens();
+        alloc(MacroCall {
+            path,
+            bang,
+            delim,
+            tokens,
+        })
+    }
+
+    fn macro_call_item(&mut self, base: ItemBase) -> Mut<MacroCallItem> {
+        let path = self.expr_path();
+        let call = self.macro_call_after(path);
+        if call.delim == 2 {
+            self.got(SEMI);
+        } else {
+            self.expect(SEMI);
+        }
+        alloc_mut(MacroCallItem { base, call })
     }
 
     fn visibility(&mut self) -> Vis {
@@ -1772,6 +1957,14 @@ impl<'a> Parser<'a> {
         }
         if is_path_begin(k) {
             let p = self.type_path();
+            if self.kind() == NOT
+                && (self.peek(1).kind == L_PAREN
+                    || self.peek(1).kind == L_BRACKET
+                    || self.peek(1).kind == L_BRACE)
+            {
+                let mc = self.macro_call_after(p);
+                return self.mk_ty(TypeKind::MacroCall(mc));
+            }
             return self.mk_ty(TypeKind::Path(p));
         }
         let d = self.describe(&t);
@@ -1930,6 +2123,7 @@ impl<'a> Parser<'a> {
                 return true;
             }
             IDENT if self.at_select() => return true,
+            _ if self.at_brace_macro_call() => return true,
             KW_UNSAFE => return self.peek(1).kind == L_BRACE,
             LIFETIME => return self.peek(1).kind == COLON,
             _ => {}
@@ -2509,6 +2703,14 @@ impl<'a> Parser<'a> {
                 );
                 return self.template(&tt);
             }
+            if self.kind() == NOT
+                && (self.peek(1).kind == L_PAREN
+                    || self.peek(1).kind == L_BRACKET
+                    || self.peek(1).kind == L_BRACE)
+            {
+                let mc = self.macro_call_after(path);
+                return self.mk_expr(ExprKind::MacroCall(mc));
+            }
             if self.kind() == L_BRACE && !self.no_struct_lit {
                 return self.struct_lit(path);
             }
@@ -2534,6 +2736,11 @@ impl<'a> Parser<'a> {
                 self.errorf(l.pos, "labels are only allowed on loops".to_string());
             }
             return self.select_expr();
+        }
+        if label.is_none() && self.at_brace_macro_call() {
+            let path = self.expr_path();
+            let mc = self.macro_call_after(path);
+            return self.mk_expr(ExprKind::MacroCall(mc));
         }
         let t = self.tok();
         let k = t.kind;
@@ -2954,14 +3161,18 @@ impl<'a> Parser<'a> {
 
     fn template(&mut self, t: &Token) -> Ref<Expr> {
         let mut parts = Vec::new();
-        let src = self.file.r().src.as_str();
+        let src = if t.text.len() > 0 {
+            t.text
+        } else {
+            &self.file.r().src.as_str()[t.pos as usize..t.end as usize]
+        };
         let b = src.as_bytes();
-        let mut end = t.end as usize;
-        if end > t.pos as usize + 1 && b[end - 1] == b'`' {
+        let mut end = b.len();
+        if end > 1 && b[end - 1] == b'`' {
             end -= 1;
         }
         let mut text: Vec<u8> = Vec::new();
-        let mut i = t.pos as usize + 1;
+        let mut i = if end > 0 && b[0] == b'`' { 1 } else { 0 };
         while i < end {
             let c = b[i];
             if c == b'\\' && i + 1 < end {
@@ -2979,7 +3190,7 @@ impl<'a> Parser<'a> {
                     }));
                     text.clear();
                 }
-                let (part, next) = self.template_hole(i);
+                let (part, next) = self.template_hole_in(src, t.pos, i);
                 parts.push(part);
                 i = next;
                 continue;
@@ -3145,9 +3356,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn template_hole(&mut self, start: usize) -> (Ref<TemplatePart>, usize) {
+    fn template_hole_in(
+        &mut self,
+        src: &'static str,
+        base: Pos,
+        start: usize,
+    ) -> (Ref<TemplatePart>, usize) {
         let sub = Errors::new(self.file);
-        let mut l = Lexer::new(self.file.r().src.as_str(), 0, sub);
+        let mut l = Lexer::new(src, base, sub);
         l.off = start + 2;
         let mut toks: Vec<Token> = Vec::new();
         let mut depth = 0;
@@ -3156,16 +3372,16 @@ impl<'a> Parser<'a> {
             let tk = l.next();
             if tk.kind == EOF {
                 self.errorf(
-                    start as Pos,
+                    base + start as Pos,
                     "unterminated ${ in template string".to_string(),
                 );
                 return (
                     alloc(TemplatePart {
                         text: String::new(),
-                        x: Some(self.mk_expr(ExprKind::Bad(start as Pos))),
+                        x: Some(self.mk_expr(ExprKind::Bad(base + start as Pos))),
                         spec: String::new(),
                     }),
-                    self.file.src.len(),
+                    src.len(),
                 );
             }
             let k = tk.kind;
@@ -3183,19 +3399,19 @@ impl<'a> Parser<'a> {
                         if colon >= 0 {
                             let c = colon as usize;
                             expr_toks.truncate(c);
-                            spec = self.file.r().src[toks[c].end as usize..tk.pos as usize]
-                                .trim()
-                                .to_string();
+                            let lo = (toks[c].end - base) as usize;
+                            let hi = (tk.pos - base) as usize;
+                            spec = src[lo..hi].trim().to_string();
                             self.check_spec(toks[c].end, spec.as_str());
                         }
-                        let x = self.sub_expr(start as Pos, expr_toks, tk.pos);
+                        let x = self.sub_expr(base + start as Pos, expr_toks, tk.pos);
                         return (
                             alloc(TemplatePart {
                                 text: String::new(),
                                 x: Some(x),
                                 spec,
                             }),
-                            tk.end as usize,
+                            (tk.end - base) as usize,
                         );
                     }
                     depth -= 1;
@@ -3204,28 +3420,28 @@ impl<'a> Parser<'a> {
                     if depth == 0 && colon < 0 {
                         // The format spec is text up to the closing brace
                         // (08x is not a number with a suffix).
-                        let src = self.file.r().src.as_bytes();
-                        let mut j = tk.end as usize;
-                        while j < src.len() && src[j] != b'}' && src[j] != b'`' {
+                        let sb = src.as_bytes();
+                        let mut j = (tk.end - base) as usize;
+                        while j < sb.len() && sb[j] != b'}' && sb[j] != b'`' {
                             j += 1;
                         }
-                        if j >= src.len() || src[j] != b'}' {
+                        if j >= sb.len() || sb[j] != b'}' {
                             self.errorf(
-                                start as Pos,
+                                base + start as Pos,
                                 "unterminated ${ in template string".to_string(),
                             );
                             return (
                                 alloc(TemplatePart {
                                     text: String::new(),
-                                    x: Some(self.mk_expr(ExprKind::Bad(start as Pos))),
+                                    x: Some(self.mk_expr(ExprKind::Bad(base + start as Pos))),
                                     spec: String::new(),
                                 }),
                                 j,
                             );
                         }
-                        let spec = self.file.r().src[tk.end as usize..j].trim().to_string();
+                        let spec = src[(tk.end - base) as usize..j].trim().to_string();
                         self.check_spec(tk.end, spec.as_str());
-                        let x = self.sub_expr(start as Pos, toks, tk.pos);
+                        let x = self.sub_expr(base + start as Pos, toks, tk.pos);
                         return (
                             alloc(TemplatePart {
                                 text: String::new(),
@@ -3451,6 +3667,7 @@ impl<'a> Parser<'a> {
                 && n != L_BRACE
                 && n != DOT_DOT
                 && n != DOT_DOT_EQ
+                && n != NOT
             {
                 self.next();
                 let nm = name(t.pos, t.text);
@@ -3466,6 +3683,14 @@ impl<'a> Parser<'a> {
                 });
             }
             let path = self.expr_path();
+            if self.kind() == NOT
+                && (self.peek(1).kind == L_PAREN
+                    || self.peek(1).kind == L_BRACKET
+                    || self.peek(1).kind == L_BRACE)
+            {
+                let mc = self.macro_call_after(path);
+                return self.mk_pat(PatKind::MacroCall(mc));
+            }
             let n2 = self.kind();
             match n2 {
                 L_PAREN => {
@@ -3653,4 +3878,307 @@ fn quote_text(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(out.as_slice()).into_owned()
+}
+
+// --- Token-stream parsing for macro_rules! -----------------------------------
+
+fn with_eof(toks: &Vec<Token>, end_pos: Pos) -> Vec<Token> {
+    let mut out = toks.clone();
+    out.push(Token {
+        kind: EOF,
+        pos: end_pos,
+        end: end_pos,
+        text: "",
+    });
+    out
+}
+
+fn id_budget(n: usize) -> u32 {
+    (n as u32) * 8 + 128
+}
+
+/// Parses a macro expansion's tokens as zero or more items.
+pub fn parse_tokens_items(
+    f: Ref<File>,
+    toks: &Vec<Token>,
+    end_pos: Pos,
+) -> (Vec<Item>, Mut<Errors>) {
+    let errs = Errors::new(f);
+    let mut ids = IdGen {
+        next: reserve_ids(id_budget(toks.len())),
+    };
+    let mut p = Parser {
+        file: f,
+        toks: with_eof(toks, end_pos),
+        i: 0,
+        errs,
+        no_struct_lit: false,
+        last_err_pos: NO_POS,
+        ids: &mut ids,
+    };
+    let items = p.items(EOF);
+    (items, errs)
+}
+
+/// Parses a macro expansion's tokens as statements (and an optional tail expr).
+pub fn parse_tokens_stmts(
+    f: Ref<File>,
+    toks: &Vec<Token>,
+    end_pos: Pos,
+) -> (Vec<Ref<Stmt>>, Option<Ref<Expr>>, Mut<Errors>) {
+    let errs = Errors::new(f);
+    let mut ids = IdGen {
+        next: reserve_ids(id_budget(toks.len())),
+    };
+    let mut p = Parser {
+        file: f,
+        toks: with_eof(toks, end_pos),
+        i: 0,
+        errs,
+        no_struct_lit: false,
+        last_err_pos: NO_POS,
+        ids: &mut ids,
+    };
+    let b = alloc_mut(Block {
+        lbrace: end_pos,
+        rbrace: end_pos,
+        is_unsafe: false,
+        stmts: Vec::new(),
+        tail: None,
+    });
+    while p.kind() != EOF {
+        let start = p.i;
+        let k = p.kind();
+        if k == SEMI {
+            let pos = p.next().pos;
+            b.m().stmts.push(alloc(Stmt::Empty(pos)));
+            continue;
+        }
+        if k == KW_LET {
+            let s = p.let_stmt();
+            b.m().stmts.push(alloc(Stmt::Let(s)));
+            continue;
+        }
+        if p.is_item_start() && !(k == KW_CONST && p.peek(1).kind == L_BRACE) {
+            if let Some(it) = p.item() {
+                b.m().stmts.push(alloc(Stmt::Item(it)));
+            }
+            if p.i == start {
+                break;
+            }
+            continue;
+        }
+        let (x, block_like) = p.expr_stmt_head();
+        if p.got(SEMI) {
+            b.m().stmts.push(alloc(Stmt::Expr { x, semi: true }));
+        } else if p.kind() == EOF {
+            b.m().tail = Some(x);
+            break;
+        } else if block_like {
+            b.m().stmts.push(alloc(Stmt::Expr { x, semi: false }));
+        } else {
+            let t = p.tok();
+            let d = p.describe(&t);
+            p.errorf(
+                t.pos,
+                `expected ';' or end of macro expansion, found ${d}`.to_string(),
+            );
+            break;
+        }
+        if p.i == start {
+            break;
+        }
+    }
+    (b.stmts.clone(), b.tail, errs)
+}
+
+/// Parses a macro expansion's tokens as a single expression.
+pub fn parse_tokens_expr(
+    f: Ref<File>,
+    toks: &Vec<Token>,
+    end_pos: Pos,
+) -> (Ref<Expr>, Mut<Errors>) {
+    let errs = Errors::new(f);
+    let mut ids = IdGen {
+        next: reserve_ids(id_budget(toks.len())),
+    };
+    let mut p = Parser {
+        file: f,
+        toks: with_eof(toks, end_pos),
+        i: 0,
+        errs,
+        no_struct_lit: false,
+        last_err_pos: NO_POS,
+        ids: &mut ids,
+    };
+    let x = p.expr();
+    if p.kind() != EOF {
+        let t = p.tok();
+        let d = p.describe(&t);
+        p.errorf(
+            t.pos,
+            `unexpected token ${d} after macro expression`.to_string(),
+        );
+    }
+    (x, errs)
+}
+
+/// Parses a macro expansion's tokens as a single type.
+pub fn parse_tokens_type(
+    f: Ref<File>,
+    toks: &Vec<Token>,
+    end_pos: Pos,
+) -> (Ref<Type>, Mut<Errors>) {
+    let errs = Errors::new(f);
+    let mut ids = IdGen {
+        next: reserve_ids(id_budget(toks.len())),
+    };
+    let mut p = Parser {
+        file: f,
+        toks: with_eof(toks, end_pos),
+        i: 0,
+        errs,
+        no_struct_lit: false,
+        last_err_pos: NO_POS,
+        ids: &mut ids,
+    };
+    let ty = p.typ();
+    if p.kind() != EOF {
+        let t = p.tok();
+        let d = p.describe(&t);
+        p.errorf(t.pos, `unexpected token ${d} after macro type`.to_string());
+    }
+    (ty, errs)
+}
+
+/// Parses a macro expansion's tokens as a single pattern.
+pub fn parse_tokens_pat(f: Ref<File>, toks: &Vec<Token>, end_pos: Pos) -> (Ref<Pat>, Mut<Errors>) {
+    let errs = Errors::new(f);
+    let mut ids = IdGen {
+        next: reserve_ids(id_budget(toks.len())),
+    };
+    let mut p = Parser {
+        file: f,
+        toks: with_eof(toks, end_pos),
+        i: 0,
+        errs,
+        no_struct_lit: false,
+        last_err_pos: NO_POS,
+        ids: &mut ids,
+    };
+    let pat = p.pat();
+    if p.kind() != EOF {
+        let t = p.tok();
+        let d = p.describe(&t);
+        p.errorf(
+            t.pos,
+            `unexpected token ${d} after macro pattern`.to_string(),
+        );
+    }
+    (pat, errs)
+}
+
+/// Parses a prefix of `toks` matching a `macro_rules!` fragment specifier
+/// (`expr`, `ty`, `pat`, `stmt`, `item`, `path`, `vis`, `meta`), returning
+/// the number of tokens consumed on success.
+pub fn parse_fragment_prefix(f: Ref<File>, toks: &Vec<Token>, frag: &str) -> Option<usize> {
+    let end_pos = if toks.len() > 0 {
+        toks[toks.len() - 1].end
+    } else {
+        0
+    };
+    let errs = Errors::new(f);
+    let mut ids = IdGen {
+        next: reserve_ids(id_budget(toks.len())),
+    };
+    let mut p = Parser {
+        file: f,
+        toks: with_eof(toks, end_pos),
+        i: 0,
+        errs,
+        no_struct_lit: false,
+        last_err_pos: NO_POS,
+        ids: &mut ids,
+    };
+    match frag {
+        "expr" => {
+            if p.kind() == EOF {
+                return None;
+            }
+            p.expr();
+        }
+        "ty" => {
+            if p.kind() == EOF {
+                return None;
+            }
+            p.typ();
+        }
+        "pat" => {
+            if p.kind() == EOF {
+                return None;
+            }
+            p.pat();
+        }
+        "path" => {
+            if !is_path_begin(p.kind()) {
+                return None;
+            }
+            p.type_path();
+        }
+        "item" => {
+            if p.kind() == EOF {
+                return None;
+            }
+            if p.item().is_none() {
+                return None;
+            }
+        }
+        "stmt" => {
+            let k = p.kind();
+            if k == EOF {
+                return None;
+            }
+            if k == KW_LET {
+                p.next();
+                p.pat();
+                if p.got(COLON) {
+                    p.typ();
+                }
+                if p.got(EQ) {
+                    p.expr();
+                    if p.got(KW_ELSE) {
+                        p.block();
+                    }
+                }
+            } else if p.is_item_start() && !(k == KW_CONST && p.peek(1).kind == L_BRACE) {
+                if p.item().is_none() {
+                    return None;
+                }
+            } else {
+                p.expr();
+            }
+        }
+        "vis" => {
+            p.visibility();
+        }
+        "meta" => {
+            if !is_path_begin(p.kind()) {
+                return None;
+            }
+            p.expr_path();
+            if p.got(EQ) {
+                p.expr();
+            } else if p.kind() == L_PAREN || p.kind() == L_BRACKET || p.kind() == L_BRACE {
+                p.balanced_tokens();
+            }
+        }
+        _ => return None,
+    }
+    if p.errs.len() > 0 {
+        return None;
+    }
+    if frag != "vis" && p.i == 0 {
+        return None;
+    }
+    Some(p.i)
 }

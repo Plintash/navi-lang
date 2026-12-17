@@ -247,6 +247,8 @@ pub enum Item {
     Mod(Mut<ModDecl>),
     Use(Mut<UseDecl>),
     Extern(Mut<ExternBlock>),
+    MacroDef(Mut<MacroDef>),
+    MacroCall(Mut<MacroCallItem>),
 }
 
 impl Item {
@@ -263,6 +265,8 @@ impl Item {
             Item::Mod(x) => &x.base,
             Item::Use(x) => &x.base,
             Item::Extern(x) => &x.base,
+            Item::MacroDef(x) => &x.base,
+            Item::MacroCall(x) => &x.base,
         }
     }
     pub fn id(&self) -> u32 {
@@ -437,6 +441,38 @@ pub struct ExternBlock {
     pub items: Vec<Item>,
 }
 
+/// A declarative macro definition: `[pub[(...)]] macro_rules! name { rules }`.
+#[derive(Codec)]
+pub struct MacroDef {
+    pub base: ItemBase,
+    pub name: Ref<Name>,
+    pub rules: Vec<Ref<MacroRule>>,
+}
+
+/// One arm of a `macro_rules!` definition: `(pat) => { tmpl };`.
+#[derive(Codec)]
+pub struct MacroRule {
+    pub pat: Vec<Token>,
+    pub tmpl: Vec<Token>,
+}
+
+/// A macro invocation: `path!(tokens)`, `path![tokens]`, or `path!{tokens}`.
+#[derive(Codec, Clone)]
+pub struct MacroCall {
+    pub path: Ref<Path>,
+    pub bang: Pos,
+    /// 0 = (), 1 = [], 2 = {}.
+    pub delim: u8,
+    pub tokens: Vec<Token>,
+}
+
+/// An item-position macro invocation (`path!(...);` or `path!{...}`).
+#[derive(Codec)]
+pub struct MacroCallItem {
+    pub base: ItemBase,
+    pub call: Ref<MacroCall>,
+}
+
 // --- Types -------------------------------------------------------------------
 
 #[derive(Codec, Clone)]
@@ -493,6 +529,7 @@ pub enum TypeKind {
     Infer(Pos),
     /// A const generic argument: a literal, -literal or { expr }.
     Const(Ref<Expr>),
+    MacroCall(Ref<MacroCall>),
 }
 
 pub fn ty(kind: TypeKind) -> Ref<Type> {
@@ -514,6 +551,7 @@ impl Type {
             TypeKind::Never(p) => *p,
             TypeKind::Infer(p) => *p,
             TypeKind::Const(x) => x.pos(),
+            TypeKind::MacroCall(mc) => mc.path.pos(),
         }
     }
 }
@@ -701,6 +739,7 @@ pub enum ExprKind {
         else_pos: Pos,
         else_body: Option<Ref<Expr>>,
     },
+    MacroCall(Ref<MacroCall>),
     Bad(Pos),
 }
 
@@ -766,6 +805,7 @@ impl Expr {
             ExprKind::Async { pos, .. } => *pos,
             ExprKind::Await { x, .. } => x.pos(),
             ExprKind::Select { pos, .. } => *pos,
+            ExprKind::MacroCall(mc) => mc.path.pos(),
             ExprKind::Bad(p) => *p,
         }
     }
@@ -889,6 +929,7 @@ pub enum PatKind {
         pat: Ref<Pat>,
     },
     Or(Vec<Ref<Pat>>),
+    MacroCall(Ref<MacroCall>),
 }
 
 #[derive(Codec)]
@@ -930,6 +971,7 @@ impl Pat {
             PatKind::Slice { lbrack, .. } => *lbrack,
             PatKind::Ref { amp, .. } => *amp,
             PatKind::Or(alts) => alts[0].pos(),
+            PatKind::MacroCall(mc) => mc.path.pos(),
         }
     }
 }

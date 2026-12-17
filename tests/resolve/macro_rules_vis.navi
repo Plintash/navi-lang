@@ -1,0 +1,21 @@
+mod inner {
+    macro_rules! hidden {
+        () => { 1 };
+    }
+
+    pub mod deep {
+        pub(super) macro_rules! parent_only {
+            () => { 2 };
+        }
+    }
+
+    pub fn ok() -> i32 {
+        hidden!() + deep::parent_only!()
+    }
+}
+
+fn main() {
+    let _ = inner::hidden!(); //~ ERROR macro hidden is private
+    let _ = inner::deep::parent_only!(); //~ ERROR macro parent_only is private
+    let _ = missing_macro!(); //~ ERROR cannot find macro missing_macro!
+}
