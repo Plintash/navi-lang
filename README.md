@@ -30,7 +30,7 @@ navi new hello && cd hello    # navi.toml、src/main.navi（同 cargo new）
 navi run                      # 构建到 target/hello 并运行
 navi test                     # 单元测试、tests/ 里的集成测试和库的文档测试
 navi doc --open               # 本 crate、依赖和 std 的 HTML 文档（同 cargo doc）
-navi build --target linux-x64 -o hello-linux   # 交叉编译
+navi build --target linux-x64 # 交叉编译到 target/linux-x64/hello（也可用 -o 指定路径）
 navi run hello.navi           # 单个文件不需要项目（同 go run）
 ```
 

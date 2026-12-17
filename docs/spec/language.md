@@ -42,7 +42,7 @@
 
 - 以上都是 `Copy`（见 1.3）
 - 无后缀的整数字面量默认推断为 `i32`，浮点默认为 `f64`，与 Rust 相同
-- **整数溢出**：一律检查，溢出就 panic（同 Swift；Rust 只在 debug 构建检查）；要回绕时显式用 `wrapping_*`，另外有 `checked_*`、`saturating_*`、`overflowing_*` 方法
+- **整数溢出**：默认按补码回绕（同 Go 与 Rust release），`checked_*`、`saturating_*`、`overflowing_*`、`wrapping_*` 方法提供显式语义；调试时可用 `-d overflow` 开启溢出 panic 检查；除零和 `MIN / -1` 始终 panic
 - **只有一种构建模式**（同 Go）：没有 debug / release 之分，也没有 `cfg(debug_assertions)`，`debug_assert` 和 `assert` 一样一直生效；可执行文件总是带调试信息（DWARF），`navi build -s` 去掉它（同 Go 的 `-ldflags=-s`）
 - **类型转换**只能用 `as`，没有隐式的数值转换
 

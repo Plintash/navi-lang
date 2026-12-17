@@ -112,6 +112,7 @@ impl Lower {
         y: Operand,
         ty: Ref<Type>,
         pos: Pos,
+        checked: bool,
         dest: Place,
         steps: &mut Vec<Step>,
     ) {
@@ -119,22 +120,30 @@ impl Lower {
         let suffix = if s { "_i" } else { "_u" };
         if op == SHL || op == SHR {
             let n = self.to_u64(y, steps);
-            let name = if op == SHL {
-                if s { "shl_i" } else { "shl" }
+            let name = if checked {
+                if op == SHL {
+                    if s { "shl_i" } else { "shl" }
+                } else if s {
+                    "shr_i"
+                } else {
+                    "shr"
+                }
+            } else if op == SHL {
+                if s { "wshl_i" } else { "wshl" }
             } else if s {
-                "shr_i"
+                "wshr_i"
             } else {
-                "shr"
+                "wshr"
             };
             steps.push(self.call(name, vec2(x, n), dest, pos));
             return;
         }
         let base = if op == ADD {
-            "add"
+            if checked { "add" } else { "wadd" }
         } else if op == SUB {
-            "sub"
+            if checked { "sub" } else { "wsub" }
         } else if op == MUL {
-            "mul"
+            if checked { "mul" } else { "wmul" }
         } else if op == DIV {
             "div"
         } else if op == REM {
@@ -315,6 +324,7 @@ impl Lower {
                     y.clone(),
                     *ty,
                     *pos,
+                    *checked,
                     place.clone(),
                     &mut steps,
                 );
@@ -330,7 +340,13 @@ impl Lower {
                     return None;
                 }
                 let name = if *op == NEG {
-                    if signed(*ty) { "neg_ii" } else { "neg_u" }
+                    if *checked {
+                        if signed(*ty) { "neg_ii" } else { "neg_u" }
+                    } else if signed(*ty) {
+                        "wneg_ii"
+                    } else {
+                        "wneg_u"
+                    }
                 } else if signed(*ty) {
                     "not_i"
                 } else {

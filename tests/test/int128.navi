@@ -128,14 +128,10 @@ fn add<T: std::ops::Add<Output = T>>(a: T, b: T) -> T {
 }
 
 #[test]
-fn overflow_panics() {
-    let r = std::panic::catch_unwind(|| add(u128::MAX, 1));
-    assert(r.is_err());
-    // The payload is Rust's &'static str.
-    let r = std::panic::catch_unwind(|| add(i128::MAX, 1));
-    assert_eq(
-        r.unwrap_err().downcast_ref::<&'static str>(),
-        Some(&"attempt to add with overflow"),
-    );
+fn overflow_wraps() {
+    assert_eq(add(u128::MAX, 1), 0);
+    assert_eq(add(i128::MAX, 1), i128::MIN);
+    assert_eq(u128::MAX.checked_add(1), None);
+    assert_eq(i128::MAX.checked_add(1), None);
     assert_eq(add(i128::MIN, i128::MAX), -1);
 }

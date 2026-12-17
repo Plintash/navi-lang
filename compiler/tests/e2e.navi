@@ -524,8 +524,8 @@ fn dyn_unused_method_stripped() {
 }
 
 #[test]
-fn fast_mode() {
-    let tmp = TempDir::new("fast");
+fn overflow_wrapping_and_dflag() {
+    let tmp = TempDir::new("ovf");
     let cache = tmp.join_str("cache");
     let env = [("NAVI_CACHE", cache.as_str())];
 
@@ -538,30 +538,36 @@ fn fast_mode() {
     ]);
     tmp.write("ovf.navi", ovf_src.as_str());
 
-    // Default mode panics on integer overflow.
+    // Default mode wraps on integer overflow.
     let r1 = navi_in(&["run", "ovf.navi"], Some(tmp.path()), &env, None);
     check(
-        !r1.success() && r1.combined().contains("overflow"),
-        `expected overflow panic in default mode:\n${r1.combined()}`.to_string(),
+        r1.success(),
+        `expected default wrap without panic:\n${r1.combined()}`.to_string(),
     );
+    assert_eq(r1.stdout.trim(), "-2147483648");
 
-    // --fast wraps on overflow without panicking and does not reuse default
-    // cache.
-    let r2 = navi_in(&["run", "--fast", "ovf.navi"], Some(tmp.path()), &env, None);
+    // -d overflow enables runtime overflow checks (and does not reuse default
+    // cache).
+    let r2 = navi_in(
+        &["run", "-d", "overflow", "ovf.navi"],
+        Some(tmp.path()),
+        &env,
+        None,
+    );
     check(
-        r2.success(),
-        `expected --fast wrap without panic:\n${r2.combined()}`.to_string(),
+        !r2.success() && r2.combined().contains("overflow"),
+        `expected overflow panic under -d overflow:\n${r2.combined()}`.to_string(),
     );
-    assert_eq(r2.stdout.trim(), "-2147483648");
 
-    // Default mode still panics (cache isolated from --fast).
+    // Default mode still wraps (cache isolated from -d overflow).
     let r3 = navi_in(&["run", "ovf.navi"], Some(tmp.path()), &env, None);
     check(
-        !r3.success() && r3.combined().contains("overflow"),
+        r3.success(),
         `expected default cache isolation:\n${r3.combined()}`.to_string(),
     );
+    assert_eq(r3.stdout.trim(), "-2147483648");
 
-    // Division by zero still panics under --fast.
+    // Division by zero still panics by default.
     let div_src = lines(&[
         "fn main() {",
         "    let a = std::hint::black_box(10i32);",
@@ -570,14 +576,9 @@ fn fast_mode() {
         "}",
     ]);
     tmp.write("div0.navi", div_src.as_str());
-    let r4 = navi_in(
-        &["run", "--fast", "div0.navi"],
-        Some(tmp.path()),
-        &env,
-        None,
-    );
+    let r4 = navi_in(&["run", "div0.navi"], Some(tmp.path()), &env, None);
     check(
         !r4.success() && r4.combined().contains("divide by zero"),
-        `expected divide-by-zero panic under --fast:\n${r4.combined()}`.to_string(),
+        `expected divide-by-zero panic:\n${r4.combined()}`.to_string(),
     );
 }

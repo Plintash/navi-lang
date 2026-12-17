@@ -88,6 +88,22 @@ fn sub2(a: u128, b: u128) -> (u128, bool) {
     (mk(l, h), hi(a) < hi(b) || h1 < br)
 }
 
+pub fn wadd_u(a: u128, b: u128) -> u128 {
+    add2(a, b).0
+}
+
+pub fn wsub_u(a: u128, b: u128) -> u128 {
+    sub2(a, b).0
+}
+
+pub fn wadd_i(a: i128, b: i128) -> i128 {
+    from_bits(add2(bits(a), bits(b)).0)
+}
+
+pub fn wsub_i(a: i128, b: i128) -> i128 {
+    from_bits(sub2(bits(a), bits(b)).0)
+}
+
 #[track_caller]
 pub fn add_u(a: u128, b: u128) -> u128 {
     let (r, c) = add2(a, b);
@@ -153,6 +169,14 @@ fn mul2(a: u128, b: u128) -> (u128, bool) {
     let h = h1.wrapping_add(c2l);
     let ovf = hi(a) != 0 && hi(b) != 0 || c1h != 0 || c2h != 0 || h1 < h0 || h < h1;
     (mk(l, h), ovf)
+}
+
+pub fn wmul_u(a: u128, b: u128) -> u128 {
+    mul2(a, b).0
+}
+
+pub fn wmul_i(a: i128, b: i128) -> i128 {
+    from_bits(mul2(bits(a), bits(b)).0)
 }
 
 #[track_caller]
@@ -344,6 +368,36 @@ fn shift_amount(n: u64, what: &str) -> u32 {
         overflow(what);
     }
     n as u32
+}
+
+pub fn wshl(a: u128, n: u64) -> u128 {
+    shl_u(a, (n & 127) as u32)
+}
+
+pub fn wshr(a: u128, n: u64) -> u128 {
+    shr_u(a, (n & 127) as u32)
+}
+
+pub fn wshl_i(a: i128, n: u64) -> i128 {
+    from_bits(shl_u(bits(a), (n & 127) as u32))
+}
+
+pub fn wshr_i(a: i128, n: u64) -> i128 {
+    let k = (n & 127) as u32;
+    let r = shr_u(bits(a), k);
+    if !neg_i(a) || k == 0 {
+        return from_bits(r);
+    }
+    let fill = not_u(shr_u(not_u(mk(0, 0)), k));
+    from_bits(or_u(r, fill))
+}
+
+pub fn wneg_u(a: u128) -> u128 {
+    negate_bits(a)
+}
+
+pub fn wneg_ii(a: i128) -> i128 {
+    from_bits(negate_bits(bits(a)))
 }
 
 #[track_caller]
