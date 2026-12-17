@@ -219,22 +219,24 @@ impl Gen {
         let _ = jobs;
     }
 
-    /// Lowers the jobs on as many threads as can run at once
-    /// (std::thread::available_parallelism), placing each function in the
-    /// object in order.
+    /// Lowers the jobs using tokens from the global `-j` jobserver,
+    /// placing each function in the object in order.
     pub(crate) fn lower_all(
         &mut self,
         jobs: &mut Vec<Job>,
         new_m: &mut dyn FnMut() -> Mut<Box<dyn Machine>>,
     ) {
         let mut p = self.p;
-        let mut nw = match thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 1,
-        };
-        if nw > jobs.len() / CHUNK {
-            nw = jobs.len() / CHUNK;
+        let mut want = crate::jobserver::limit();
+        if want > jobs.len() / CHUNK {
+            want = jobs.len() / CHUNK;
         }
+        let _tokens = if want > 1 {
+            crate::jobserver::acquire_up_to(want - 1)
+        } else {
+            crate::jobserver::Tokens::empty()
+        };
+        let nw = if want > 1 { 1 + _tokens.count() } else { want };
         let split = if nw * 4 < jobs.len() {
             nw * 4
         } else {

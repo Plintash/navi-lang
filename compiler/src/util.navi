@@ -361,21 +361,31 @@ pub fn par_for<F: FnMut(usize)>(n: usize, chunk: usize, mut f: F) {
     par_for_w(n, chunk, |w, i| f(i));
 }
 
-/// The number of workers par_for_w may use at most.
+/// The number of workers par_for_w may use at most (governed by the global
+/// `-j` jobserver budget).
 pub fn max_workers() -> usize {
-    match std::thread::available_parallelism() {
-        Ok(k) => k.get(),
-        Err(_) => 1,
-    }
+    crate::jobserver::limit()
 }
 
 /// par_for passing f also the number of the worker (below max_workers())
 /// that runs it, for state of the worker's own.
 pub fn par_for_w<F: FnMut(usize, usize)>(n: usize, chunk: usize, mut f: F) {
-    let mut nw = max_workers();
-    if nw > n / chunk {
-        nw = n / chunk;
+    let mut want = max_workers();
+    if chunk == 0 || n <= chunk {
+        want = 1;
+    } else if want > n / chunk {
+        want = n / chunk;
     }
+    if want <= 1 {
+        let mut i = 0;
+        while i < n {
+            f(0, i);
+            i += 1;
+        }
+        return;
+    }
+    let _tokens = crate::jobserver::acquire_up_to(want - 1);
+    let nw = 1 + _tokens.count();
     if nw <= 1 {
         let mut i = 0;
         while i < n {

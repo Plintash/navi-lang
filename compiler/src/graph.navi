@@ -10,18 +10,8 @@ use crate::{
     util,
 };
 
-/// -j: how many things a build does at once (0: the default, what
-/// std::thread::available_parallelism says).
-pub static mut JOBS: usize = 0;
-
 pub fn jobs() -> usize {
-    if JOBS > 0 {
-        return JOBS;
-    }
-    match std::thread::available_parallelism() {
-        Ok(n) => n.get(),
-        Err(_) => 1,
-    }
+    crate::jobserver::limit()
 }
 
 /// A crate to compile: its key, the keys of those it needs compiled first,
@@ -135,6 +125,11 @@ pub fn run(todo: &Vec<Ref<Job>>) -> bool {
     let mut running = 0;
     let mut built = false;
     let limit = jobs();
+    let mut implicit_owner: Option<usize> = None;
+    let mut held: Vec<Option<crate::jobserver::Tokens>> = Vec::with_capacity(todo.len());
+    for _ in todo.iter() {
+        held.push(None);
+    }
     loop {
         // Those that may start (their dependencies compiled): how many
         // compile at once now.
@@ -161,11 +156,29 @@ pub fn run(todo: &Vec<Ref<Job>>) -> bool {
             if running >= limit {
                 break;
             }
+            // The first concurrent child uses this parent's implicit token
+            // (this thread blocks in rx.recv()); every additional concurrent
+            // child acquires a token non-blockingly from the global jobserver.
+            let mut used_implicit = false;
+            let tok = if implicit_owner.is_none() {
+                used_implicit = true;
+                None
+            } else {
+                match crate::jobserver::try_acquire() {
+                    Some(t) => Some(t),
+                    None => break,
+                }
+            };
             let file = util::path_join(dir.as_str(), format!("{}.specs", i).as_str());
             let out = util::path_join(dir.as_str(), format!("{}.out", i).as_str());
             if std::fs::write(file.as_str(), todo[i].text.as_bytes()).is_err() {
                 state[i] = 3;
                 continue;
+            }
+            if used_implicit {
+                implicit_owner = Some(i);
+            } else {
+                held[i] = tok;
             }
             state[i] = 1;
             running += 1;
@@ -184,6 +197,22 @@ pub fn run(todo: &Vec<Ref<Job>>) -> bool {
             Err(_) => break,
         };
         running -= 1;
+        if implicit_owner == Some(i) {
+            implicit_owner = None;
+            // Hand our implicit token to another still-running child and
+            // immediately return its pool token so active builds can use it.
+            let mut k = 0;
+            while k < held.len() {
+                if held[k].is_some() {
+                    implicit_owner = Some(k);
+                    held[k] = None;
+                    break;
+                }
+                k += 1;
+            }
+        } else {
+            held[i] = None;
+        }
         if ok {
             state[i] = 2;
             built = true;
@@ -222,6 +251,7 @@ pub fn prepare_tests(paths: &Vec<String>, package: &str) {
 // it compiled, and the output.
 fn compile(me: &str, file: &str, out: &str) -> (bool, String) {
     let mut cmd = std::process::Command::new(me);
+    crate::jobserver::configure_command(&mut cmd);
     cmd.arg("compile-crate").arg(file);
     if driver::timings() {
         cmd.arg("--timings");

@@ -299,8 +299,9 @@ fn build_program(
         None => return Err("build script: the navi running is not found".to_string()),
     };
     let st = std::task::block_on(async {
-        std::process::Command::new(navi.as_str())
-            .arg("macro-build")
+        let mut cmd = std::process::Command::new(navi.as_str());
+        crate::jobserver::configure_command(&mut cmd);
+        cmd.arg("macro-build")
             .arg(specs.as_str())
             .arg(exe.as_str())
             .status()

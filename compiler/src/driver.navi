@@ -1810,7 +1810,7 @@ struct BuildFlags {
 
 // The settings every building command takes (std::build vars, the
 // target, the linker, --timings); Err(exit code) after a message.
-// -j (crate::graph::JOBS).
+// -j (global jobserver budget).
 fn set_jobs(cmd: &str, jobs: Option<usize>) -> Result<(), i32> {
     match jobs {
         Some(0) => {
@@ -1818,10 +1818,13 @@ fn set_jobs(cmd: &str, jobs: Option<usize>) -> Result<(), i32> {
             Err(2)
         }
         Some(n) => {
-            crate::graph::JOBS = n;
+            crate::jobserver::init(Some(n));
             Ok(())
         }
-        None => Ok(()),
+        None => {
+            crate::jobserver::init(None);
+            Ok(())
+        }
     }
 }
 
@@ -2670,9 +2673,16 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
         0
     };
     let dflag_args = crate::dflags::args();
-    let n = if jobs < runs.len() { jobs } else { runs.len() };
+    let want = if jobs < runs.len() { jobs } else { runs.len() };
+    let mut extra = if want > 1 {
+        crate::jobserver::acquire_up_to(want - 1)
+    } else {
+        crate::jobserver::Tokens::empty()
+    };
+    let n = 1 + extra.count();
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    for _ in 0..n {
+    for wi in 0..n {
+        let tok = if wi == 0 { None } else { extra.split_one() };
         let me_t = me.clone();
         let sub_t = sub.to_string();
         let next_t = next.clone();
@@ -2681,6 +2691,10 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
         let dflags_t = dflag_args.clone();
         let extra_env_t = extra_env_arc.clone();
         handles.push(std::thread::spawn(move || {
+            // Holding tok inside the thread ensures it returns to the jobserver
+            // as soon as this worker runs out of jobs, letting stragglers scale
+            // up.
+            let _tok = tok;
             loop {
                 let i = next_t.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i >= runs_t.len() {
@@ -2688,6 +2702,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
                 }
                 let start = std::time::Instant::now();
                 let mut cmd = std::process::Command::new(me_t.as_str());
+                crate::jobserver::configure_command(&mut cmd);
                 cmd.arg(sub_t.as_str()).arg(runs_t[i].0.as_str());
                 // (The -d switches main took out.)
                 for a in dflags_t.iter() {

@@ -281,13 +281,16 @@ impl Collector {
 
     /// Checks the bodies of todo (see check_bodies).
     pub fn check_defs(&mut self, list: Vec<Mut<Def>>) {
-        let mut nw = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 1,
-        };
-        if nw > list.len() / 16 {
-            nw = list.len() / 16;
+        let mut want = crate::jobserver::limit();
+        if want > list.len() / 16 {
+            want = list.len() / 16;
         }
+        let _tokens = if want > 1 {
+            crate::jobserver::acquire_up_to(want - 1)
+        } else {
+            crate::jobserver::Tokens::empty()
+        };
+        let nw = if want > 1 { 1 + _tokens.count() } else { want };
         if nw <= 1 {
             for d in list.iter() {
                 self.check_body_of(*d);
