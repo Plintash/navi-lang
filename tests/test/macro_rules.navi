@@ -289,3 +289,31 @@ fn recursive_json_tt_muncher() {
         "{\"age\":42,\"empty\":null,\"name\":\"navi\",\"nested\":{\"arr\":[],\"flag\":false},\"nums\":[1,2,3],\"ok\":true}",
     );
 }
+
+macro_rules! define_tagged_types {
+    ($(($name:ident, $val:expr)),+ $(,)?) => {
+        $(
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            struct $name(i32);
+
+            impl $name {
+                fn tag(&self) -> i32 {
+                    self.0 + $val
+                }
+            }
+        )+
+    };
+}
+
+define_tagged_types!((TagA, 10), (TagB, 20), (TagC, 30));
+
+#[test]
+fn generated_derives_and_multi_impl_methods() {
+    let a = TagA(1);
+    let b = TagB(2);
+    let c = TagC(3);
+    assert_eq(a.clone(), TagA(1));
+    assert_eq(a.tag(), 11);
+    assert_eq(b.tag(), 22);
+    assert_eq(c.tag(), 33);
+}

@@ -10,7 +10,7 @@ use crate::{
     syntax::{
         ast::*,
         parser,
-        source::{File, Pos},
+        source::{File, Origin, Pos},
         token::*,
     },
 };
@@ -1382,11 +1382,30 @@ fn expand_module_items(
                 match lookup_macro(r, m, &locals, mci.call.path) {
                     LookupResult::Found(md, def_crate) => {
                         match expand_call_tokens(file, md, def_crate.as_str(), mci.call) {
-                            Ok(toks) => {
+                            Ok(mut toks) => {
                                 *seq += 1;
                                 let gname = `${file.name}[macro ${md.name.value}@${mci.call.path.pos()}#${*seq}]`.to_string();
-                                let gfile =
-                                    File::with_lines(gname.as_str(), file.line_starts().clone());
+                                let mut off: Pos = 1;
+                                for tk in toks.iter_mut() {
+                                    let len = if tk.text.len() > 0 {
+                                        tk.text.len() as Pos
+                                    } else {
+                                        1
+                                    };
+                                    tk.pos = off;
+                                    tk.end = off + len;
+                                    off += len + 1;
+                                }
+                                let gfile = File::with_lines_origin(
+                                    gname.as_str(),
+                                    Vec::from([0]),
+                                    alloc(Origin {
+                                        file,
+                                        at: mci.call.path.pos(),
+                                        spans: Vec::new(),
+                                        what: `macro ${md.name.value}!`.to_string(),
+                                    }),
+                                );
                                 let (gen_items, errs) =
                                     parser::parse_tokens_items(gfile, &toks, mci.call.path.pos());
                                 for d in errs.diags.iter() {
