@@ -1349,6 +1349,46 @@ fn code_split(
     crate::merge::merge(&parts)
 }
 
+// Generic, trait-default, and const bodies of crate `c` to pre-build into
+// `.navih` MIR alongside `crate_roots`, so downstream crates never need to
+// decode AST or re-typecheck them.
+fn crate_mir_export_defs(
+    info: Mut<types::collect::Info>,
+    c: Mut<resolve::Crate>,
+) -> Vec<Mut<resolve::Def>> {
+    let mut out: Vec<Mut<resolve::Def>> = Vec::new();
+    for d in info.res.r().defs.iter() {
+        if d.krate.name != c.name {
+            continue;
+        }
+        if d.kind == resolve::DEF_CONST || d.kind == resolve::DEF_ASSOC_CONST {
+            if let resolve::Node::Item(crate::syntax::ast::Item::Const(n)) = &d.node {
+                if n.value.is_some() {
+                    out.push(*d);
+                }
+            }
+            continue;
+        }
+        if d.kind != resolve::DEF_FN && d.kind != resolve::DEF_ASSOC_FN {
+            continue;
+        }
+        let f = match &d.node {
+            resolve::Node::Item(crate::syntax::ast::Item::Fn(f)) => f,
+            _ => continue,
+        };
+        if f.body.is_none()
+            || types::collect::has_attr(&f.base.attrs, "intrinsic")
+            || types::collect::has_attr(&f.base.attrs, "test")
+            || types::collect::has_attr(&f.base.attrs, "bench")
+            || types::collect::has_attr(&f.base.attrs, "asm")
+        {
+            continue;
+        }
+        out.push(*d);
+    }
+    out
+}
+
 // Compiles crate c alone (its dependencies done), and stores it in the
 // cache under key.
 fn compile_alone(
@@ -1366,13 +1406,27 @@ fn compile_alone(
     } else {
         None
     };
-    let lib = crate::mir::build::build_program(info, Some(roots.clone()), ext, true);
+    let mut mir_roots = roots.clone();
+    if key.is_some() {
+        for d in crate_mir_export_defs(info, c).iter() {
+            mir_roots.push(*d);
+        }
+    }
+    let (lib, all) = crate::mir::build::build_before_mono(info, Some(mir_roots), ext, true);
     lazy_errors(info)?;
+    let navih_data = match &key {
+        Some(_) => Some(crate::navih::encode_crate_with_mir(info, c, Some(lib))),
+        None => None,
+    };
+    phase("navih");
+    let lib = crate::mir::build::finish_mono(lib, all);
     let plan = crate::codegen::build_library_plan(lib, c.name.as_str(), &roots);
     let o = backend(plan, true)?;
     if let Some(k) = key {
         crate::libcache::store(k.as_str(), o.r());
-        crate::navih::store_crate(k.as_str(), info, c);
+        if let Some(data) = navih_data {
+            crate::navih::store_bytes(k.as_str(), &data);
+        }
     }
     Ok(o)
 }

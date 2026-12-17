@@ -25,13 +25,18 @@ struct SynthRec {
     pos: i32,
 }
 
-struct TypesEnc<'a> {
+pub struct TypesEnc<'a> {
     krate_name: String,
     dep_crates: Vec<String>,
     dep_idx: HashMap<String, u32>,
     file_by_name: &'a HashMap<String, u32>,
+    dep_file_by_name: HashMap<String, (String, u32)>,
     def_loc: &'a HashMap<u32, (String, u32)>,
     mod_loc: &'a HashMap<u32, (String, u32)>,
+    id_map: Option<&'a HashMap<u32, u32>>,
+    total_ids: u32,
+    extra_closure_ids: HashMap<u32, u32>,
+    extra_closure_count: u32,
     // Synthetic defs (id >= 0x40000000) referenced in this crate's signatures.
     synth_defs: Vec<SynthRec>,
     synth_idx: HashMap<u32, u32>,
@@ -87,6 +92,84 @@ impl<'a> TypesEnc<'a> {
         });
         self.synth_idx.insert(def.id, i);
         i
+    }
+
+    pub fn write_def_ref_to(&mut self, enc: &mut Enc, d: Option<Mut<Def>>) {
+        match d {
+            None => enc.u(0),
+            Some(def) => {
+                if let Some((cname, idx)) = self.def_loc.get(&def.id) {
+                    let ci = self.crate_ref(cname);
+                    let idx_v = *idx;
+                    if ci == 0 {
+                        enc.u(1);
+                        enc.u(idx_v);
+                    } else {
+                        enc.u(2);
+                        enc.u(ci);
+                        enc.u(idx_v);
+                    }
+                } else {
+                    let si = self.intern_synth(def);
+                    enc.u(3);
+                    enc.u(si);
+                }
+            }
+        }
+    }
+
+    pub fn write_mir_file_ref(&mut self, enc: &mut Enc, f: Option<Ref<File>>) {
+        match f {
+            None => enc.u(0),
+            Some(file) => {
+                if let Some(idx) = self.file_by_name.get(&file.name) {
+                    enc.u(1);
+                    enc.u(*idx - 1);
+                } else if let Some((cname, fi)) = self.dep_file_by_name.get(&file.name) {
+                    let cn = cname.clone();
+                    let fidx = *fi;
+                    let ci = self.crate_ref(&cn);
+                    enc.u(2);
+                    enc.u(ci);
+                    enc.u(fidx);
+                } else {
+                    enc.u(3);
+                    enc.s_str(file.name.as_str());
+                }
+            }
+        }
+    }
+
+    pub fn closure_rel_id(&mut self, owner_def: Option<Mut<Def>>, raw_id: u32) -> u32 {
+        let cname = match owner_def {
+            Some(d) => d.krate.name.clone(),
+            None => self.krate_name.clone(),
+        };
+        if cname == self.krate_name {
+            if let Some(m) = self.id_map {
+                if let Some(rel) = m.get(&raw_id) {
+                    return *rel;
+                }
+            }
+            if let Some(rel) = self.extra_closure_ids.get(&raw_id) {
+                return *rel;
+            }
+            let rel = self.total_ids + self.extra_closure_count;
+            self.extra_closure_count += 1;
+            self.extra_closure_ids.insert(raw_id, rel);
+            return rel;
+        }
+        if let Some(pre) = crate::navih::preloaded_crate(cname.as_str()) {
+            if raw_id >= pre.base_id {
+                return raw_id - pre.base_id;
+            }
+        }
+        if let Some(m) = crate::navih::encoded_id_map(cname.as_str()) {
+            if let Some(rel) = m.get(&raw_id) {
+                return *rel;
+            }
+        }
+        raw_id
     }
 
     // Encodes a DefRef into `out`:
@@ -236,7 +319,7 @@ impl<'a> TypesEnc<'a> {
 
     // Interns Type `t` in post-order into `self.types_enc`, returning its
     // 0-based index.
-    fn intern_ty(&mut self, t: Ref<Type>) -> u32 {
+    pub fn intern_ty(&mut self, t: Ref<Type>) -> u32 {
         if let Some(i) = self.type_idx.get(&t.id) {
             return *i;
         }
@@ -441,7 +524,12 @@ impl<'a> TypesEnc<'a> {
             }
             types::K_CLOSURE => {
                 self.write_def_ref(true, t.def);
-                self.types_enc.i64(t.len);
+                let enc_len = if t.is_self {
+                    t.len
+                } else {
+                    self.closure_rel_id(t.def, t.len as u32) as i64
+                };
+                self.types_enc.i64(enc_len);
                 self.types_enc.i(t.index);
                 self.types_enc.k(t.int);
                 self.types_enc.b(t.is_mut);
@@ -681,6 +769,22 @@ fn u8_struct_kind(v: u8) -> StructKind {
 
 /// Encodes crate `c`'s collected type signatures from `info`.
 pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
+    let empty_id_map: HashMap<u32, u32> = HashMap::new();
+    let empty_kept: HashMap<u32, bool> = HashMap::new();
+    encode_with_mir(info, c, paths, &empty_id_map, 0, &empty_kept, None)
+}
+
+/// Encodes crate `c`'s collected type signatures, plus optional opaque hidden
+/// types and pre-monomorphization MIR clusters from `prog`.
+pub fn encode_with_mir(
+    info: Mut<Info>,
+    c: Mut<Crate>,
+    paths: &Vec<String>,
+    id_map: &HashMap<u32, u32>,
+    total_ids: u32,
+    kept_fns: &HashMap<u32, bool>,
+    prog: Option<Mut<crate::mir::build::Program>>,
+) -> Vec<u8> {
     let col = info.c.unwrap();
     let mut file_by_name: HashMap<String, u32> = HashMap::with_capacity(paths.len());
     let mut i = 0;
@@ -688,6 +792,34 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         let sf = c.sources[&paths[i]];
         file_by_name.insert(sf.file.name.clone(), i as u32 + 1);
         i += 1;
+    }
+    let mut dep_file_by_name: HashMap<String, (String, u32)> = HashMap::new();
+    for cr in info.res.crates.iter() {
+        if cr.name == c.name {
+            continue;
+        }
+        if let Some(pre) = crate::navih::preloaded_crate(cr.name.as_str()) {
+            let mut fi = 0;
+            while fi < pre.file_headers.len() {
+                dep_file_by_name.insert(
+                    pre.file_headers[fi].name.clone(),
+                    (cr.name.clone(), fi as u32),
+                );
+                fi += 1;
+            }
+        } else {
+            let mut dp: Vec<String> = Vec::with_capacity(cr.sources.len());
+            for (p, _) in cr.sources.iter() {
+                dp.push(p.clone());
+            }
+            dp.sort();
+            let mut fi = 0;
+            while fi < dp.len() {
+                let sf = cr.sources[&dp[fi]];
+                dep_file_by_name.insert(sf.file.name.clone(), (cr.name.clone(), fi as u32));
+                fi += 1;
+            }
+        }
     }
     let mut def_counts: HashMap<String, u32> = HashMap::new();
     let mut def_loc: HashMap<u32, (String, u32)> = HashMap::with_capacity(info.res.defs.len());
@@ -722,8 +854,13 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         dep_crates: Vec::new(),
         dep_idx: HashMap::new(),
         file_by_name: &file_by_name,
+        dep_file_by_name,
         def_loc: &def_loc,
         mod_loc: &mod_loc,
+        id_map: if id_map.len() > 0 { Some(id_map) } else { None },
+        total_ids,
+        extra_closure_ids: HashMap::new(),
+        extra_closure_count: 0,
         synth_defs: Vec::new(),
         synth_idx: HashMap::new(),
         type_idx: HashMap::new(),
@@ -1056,6 +1193,10 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
     }
     let fns_blob = std::mem::replace(&mut w.body_enc, Enc::new());
 
+    // Lazy indexed blobs E & F: opaque hidden types and pre-mono MIR clusters.
+    let (hidden_idx, hidden_blob, mir_idx, mir_blob) =
+        crate::navih_mir::encode_mir(&mut w, info, &c_defs, kept_fns, prog);
+
     // Encode synth_defs into an offset-indexed blob so lazy hydration only
     // allocates synthetic defs referenced by touched items.
     let mut synth_enc = Enc::new();
@@ -1143,11 +1284,37 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
     out.u(fns_blob.b.len() as u32);
     out.b.extend_from_slice(fns_blob.b.as_slice());
 
+    out.u(w.extra_closure_count);
+
+    out.u(hidden_idx.len() as u32);
+    prev_idx = 0;
+    prev_off = 0;
+    for (idx, off) in hidden_idx.iter() {
+        out.u(*idx - prev_idx);
+        out.u(*off - prev_off);
+        prev_idx = *idx;
+        prev_off = *off;
+    }
+    out.u(hidden_blob.b.len() as u32);
+    out.b.extend_from_slice(hidden_blob.b.as_slice());
+
+    out.u(mir_idx.len() as u32);
+    prev_idx = 0;
+    prev_off = 0;
+    for (idx, off) in mir_idx.iter() {
+        out.u(*idx - prev_idx);
+        out.u(*off - prev_off);
+        prev_idx = *idx;
+        prev_off = *off;
+    }
+    out.u(mir_blob.b.len() as u32);
+    out.b.extend_from_slice(mir_blob.b.as_slice());
+
     out.b.extend_from_slice(eager_body.b.as_slice());
     out.b
 }
 
-fn bsearch_idx(idx: &Vec<(u32, u32, u32)>, key: u32) -> Option<u32> {
+pub fn bsearch_idx(idx: &Vec<(u32, u32, u32)>, key: u32) -> Option<u32> {
     let mut lo: usize = 0;
     let mut hi: usize = idx.len();
     while lo < hi {
@@ -1168,10 +1335,13 @@ fn bsearch_idx(idx: &Vec<(u32, u32, u32)>, key: u32) -> Option<u32> {
 /// On-demand decoder for a preloaded crate's synthetic defs, interned `Type`
 /// DAG, `Generics`, `AdtInfo`s, `ImplInfo`s, and `FnSig`s.
 pub struct LazyTypes {
-    d: Dec,
+    pub d: Dec,
     ctx: Mut<Ctx>,
     cr: Mut<Crate>,
+    pre: Mut<Preloaded>,
     dep_crates: Vec<Mut<Crate>>,
+    dep_pre: Vec<Option<Mut<Preloaded>>>,
+    extra_closure_base: u32,
     file_headers: Vec<Ref<File>>,
     local_defs: Vec<Mut<Def>>,
     local_mods: Vec<Mut<Module>>,
@@ -1192,15 +1362,20 @@ pub struct LazyTypes {
     impls_idx: Vec<(u32, u32, u32)>,
     fns_base: usize,
     fns_idx: Vec<(u32, u32, u32)>,
+    pub hidden_base: usize,
+    pub hidden_idx: Vec<(u32, u32, u32)>,
+    pub mir_base: usize,
+    pub mir_idx: Vec<(u32, u32, u32)>,
     trait_impl_groups: HashMap<u32, Vec<u32>>,
     inherent_impl_groups: HashMap<u64, Vec<u32>>,
     decoded_gens: HashMap<u32, Mut<Generics>>,
     decoded_adts: HashMap<u32, Mut<AdtInfo>>,
     decoded_impls: HashMap<u32, Mut<ImplInfo>>,
     decoded_fns: HashMap<u32, Mut<FnSig>>,
+    pub decoded_hidden: HashMap<u32, bool>,
     decoded_trait_impls: HashMap<u32, Vec<Mut<ImplInfo>>>,
     decoded_inherent: HashMap<u64, Vec<Mut<ImplInfo>>>,
-    lock: Ref<Mutex<()>>,
+    pub lock: Ref<Mutex<()>>,
 }
 
 impl LazyTypes {
@@ -1249,6 +1424,73 @@ impl LazyTypes {
         );
         self.synth_cache[si] = Some(sd);
         Some(sd)
+    }
+
+    pub fn def_ref_pub(&mut self) -> Option<Mut<Def>> {
+        self.def_ref()
+    }
+
+    pub fn ty_pub(&mut self) -> Ref<Type> {
+        self.ty()
+    }
+
+    pub fn ty_by_idx_pub(&mut self, idx: u32) -> Ref<Type> {
+        self.get_type(idx as usize)
+    }
+
+    pub fn mir_file_ref_pub(&mut self) -> Option<Ref<File>> {
+        match self.d.u() {
+            0 => None,
+            1 => {
+                let fi = self.d.u() as usize;
+                crate::navih::file_with_lines(self.pre, fi)
+            }
+            2 => {
+                let ci = self.d.u() as usize;
+                let fi = self.d.u() as usize;
+                if ci > 0 && ci <= self.dep_pre.len() {
+                    if let Some(dp) = self.dep_pre[ci - 1] {
+                        return crate::navih::file_with_lines(dp, fi);
+                    }
+                }
+                None
+            }
+            3 => {
+                let name = self.d.s();
+                Some(File::with_lines(name.as_str(), Vec::from([0])))
+            }
+            _ => {
+                self.d.bad = true;
+                None
+            }
+        }
+    }
+
+    pub fn resolve_closure_id_pub(&self, owner_def: Option<Mut<Def>>, rel_id: u32) -> u32 {
+        let same_crate = match owner_def {
+            Some(d) => d.krate.name == self.cr.name,
+            None => true,
+        };
+        if same_crate {
+            if rel_id < self.pre.total_ids {
+                return self.pre.base_id + rel_id;
+            }
+            return self.extra_closure_base + (rel_id - self.pre.total_ids);
+        }
+        let d = owner_def.unwrap();
+        if let Some(dp) = crate::navih::preloaded_crate(d.krate.name.as_str()) {
+            return dp.base_id + rel_id;
+        }
+        rel_id
+    }
+
+    pub fn load_fn_locked_pub(
+        &mut self,
+        col: Mut<Collector>,
+        d: Mut<Def>,
+        shared: bool,
+    ) -> Option<Mut<FnSig>> {
+        self.load_fn_locked(col, d, shared)
     }
 
     fn def_ref(&mut self) -> Option<Mut<Def>> {
@@ -1653,12 +1895,15 @@ impl LazyTypes {
                                 args
                             };
                             ctx.fn_item(d, sig, gargs, st)
-                        } else if int == 2 {
-                            ctx.async_block(d, len as u32, index, sig, args)
-                        } else if int >= 3 && int <= 5 {
-                            ctx.async_closure(d, len as u32, index, sig, args, is_mut, int)
                         } else {
-                            ctx.closure(d, len as u32, index, sig, args, is_mut, int == 1)
+                            let cid = self.resolve_closure_id_pub(Some(d), len as u32);
+                            if int == 2 {
+                                ctx.async_block(d, cid, index, sig, args)
+                            } else if int >= 3 && int <= 7 {
+                                ctx.async_closure(d, cid, index, sig, args, is_mut, int)
+                            } else {
+                                ctx.closure(d, cid, index, sig, args, is_mut, int == 1)
+                            }
                         }
                     }
                     None => {
@@ -2313,8 +2558,27 @@ pub fn hydrate(
         Some(v) => v,
         None => return false,
     };
+    let extra_closure_count = d.u();
+    let extra_closure_base = if extra_closure_count > 0 {
+        crate::syntax::ast::reserve_ids(extra_closure_count)
+    } else {
+        0
+    };
+    let (hidden_idx, hidden_base) = match read_indexed_blob(&mut d, &local_defs) {
+        Some(v) => v,
+        None => return false,
+    };
+    let (mir_idx, mir_base) = match read_indexed_blob(&mut d, &local_defs) {
+        Some(v) => v,
+        None => return false,
+    };
     if d.bad {
         return false;
+    }
+
+    let mut dep_pre: Vec<Option<Mut<Preloaded>>> = Vec::with_capacity(dep_crates.len());
+    for dc in dep_crates.iter() {
+        dep_pre.push(crate::navih::preloaded_crate(dc.name.as_str()));
     }
 
     let mut synth_cache: Vec<Option<Mut<Def>>> = Vec::with_capacity(nsynth);
@@ -2334,7 +2598,10 @@ pub fn hydrate(
         d,
         ctx: col.ctx(),
         cr,
+        pre,
         dep_crates,
+        dep_pre,
+        extra_closure_base,
         file_headers: pre.file_headers.clone(),
         local_defs,
         local_mods,
@@ -2355,12 +2622,17 @@ pub fn hydrate(
         impls_idx,
         fns_base,
         fns_idx,
+        hidden_base,
+        hidden_idx,
+        mir_base,
+        mir_idx,
         trait_impl_groups: HashMap::new(),
         inherent_impl_groups: HashMap::new(),
         decoded_gens: HashMap::new(),
         decoded_adts: HashMap::new(),
         decoded_impls: HashMap::new(),
         decoded_fns: HashMap::new(),
+        decoded_hidden: HashMap::new(),
         decoded_trait_impls: HashMap::new(),
         decoded_inherent: HashMap::new(),
         lock: alloc(Mutex::new(())),

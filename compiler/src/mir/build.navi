@@ -110,6 +110,19 @@ pub fn build_program(
     ext: Option<Mut<Ext>>,
     library: bool,
 ) -> Mut<Program> {
+    let (p, all) = build_before_mono(info, roots, ext, library);
+    finish_mono(p, all)
+}
+
+/// Builds and simplifies MIR up to (but before) monomorphization, so a
+/// library build can snapshot clean pre-mono MIR into `.navih` before
+/// `finish_mono` mutates concrete functions in place.
+pub fn build_before_mono(
+    info: Mut<Info>,
+    roots: Option<Vec<Mut<Def>>>,
+    ext: Option<Mut<Ext>>,
+    library: bool,
+) -> (Mut<Program>, Vec<Mut<Func>>) {
     let _ = library;
     let mut p = new_program(info, ext);
     p.lower_own = true;
@@ -124,7 +137,7 @@ pub fn build_program(
             }
         }
     }
-    build_rest(p, defs)
+    build_simplify(p, defs)
 }
 
 /// A program to build bodies into.
@@ -179,8 +192,9 @@ fn own_entry(p: Mut<Program>, main: Mut<Def>, mf: Mut<Func>) -> Option<Mut<Func>
     Some(f)
 }
 
-// build_program after its bodies are built: cleaned up and monomorphized.
-fn build_rest(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
+// build_program after its bodies are built: cleaned up, before
+// monomorphization.
+fn build_simplify(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> (Mut<Program>, Vec<Mut<Func>>) {
     crate::driver::phase("mir: build");
     let mut all: Vec<Mut<Func>> = Vec::new();
     for d in defs.iter() {
@@ -238,6 +252,11 @@ fn build_rest(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
     });
     crate::driver::phase("mir: simplify");
     mircheck(&all, "build");
+    (p, all)
+}
+
+/// Completes `build_before_mono` with monomorphization and optional MIR dump.
+pub fn finish_mono(mut p: Mut<Program>, all: Vec<Mut<Func>>) -> Mut<Program> {
     let mut conc: Vec<Mut<Func>> = Vec::new();
     for f in all.iter() {
         if !crate::mir::mono::is_generic(p, *f) {
@@ -476,46 +495,60 @@ impl Program {
                 }
             }
             work = Vec::new();
-            for d in level.iter() {
-                resolve::ensure_loaded(self.info.res, *d);
-                if let Some(p) = d.parent {
-                    resolve::ensure_loaded(self.info.res, p);
-                }
-            }
-            if par {
-                self.info.check_lazily(&level);
-            }
-            let mut prebuilt: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
-            for d in level.iter() {
-                prebuilt.push(self.info.checked_mir.remove(&d.id));
-            }
             let mut built: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
-            for _ in level.iter() {
-                built.push(None);
-            }
-            let mut ctx = self.info.ctx;
-            if par {
-                ctx.enter_threads();
-            }
-            let me = Mut::from_mut(self);
-            crate::util::par_for(level.len(), 4, |i| {
-                let mut w = me.r().worker();
-                match prebuilt[i].take() {
-                    Some((f, cs)) => {
-                        finish_checked(w, f, &cs);
-                        built[i] = Some((f, cs));
-                    }
-                    None => match w.build(level[i]) {
-                        Some(f) => {
-                            let cs = std::mem::replace(&mut w.closures, Vec::new());
-                            built[i] = Some((f, cs));
-                        }
-                        None => {}
-                    },
+            let mut ast_idxs: Vec<usize> = Vec::new();
+            let mut ast_defs: Vec<Mut<Def>> = Vec::new();
+            let mut li = 0;
+            while li < level.len() {
+                let d = level[li];
+                if let Some(pair) = crate::navih_mir::decode_fn(self.info, d) {
+                    built.push(Some(pair));
+                } else {
+                    built.push(None);
+                    ast_idxs.push(li);
+                    ast_defs.push(d);
                 }
-            });
-            if par {
-                ctx.leave_threads();
+                li += 1;
+            }
+            if ast_defs.len() > 0 {
+                for d in ast_defs.iter() {
+                    resolve::ensure_loaded(self.info.res, *d);
+                    if let Some(p) = d.parent {
+                        resolve::ensure_loaded(self.info.res, p);
+                    }
+                }
+                if par {
+                    self.info.check_lazily(&ast_defs);
+                }
+                let mut prebuilt: Vec<Option<(Mut<Func>, Vec<Mut<Func>>)>> = Vec::new();
+                for d in ast_defs.iter() {
+                    prebuilt.push(self.info.checked_mir.remove(&d.id));
+                }
+                let mut ctx = self.info.ctx;
+                if par {
+                    ctx.enter_threads();
+                }
+                let me = Mut::from_mut(self);
+                crate::util::par_for(ast_defs.len(), 4, |j| {
+                    let mut w = me.r().worker();
+                    let idx = ast_idxs[j];
+                    match prebuilt[j].take() {
+                        Some((f, cs)) => {
+                            finish_checked(w, f, &cs);
+                            built[idx] = Some((f, cs));
+                        }
+                        None => match w.build(ast_defs[j]) {
+                            Some(f) => {
+                                let cs = std::mem::replace(&mut w.closures, Vec::new());
+                                built[idx] = Some((f, cs));
+                            }
+                            None => {}
+                        },
+                    }
+                });
+                if par {
+                    ctx.leave_threads();
+                }
             }
             let mut i = 0;
             while i < level.len() {
@@ -755,6 +788,13 @@ impl Program {
         if !self.is_external(def) || !body_kept(def) {
             return None;
         }
+        if let Some((t, cs)) = crate::navih_mir::decode_fn(self.info, def) {
+            if cs.len() > 0 {
+                return None;
+            }
+            self.templates.insert(def.id, t);
+            return Some(t);
+        }
         let mut w = self.worker();
         let t = w.build(def)?;
         if w.closures.len() > 0 {
@@ -781,20 +821,47 @@ impl Program {
                 && crate::mir::inline::inline_hint(def)
                 && body_kept(def)
             {
-                let mut w = self.worker();
-                if let Some(t) = w.build(def) {
-                    if w.closures.len() == 0 {
-                        if !crate::dflags::on("noinline") {
-                            crate::mir::simplify::simplify(t);
-                        }
+                if let Some((t, cs)) = crate::navih_mir::decode_fn(self.info, def) {
+                    if cs.len() == 0 {
                         self.templates.insert(def.id, t);
                         if let Some(late) = &mut self.late {
                             late.push(t);
                         }
                     }
+                } else {
+                    let mut w = self.worker();
+                    if let Some(t) = w.build(def) {
+                        if w.closures.len() == 0 {
+                            if !crate::dflags::on("noinline") {
+                                crate::mir::simplify::simplify(t);
+                            }
+                            self.templates.insert(def.id, t);
+                            if let Some(late) = &mut self.late {
+                                late.push(t);
+                            }
+                        }
+                    }
                 }
             }
             return Some(self.stub(def));
+        }
+        if let Some((f, cs)) = crate::navih_mir::decode_fn(self.info, def) {
+            if self.optimized {
+                self.late_built.push(f.name.clone());
+            }
+            for c in cs.iter() {
+                self.closures.push(*c);
+            }
+            self.funcs.insert(def.id, f);
+            if self.late.is_some() && !crate::mir::mono::is_generic(Mut::from_mut(self), f) {
+                if let Some(late) = &mut self.late {
+                    late.push(f);
+                    for c in cs.iter() {
+                        late.push(*c);
+                    }
+                }
+            }
+            return Some(f);
         }
         let mut w = self.worker();
         let f = match self.info.checked_mir.remove(&def.id) {
