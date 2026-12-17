@@ -169,14 +169,16 @@ impl Info {
             return None;
         }
         let ident = sig.opaques[t.index as usize];
-        if !self.hidden.contains_key(&ident.id) {
-            crate::navih_mir::load_hidden(Mut::from_mut(self), d);
+        let mut h_opt = self.hidden.get(&ident.id).map(|x| *x);
+        if h_opt.is_none() {
+            h_opt = crate::navih_mir::load_hidden(Mut::from_mut(self), d, ident.id);
         }
-        if !self.hidden.contains_key(&ident.id) && self.lazy_std {
+        if h_opt.is_none() && self.lazy_std {
             self.body(d);
+            h_opt = self.hidden.get(&ident.id).map(|x| *x);
         }
-        let h = match self.hidden.get(&ident.id) {
-            Some(h) => *h,
+        let h = match h_opt {
+            Some(h) => h,
             None => return None,
         };
         if same(ident, t) {
@@ -246,14 +248,16 @@ impl Info {
                 return None;
             }
             let ident = sig.opaques[0];
-            if !self.hidden.contains_key(&ident.id) {
-                crate::navih_mir::load_hidden(Mut::from_mut(self), m);
+            let mut h_opt = self.hidden.get(&ident.id).map(|x| *x);
+            if h_opt.is_none() {
+                h_opt = crate::navih_mir::load_hidden(Mut::from_mut(self), m, ident.id);
             }
-            if !self.hidden.contains_key(&ident.id) && self.lazy_std {
+            if h_opt.is_none() && self.lazy_std {
                 self.body(m);
+                h_opt = self.hidden.get(&ident.id).map(|x| *x);
             }
-            let h = match self.hidden.get(&ident.id) {
-                Some(h) => *h,
+            let h = match h_opt {
+                Some(h) => h,
                 None => return None,
             };
             let all = self.generics_of(m).all();

@@ -45,6 +45,9 @@ struct OutReloc {
 
 pub(crate) struct FuncOut {
     sym: String,
+    rsym: String,
+    sym_id: i64,
+    rsym_id: i64,
     /// Whether sym is global (an entry point).
     global: bool,
     /// The prologue's offset in code (-1: none; see Code::frame).
@@ -92,25 +95,39 @@ pub(crate) const RUNTIME_SYMS: [&str; 6] = [
 // The functions a worker takes at a time.
 pub(crate) const CHUNK: usize = 4;
 
-// Lowers jobs, CHUNK at a time, until none is left.
+// Lowers jobs until none is left: the largest split jobs one at a time
+// (so the biggest functions never pile onto one worker), then CHUNK at a time.
 pub(crate) fn run_jobs(
     mut w: Mut<Gen>,
     jobs: Ref<Vec<Job>>,
     order: Ref<Vec<usize>>,
-    next: Arc<AtomicUsize>,
+    split: usize,
+    next_big: Arc<AtomicUsize>,
+    next_small: Arc<AtomicUsize>,
     tx: Sender<Vec<(usize, Mut<FuncOut>)>>,
 ) {
     loop {
-        let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+        let bi = next_big.fetch_add(1, Ordering::Relaxed);
+        if bi < split {
+            let j = order[bi];
+            let job = &jobs[j];
+            let fo = w.gen_func(job.grp, job.f, job.sym.clone());
+            let mut one: Vec<(usize, Mut<FuncOut>)> = Vec::with_capacity(1);
+            one.push((j, fo));
+            let _ = tx.send(one);
+            continue;
+        }
+        let start = next_small.fetch_add(CHUNK, Ordering::Relaxed);
         if start >= jobs.len() {
             return;
         }
         let mut k = start;
-        let mut done: Vec<(usize, Mut<FuncOut>)> = Vec::new();
+        let mut done: Vec<(usize, Mut<FuncOut>)> = Vec::with_capacity(CHUNK);
         while k < start + CHUNK && k < jobs.len() {
             let j = order[k];
             let job = &jobs[j];
-            done.push((j, w.gen_func(job.grp, job.f, job.sym.clone())));
+            let fo = w.gen_func(job.grp, job.f, job.sym.clone());
+            done.push((j, fo));
             k += 1;
         }
         let _ = tx.send(done);
@@ -184,20 +201,22 @@ impl Gen {
     pub(crate) fn number_symbols(&mut self, jobs: &Vec<Job>) {
         let p = self.p;
         for grp in p.groups.iter() {
-            self.o.id(grp.sym.as_str());
-        }
-        for j in jobs.iter() {
-            self.o.id(j.sym.as_str());
+            self.o.id_s(&grp.sym);
+            self.o.id_s(&grp.rsym);
         }
         for v in p.vtable_list.iter() {
-            self.o.id(v.sym.as_str());
+            self.o.id_s(&v.sym);
+        }
+        for d in p.desc_list.iter() {
+            self.o.id_s(&d.sym);
         }
         for (_, sym) in self.statics.iter() {
-            self.o.id(sym.as_str());
+            self.o.id_s(sym);
         }
         for sym in RUNTIME_SYMS.iter() {
             self.o.id(*sym);
         }
+        let _ = jobs;
     }
 
     /// Lowers the jobs on as many threads as can run at once
@@ -216,13 +235,21 @@ impl Gen {
         if nw > jobs.len() / CHUNK {
             nw = jobs.len() / CHUNK;
         }
-        let next = Arc::new(AtomicUsize::new(0));
+        let split = if nw * 4 < jobs.len() {
+            nw * 4
+        } else {
+            jobs.len()
+        };
+        let next_big = Arc::new(AtomicUsize::new(0));
+        let next_small = Arc::new(AtomicUsize::new(split));
         let order = job_order(jobs);
         // Functions are placed in the order they are taken, each as soon as
         // it is done (while the workers lower the rest).
-        let ids = self.o.ids.clone();
+        let ids = crate::arena::alloc(self.o.ids.clone());
         let (tx, rx) = channel::<Vec<(usize, Mut<FuncOut>)>>();
         let mut hs = Vec::new();
+        p.info.flush_lazy();
+        let lay_snap = crate::arena::alloc(self.p.lay.snapshot_cache());
         if nw > 1 {
             p.info.ctx.enter_threads();
         }
@@ -230,14 +257,24 @@ impl Gen {
         let order_ref = Ref::from_ref(&order);
         let mut k = 0;
         while k < nw || k == 0 {
-            let w = self.worker_gen(new_m(), ids.clone());
+            let mut w = self.worker_gen(new_m(), ids);
+            w.base_lays = Some(lay_snap);
             if nw <= 1 {
-                run_jobs(w, jobs_ref, order_ref, next.clone(), tx.clone());
+                run_jobs(
+                    w,
+                    jobs_ref,
+                    order_ref,
+                    split,
+                    next_big.clone(),
+                    next_small.clone(),
+                    tx.clone(),
+                );
             } else {
-                let next_c = next.clone();
+                let nb_c = next_big.clone();
+                let ns_c = next_small.clone();
                 let tx_c = tx.clone();
                 hs.push(thread::spawn(move || {
-                    run_jobs(w, jobs_ref, order_ref, next_c, tx_c);
+                    run_jobs(w, jobs_ref, order_ref, split, nb_c, ns_c, tx_c);
                 }));
             }
             k += 1;
@@ -262,6 +299,7 @@ impl Gen {
         }
         if nw > 1 {
             p.info.ctx.leave_threads();
+            p.info.flush_lazy();
         }
     }
 
@@ -270,7 +308,7 @@ impl Gen {
     pub(crate) fn worker_gen(
         &mut self,
         m: Mut<Box<dyn Machine>>,
-        ids: HashMap<String, u32>,
+        ids: Ref<HashMap<String, u32>>,
     ) -> Mut<Gen> {
         let mut w = new_gen(
             self.p,
@@ -283,11 +321,29 @@ impl Gen {
         // Its own layouts (the type context and the type checker's queries
         // are safe to share while ctx.shared() is set).
         w.lay = layout::new_computer(self.p.info);
-        w.statics = self.statics.clone();
+        w.statics = self.statics;
         // The symbol numbers before any function is placed (the main
         // thread numbers more while the workers run).
-        w.main_ids = ids;
+        w.main_ids = Some(ids);
         w
+    }
+
+    fn obj_file_id(&mut self, f: Ref<File>) -> u32 {
+        if let Some((lf, id)) = self.last_file_id {
+            if lf.is_same(f) {
+                return id;
+            }
+        }
+        let id = match self.file_obj_ids.get(&f.name) {
+            Some(i) => *i,
+            None => {
+                let i = self.o.file_id(&crate::util::display_path(f.name.as_str()));
+                self.file_obj_ids.insert(f.name.clone(), i);
+                i
+            }
+        };
+        self.last_file_id = Some((f, id));
+        id
     }
 
     /// Places a function in the text section: a worker's in the order of
@@ -328,12 +384,30 @@ impl Gen {
             locs.push(id);
         }
         self.declare(&out.undef, &out.libs);
-        let off = self
-            .o
-            .define(out.sym.as_str(), obj::TEXT, self.ti.func_align, out.global);
-        let rsym = format!("{}.r", out.sym);
-        self.o
-            .define_at(rsym.as_str(), obj::TEXT, off + out.reg_off as u64, false);
+        let sym_id = if out.sym_id >= 0 {
+            out.sym_id as u32
+        } else {
+            self.o.id_s(&out.sym)
+        };
+        let off = self.o.define_id(
+            out.sym.clone(),
+            sym_id,
+            obj::TEXT,
+            self.ti.func_align,
+            out.global,
+        );
+        let rsym_id = if out.rsym_id >= 0 {
+            out.rsym_id as u32
+        } else {
+            self.o.id_s(&out.rsym)
+        };
+        self.o.define_at_id(
+            out.rsym.clone(),
+            rsym_id,
+            obj::TEXT,
+            off + out.reg_off as u64,
+            false,
+        );
         if out.c_off >= 0 {
             let csym = format!("{}.c", out.sym);
             self.o
@@ -362,7 +436,7 @@ impl Gen {
                 inl.push(obj::InlNode {
                     name: name.clone(),
                     parent: *parent,
-                    file: self.o.file_id(&crate::util::display_path(f.name.as_str())),
+                    file: self.obj_file_id(*f),
                     line: *line,
                 });
             }
@@ -373,7 +447,7 @@ impl Gen {
                 inl,
             });
             for (o, f, line, n) in out.lines.iter() {
-                let fi = self.o.file_id(&crate::util::display_path(f.name.as_str()));
+                let fi = self.obj_file_id(*f);
                 self.o.lines.push(obj::Line {
                     off: off + *o,
                     file: fi,
@@ -421,8 +495,11 @@ impl Gen {
                 });
                 continue;
             }
-            let id = match self.main_ids.get(&r.sym) {
-                Some(i) => *i as i64,
+            let id = match self.main_ids {
+                Some(m) => match m.get(&r.sym) {
+                    Some(i) => *i as i64,
+                    None => -1,
+                },
                 None => -1,
             };
             relocs.push(OutReloc {
@@ -439,8 +516,26 @@ impl Gen {
         self.cur_reg_off = 0;
         let c_off = self.cur_c_off;
         self.cur_c_off = -1;
+        let sym_s = sym.to_string();
+        let rsym_s = format!("{}.r", sym);
+        let (sym_id, rsym_id) = match self.main_ids {
+            Some(m) => (
+                match m.get(&sym_s) {
+                    Some(i) => *i as i64,
+                    None => -1,
+                },
+                match m.get(&rsym_s) {
+                    Some(i) => *i as i64,
+                    None => -1,
+                },
+            ),
+            None => (-1, -1),
+        };
         let mut out = alloc_mut(FuncOut {
-            sym: sym.to_string(),
+            sym: sym_s,
+            rsym: rsym_s,
+            sym_id,
+            rsym_id,
             global,
             frame: c.frame,
             reg_off,

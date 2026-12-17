@@ -63,21 +63,30 @@ fn of(kind: u8, t0: Ty, t1: Ty) -> Class {
 /// 128-bit integers two, other types of a size in memory.
 pub fn class(fg: &mut FnGen, t: Ref<Type>) -> Class {
     match t.kind {
-        types::K_NEVER => of(C_NONE, ssa::T_VOID, ssa::T_VOID),
+        types::K_NEVER => return of(C_NONE, ssa::T_VOID, ssa::T_VOID),
         types::K_INT => {
             let s = layout::int_size(t.int);
             if s == 16 {
                 return of(C_TWO, ssa::T_I64, ssa::T_I64);
             }
-            of(C_ONE, int_ty(s), ssa::T_VOID)
+            return of(C_ONE, int_ty(s), ssa::T_VOID);
         }
-        types::K_BOOL => of(C_ONE, ssa::T_BOOL, ssa::T_VOID),
-        types::K_CHAR => of(C_ONE, ssa::T_I32, ssa::T_VOID),
-        types::K_FLOAT => of(
-            C_ONE,
-            if t.f64 { ssa::T_F64 } else { ssa::T_F32 },
-            ssa::T_VOID,
-        ),
+        types::K_BOOL => return of(C_ONE, ssa::T_BOOL, ssa::T_VOID),
+        types::K_CHAR => return of(C_ONE, ssa::T_I32, ssa::T_VOID),
+        types::K_FLOAT => {
+            return of(
+                C_ONE,
+                if t.f64 { ssa::T_F64 } else { ssa::T_F32 },
+                ssa::T_VOID,
+            );
+        }
+        types::K_FN => return of(C_ONE, ssa::T_I64, ssa::T_VOID),
+        _ => {}
+    }
+    if let Some(c) = fg.g.classes.get(&t.id) {
+        return c.clone();
+    }
+    let res = match t.kind {
         types::K_REF | types::K_PTR => {
             let el = fg.reveal(t.el());
             if layout::is_fat(el) {
@@ -95,7 +104,6 @@ pub fn class(fg: &mut FnGen, t: Ref<Type>) -> Class {
             }
             class(fg, t.el())
         }
-        types::K_FN => of(C_ONE, ssa::T_I64, ssa::T_VOID),
         _ => {
             if fg.size(t) == 0 {
                 of(C_NONE, ssa::T_VOID, ssa::T_VOID)
@@ -103,7 +111,9 @@ pub fn class(fg: &mut FnGen, t: Ref<Type>) -> Class {
                 of(C_MEM, ssa::T_VOID, ssa::T_VOID)
             }
         }
-    }
+    };
+    fg.g.classes.insert(t.id, res.clone());
+    res
 }
 
 /// The SSA integer type of size bytes.

@@ -823,67 +823,151 @@ impl FnGen {
             Some(i) => i.grp().sym.clone(),
             None => return,
         };
+        let mut used: Vec<bool> = Vec::with_capacity(mf.unwinds.len());
         let mut ui = 0;
         while ui < mf.unwinds.len() {
+            used.push(false);
+            ui += 1;
+        }
+        let mut any_used = false;
+        for (_, u) in self.unw_of.iter() {
+            if *u >= 0 && (*u as usize) < used.len() {
+                used[*u as usize] = true;
+                any_used = true;
+            }
+        }
+        if !any_used {
+            ui = 0;
+            while ui < mf.unwinds.len() {
+                self.unw_pads.push(-1);
+                ui += 1;
+            }
+            return;
+        }
+        // Suffix-sharing trie for landing pads: every pad ends with the same
+        // resume tail (node 0), and pads sharing a drop suffix jump to the
+        // already-emitted suffix node instead of duplicating every drop call.
+        let resume_lbl = m.new_label();
+        m.bind(resume_lbl);
+        let resume_ep = m.entry_point() as i64;
+        m.set_tag(-1);
+        m.mov_imm(LOC, 0);
+        m.mov_imm(RET, 0);
+        m.mov_imm(CTX, 0);
+        m.call(&resume);
+        m.trap();
+        let mut node_lbl: Vec<Label> = Vec::new();
+        let mut node_ep: Vec<i64> = Vec::new();
+        node_lbl.push(resume_lbl);
+        node_ep.push(resume_ep);
+        let mut edges: std::collections::HashMap<(u32, i64, bool, i64, i64, u32), u32> =
+            std::collections::HashMap::new();
+        let mut glue_cache: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut glue_syms: Vec<String> = Vec::new();
+        let mut deref_field_cache: std::collections::HashMap<(usize, usize), (i64, i64)> =
+            std::collections::HashMap::new();
+        ui = 0;
+        while ui < mf.unwinds.len() {
             let u = mf.unwinds[ui];
-            if !self.unw_of.values().any(|x| *x == ui as i64) {
+            if !used[ui] {
                 self.unw_pads.push(-1);
                 ui += 1;
                 continue;
             }
-            let l = m.new_label();
-            m.bind(l);
-            self.unw_pads.push(m.entry_point() as i64);
-            m.set_tag(-1);
-            for d in u.drops.iter() {
-                let skip = m.new_label();
-                if let Some(fl) = d.flag {
-                    m.load(1, V1, FP, self.loff[fl]);
-                    m.branch_zero(V1, skip);
-                }
-                let off = self.place_off(&d.place);
-                match d.place.proj.iter().position(|x| x.kind == mir::P_DEREF) {
-                    // (Through the pointer in the local, drop glue's, or in
-                    // a field of it, an async block's future in its Pin.)
-                    Some(k) => {
-                        let pre = mir::Place {
-                            local: d.place.local,
-                            proj: d.place.proj[..k].to_vec(),
-                        };
-                        let poff = self.place_off(&pre);
-                        m.load(8, V1, FP, poff);
-                        m.add_imm(V1, off);
+            let mut cur: u32 = 0;
+            let mut k = u.drops.len();
+            while k > 0 {
+                k -= 1;
+                let d = &u.drops[k];
+                let flag_local: i64 = match d.flag {
+                    Some(fl) => fl as i64,
+                    None => -1,
+                };
+                let (has_deref, poff, off) = if d.place.proj.len() == 0 {
+                    (false, 0, self.loff[d.place.local])
+                } else if d.place.proj.len() == 2
+                    && d.place.proj[0].kind == mir::P_DEREF
+                    && d.place.proj[1].kind == mir::P_FIELD
+                {
+                    let pk = (d.place.local, d.place.proj[1].field);
+                    match deref_field_cache.get(&pk) {
+                        Some((p0, o0)) => (true, *p0, *o0),
+                        None => {
+                            let (hd, p0, o0) = self.place_off_split(&d.place);
+                            deref_field_cache.insert(pk, (p0, o0));
+                            (hd, p0, o0)
+                        }
                     }
-                    None => m.addr_of(V1, FP, off),
+                } else {
+                    self.place_off_split(&d.place)
+                };
+                let c = d.glue.as_ref().unwrap().constant();
+                let sym_ix = match glue_cache.get(&c.id) {
+                    Some(ix) => *ix,
+                    None => {
+                        let tg = self.g.p.site_target(self.inst, c);
+                        let ix = glue_syms.len() as u32;
+                        glue_syms.push(tg.inst.unwrap().grp().sym.clone());
+                        glue_cache.insert(c.id, ix);
+                        ix
+                    }
+                };
+                let key = (cur, flag_local, has_deref, poff, off, sym_ix);
+                match edges.get(&key) {
+                    Some(nid) => {
+                        cur = *nid;
+                    }
+                    None => {
+                        let nid = node_lbl.len() as u32;
+                        let l = m.new_label();
+                        m.bind(l);
+                        let ep = m.entry_point() as i64;
+                        m.set_tag(-1);
+                        let skip = m.new_label();
+                        if flag_local >= 0 {
+                            m.load(1, V1, FP, self.loff[flag_local as usize]);
+                            m.branch_zero(V1, skip);
+                        }
+                        if has_deref {
+                            m.load(8, V1, FP, poff);
+                            m.add_imm(V1, off);
+                        } else {
+                            m.addr_of(V1, FP, off);
+                        }
+                        m.store(8, V1, SP, 0);
+                        m.mov_imm(LOC, 0);
+                        m.mov_imm(RET, 0);
+                        m.mov_imm(CTX, 0);
+                        m.call(&glue_syms[sym_ix as usize]);
+                        m.bind(skip);
+                        m.jump(node_lbl[cur as usize]);
+                        node_lbl.push(l);
+                        node_ep.push(ep);
+                        edges.insert(key, nid);
+                        cur = nid;
+                    }
                 }
-                m.store(8, V1, SP, 0);
-                m.mov_imm(LOC, 0);
-                m.mov_imm(RET, 0);
-                m.mov_imm(CTX, 0);
-                let tg = self
-                    .g
-                    .p
-                    .site_target(self.inst, d.glue.as_ref().unwrap().constant());
-                m.call(&tg.inst.unwrap().grp().sym);
-                m.bind(skip);
             }
-            m.mov_imm(LOC, 0);
-            m.mov_imm(RET, 0);
-            m.mov_imm(CTX, 0);
-            m.call(&resume);
-            m.trap();
+            self.unw_pads.push(node_ep[cur as usize]);
             ui += 1;
         }
     }
 
-    // The frame offset of place p (a local in the frame, its fields).
-    // (Through a dereference: the offset from the pointer, past the last.)
-    fn place_off(&mut self, p: &mir::Place) -> i64 {
+    // Computes (has_deref, poff, off) for place p in a single pass: poff is the
+    // offset before the first P_DEREF (when has_deref is true), and off is the
+    // offset past the last P_DEREF (or from FP when there is no P_DEREF).
+    fn place_off_split(&mut self, p: &mir::Place) -> (bool, i64, i64) {
         let mut off = self.loff[p.local];
         let mut t = self.ltypes[p.local];
         let mut variant: i64 = -1;
+        let mut has_deref = false;
+        let mut poff: i64 = 0;
         for pr in p.proj.iter() {
             if pr.kind == mir::P_DEREF {
+                if !has_deref {
+                    has_deref = true;
+                    poff = off;
+                }
                 off = 0;
                 t = self.conc(t.el());
                 continue;
@@ -909,7 +993,7 @@ impl FnGen {
             t = self.conc(t);
             variant = -1;
         }
-        off
+        (has_deref, poff, off)
     }
 }
 

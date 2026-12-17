@@ -116,7 +116,11 @@ pub struct Gen {
     /// Symbol numbers of locations (by key) and strings, given by merge.
     pub(crate) loc_ids: HashMap<String, u32>,
     pub(crate) str_ids: HashMap<Vec<u8>, u32>,
-    pub(crate) statics: HashMap<String, String>,
+    pub(crate) statics: Mut<HashMap<String, String>>,
+    /// Cached object file_id per File.name (avoids repeated display_path
+    /// allocation on every DWARF line row in merge).
+    pub(crate) file_obj_ids: HashMap<String, u32>,
+    pub(crate) last_file_id: Option<(Ref<File>, u32)>,
     pub(crate) errs: Vec<String>,
     /// The current function's line rows (code offset, file, position in
     /// it, inlined call) and file, recorded for DWARF and call stacks.
@@ -129,10 +133,17 @@ pub struct Gen {
     /// context (concrete types are interned), the layouts and the type
     /// checker's caches.
     pub(crate) lock: Ref<Mutex<()>>,
+    /// Shared read-only snapshot of plan layouts (zero-copy across workers).
+    pub(crate) base_lays: Option<Ref<HashMap<u32, Mut<Layout>>>>,
     /// The layouts this generator has used (read without the lock).
-    lays: HashMap<u32, Mut<Layout>>,
-    /// Field types by (type id, variant).
-    ftypes: HashMap<u64, Vec<Ref<Type>>>,
+    pub(crate) lays: HashMap<u32, Mut<Layout>>,
+    /// Field types by (type id, variant), arena-allocated to avoid cloning Vec
+    /// on every field access.
+    ftypes: HashMap<u64, Ref<Vec<Ref<Type>>>>,
+    /// Memoized ABI register classification per concrete type id.
+    pub(crate) classes: HashMap<u32, crate::backend::abi::Class>,
+    /// Memoized ssagen aggregate splittability per concrete type id.
+    pub(crate) agg_ok: HashMap<u32, bool>,
     pub(crate) loc_ty: Ref<Type>,
     /// The current function's strings, locations (named %S<k> and %L<k>
     /// by index), C symbols and their libraries, collected for its FuncOut:
@@ -143,8 +154,8 @@ pub struct Gen {
     pub(crate) floc_ix: HashMap<String, usize>,
     pub(crate) fundef: Vec<String>,
     pub(crate) flibs: Vec<(String, String)>,
-    /// The symbol numbers given before the workers started (read only).
-    pub(crate) main_ids: HashMap<String, u32>,
+    /// The symbol numbers given before the workers started (read only, shared).
+    pub(crate) main_ids: Option<Ref<HashMap<String, u32>>>,
 }
 
 pub(crate) fn round8(n: i64) -> i64 {
@@ -218,15 +229,20 @@ pub(crate) fn new_gen(
         file_mods: None,
         loc_ids: HashMap::new(),
         str_ids: HashMap::new(),
-        statics: HashMap::new(),
+        statics: alloc_mut(HashMap::new()),
+        file_obj_ids: HashMap::new(),
+        last_file_id: None,
         errs: Vec::new(),
         cur_lines: Vec::new(),
         cur_inl: Vec::new(),
         cur_file: None,
         cur_name: String::new(),
         lock,
+        base_lays: None,
         lays: HashMap::new(),
         ftypes: HashMap::new(),
+        classes: HashMap::new(),
+        agg_ok: HashMap::new(),
         loc_ty,
         fstrs: Vec::new(),
         fstr_ix: HashMap::new(),
@@ -234,7 +250,7 @@ pub(crate) fn new_gen(
         floc_ix: HashMap::new(),
         fundef: Vec::new(),
         flibs: Vec::new(),
-        main_ids: HashMap::new(),
+        main_ids: None,
         cur_frame: 0,
         cur_unw_pads: Vec::new(),
         ftab: Vec::new(),
@@ -404,30 +420,28 @@ impl Gen {
         }
     }
 
-    /// The layout of t (cached here; computed under the lock: the
-    /// workers share the plan's Computer and its caches).
+    /// The layout of t (each worker owns its own Computer, so no lock needed).
     pub fn lay_of(&mut self, t: Ref<Type>) -> Mut<Layout> {
         if let Some(l) = self.lays.get(&t.id) {
             return *l;
         }
-        let l = {
-            let _g = self.lock.lock().unwrap();
-            self.lay.of(t)
-        };
+        if let Some(base) = self.base_lays {
+            if let Some(l) = base.get(&t.id) {
+                return *l;
+            }
+        }
+        let l = self.lay.of(t);
         self.lays.insert(t.id, l);
         l
     }
 
-    pub fn field_types(&mut self, t: Ref<Type>, variant: i64) -> Vec<Ref<Type>> {
+    pub fn field_types(&mut self, t: Ref<Type>, variant: i64) -> Ref<Vec<Ref<Type>>> {
         let k = (t.id as u64) << 24 | (variant + 1) as u64;
         if let Some(r) = self.ftypes.get(&k) {
-            return r.clone();
+            return *r;
         }
-        let r = {
-            let _g = self.lock.lock().unwrap();
-            self.lay.field_types(t, variant)
-        };
-        self.ftypes.insert(k, r.clone());
+        let r = alloc(self.lay.field_types(t, variant));
+        self.ftypes.insert(k, r);
         r
     }
 

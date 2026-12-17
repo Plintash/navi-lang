@@ -167,6 +167,18 @@ impl Builder {
             a += 1;
         }
         self.finish_plain(self.blocks[0]);
+        let mut unw_by_block: Vec<i64> = Vec::new();
+        if mf.unwinds.len() > 0 {
+            unw_by_block.resize(mf.blocks.len(), -1);
+            let mut ui = 0;
+            while ui < mf.unwinds.len() {
+                let ub = mf.unwinds[ui].block;
+                if ub < unw_by_block.len() {
+                    unw_by_block[ub] = ui as i64;
+                }
+                ui += 1;
+            }
+        }
         let mut bi = 0;
         while bi < mf.blocks.len() {
             if self.fail.len() > 0 {
@@ -174,14 +186,20 @@ impl Builder {
             }
             self.start(self.blocks[bi]);
             let mb = mf.blocks[bi];
+            let block_unw = if unw_by_block.len() > 0 {
+                unw_by_block[bi]
+            } else {
+                -1
+            };
             let mut si = 0;
             while si < mb.stmts.len() {
                 // (Ownership semantics: a checked statement ending its
                 // block has the block's landing pad, its values the panic
                 // stubs' tags: D4.)
                 let ns = mb.stmts.len();
-                let stmt_unw = if si + 1 == ns && mir::stmt_panics(&mb.stmts[si]) {
-                    mf.unwinds.iter().position(|u| u.block == bi)
+                let stmt_unw = if block_unw >= 0 && si + 1 == ns && mir::stmt_panics(&mb.stmts[si])
+                {
+                    Some(block_unw as usize)
                 } else {
                     None
                 };
@@ -196,14 +214,7 @@ impl Builder {
                 }
                 si += 1;
             }
-            self.fg.cur_unw = -1;
-            let mut ui = 0;
-            while ui < mf.unwinds.len() {
-                if mf.unwinds[ui].block == bi {
-                    self.fg.cur_unw = ui as i64;
-                }
-                ui += 1;
-            }
+            self.fg.cur_unw = block_unw;
             self.term(&mb.term);
             self.fg.cur_unw = -1;
             bi += 1;
@@ -777,38 +788,55 @@ impl Builder {
         Some((false, out))
     }
 
+    fn agg_type_splittable(&mut self, t: Ref<Type>) -> bool {
+        if let Some(ok) = self.fg.g.agg_ok.get(&t.id) {
+            return *ok;
+        }
+        let mut ok = (t.kind == types::K_ADT || t.kind == types::K_TUPLE) && self.fg.size(t) > 0;
+        if ok {
+            match self.agg_fields(t) {
+                Some((_, vs)) => {
+                    for fs in vs.iter() {
+                        for ft in fs.iter() {
+                            let c = self.class(*ft);
+                            if c.kind != C_ONE && c.kind != C_TWO {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                None => ok = false,
+            }
+        }
+        self.fg.g.agg_ok.insert(t.id, ok);
+        ok
+    }
+
     /// Which aggregate locals are split: used only through their fields
     /// (r.f, (r as V).f), their variant (Discr, SetDiscr), whole assignments
     /// of aggregates and whole copies among split locals of their type.
     fn choose_aggs(&mut self) {
         let mf = self.mf;
         let n = mf.locals.len();
+        let mut unw_local: Vec<bool> = Vec::new();
+        unw_local.resize(n, false);
+        for u in mf.unwinds.iter() {
+            for d in u.drops.iter() {
+                unw_local[d.place.local] = true;
+            }
+        }
         let mut cand: Vec<bool> = Vec::new();
         let mut i = 0;
         while i < n {
             let t = self.fg.ltypes[i];
-            let mut ok = i > mf.nargs
+            let ok = i > mf.nargs
+                && !unw_local[i]
                 && (t.kind == types::K_ADT || t.kind == types::K_TUPLE)
-                && self.fg.size(t) > 0
-                && !mf
-                    .unwinds
-                    .iter()
-                    .any(|u| u.drops.iter().any(|d| d.place.local == i));
-            if ok {
-                match self.agg_fields(t) {
-                    Some((_, vs)) => {
-                        for fs in vs.iter() {
-                            for ft in fs.iter() {
-                                let c = self.class(*ft);
-                                if c.kind != C_ONE && c.kind != C_TWO {
-                                    ok = false;
-                                }
-                            }
-                        }
-                    }
-                    None => ok = false,
-                }
-            }
+                && self.agg_type_splittable(t);
             cand.push(ok);
             i += 1;
         }
@@ -2726,9 +2754,9 @@ fn copy_clone(t: Ref<Type>) -> bool {
         | types::K_BOOL
         | types::K_CHAR
         | types::K_PTR
-        | types::K_FN
-        | types::K_CLOSURE
-        | types::K_REF => return true,
+        | types::K_FN => return true,
+        types::K_CLOSURE => return t.is_self,
+        types::K_REF => return !t.is_mut,
         types::K_ARRAY => return copy_clone(t.el()),
         types::K_TUPLE => {
             for e in t.elems.iter() {

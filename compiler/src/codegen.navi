@@ -280,7 +280,7 @@ pub struct Plan {
     pub errors: Vec<String>,
     /// The std::rt::native functions the backend calls directly.
     pub runtime: HashMap<String, Mut<Inst>>,
-    groups_by_key: HashMap<String, Mut<Group>>,
+    groups_by_key: HashMap<u32, Mut<Group>>,
     native: Option<Mut<Module>>,
     /// The copies warming threads use (one per worker, kept for every level).
     copies: Vec<Mut<Plan>>,
@@ -295,6 +295,8 @@ pub struct Plan {
     evs: Vec<Ev>,
     /// The dyn conversion sites the instance has (while drafting).
     dyn_seen: HashMap<String, bool>,
+    /// The function constant ids already visited in the instance being drafted.
+    fn_seen: HashMap<u32, bool>,
     /// Instances created but not walked yet (see walk_pending).
     pending: Vec<Mut<Inst>>,
     /// Stable descriptions of types, for symbol names (crate::symbols).
@@ -322,12 +324,52 @@ enum Ev {
     Dyn(String, Ref<Type>, Ref<Type>),
 }
 
-fn args_key(ts: &Vec<Ref<Type>>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for t in ts.iter() {
-        parts.push(format!("{}", t.id));
+fn push_u32(out: &mut String, mut n: u32) {
+    if n == 0 {
+        out.push('0');
+        return;
     }
-    parts.join(",")
+    let mut buf = [0u8; 10];
+    let mut len = 0usize;
+    while n > 0 {
+        buf[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(buf[len] as char);
+    }
+}
+
+fn args_key(ts: &Vec<Ref<Type>>) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < ts.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_u32(&mut out, ts[i].id);
+        i += 1;
+    }
+    out
+}
+
+fn inst_key(fid: u32, ts: &Vec<Ref<Type>>, self_ty: Option<Ref<Type>>) -> String {
+    let mut out = String::with_capacity(16 + ts.len() * 6);
+    push_u32(&mut out, fid);
+    out.push('<');
+    let mut i = 0;
+    while i < ts.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_u32(&mut out, ts[i].id);
+        i += 1;
+    }
+    out.push('>');
+    push_u32(&mut out, opt_id(self_ty));
+    out
 }
 
 fn opt_id(t: Option<Ref<Type>>) -> u32 {
@@ -369,6 +411,7 @@ fn new_plan(mut prog: Mut<Program>) -> Mut<Plan> {
         bail: false,
         evs: Vec::new(),
         dyn_seen: HashMap::new(),
+        fn_seen: HashMap::new(),
         pending: Vec::new(),
         canon: crate::symbols::new_canon(),
         depth: 0,
@@ -582,7 +625,7 @@ impl Plan {
                 self_ty = None;
             }
         }
-        let key = format!("{}<{}>{}", f.id, args_key(&args), opt_id(self_ty));
+        let key = inst_key(f.id, &args, self_ty);
         if let Some(parent) = self.parent_insts {
             if let Some(i) = parent.get(&key) {
                 return *i;
@@ -626,8 +669,10 @@ impl Plan {
         if f.shim {
             inst.track_caller = true;
         }
-        // A draft: replay records it.
+        // A draft: cache per-worker for this level so repeated calls reuse the
+        // draft; replay records it into the main plan.
         if self.drafting {
+            self.insts.insert(key, inst);
             return inst;
         }
         self.insts.insert(key, inst);
@@ -640,6 +685,8 @@ impl Plan {
     /// fills the type checker's caches (concrete types, method resolution);
     /// then the instances are walked in order, finding those caches filled.
     fn walk_pending(&mut self) {
+        self.info.flush_lazy();
+        let nw = crate::util::max_workers();
         while self.pending.len() > 0 {
             let level = self.pending.clone();
             self.pending = Vec::new();
@@ -648,15 +695,25 @@ impl Plan {
                 evs.push(Vec::new());
             }
             self.info.ctx.enter_threads();
-            while self.copies.len() < crate::util::max_workers() {
+            while self.copies.len() < nw {
                 let c = self.warm_copy();
                 self.copies.push(c);
             }
             let copies = self.copies.clone();
-            crate::util::par_for_w(level.len(), 4, |k, i| {
+            for c in copies.iter() {
+                let mut w = *c;
+                w.insts.clear();
+            }
+            let chunk = if level.len() < 16 {
+                level.len()
+            } else {
+                std::cmp::max(4, level.len() / (nw * 2))
+            };
+            crate::util::par_for_w(level.len(), chunk, |k, i| {
                 let mut w = copies[k];
                 w.evs = Vec::new();
-                w.dyn_seen = HashMap::new();
+                w.dyn_seen.clear();
+                w.fn_seen.clear();
                 w.walk(level[i], level[i].func);
                 evs[i] = std::mem::take(&mut w.evs);
             });
@@ -702,6 +759,7 @@ impl Plan {
             bail: false,
             evs: Vec::new(),
             dyn_seen: HashMap::new(),
+            fn_seen: HashMap::new(),
             pending: Vec::new(),
             canon: crate::symbols::new_canon(),
             depth: 0,
@@ -716,10 +774,12 @@ impl Plan {
         let c = op.constant();
         match c.kind {
             mir::C_FN => {
-                let k = const_site(c);
-                if !inst.targets.contains_key(&k) {
-                    inst.sites.push(k.clone());
+                if self.fn_seen.contains_key(&c.id) {
+                    return;
                 }
+                self.fn_seen.insert(c.id, true);
+                let k = const_site(c);
+                inst.sites.push(k.clone());
                 self.bail = false;
                 let r = c.fn_ref.unwrap();
                 let t = self.resolve(inst, r);
@@ -1319,8 +1379,8 @@ impl Plan {
     // instance of its own (crate::mir::mono), so instances share code only
     // when they run the same function.
     fn add_to_group(&mut self, mut inst: Mut<Inst>) {
-        let key = format!("{}", inst.func.id);
-        let mut g = match self.groups_by_key.get(&key) {
+        let fid = inst.func.id;
+        let mut g = match self.groups_by_key.get(&fid) {
             Some(g) => *g,
             None => {
                 let name = match inst.def {
@@ -1343,7 +1403,7 @@ impl Plan {
                 };
                 let g = alloc_mut(Group {
                     external,
-                    key: key.clone(),
+                    key: format!("{}", fid),
                     rsym: format!("{}.r", sym),
                     csym: format!("{}.c", sym),
                     sym,
@@ -1351,7 +1411,7 @@ impl Plan {
                     insts: Vec::new(),
                     closure_syms: HashMap::new(),
                 });
-                self.groups_by_key.insert(key, g);
+                self.groups_by_key.insert(fid, g);
                 self.groups.push(g);
                 g
             }
@@ -1372,10 +1432,10 @@ impl Plan {
     // differ by their types: <str as Index>::index for each index type).
     fn canon_func(&mut self, inst: Mut<Inst>) -> String {
         match inst.def {
-            Some(d) => crate::symbols::def_id(d),
+            Some(d) => self.canon.def_id(d),
             None => {
                 let f = inst.func;
-                let mut b = format!("{}/{}(", crate::symbols::def_id_opt(f.owner), f.name);
+                let mut b = format!("{}/{}(", self.canon.def_id_opt(f.owner), f.name);
                 let mut i = 0;
                 while i <= f.nargs && i < f.locals.len() {
                     b.push_str(self.canon.ty(f.locals[i].ty).as_str());

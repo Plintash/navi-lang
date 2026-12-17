@@ -79,15 +79,33 @@ fn short(s: String) -> String {
 /// interned: one object, one id, per type).
 pub struct Canon {
     cache: HashMap<u32, String>,
+    defs: HashMap<u32, String>,
 }
 
 pub fn new_canon() -> Mut<Canon> {
     alloc_mut(Canon {
         cache: HashMap::new(),
+        defs: HashMap::new(),
     })
 }
 
 impl Canon {
+    /// Cached `def_id(d)` keyed by `d.id`.
+    pub fn def_id(&mut self, d: Mut<Def>) -> String {
+        if let Some(s) = self.defs.get(&d.id) {
+            return s.clone();
+        }
+        let s = def_id(d);
+        self.defs.insert(d.id, s.clone());
+        s
+    }
+
+    pub fn def_id_opt(&mut self, d: Option<Mut<Def>>) -> String {
+        match d {
+            Some(d) => self.def_id(d),
+            None => "-".to_string(),
+        }
+    }
     /// A stable description of t (two types get the same one iff they are
     /// the same type).
     pub fn ty(&mut self, t: Ref<Type>) -> String {
@@ -120,7 +138,7 @@ impl Canon {
         let mut b = String::new();
         b.push('T');
         match r.tdef {
-            Some(d) => b.push_str(def_id(d).as_str()),
+            Some(d) => b.push_str(self.def_id(d).as_str()),
             None => b.push('-'),
         }
         b.push('[');
@@ -172,7 +190,7 @@ impl Canon {
             }
             types::K_CLOSURE => {
                 b.push_str(if t.is_self { "fnitem" } else { "closure" });
-                b.push_str(def_id(t.d()).as_str());
+                b.push_str(self.def_id(t.d()).as_str());
                 // (A closure by where it is: expression ids differ between
                 // compilations.)
                 b.push_str(format!("#{}", if t.is_self { t.len } else { t.index as i64 }).as_str());
@@ -191,7 +209,7 @@ impl Canon {
             types::K_ADT | types::K_OPAQUE => {
                 b.push(if t.kind == types::K_ADT { 'A' } else { 'O' });
                 match t.def {
-                    Some(d) => b.push_str(def_id(d).as_str()),
+                    Some(d) => b.push_str(self.def_id(d).as_str()),
                     None => b.push('-'),
                 }
                 self.list(&mut b, &t.args);
@@ -206,7 +224,7 @@ impl Canon {
             types::K_PROJ => {
                 b.push_str("proj");
                 match t.def {
-                    Some(d) => b.push_str(def_id(d).as_str()),
+                    Some(d) => b.push_str(self.def_id(d).as_str()),
                     None => b.push('-'),
                 }
                 match t.trait_ref {
@@ -221,7 +239,7 @@ impl Canon {
                     b.push_str("self");
                 }
                 match t.def {
-                    Some(d) => b.push_str(def_id(d).as_str()),
+                    Some(d) => b.push_str(self.def_id(d).as_str()),
                     None => {}
                 }
             }

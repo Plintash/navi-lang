@@ -106,21 +106,53 @@ impl<T> *mut T {
 ///
 /// Both must be valid for n T's.
 pub unsafe fn copy<T>(src: *const T, dst: *mut T, n: usize) {
+    let bytes = n * intrinsics::size_of::<T>();
+    if bytes == 0 {
+        return;
+    }
     let s = src as *const u8;
     let d = dst as *mut u8;
-    let bytes = n * intrinsics::size_of::<T>();
+    if d as usize == s as usize {
+        return;
+    }
     if (d as usize) < (s as usize) {
-        let mut i = 0;
-        while i < bytes {
-            *d.add(i) = *s.add(i);
-            i += 1;
-        }
+        copy_forward(s, d, bytes);
     } else {
         let mut i = bytes;
+        while i >= 32 {
+            i -= 32;
+            *(d.add(i + 24) as *mut u64) = *(s.add(i + 24) as *const u64);
+            *(d.add(i + 16) as *mut u64) = *(s.add(i + 16) as *const u64);
+            *(d.add(i + 8) as *mut u64) = *(s.add(i + 8) as *const u64);
+            *(d.add(i) as *mut u64) = *(s.add(i) as *const u64);
+        }
+        while i >= 8 {
+            i -= 8;
+            *(d.add(i) as *mut u64) = *(s.add(i) as *const u64);
+        }
         while i > 0 {
             i -= 1;
             *d.add(i) = *s.add(i);
         }
+    }
+}
+
+unsafe fn copy_forward(s: *const u8, d: *mut u8, bytes: usize) {
+    let mut i = 0usize;
+    while i + 32 <= bytes {
+        *(d.add(i) as *mut u64) = *(s.add(i) as *const u64);
+        *(d.add(i + 8) as *mut u64) = *(s.add(i + 8) as *const u64);
+        *(d.add(i + 16) as *mut u64) = *(s.add(i + 16) as *const u64);
+        *(d.add(i + 24) as *mut u64) = *(s.add(i + 24) as *const u64);
+        i += 32;
+    }
+    while i + 8 <= bytes {
+        *(d.add(i) as *mut u64) = *(s.add(i) as *const u64);
+        i += 8;
+    }
+    while i < bytes {
+        *d.add(i) = *s.add(i);
+        i += 1;
     }
 }
 
@@ -130,7 +162,11 @@ pub unsafe fn copy<T>(src: *const T, dst: *mut T, n: usize) {
 ///
 /// As copy's, and no overlap.
 pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, n: usize) {
-    copy(src, dst, n)
+    let bytes = n * intrinsics::size_of::<T>();
+    if bytes == 0 {
+        return;
+    }
+    copy_forward(src as *const u8, dst as *mut u8, bytes);
 }
 
 /// Sets n bytes from dst to v.
@@ -139,7 +175,21 @@ pub unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, n: usize) {
 ///
 /// dst must be valid for n bytes.
 pub unsafe fn write_bytes(dst: *mut u8, v: u8, n: usize) {
-    let mut i = 0;
+    let mut i = 0usize;
+    if n >= 8 {
+        let w = (v as u64) * 0x0101_0101_0101_0101u64;
+        while i + 32 <= n {
+            *(dst.add(i) as *mut u64) = w;
+            *(dst.add(i + 8) as *mut u64) = w;
+            *(dst.add(i + 16) as *mut u64) = w;
+            *(dst.add(i + 24) as *mut u64) = w;
+            i += 32;
+        }
+        while i + 8 <= n {
+            *(dst.add(i) as *mut u64) = w;
+            i += 8;
+        }
+    }
     while i < n {
         *dst.add(i) = v;
         i += 1;

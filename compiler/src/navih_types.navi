@@ -1373,6 +1373,7 @@ pub struct LazyTypes {
     decoded_impls: HashMap<u32, Mut<ImplInfo>>,
     decoded_fns: HashMap<u32, Mut<FnSig>>,
     pub decoded_hidden: HashMap<u32, bool>,
+    pub decoded_hidden_vals: HashMap<u32, Ref<Type>>,
     decoded_trait_impls: HashMap<u32, Vec<Mut<ImplInfo>>>,
     decoded_inherent: HashMap<u64, Vec<Mut<ImplInfo>>>,
     pub lock: Ref<Mutex<()>>,
@@ -2316,6 +2317,45 @@ impl LazyTypes {
     }
 }
 
+/// Flushes lazily-decoded entries from all preloaded crates into `col`/`info`
+/// maps (single-threaded only, before entering parallel phases) so worker
+/// threads read them lock-free without contending on `LazyTypes.lock`.
+pub fn flush_lazy(mut col: Mut<Collector>) {
+    if col.lazy_types_order.len() == 0 {
+        return;
+    }
+    let mut info = col.info;
+    let order = col.lazy_types_order;
+    for lt_r in order.iter() {
+        let lt = *lt_r;
+        for (id, g) in lt.decoded_gens.iter() {
+            if !col.gens.contains_key(id) {
+                col.gens.insert(*id, *g);
+            }
+        }
+        for (id, ai) in lt.decoded_adts.iter() {
+            if !info.adts.contains_key(id) {
+                info.adts.insert(*id, *ai);
+            }
+        }
+        for (id, ii) in lt.decoded_impls.iter() {
+            if !info.impls.contains_key(id) {
+                info.impls.insert(*id, *ii);
+            }
+        }
+        for (id, fs) in lt.decoded_fns.iter() {
+            if !info.fns.contains_key(id) {
+                info.fns.insert(*id, *fs);
+            }
+        }
+        for (id, h) in lt.decoded_hidden_vals.iter() {
+            if !info.hidden.contains_key(id) {
+                info.hidden.insert(*id, *h);
+            }
+        }
+    }
+}
+
 /// Decodes a lazily-loaded crate's `Generics` on demand.
 pub fn load_lazy_gen(col: Mut<Collector>, d: Mut<Def>) -> Option<Mut<Generics>> {
     let mut lt = match col.lazy_types.get(&d.krate.name) {
@@ -2365,7 +2405,8 @@ pub fn load_lazy_impl(col: Mut<Collector>, d: Mut<Def>) -> Option<Mut<ImplInfo>>
 /// `out`, decoding only that trait's group on first access.
 pub fn append_lazy_trait_impls(col: Mut<Collector>, trait_id: u32, out: &mut Vec<Mut<ImplInfo>>) {
     let shared = col.info.ctx.shared();
-    for lt_r in col.lazy_types_order.iter() {
+    let order = col.lazy_types_order;
+    for lt_r in order.iter() {
         let mut lt = *lt_r;
         let vs = if shared {
             let lock = lt.lock;
@@ -2384,7 +2425,8 @@ pub fn append_lazy_trait_impls(col: Mut<Collector>, trait_id: u32, out: &mut Vec
 /// order) to `out`, decoding only that self-type's group on first access.
 pub fn append_lazy_inherent_impls(col: Mut<Collector>, key: u64, out: &mut Vec<Mut<ImplInfo>>) {
     let shared = col.info.ctx.shared();
-    for lt_r in col.lazy_types_order.iter() {
+    let order = col.lazy_types_order;
+    for lt_r in order.iter() {
         let mut lt = *lt_r;
         let vs = if shared {
             let lock = lt.lock;
@@ -2633,6 +2675,7 @@ pub fn hydrate(
         decoded_impls: HashMap::new(),
         decoded_fns: HashMap::new(),
         decoded_hidden: HashMap::new(),
+        decoded_hidden_vals: HashMap::new(),
         decoded_trait_impls: HashMap::new(),
         decoded_inherent: HashMap::new(),
         lock: alloc(Mutex::new(())),

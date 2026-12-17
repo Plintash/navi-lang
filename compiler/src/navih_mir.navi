@@ -1202,7 +1202,11 @@ fn load_hidden_locked(td: &mut LazyTypes, mut info: Mut<Info>, d: Mut<Def>, shar
         let oi = td.d.u() as usize;
         let h = td.ty_pub();
         if oi < fs.opaques.len() {
-            info.hidden.insert(fs.opaques[oi].id, h);
+            let oid = fs.opaques[oi].id;
+            td.decoded_hidden_vals.insert(oid, h);
+            if !shared {
+                info.hidden.insert(oid, h);
+            }
         }
         i += 1;
     }
@@ -1215,26 +1219,23 @@ fn load_hidden_locked(td: &mut LazyTypes, mut info: Mut<Info>, d: Mut<Def>, shar
 }
 
 /// Hydrates the pre-serialized opaque hidden type(s) of `d` into `info.hidden`
-/// without decoding AST or type-checking `d`.
-pub fn load_hidden(info: Mut<Info>, d: Mut<Def>) -> bool {
+/// (or `LazyTypes.decoded_hidden_vals` while shared) without decoding AST or
+/// type-checking `d`; returns the hidden type for `opaque_id` if present.
+pub fn load_hidden(info: Mut<Info>, d: Mut<Def>, opaque_id: u32) -> Option<Ref<Type>> {
     if !d.krate.preloaded {
-        return false;
+        return None;
     }
-    let col = match info.c {
-        Some(c) => c,
-        None => return false,
-    };
-    let mut lt = match col.lazy_types.get(&d.krate.name) {
-        Some(x) => *x,
-        None => return false,
-    };
+    let col = info.c?;
+    let mut lt = *col.lazy_types.get(&d.krate.name)?;
     let shared = info.ctx.shared();
     if shared {
         let lock = lt.lock;
         let _g = lock.r().lock().unwrap();
-        return load_hidden_locked(lt.m(), info, d, true);
+        load_hidden_locked(lt.m(), info, d, true);
+        return lt.decoded_hidden_vals.get(&opaque_id).map(|h| *h);
     }
-    load_hidden_locked(lt.m(), info, d, false)
+    load_hidden_locked(lt.m(), info, d, false);
+    lt.decoded_hidden_vals.get(&opaque_id).map(|h| *h)
 }
 
 fn decode_fn_locked(

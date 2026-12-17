@@ -274,9 +274,13 @@ fn stat_cache_try(
         return None;
     }
     let now = cache::now_secs();
-    // Verify every tracked file's metadata in parallel.
+    // Verify every tracked file's metadata in parallel, scaling chunk size
+    // with available CPUs while capping stat concurrency to avoid thread
+    // oversubscription on small file lists.
     let ok_flag = AtomicBool::new(true);
-    util::par_for(files.len(), 8, |idx| {
+    let max_w = std::cmp::min(util::max_workers(), 8);
+    let chunk = std::cmp::max(16, (files.len() + max_w - 1) / max_w);
+    util::par_for(files.len(), chunk, |idx| {
         if !ok_flag.load(Ordering::Relaxed) {
             return;
         }

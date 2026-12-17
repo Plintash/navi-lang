@@ -500,9 +500,20 @@ impl<T> Vec<T> {
     where
         T: Clone,
     {
-        self.reserve(other.len());
+        let n = other.len();
+        if n == 0 {
+            return;
+        }
+        self.reserve(n);
+        if intrinsics::is_copy_clone::<T>() {
+            unsafe {
+                ptr::copy_nonoverlapping(other.as_ptr(), self.ptr.add(self.len), n);
+                self.len += n;
+            }
+            return;
+        }
         let mut i = 0;
-        while i < other.len() {
+        while i < n {
             self.push(other[i].clone());
             i += 1;
         }

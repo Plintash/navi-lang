@@ -186,13 +186,24 @@ pub fn new_object(arch: &str) -> Mut<Object> {
 impl Object {
     /// Adds a symbol at the current end of sec (after aligning it).
     pub fn define(&mut self, name: &str, sec: Section, align: usize, global: bool) -> u64 {
+        let id = self.id(name);
+        self.define_id(name.to_string(), id, sec, align, global)
+    }
+
+    pub fn define_id(
+        &mut self,
+        name: String,
+        id: u32,
+        sec: Section,
+        align: usize,
+        global: bool,
+    ) -> u64 {
         while self.sects[sec].len() % align != 0 {
             self.sects[sec].push(0);
         }
         let off = self.sects[sec].len() as u64;
-        let id = self.id(name);
         self.syms.push(Symbol {
-            name: name.to_string(),
+            name,
             id,
             sec,
             off,
@@ -205,8 +216,12 @@ impl Object {
     /// placed or about to be).
     pub fn define_at(&mut self, name: &str, sec: Section, off: u64, global: bool) {
         let id = self.id(name);
+        self.define_at_id(name.to_string(), id, sec, off, global);
+    }
+
+    pub fn define_at_id(&mut self, name: String, id: u32, sec: Section, off: u64, global: bool) {
         self.syms.push(Symbol {
-            name: name.to_string(),
+            name,
             id,
             sec,
             off,
