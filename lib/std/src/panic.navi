@@ -159,6 +159,129 @@ pub fn unimplemented() -> ! {
     crate::panicking::panic_str("not implemented", Location::caller())
 }
 
+#[doc(hidden)]
+#[track_caller]
+pub fn assert_failed_msg<A: Debug + ?Sized, B: Debug + ?Sized>(
+    op: &'static str,
+    left: &A,
+    right: &B,
+    msg: Arguments,
+) -> ! {
+    assert_failed(op, left, right, Some(msg))
+}
+
+/// Asserts that a boolean expression is `true` at runtime (Rust's `assert!`).
+///
+/// The optional message argument is evaluated only when the assertion fails.
+pub macro_rules! assert {
+    ($cond:expr $(,)?) => {
+        $crate::panic::assert($cond)
+    };
+    ($cond:expr, $msg:expr $(,)?) => {
+        if !($cond) {
+            $crate::panic::panic($msg);
+        }
+    };
+}
+
+/// Asserts that two expressions are equal to each other (Rust's `assert_eq!`).
+///
+/// The optional message argument is evaluated only when the assertion fails.
+pub macro_rules! assert_eq {
+    ($left:expr, $right:expr $(,)?) => {
+        $crate::panic::assert_eq($left, $right)
+    };
+    ($left:expr, $right:expr, $msg:expr $(,)?) => {
+        match (&($left), &($right)) {
+            (__left, __right) => {
+                if !(*__left == *__right) {
+                    $crate::panic::assert_failed_msg("==", __left, __right, `${$msg}`);
+                }
+            }
+        }
+    };
+}
+
+/// Asserts that two expressions are not equal to each other (Rust's
+/// `assert_ne!`).
+///
+/// The optional message argument is evaluated only when the assertion fails.
+pub macro_rules! assert_ne {
+    ($left:expr, $right:expr $(,)?) => {
+        $crate::panic::assert_ne($left, $right)
+    };
+    ($left:expr, $right:expr, $msg:expr $(,)?) => {
+        match (&($left), &($right)) {
+            (__left, __right) => {
+                if *__left == *__right {
+                    $crate::panic::assert_failed_msg("!=", __left, __right, `${$msg}`);
+                }
+            }
+        }
+    };
+}
+
+/// Asserts that a boolean expression is `true` (Rust's `debug_assert!`).
+pub macro_rules! debug_assert {
+    ($($arg:tt)*) => {
+        $crate::panic::assert!($($arg)*)
+    };
+}
+
+/// Asserts that two expressions are equal (Rust's `debug_assert_eq!`).
+pub macro_rules! debug_assert_eq {
+    ($($arg:tt)*) => {
+        $crate::panic::assert_eq!($($arg)*)
+    };
+}
+
+/// Asserts that two expressions are not equal (Rust's `debug_assert_ne!`).
+pub macro_rules! debug_assert_ne {
+    ($($arg:tt)*) => {
+        $crate::panic::assert_ne!($($arg)*)
+    };
+}
+
+/// Panics the current thread (Rust's `panic!`).
+pub macro_rules! panic {
+    () => {
+        $crate::panic::panic("explicit panic")
+    };
+    ($msg:expr $(,)?) => {
+        $crate::panic::panic($msg)
+    };
+}
+
+/// Indicates unreachable code (Rust's `unreachable!`).
+pub macro_rules! unreachable {
+    () => {
+        $crate::panic::unreachable()
+    };
+    ($msg:expr $(,)?) => {
+        $crate::panic::panic(`internal error: entered unreachable code: ${$msg}`)
+    };
+}
+
+/// Indicates unfinished code (Rust's `todo!`).
+pub macro_rules! todo {
+    () => {
+        $crate::panic::todo()
+    };
+    ($msg:expr $(,)?) => {
+        $crate::panic::panic(`not yet implemented: ${$msg}`)
+    };
+}
+
+/// Indicates unimplemented code (Rust's `unimplemented!`).
+pub macro_rules! unimplemented {
+    () => {
+        $crate::panic::unimplemented()
+    };
+    ($msg:expr $(,)?) => {
+        $crate::panic::panic(`not implemented: ${$msg}`)
+    };
+}
+
 /// Where in the source a panic (or a #[track_caller] function's call) is.
 /// (The code generator writes these: the fields' order is its.)
 #[derive(Clone, Copy)]

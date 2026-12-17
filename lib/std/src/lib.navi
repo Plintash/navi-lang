@@ -83,3 +83,44 @@ pub fn include_str(path: &str) -> &'static str;
 /// include_bytes!, a slice).
 #[intrinsic]
 pub fn include_bytes(path: &str) -> &'static [u8];
+
+/// Returns whether the given expression matches the provided pattern
+/// (Rust's `matches!`).
+///
+/// # Examples
+///
+/// ```
+/// let x = Some(42);
+/// assert!(matches!(x, Some(v) if v > 10));
+/// assert!(!matches!(x, None));
+/// ```
+pub macro_rules! matches {
+    ($expression:expr, $pattern:pat if $guard:expr $(,)?) => {
+        match $expression {
+            $pattern if $guard => true,
+            _ => false,
+        }
+    };
+    ($expression:expr, $pattern:pat $(,)?) => {
+        match $expression {
+            $pattern => true,
+            _ => false,
+        }
+    };
+}
+
+/// Includes a UTF-8 file as a `&'static str` at compile time (Rust's
+/// `include_str!`).
+pub macro_rules! include_str {
+    ($path:expr $(,)?) => {
+        $crate::include_str($path)
+    };
+}
+
+/// Includes a file as a `&'static [u8]` at compile time (Rust's
+/// `include_bytes!`).
+pub macro_rules! include_bytes {
+    ($path:expr $(,)?) => {
+        $crate::include_bytes($path)
+    };
+}

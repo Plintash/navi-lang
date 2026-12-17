@@ -339,7 +339,7 @@ match name { "admin" => ..., _ => ... }     // 字符串字面量模式
 - `match` 必须穷尽，编译器做穷尽性检查；前面的分支已经覆盖的分支给出警告 `unreachable pattern`（不影响编译，同 Rust）。有守卫的分支不算覆盖；或模式只要有一个分支可达就不警告。std 里的警告不显示；命中构建缓存时照样再打印一遍
 - **绑定方式**（同 Rust 2021）：按值匹配时，绑定 move 或拷贝被匹配的部分（被 move 的部分在原值里不能再用）；匹配引用时，绑定自动变成引用（`&` 或 `&mut`，match ergonomics）；`ref`、`ref mut` 显式借用
 - 模式可以用在 `let`、函数参数、`if let`、`while let`、`let-else`、`for` 里
-- 没有 `matches!`，判断"是否匹配"用 `if let` 或 `match`
+- 支持 `matches!(expr, pat)` 和 `matches!(expr, pat if guard)`（在 prelude 中）
 
 ## 1.10 crate、模块与导入（同 Rust）
 
@@ -589,12 +589,14 @@ let s: String = p.to_string();
 **设计规则**：
 
 1. **照搬 Rust std**：模块路径、类型名、trait 名、方法名、参数顺序、返回类型、生命周期都和 Rust 一样，比如 `Option::ok_or`、`Vec::extend_from_slice`、`str::split_whitespace`、`HashMap::entry`、`Mutex::lock`。Rust 文档里查得到的东西，在 navi 里写法相同
-2. **宏改成函数**：
-   - `println!` 系列 → `std::io::{print, println, eprint, eprintln}`（参数是 `impl Display`，所以 `println("hi")` 也可以）
-   - `panic!` → `std::panic::panic`；`assert!` 系列 → `std::panic::{assert, assert_msg, assert_eq, assert_ne}`；`todo!`、`unimplemented!`、`unreachable!` → 同名函数
-   - `format!` → 模板字符串加 `.to_string()`；`format_args!` → 模板字符串本身；`write!` → `w.write_fmt(`...`)`
-   - `vec![..]` → `Vec::from([..])`；`include_str!`、`include_bytes!` → `std::{include_str, include_bytes}`（编译器认识的 std 函数：参数必须是字符串字面量，路径相对于调用所在的文件；调用编译成文件内容的常量，被包含的文件计入缓存键）；`pin!` → `std::pin::pin`
-   - 以上都在 prelude 里
+2. **宏与函数并存（模块作用域的 `macro_rules!`）**：
+   - navi 支持声明宏 `macro_rules!`，与函数一样遵循模块作用域和常规可见性（`macro_rules!`、`pub macro_rules!`、`pub(crate) macro_rules!`、`pub(super) macro_rules!`），通过子模块和普通 `use` / `pub use` 导入导出（不采用 Rust 的 `#[macro_export]` 提升到 crate 根的机制）
+   - 宏命名空间与值命名空间分离，标准库同时提供常规函数与同名声明宏：
+     - `std::io::{print!, println!, eprint!, eprintln!}`（和同名函数）
+     - `std::panic::{panic!, assert!, assert_eq!, assert_ne!, debug_assert!, debug_assert_eq!, debug_assert_ne!, todo!, unimplemented!, unreachable!}`（宏支持可选自定义消息并惰性求值）
+     - `std::fmt::{format!, write!, writeln!}`（也可以直接用模板字符串 `` `${x}` ``）
+     - `std::vec::vec!`、`std::matches!`、`std::pin::pin!`、`std::json::json!`、`std::log::{log!, error!, warn!, info!, debug!, trace!, log_enabled!}`、`std::{include_str!, include_bytes!}`
+   - 常用宏（`vec!`、`matches!`、`assert*!`、`panic!`、`todo!`、`unimplemented!`、`unreachable!`、`print*!`、`include_*!`）在 prelude 里；子模块宏（如 `std::json::json!`、`std::pin::pin!`、`std::log::info!`）按模块路径按需导入
    - `panic`、`assert` 系列带 `#[track_caller]`，编译器自动传入调用位置
 3. **比 Rust std 多的**：最小的异步执行器（见 1.11）；Go 标准库那样的模块：`std::http`、`std::tls`、`std::json`、`std::regex`、`std::log`、`std::cli`、`std::csv`、`std::compress`、`std::crypto`、`std::base64`/`hex`、`std::chrono`、`std::rand`、`std::url`、`std::serde`（照常用的 Rust crate 的 API，见 std-diff.md 第 10 节）
 4. **元编程**用派生（`#[derive(...)]`，见 docs/derive.md）和属性宏（docs/macros.md），没有运行时反射；序列化照搬 serde（`std::serde`），`std::json`、`std::csv` 建在它上面
@@ -645,7 +647,7 @@ let s: String = p.to_string();
 
 | 方面 | Rust | navi |
 |---|---|---|
-| 宏 | `macro_rules!`、函数式/属性/派生过程宏、`println!` 等 | 没有 `macro_rules!` 和函数式宏；有派生宏和属性宏；打印、断言、panic 是普通函数（1.14） |
+| 宏 | `macro_rules!`（`#[macro_export]` 提升到 crate 根）、过程宏 | 模块作用域 `macro_rules!`（函数式 `pub`/`pub(crate)`/`pub(super)` 可见性与普通 `use` 导出，无 `#[macro_export]`）；派生宏和属性宏；打印、断言、panic 同时提供函数和宏（1.14） |
 | 格式化 | `format!("{x}")` | 模板字符串 `` `${x}` ``（1.13） |
 | 构建模式 | debug / release | 只有一种；整数溢出总是检查（1.2） |
 | 链接 | 静态库、目标文件、动态库 | 只链接动态库，自己的链接器（1.16） |

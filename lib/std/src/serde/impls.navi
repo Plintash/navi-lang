@@ -67,77 +67,28 @@ fn parse<'de, T: FromStr<Err = F>, F: Display, D: Deserializer<'de>>(
     })
 }
 
-impl Serialize for Ipv4Addr {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_string().as_str())
-    }
+macro_rules! impl_serde_display_str {
+    ($ty:ty, $what:literal) => {
+        impl Serialize for $ty {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.to_string().as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
+                parse(d, $what)
+            }
+        }
+    };
 }
 
-impl<'de> Deserialize<'de> for Ipv4Addr {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Ipv4Addr, D::Error> {
-        parse(d, "IPv4 address")
-    }
-}
-
-impl Serialize for Ipv6Addr {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_string().as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Ipv6Addr {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Ipv6Addr, D::Error> {
-        parse(d, "IPv6 address")
-    }
-}
-
-impl Serialize for IpAddr {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_string().as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for IpAddr {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<IpAddr, D::Error> {
-        parse(d, "IP address")
-    }
-}
-
-impl Serialize for SocketAddrV4 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_string().as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for SocketAddrV4 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<SocketAddrV4, D::Error> {
-        parse(d, "IPv4 socket address")
-    }
-}
-
-impl Serialize for SocketAddrV6 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_string().as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for SocketAddrV6 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<SocketAddrV6, D::Error> {
-        parse(d, "IPv6 socket address")
-    }
-}
-
-impl Serialize for SocketAddr {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_string().as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for SocketAddr {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<SocketAddr, D::Error> {
-        parse(d, "socket address")
-    }
-}
+impl_serde_display_str!(Ipv4Addr, "IPv4 address");
+impl_serde_display_str!(Ipv6Addr, "IPv6 address");
+impl_serde_display_str!(IpAddr, "IP address");
+impl_serde_display_str!(SocketAddrV4, "IPv4 socket address");
+impl_serde_display_str!(SocketAddrV6, "IPv6 socket address");
+impl_serde_display_str!(SocketAddr, "socket address");
 
 impl Serialize for Url {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -191,41 +142,25 @@ impl<'de> Deserialize<'de> for PathBuf {
 // fraction only if there is one), ISO 8601 for the naive types (the date
 // and time joined by T).
 
-impl Serialize for DateTime<Utc> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_rfc3339_opts(SecondsFormat::AutoSi, true).as_str())
-    }
+macro_rules! impl_serde_datetime {
+    ($tz:ty) => {
+        impl Serialize for DateTime<$tz> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.to_rfc3339_opts(SecondsFormat::AutoSi, true).as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for DateTime<$tz> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<DateTime<$tz>, D::Error> {
+                parse(d, "date and time")
+            }
+        }
+    };
 }
 
-impl<'de> Deserialize<'de> for DateTime<Utc> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
-        parse(d, "date and time")
-    }
-}
-
-impl Serialize for DateTime<FixedOffset> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_rfc3339_opts(SecondsFormat::AutoSi, true).as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for DateTime<FixedOffset> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<DateTime<FixedOffset>, D::Error> {
-        parse(d, "date and time")
-    }
-}
-
-impl Serialize for DateTime<Local> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.to_rfc3339_opts(SecondsFormat::AutoSi, true).as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for DateTime<Local> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<DateTime<Local>, D::Error> {
-        parse(d, "date and time")
-    }
-}
+impl_serde_datetime!(Utc);
+impl_serde_datetime!(FixedOffset);
+impl_serde_datetime!(Local);
 
 impl Serialize for NaiveDateTime {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -416,221 +351,40 @@ impl<'de, T: Deserialize<'de> + Ord> Deserialize<'de> for BinaryHeap<T> {
 
 // --- NonZero* ----------------------------------------------------------------
 
-impl Serialize for NonZeroU8 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroU8 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroU8, D::Error> {
-        match NonZeroU8::new(u8::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Unsigned(0),
-                &"a nonzero u8",
-            )),
+macro_rules! impl_serde_nonzero {
+    ($nz:ident, $int:ty, $unexp:ident, $msg:literal) => {
+        impl Serialize for $nz {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                self.get().serialize(s)
+            }
         }
-    }
-}
 
-impl Serialize for NonZeroU16 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroU16 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroU16, D::Error> {
-        match NonZeroU16::new(u16::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Unsigned(0),
-                &"a nonzero u16",
-            )),
+        impl<'de> Deserialize<'de> for $nz {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<$nz, D::Error> {
+                match $nz::new(<$int>::deserialize(d)?) {
+                    Some(v) => Ok(v),
+                    None => Err(<D::Error as Error>::invalid_value(
+                        Unexpected::$unexp(0),
+                        &$msg,
+                    )),
+                }
+            }
         }
-    }
+    };
 }
 
-impl Serialize for NonZeroU32 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroU32 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroU32, D::Error> {
-        match NonZeroU32::new(u32::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Unsigned(0),
-                &"a nonzero u32",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroU64 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroU64 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroU64, D::Error> {
-        match NonZeroU64::new(u64::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Unsigned(0),
-                &"a nonzero u64",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroU128 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroU128 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroU128, D::Error> {
-        match NonZeroU128::new(u128::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Unsigned(0),
-                &"a nonzero u128",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroUsize {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroUsize {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroUsize, D::Error> {
-        match NonZeroUsize::new(usize::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Unsigned(0),
-                &"a nonzero usize",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroI8 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroI8 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroI8, D::Error> {
-        match NonZeroI8::new(i8::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Signed(0),
-                &"a nonzero i8",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroI16 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroI16 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroI16, D::Error> {
-        match NonZeroI16::new(i16::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Signed(0),
-                &"a nonzero i16",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroI32 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroI32 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroI32, D::Error> {
-        match NonZeroI32::new(i32::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Signed(0),
-                &"a nonzero i32",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroI64 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroI64 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroI64, D::Error> {
-        match NonZeroI64::new(i64::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Signed(0),
-                &"a nonzero i64",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroI128 {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroI128 {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroI128, D::Error> {
-        match NonZeroI128::new(i128::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Signed(0),
-                &"a nonzero i128",
-            )),
-        }
-    }
-}
-
-impl Serialize for NonZeroIsize {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.get().serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for NonZeroIsize {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<NonZeroIsize, D::Error> {
-        match NonZeroIsize::new(isize::deserialize(d)?) {
-            Some(v) => Ok(v),
-            None => Err(<D::Error as Error>::invalid_value(
-                Unexpected::Signed(0),
-                &"a nonzero isize",
-            )),
-        }
-    }
-}
+impl_serde_nonzero!(NonZeroU8, u8, Unsigned, "a nonzero u8");
+impl_serde_nonzero!(NonZeroU16, u16, Unsigned, "a nonzero u16");
+impl_serde_nonzero!(NonZeroU32, u32, Unsigned, "a nonzero u32");
+impl_serde_nonzero!(NonZeroU64, u64, Unsigned, "a nonzero u64");
+impl_serde_nonzero!(NonZeroU128, u128, Unsigned, "a nonzero u128");
+impl_serde_nonzero!(NonZeroUsize, usize, Unsigned, "a nonzero usize");
+impl_serde_nonzero!(NonZeroI8, i8, Signed, "a nonzero i8");
+impl_serde_nonzero!(NonZeroI16, i16, Signed, "a nonzero i16");
+impl_serde_nonzero!(NonZeroI32, i32, Signed, "a nonzero i32");
+impl_serde_nonzero!(NonZeroI64, i64, Signed, "a nonzero i64");
+impl_serde_nonzero!(NonZeroI128, i128, Signed, "a nonzero i128");
+impl_serde_nonzero!(NonZeroIsize, isize, Signed, "a nonzero isize");
 
 // --- Cell, RefCell, Mutex, RwLock --------------------------------------------
 

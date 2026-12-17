@@ -1,0 +1,195 @@
+//! Integration tests for standard library declarative macros (`macro_rules!`).
+
+use std::{
+    fmt::{self, Write as _},
+    json::{self, Value, json},
+    log::{self, Level, LevelFilter, Log, Metadata, Record},
+    num::{NonZeroI32, NonZeroU8, NonZeroU64},
+    panic::catch_unwind,
+    pin::pin,
+    serde::Serialize,
+    sync::{
+        Mutex,
+        atomic::{AtomicI32, AtomicUsize, Ordering},
+    },
+    task::{self, Poll},
+};
+
+#[derive(Serialize)]
+struct User {
+    id: u32,
+    name: String,
+}
+
+#[test]
+fn std_json_macro() {
+    assert_eq!(json!(null), Value::Null);
+    assert_eq!(json!(true), Value::Bool(true));
+    assert_eq!(json!(false), Value::Bool(false));
+    assert_eq!(json!([]), Value::Array(vec![]));
+    assert_eq!(json!({}), Value::Object(std::collections::BTreeMap::new()));
+
+    let name = "Ann";
+    let age = 30;
+    let dyn_key = "score";
+    let user = User {
+        id: 7,
+        name: "Bob".to_string(),
+    };
+    let v = json!({
+        "name": name,
+        "age": age,
+        "neg": -5,
+        "pi": 3.5,
+        "ok": true,
+        "bad": false,
+        "nothing": null,
+        "nested": {
+            "arr": [1, null, true, false, [2, 3,], { "k": "v" }],
+        },
+        (dyn_key): 99 + 1,
+        "user": user,
+    });
+
+    assert_eq!(v["name"].as_str(), Some("Ann"));
+    assert_eq!(v["age"].as_i64(), Some(30));
+    assert_eq!(v["neg"].as_i64(), Some(-5));
+    assert_eq!(v["pi"].as_f64(), Some(3.5));
+    assert_eq!(v["ok"].as_bool(), Some(true));
+    assert_eq!(v["bad"].as_bool(), Some(false));
+    assert!(v["nothing"].is_null());
+    assert_eq!(v["nested"]["arr"][0].as_i64(), Some(1));
+    assert!(v["nested"]["arr"][1].is_null());
+    assert_eq!(v["nested"]["arr"][2].as_bool(), Some(true));
+    assert_eq!(v["nested"]["arr"][3].as_bool(), Some(false));
+    assert_eq!(v["nested"]["arr"][4][1].as_i64(), Some(3));
+    assert_eq!(v["nested"]["arr"][5]["k"].as_str(), Some("v"));
+    assert_eq!(v["score"].as_i64(), Some(100));
+    assert_eq!(v["user"]["id"].as_u64(), Some(7));
+    assert_eq!(v["user"]["name"].as_str(), Some("Bob"));
+}
+
+#[test]
+fn std_pin_macro() {
+    let x = pin!(42);
+    assert_eq!(*x, 42);
+
+    // Works with async futures on the stack.
+    let res = task::block_on(async {
+        let mut fut = pin!(async { 10 + 32 });
+        let mut waker = task::Waker::noop();
+        let mut cx = task::Context::from_waker(&mut waker);
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("expected Ready"),
+        }
+    });
+    assert_eq!(res, 42);
+}
+
+#[test]
+fn std_vec_and_matches_macros() {
+    let empty: Vec<i32> = vec![];
+    assert!(empty.is_empty());
+
+    let repeated = vec![7; 4];
+    assert_eq!(repeated, vec![7, 7, 7, 7,]);
+
+    let owned = vec!["a".to_string(), "b".to_string()];
+    assert_eq!(owned.len(), 2);
+    assert_eq!(owned[1].as_str(), "b");
+
+    let opt = Some(42);
+    assert!(matches!(opt, Some(42)));
+    assert!(matches!(opt, Some(x) if x > 40));
+    assert!(!matches!(opt, Some(x) if x < 40));
+    assert!(!matches!(opt, None));
+    assert!(matches!(3, 1 | 2 | 3));
+    assert!(!matches!(4, 1 | 2 | 3));
+}
+
+#[test]
+fn std_assert_and_panic_macros_lazy() {
+    let mut evaluated = false;
+    let mut side_effect = || -> &str {
+        evaluated = true;
+        "should not run"
+    };
+
+    assert!(true, side_effect());
+    assert_eq!(1 + 1, 2, side_effect());
+    assert_ne!(1, 2, side_effect());
+    debug_assert!(true, side_effect());
+    debug_assert_eq!(2 * 3, 6, side_effect());
+    debug_assert_ne!(2, 3, side_effect());
+    assert!(!evaluated);
+
+    // Failure paths panic with the custom message.
+    assert!(catch_unwind(|| assert!(false, "boom")).is_err());
+    assert!(catch_unwind(|| assert_eq!(1, 2, `bad ${1}`)).is_err());
+    assert!(catch_unwind(|| assert_ne!(5, 5, "same")).is_err());
+    assert!(catch_unwind(|| panic!()).is_err());
+    assert!(catch_unwind(|| panic!("custom")).is_err());
+    assert!(catch_unwind(|| todo!()).is_err());
+    assert!(catch_unwind(|| todo!("later")).is_err());
+    assert!(catch_unwind(|| unimplemented!("nope")).is_err());
+    assert!(catch_unwind(|| unreachable!("impossible")).is_err());
+}
+
+#[test]
+fn std_fmt_and_log_macros() {
+    let n = 42;
+    assert_eq!(fmt::format!(`n=${n}`), "n=42");
+
+    let mut buf = String::new();
+    fmt::write!(&mut buf, `a=${1}`).unwrap();
+    fmt::writeln!(&mut buf, `,b=${2}`).unwrap();
+    fmt::writeln!(&mut buf).unwrap();
+    assert_eq!(buf.as_str(), "a=1,b=2\n\n");
+
+    // Disabled log calls must NOT evaluate their message expressions!
+    let mut ran = false;
+    let mut expensive = || -> &str {
+        ran = true;
+        "expensive"
+    };
+    // Default max level is Off in a fresh test process, so Trace/Debug/Info are
+    // disabled.
+    assert!(!log::log_enabled!(Level::Debug));
+    assert!(!log::log_enabled!(target: "net", Level::Trace));
+    log::debug!(`state: ${expensive()}`);
+    log::trace!(target: "net", `pkt: ${expensive()}`);
+    log::log!(Level::Info, `msg: ${expensive()}`);
+    assert!(!ran);
+}
+
+#[test]
+fn std_macro_generated_nonzero_atomic_and_serde() {
+    let nz8 = NonZeroU8::new(5).unwrap();
+    assert_eq!(nz8.get(), 5);
+    assert!(NonZeroU8::new(0).is_none());
+    assert_eq!(nz8.to_string(), "5");
+    assert_eq!(u8::from(nz8), 5);
+
+    let s = json::to_string(&nz8).unwrap();
+    assert_eq!(s.as_str(), "5");
+    assert_eq!(json::from_str::<NonZeroU8>("5").unwrap(), nz8);
+    assert!(json::from_str::<NonZeroU8>("0").is_err());
+
+    let nzi = NonZeroI32::new(-12).unwrap();
+    assert_eq!(json::from_str::<NonZeroI32>("-12").unwrap(), nzi);
+    assert!(json::from_str::<NonZeroI32>("0").is_err());
+
+    let nz64 = NonZeroU64::new(999).unwrap();
+    assert_eq!(u64::from(nz64), 999);
+
+    let ai = AtomicI32::new(10);
+    assert_eq!(ai.fetch_add(5, Ordering::SeqCst), 10);
+    assert_eq!(ai.load(Ordering::SeqCst), 15);
+    assert_eq!(ai.fetch_sub(3, Ordering::SeqCst), 15);
+    assert_eq!(ai.load(Ordering::SeqCst), 12);
+
+    let au = AtomicUsize::from(1usize);
+    assert_eq!(au.swap(9, Ordering::SeqCst), 1);
+    assert_eq!(au.into_inner(), 9);
+}

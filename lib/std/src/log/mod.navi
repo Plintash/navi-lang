@@ -1252,3 +1252,82 @@ pub fn log_enabled_target(target: &str, level: Level) -> bool {
 impl crate::error::Error for ParseLevelError {}
 
 impl crate::error::Error for SetLoggerError {}
+
+/// Logs a message at the given [`Level`], skipping evaluation of `$msg`
+/// when logging at that level is disabled (Rust's `log::log!`).
+pub macro_rules! log {
+    (target: $target:expr, $lvl:expr, $msg:expr $(,)?) => {{
+        let __lvl = $lvl;
+        let __target = $target;
+        if $crate::log::log_enabled_target(__target, __lvl) {
+            $crate::log::log_target(__target, __lvl, $msg);
+        }
+    }};
+    ($lvl:expr, $msg:expr $(,)?) => {{
+        let __lvl = $lvl;
+        if $crate::log::log_enabled(__lvl) {
+            $crate::log::log(__lvl, $msg);
+        }
+    }};
+}
+
+/// Logs a message at [`Level::Error`], lazily evaluating `$msg`.
+pub macro_rules! error {
+    (target: $target:expr, $msg:expr $(,)?) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Error, $msg)
+    };
+    ($msg:expr $(,)?) => {
+        $crate::log::log!($crate::log::Level::Error, $msg)
+    };
+}
+
+/// Logs a message at [`Level::Warn`], lazily evaluating `$msg`.
+pub macro_rules! warn {
+    (target: $target:expr, $msg:expr $(,)?) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Warn, $msg)
+    };
+    ($msg:expr $(,)?) => {
+        $crate::log::log!($crate::log::Level::Warn, $msg)
+    };
+}
+
+/// Logs a message at [`Level::Info`], lazily evaluating `$msg`.
+pub macro_rules! info {
+    (target: $target:expr, $msg:expr $(,)?) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Info, $msg)
+    };
+    ($msg:expr $(,)?) => {
+        $crate::log::log!($crate::log::Level::Info, $msg)
+    };
+}
+
+/// Logs a message at [`Level::Debug`], lazily evaluating `$msg`.
+pub macro_rules! debug {
+    (target: $target:expr, $msg:expr $(,)?) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Debug, $msg)
+    };
+    ($msg:expr $(,)?) => {
+        $crate::log::log!($crate::log::Level::Debug, $msg)
+    };
+}
+
+/// Logs a message at [`Level::Trace`], lazily evaluating `$msg`.
+pub macro_rules! trace {
+    (target: $target:expr, $msg:expr $(,)?) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Trace, $msg)
+    };
+    ($msg:expr $(,)?) => {
+        $crate::log::log!($crate::log::Level::Trace, $msg)
+    };
+}
+
+/// Determines if a message logged at the specified level (and optional
+/// target) would be logged (Rust's `log::log_enabled!`).
+pub macro_rules! log_enabled {
+    (target: $target:expr, $lvl:expr $(,)?) => {
+        $crate::log::log_enabled_target($target, $lvl)
+    };
+    ($lvl:expr $(,)?) => {
+        $crate::log::log_enabled($lvl)
+    };
+}
