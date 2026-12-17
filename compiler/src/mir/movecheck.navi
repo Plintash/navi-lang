@@ -1042,6 +1042,16 @@ pub fn elaborate(info: Mut<Info>, mut f: Mut<Func>) {
 impl Checker {
     // What dropping place (path pi) in state st takes (out).
     fn plan(&mut self, place: &Place, pi: usize, st: &State, out: &mut Vec<DropOf>) {
+        if self.paths[pi].children.len() == 0 {
+            if !has(&st.init, pi) {
+                return;
+            }
+            out.push(DropOf {
+                place: place.clone(),
+                flag: if !has(&st.uninit, pi) { None } else { Some(pi) },
+            });
+            return;
+        }
         let mut t: Vec<usize> = Vec::new();
         self.subtree(pi, &mut t);
         let mut any_init = false;
@@ -1497,7 +1507,23 @@ pub fn plan_unwinds(mut info: Mut<Info>, mut f: Mut<Func>) -> Vec<Mut<Unwind>> {
         }
         let mut out: Vec<DropOf> = Vec::new();
         for dl in drop_locals.iter() {
-            let lp = local_place(*dl);
+            let l = *dl;
+            if l < c.paths.len() && c.paths[l].parent < 0 && c.paths[l].place.local == l {
+                if c.paths[l].children.len() == 0 {
+                    if !has(&st.init, l) {
+                        continue;
+                    }
+                    out.push(DropOf {
+                        place: local_place(l),
+                        flag: if !has(&st.uninit, l) { None } else { Some(l) },
+                    });
+                    continue;
+                }
+                let lp = local_place(l);
+                c.plan(&lp, l, &st, &mut out);
+                continue;
+            }
+            let lp = local_place(l);
             let (pi, ind) = c.path_of(&lp);
             if ind {
                 continue;

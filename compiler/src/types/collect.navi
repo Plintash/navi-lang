@@ -93,6 +93,9 @@ pub struct Info {
     /// function it is in (crate::mir::ownclosure makes it; a closure value
     /// is its environment: Info::closure_env).
     pub closure_envs: Mut<Cache<u32, Ref<Type>>>,
+    /// Memoized instantiated environments of generic closures/coroutines,
+    /// keyed by `(closure_ty.id << 32) | raw_env.id`.
+    pub closure_env_inst: Mut<Cache<u64, Ref<Type>>>,
     pub method_cache: Mut<Cache<String, Option<Mut<crate::types::query::Instance>>>>,
     /// While threads build MIR (ctx.shared()), the queries that check bodies
     /// lazily or fill caches hold this lock (re-entered by its owner).
@@ -461,6 +464,7 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
         deref_cache: new_cache(),
         copy_cache: new_cache(),
         closure_envs: new_cache(),
+        closure_env_inst: new_cache(),
         method_cache: new_cache(),
         qlock: QLock::new(),
         clock: alloc(Mutex::new(())),

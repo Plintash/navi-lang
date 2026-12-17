@@ -1069,51 +1069,54 @@ fn term_uses(t: &Term) -> Uses {
     u
 }
 
-// What the landing pad of block b uses (its places and flags).
-fn unwind_uses(f: Mut<Func>, b: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    for u in f.unwinds.iter() {
-        if u.block == b {
-            for d in u.drops.iter() {
-                out.push(d.place.local);
-                for x in d.place.proj.iter() {
-                    if x.kind == P_INDEX {
-                        out.push(x.index);
-                    }
+// Postorder covering every block (starting from entry = nb - 1 first,
+// since coroutine::transform moved block 0 there).
+fn postorder_all(nb: usize, succs: &Vec<Vec<usize>>) -> Vec<usize> {
+    let mut seen: Vec<bool> = Vec::new();
+    seen.resize(nb, false);
+    let mut post: Vec<usize> = Vec::new();
+    let mut stk: Vec<(usize, usize)> = Vec::new();
+    let mut visit = |start: usize,
+    seen: &mut Vec<bool>,
+    post: &mut Vec<usize>,
+    stk: &mut Vec<(usize, usize)>| {
+        if seen[start] {
+            return;
+        }
+        seen[start] = true;
+        stk.push((start, 0));
+        while let Some((cur, si)) = stk.pop() {
+            let ss = &succs[cur];
+            if si < ss.len() {
+                stk.push((cur, si + 1));
+                let nx = ss[si];
+                if nx < nb && !seen[nx] {
+                    seen[nx] = true;
+                    stk.push((nx, 0));
                 }
-                if let Some(fl) = d.flag {
-                    out.push(fl);
-                }
+            } else {
+                post.push(cur);
             }
         }
+    };
+    if nb > 0 {
+        visit(nb - 1, &mut seen, &mut post, &mut stk);
+        let mut b = 0;
+        while b < nb {
+            visit(b, &mut seen, &mut post, &mut stk);
+            b += 1;
+        }
     }
-    out
+    post
 }
 
-// Block b's transfer backwards: live (going out) made what lives going in.
-fn live_through(f: Mut<Func>, b: usize, live: &mut Bits) {
-    let blk = f.blocks[b];
-    for l in unwind_uses(f, b).iter() {
-        set(live, *l);
-    }
-    let tu = term_uses(&blk.term);
-    for l in tu.killed.iter() {
-        clear(live, *l);
-    }
-    for l in tu.used.iter() {
-        set(live, *l);
-    }
-    let mut i = blk.stmts.len();
-    while i > 0 {
-        i -= 1;
-        let su = stmt_uses(&blk.stmts[i]);
-        for l in su.killed.iter() {
-            clear(live, *l);
-        }
-        for l in su.used.iter() {
-            set(live, *l);
+fn any_set(b: &Bits) -> bool {
+    for w in b.iter() {
+        if *w != 0 {
+            return true;
         }
     }
+    false
 }
 
 // By suspension, by local: whether it must live in the future there (see
@@ -1122,61 +1125,201 @@ fn live_through(f: Mut<Func>, b: usize, live: &mut Bits) {
 fn saved_locals(f: Mut<Func>, yields: &Vec<(usize, usize)>) -> Vec<Vec<bool>> {
     let n = f.locals.len();
     let nb = f.blocks.len();
+    let mut succs: Vec<Vec<usize>> = Vec::new();
     let mut preds: Vec<Vec<usize>> = Vec::new();
     preds.resize(nb, Vec::new());
     let mut b = 0;
     while b < nb {
-        for s in crate::mir::cfg::successors(&f.blocks[b].term).iter() {
+        let ss = crate::mir::cfg::successors(&f.blocks[b].term);
+        for s in ss.iter() {
             preds[*s].push(b);
         }
+        succs.push(ss);
         b += 1;
     }
-    // Liveness, backwards.
+    let post = postorder_all(nb, &succs);
+
+    // Index landing-pad uses by block once: O(|unwinds|) instead of O(nb *
+    // |unwinds|).
+    let mut unwind_by_block: Vec<Vec<usize>> = Vec::new();
+    unwind_by_block.resize(nb, Vec::new());
+    for u in f.unwinds.iter() {
+        if u.block < nb {
+            let dst = &mut unwind_by_block[u.block];
+            for d in u.drops.iter() {
+                dst.push(d.place.local);
+                for x in d.place.proj.iter() {
+                    if x.kind == P_INDEX {
+                        dst.push(x.index);
+                    }
+                }
+                if let Some(fl) = d.flag {
+                    dst.push(fl);
+                }
+            }
+        }
+    }
+
+    // Precompute per-block transfer summaries (gen, kill) in a single pass
+    // over each block's statements and terminator:
+    //   live_in[b] = (union_{s in succs[b]} live_in[s] & !live_kill[b]) |
+    // live_gen[b] bor_out[b] = (union_{p in preds[b]} bor_out[p] &
+    // !bor_kill[b]) | bor_gen[b]
     let mut live_in: Vec<Bits> = Vec::new();
-    b = 0;
-    while b < nb {
-        live_in.push(bits(n));
-        b += 1;
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut b = nb;
-        while b > 0 {
-            b -= 1;
-            let mut live = bits(n);
-            for s in crate::mir::cfg::successors(&f.blocks[b].term).iter() {
-                union(&mut live, &live_in[*s]);
-            }
-            live_through(f, b, &mut live);
-            if union(&mut live_in[b], &live) {
-                changed = true;
-            }
-        }
-    }
-    // Borrowed and not dead since, forwards.
+    let mut live_kill: Vec<Bits> = Vec::new();
     let mut bor_out: Vec<Bits> = Vec::new();
+    let mut bor_kill: Vec<Bits> = Vec::new();
+    let mut live_dirty: Vec<bool> = Vec::new();
+    let mut bor_dirty: Vec<bool> = Vec::new();
+    live_dirty.resize(nb, false);
+    bor_dirty.resize(nb, false);
     b = 0;
     while b < nb {
-        bor_out.push(bits(n));
+        let blk = f.blocks[b];
+        let mut lg = bits(n);
+        let mut lk = bits(n);
+        let mut bg = bits(n);
+        let mut bk = bits(n);
+        // Forward scan for borrows (and collect per-stmt uses once for backward
+        // liveness).
+        let ns = blk.stmts.len();
+        let mut sus: Vec<Uses> = Vec::new();
+        let mut i = 0;
+        while i < ns {
+            let s = &blk.stmts[i];
+            let su = stmt_uses(s);
+            match s {
+                Stmt::StorageDead(l) => {
+                    clear(&mut bg, *l);
+                    set(&mut bk, *l);
+                }
+                _ => {
+                    for l in su.borrowed.iter() {
+                        set(&mut bg, *l);
+                    }
+                }
+            }
+            sus.push(su);
+            i += 1;
+        }
+        let tu = term_uses(&blk.term);
+        for l in tu.borrowed.iter() {
+            set(&mut bg, *l);
+        }
+        // Backward transfer summary for liveness.
+        for l in unwind_by_block[b].iter() {
+            set(&mut lg, *l);
+        }
+        for l in tu.killed.iter() {
+            clear(&mut lg, *l);
+            set(&mut lk, *l);
+        }
+        for l in tu.used.iter() {
+            set(&mut lg, *l);
+        }
+        i = ns;
+        while i > 0 {
+            i -= 1;
+            let su = &sus[i];
+            for l in su.killed.iter() {
+                clear(&mut lg, *l);
+                set(&mut lk, *l);
+            }
+            for l in su.used.iter() {
+                set(&mut lg, *l);
+            }
+        }
+        if any_set(&lg) {
+            for p in preds[b].iter() {
+                live_dirty[*p] = true;
+            }
+        }
+        if any_set(&bg) {
+            for s in succs[b].iter() {
+                bor_dirty[*s] = true;
+            }
+        }
+        live_in.push(lg);
+        live_kill.push(lk);
+        bor_out.push(bg);
+        bor_kill.push(bk);
         b += 1;
     }
-    changed = true;
-    while changed {
-        changed = false;
-        let mut b = 0;
-        while b < nb {
-            let mut st = bits(n);
-            for p in preds[b].iter() {
-                union(&mut st, &bor_out[*p]);
+
+    // Backward liveness fixpoint in postorder (zero allocations).
+    let mut again = true;
+    while again {
+        again = false;
+        for bi in post.iter() {
+            let b = *bi;
+            if !live_dirty[b] {
+                continue;
             }
-            borrows_through(f, b, &mut st);
-            if union(&mut bor_out[b], &st) {
-                changed = true;
+            live_dirty[b] = false;
+            let mut changed = false;
+            for s in succs[b].iter() {
+                if *s == b {
+                    continue;
+                }
+                // Split borrow via index: copy word-by-word without aliasing
+                // &mut/&.
+                let mut w = 0;
+                let nwords = live_in[b].len();
+                while w < nwords {
+                    let v = live_in[b][w] | (live_in[*s][w] & !live_kill[b][w]);
+                    if v != live_in[b][w] {
+                        live_in[b][w] = v;
+                        changed = true;
+                    }
+                    w += 1;
+                }
             }
-            b += 1;
+            if changed {
+                for p in preds[b].iter() {
+                    live_dirty[*p] = true;
+                }
+                again = true;
+            }
         }
     }
+
+    // Forward borrows fixpoint in reverse postorder (zero allocations).
+    again = true;
+    while again {
+        again = false;
+        let mut pi = post.len();
+        while pi > 0 {
+            pi -= 1;
+            let b = post[pi];
+            if !bor_dirty[b] {
+                continue;
+            }
+            bor_dirty[b] = false;
+            let mut changed = false;
+            for p in preds[b].iter() {
+                if *p == b {
+                    continue;
+                }
+                let mut w = 0;
+                let nwords = bor_out[b].len();
+                while w < nwords {
+                    let v = bor_out[b][w] | (bor_out[*p][w] & !bor_kill[b][w]);
+                    if v != bor_out[b][w] {
+                        bor_out[b][w] = v;
+                        changed = true;
+                    }
+                    w += 1;
+                }
+            }
+            if changed {
+                for s in succs[b].iter() {
+                    bor_dirty[*s] = true;
+                }
+                again = true;
+            }
+        }
+    }
+
     let mut out: Vec<Vec<bool>> = Vec::new();
     for (yb, target) in yields.iter() {
         let mut saved: Vec<bool> = Vec::new();
@@ -1201,55 +1344,190 @@ fn saved_locals(f: Mut<Func>, yields: &Vec<(usize, usize)>) -> Vec<Vec<bool>> {
 // borrow on until it is moved out whole, dropped or dead.
 fn storage_conflicts(f: Mut<Func>, var: &Vec<i64>) -> Vec<(usize, usize)> {
     let n = f.locals.len();
+    // Only locals with var[l] >= 0 can ever conflict with one another; map them
+    // to compact indices 0..m (and skip completely if < 2 suspensions appear).
+    let mut compact: Vec<i64> = Vec::new();
+    compact.resize(n, -1);
+    let mut orig: Vec<usize> = Vec::new();
+    let mut first_var: i64 = -1;
+    let mut multi_var = false;
+    let mut l = 0;
+    while l < n {
+        if var[l] >= 0 {
+            if first_var < 0 {
+                first_var = var[l];
+            } else if var[l] != first_var {
+                multi_var = true;
+            }
+            compact[l] = orig.len() as i64;
+            orig.push(l);
+        }
+        l += 1;
+    }
+    if !multi_var {
+        return Vec::new();
+    }
+    let m = orig.len();
     let nb = f.blocks.len();
+    let mut succs: Vec<Vec<usize>> = Vec::new();
     let mut preds: Vec<Vec<usize>> = Vec::new();
     preds.resize(nb, Vec::new());
     let mut b = 0;
     while b < nb {
-        for s in crate::mir::cfg::successors(&f.blocks[b].term).iter() {
+        let ss = crate::mir::cfg::successors(&f.blocks[b].term);
+        for s in ss.iter() {
             preds[*s].push(b);
         }
+        succs.push(ss);
         b += 1;
     }
+    let post = postorder_all(nb, &succs);
+
+    // Precompute per-block (gen, kill) summaries over compact indices 0..m.
     let mut outs: Vec<Bits> = Vec::new();
-    let mut ins: Vec<Bits> = Vec::new();
+    let mut kills: Vec<Bits> = Vec::new();
+    let mut has_gen: Vec<bool> = Vec::new();
+    let mut dirty: Vec<bool> = Vec::new();
+    dirty.resize(nb, false);
     b = 0;
     while b < nb {
-        outs.push(bits(n));
-        ins.push(bits(n));
+        let blk = f.blocks[b];
+        let mut sg = bits(m);
+        let mut sk = bits(m);
+        let mut any_g = false;
+        for s in blk.stmts.iter() {
+            let mut su = StorageUses {
+                gen: Vec::new(),
+                kill: Vec::new(),
+            };
+            match s {
+                Stmt::StorageDead(loc) => su.kill.push(*loc),
+                _ => crate::mir::visit::walk_stmt(&mut su, s),
+            }
+            for g in su.gen.iter() {
+                let c = compact[*g];
+                if c >= 0 {
+                    set(&mut sg, c as usize);
+                    any_g = true;
+                }
+            }
+            for k in su.kill.iter() {
+                let c = compact[*k];
+                if c >= 0 {
+                    clear(&mut sg, c as usize);
+                    set(&mut sk, c as usize);
+                }
+            }
+        }
+        let mut su = StorageUses {
+            gen: Vec::new(),
+            kill: Vec::new(),
+        };
+        crate::mir::visit::walk_term(&mut su, &blk.term);
+        if let Term::Drop { place, .. } = &blk.term {
+            if place.proj.len() == 0 {
+                su.kill.push(place.local);
+            }
+        }
+        for g in su.gen.iter() {
+            let c = compact[*g];
+            if c >= 0 {
+                set(&mut sg, c as usize);
+                any_g = true;
+            }
+        }
+        for k in su.kill.iter() {
+            let c = compact[*k];
+            if c >= 0 {
+                clear(&mut sg, c as usize);
+                set(&mut sk, c as usize);
+            }
+        }
+        if any_set(&sg) {
+            for s in succs[b].iter() {
+                dirty[*s] = true;
+            }
+        }
+        outs.push(sg);
+        kills.push(sk);
+        has_gen.push(any_g);
         b += 1;
     }
+
+    // Forward fixpoint in RPO over compact bitsets (zero allocations).
+    let mut again = true;
+    while again {
+        again = false;
+        let mut pi = post.len();
+        while pi > 0 {
+            pi -= 1;
+            let b = post[pi];
+            if !dirty[b] {
+                continue;
+            }
+            dirty[b] = false;
+            let mut changed = false;
+            for p in preds[b].iter() {
+                if *p == b {
+                    continue;
+                }
+                let mut w = 0;
+                let nwords = outs[b].len();
+                while w < nwords {
+                    let v = outs[b][w] | (outs[*p][w] & !kills[b][w]);
+                    if v != outs[b][w] {
+                        outs[b][w] = v;
+                        changed = true;
+                    }
+                    w += 1;
+                }
+            }
+            if changed {
+                for s in succs[b].iter() {
+                    dirty[*s] = true;
+                }
+                again = true;
+            }
+        }
+    }
+
+    // Single final pass recording conflict pairs.
     let mut seen: HashMap<u64, bool> = HashMap::new();
     let mut out: Vec<(usize, usize)> = Vec::new();
-    let mut changed = true;
-    let mut last = false;
-    loop {
-        let mut b = 0;
-        while b < nb {
-            let mut st = bits(n);
-            for p in preds[b].iter() {
-                union(&mut st, &outs[*p]);
+    let nwords = (m + 63) / 64;
+    let mut st = bits(m);
+    let mut live: Vec<usize> = Vec::new();
+    b = 0;
+    while b < nb {
+        let mut w = 0;
+        while w < nwords {
+            st[w] = 0;
+            w += 1;
+        }
+        for p in preds[b].iter() {
+            union(&mut st, &outs[*p]);
+        }
+        live.clear();
+        w = 0;
+        while w < nwords {
+            let mut bits_w = st[w];
+            while bits_w != 0 {
+                let tz = bits_w.trailing_zeros() as usize;
+                live.push(orig[w * 64 + tz]);
+                bits_w &= bits_w - 1;
             }
-            ins[b] = st.clone();
-            if last {
-                let mut live: Vec<usize> = Vec::new();
-                let mut l = 0;
-                while l < n {
-                    if var[l] >= 0 && has(&st, l) {
-                        live.push(l);
-                    }
-                    l += 1;
-                }
-                let mut i = 0;
-                while i < live.len() {
-                    let mut j = i + 1;
-                    while j < live.len() {
-                        note_conflict(live[i], live[j], var, &mut seen, &mut out);
-                        j += 1;
-                    }
-                    i += 1;
-                }
+            w += 1;
+        }
+        let mut i = 0;
+        while i < live.len() {
+            let mut j = i + 1;
+            while j < live.len() {
+                note_conflict(live[i], live[j], var, &mut seen, &mut out);
+                j += 1;
             }
+            i += 1;
+        }
+        if has_gen[b] {
             let blk = f.blocks[b];
             for s in blk.stmts.iter() {
                 let mut su = StorageUses {
@@ -1257,10 +1535,10 @@ fn storage_conflicts(f: Mut<Func>, var: &Vec<i64>) -> Vec<(usize, usize)> {
                     kill: Vec::new(),
                 };
                 match s {
-                    Stmt::StorageDead(l) => su.kill.push(*l),
+                    Stmt::StorageDead(loc) => su.kill.push(*loc),
                     _ => crate::mir::visit::walk_stmt(&mut su, s),
                 }
-                storage_step(&mut st, &su, var, last, &mut seen, &mut out);
+                storage_step_compact(&mut st, &su, &compact, &orig, var, &mut seen, &mut out);
             }
             let mut su = StorageUses {
                 gen: Vec::new(),
@@ -1272,20 +1550,9 @@ fn storage_conflicts(f: Mut<Func>, var: &Vec<i64>) -> Vec<(usize, usize)> {
                     su.kill.push(place.local);
                 }
             }
-            storage_step(&mut st, &su, var, last, &mut seen, &mut out);
-            if union(&mut outs[b], &st) {
-                changed = true;
-            }
-            b += 1;
+            storage_step_compact(&mut st, &su, &compact, &orig, var, &mut seen, &mut out);
         }
-        if last {
-            break;
-        }
-        if !changed {
-            // (Settled: once more, noting the conflicts.)
-            last = true;
-        }
-        changed = false;
+        b += 1;
     }
     out
 }
@@ -1317,30 +1584,45 @@ impl crate::mir::visit::Visitor for StorageUses {
     }
 }
 
-// st after su: what it needs (conflicting, when noting, with what is
-// needed then), then what it ends.
-fn storage_step(
+// st after su (over compact indices 0..orig.len()): what it needs conflicts
+// with what is needed then, then what it ends.
+fn storage_step_compact(
     st: &mut Bits,
     su: &StorageUses,
+    compact: &Vec<i64>,
+    orig: &Vec<usize>,
     var: &Vec<i64>,
-    noting: bool,
     seen: &mut HashMap<u64, bool>,
     out: &mut Vec<(usize, usize)>,
 ) {
+    let nwords = st.len();
     for g in su.gen.iter() {
-        if noting && var[*g] >= 0 && !has(st, *g) {
-            let mut k = 0;
-            while k < var.len() {
-                if k != *g && var[k] >= 0 && has(st, k) {
-                    note_conflict(k, *g, var, seen, out);
+        let cg = compact[*g];
+        if cg >= 0 {
+            let cu = cg as usize;
+            if !has(st, cu) {
+                let mut w = 0;
+                while w < nwords {
+                    let mut bits_w = st[w];
+                    while bits_w != 0 {
+                        let tz = bits_w.trailing_zeros() as usize;
+                        let other = orig[w * 64 + tz];
+                        if other != *g {
+                            note_conflict(other, *g, var, seen, out);
+                        }
+                        bits_w &= bits_w - 1;
+                    }
+                    w += 1;
                 }
-                k += 1;
             }
+            set(st, cu);
         }
-        set(st, *g);
     }
     for k in su.kill.iter() {
-        clear(st, *k);
+        let ck = compact[*k];
+        if ck >= 0 {
+            clear(st, ck as usize);
+        }
     }
 }
 
@@ -1359,23 +1641,6 @@ fn note_conflict(
     if !seen.contains_key(&key) {
         seen.insert(key, true);
         out.push((x, y));
-    }
-}
-
-fn borrows_through(f: Mut<Func>, b: usize, st: &mut Bits) {
-    let blk = f.blocks[b];
-    for s in blk.stmts.iter() {
-        match s {
-            Stmt::StorageDead(l) => clear(st, *l),
-            _ => {
-                for l in stmt_uses(s).borrowed.iter() {
-                    set(st, *l);
-                }
-            }
-        }
-    }
-    for l in term_uses(&blk.term).borrowed.iter() {
-        set(st, *l);
     }
 }
 

@@ -193,6 +193,7 @@ pub fn monomorphize(mut p: Mut<Program>, funcs: &Vec<Mut<Func>>) -> Vec<Mut<Func
         drop_in_place,
         seen_vtables: HashMap::new(),
         reified: HashMap::new(),
+        drop_glue_ops: HashMap::new(),
         pending: Vec::new(),
         work: Vec::new(),
         out: Vec::new(),
@@ -292,6 +293,7 @@ struct Mono {
     drop_in_place: Option<Mut<Def>>,
     seen_vtables: HashMap<(u32, u32), bool>,
     reified: HashMap<u32, Vec<Mut<Func>>>,
+    drop_glue_ops: HashMap<u32, Operand>,
     pending: Vec<PendingInst>,
     work: Vec<(Mut<Func>, usize, bool)>,
     out: Vec<Mut<Func>>,
@@ -806,6 +808,7 @@ impl Mono {
             Some(d) => d,
             None => return,
         };
+        let mut place_ty_cache: HashMap<u64, Option<Ref<Type>>> = HashMap::new();
         let mut ui = 0;
         while ui < f.unwinds.len() {
             let mut u = f.unwinds[ui];
@@ -816,13 +819,67 @@ impl Mono {
                     k += 1;
                     continue;
                 }
-                let t = match self.place_type(f, &u.drops[k].place) {
-                    Some(t) => t,
-                    None => {
-                        k += 1;
-                        continue;
+                let p = &u.drops[k].place;
+                let pkey: u64 = if p.proj.len() == 0 {
+                    (1u64 << 60) | (p.local as u64)
+                } else if p.proj.len() == 3
+                    && p.proj[0].kind == P_FIELD
+                    && p.proj[0].field == 0
+                    && p.proj[1].kind == P_DEREF
+                    && p.proj[2].kind == P_FIELD
+                {
+                    (2u64 << 60) | ((p.local as u64) << 32) | (p.proj[2].field as u64)
+                } else if p.proj.len() == 4
+                    && p.proj[0].kind == P_FIELD
+                    && p.proj[0].field == 0
+                    && p.proj[1].kind == P_DEREF
+                    && p.proj[2].kind == P_FIELD
+                    && p.proj[3].kind == P_FIELD
+                    && p.proj[2].field < (1 << 20)
+                    && p.proj[3].field < (1 << 20)
+                {
+                    (3u64 << 60)
+                        | ((p.local as u64) << 40)
+                        | ((p.proj[2].field as u64) << 20)
+                        | (p.proj[3].field as u64)
+                } else {
+                    0
+                };
+                let t = if pkey != 0 {
+                    match place_ty_cache.get(&pkey) {
+                        Some(cached) => match *cached {
+                            Some(t) => t,
+                            None => {
+                                k += 1;
+                                continue;
+                            }
+                        },
+                        None => {
+                            let res = self.place_type(f, p);
+                            place_ty_cache.insert(pkey, res);
+                            match res {
+                                Some(t) => t,
+                                None => {
+                                    k += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match self.place_type(f, p) {
+                        Some(t) => t,
+                        None => {
+                            k += 1;
+                            continue;
+                        }
                     }
                 };
+                if let Some(op) = self.drop_glue_ops.get(&t.id) {
+                    u.drops[k].glue = Some(op.clone());
+                    k += 1;
+                    continue;
+                }
                 let key = format!("drop.{}", t.id);
                 let fresh = !self.p.shims.contains_key(&key);
                 let g = self.p.drop_glue(t);
@@ -841,7 +898,9 @@ impl Mono {
                     ctor: false,
                     inst: Some(g),
                 }));
-                u.drops[k].glue = Some(const_op(c.as_ref()));
+                let op = const_op(c.as_ref());
+                self.drop_glue_ops.insert(t.id, op.clone());
+                u.drops[k].glue = Some(op);
                 k += 1;
             }
         }
