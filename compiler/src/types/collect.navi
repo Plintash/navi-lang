@@ -107,6 +107,12 @@ pub struct Info {
     /// MIR built, checked and drop-elaborated by mir::own::check_and_cache,
     /// consumed once by mir::build so bodies are not built and elaborated twice.
     pub checked_mir: HashMap<u32, (Mut<crate::mir::Func>, Vec<Mut<crate::mir::Func>>)>,
+    /// Precomputed ADT parameter variances hydrated from preloaded crates.
+    pub preloaded_variances: HashMap<u32, Vec<crate::types::variance::Variance>>,
+    /// Trait def ids that have a preloaded impl mentioning `'static` (for NLL).
+    pub preloaded_static_traits: Vec<u32>,
+    /// Precomputed Drop + `#[may_dangle]` flags per preloaded ADT def id.
+    pub preloaded_drop_dangle: HashMap<u32, Vec<bool>>,
 }
 
 /// A memo table threads share (while ctx.shared()): 16 shards, each a map with
@@ -169,11 +175,80 @@ impl Info {
         }
     }
     pub fn impls_of_trait(&self, id: u32) -> Vec<Mut<ImplInfo>> {
-        // Shared (read only; complete before bodies are checked).
-        match self.impls_of.get(&id) {
-            Some(v) => v.clone(),
-            None => Vec::new(),
+        // Shared (read only for eager impls; lazy crates synchronize
+        // internally).
+        let mut out: Vec<Mut<ImplInfo>> = Vec::new();
+        if let Some(c) = self.c {
+            if c.lazy_types_order.len() > 0 {
+                crate::navih_types::append_lazy_trait_impls(c, id, &mut out);
+            }
         }
+        if let Some(v) = self.impls_of.get(&id) {
+            if out.len() == 0 {
+                return v.clone();
+            }
+            for ii in v.iter() {
+                out.push(*ii);
+            }
+        }
+        out
+    }
+    pub fn inherent_impls_of_adt(&self, adt: Mut<Def>) -> Vec<Mut<ImplInfo>> {
+        let k = (1u64 << 32) | adt.id as u64;
+        let mut out: Vec<Mut<ImplInfo>> = Vec::new();
+        if let Some(c) = self.c {
+            if c.lazy_types_order.len() > 0 {
+                crate::navih_types::append_lazy_inherent_impls(c, k, &mut out);
+            }
+        }
+        if let Some(v) = self.impls_of.get(&INHERENT) {
+            for ii in v.iter() {
+                if ii.self_ty.kind == K_ADT && ii.self_ty.d().id == adt.id {
+                    out.push(*ii);
+                }
+            }
+        }
+        out
+    }
+    pub fn has_drop_impl(&self, adt: Mut<Def>) -> bool {
+        if adt.krate.preloaded_types {
+            return self.preloaded_drop_dangle.contains_key(&adt.id);
+        }
+        if let Some(drop) = self.lang_def("Drop") {
+            if let Some(v) = self.impls_of.get(&drop.id) {
+                for ii in v.iter() {
+                    if ii.self_ty.kind == K_ADT && ii.self_ty.d().id == adt.id {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    pub fn get_adt(&self, d: Mut<Def>) -> Option<Mut<AdtInfo>> {
+        if let Some(ai) = self.adts.get(&d.id) {
+            return Some(*ai);
+        }
+        if d.krate.preloaded_types {
+            if let Some(c) = self.c {
+                return crate::navih_types::load_lazy_adt(c, d);
+            }
+        }
+        None
+    }
+    pub fn adt_of(&self, d: Mut<Def>) -> Mut<AdtInfo> {
+        self.get_adt(d).unwrap()
+    }
+    pub fn get_impl(&self, d: Mut<Def>) -> Option<Mut<ImplInfo>> {
+        if let Some(ii) = self.impls.get(&d.id) {
+            return Some(*ii);
+        }
+        if d.krate.preloaded_types {
+            if let Some(c) = self.c {
+                return crate::navih_types::load_lazy_impl(c, d);
+            }
+        }
+        None
     }
     pub fn get_fn_sig(&self, d: Mut<Def>) -> Option<Mut<FnSig>> {
         if let Some(fs) = self.fns.get(&d.id) {
@@ -207,8 +282,9 @@ pub struct Collector {
     /// On-demand type/signature decoders for lazily-preloaded crates (read-only
     /// map after hydration; each LazyTypes synchronizes its own decode state).
     pub lazy_types: Mut<HashMap<String, Mut<crate::navih_types::LazyTypes>>>,
-    /// Inherent impls by impl_key of the self type.
-    pub inherent: Option<Ref<HashMap<String, Vec<Mut<ImplInfo>>>>>,
+    pub lazy_types_order: Mut<Vec<Mut<crate::navih_types::LazyTypes>>>,
+    /// Inherent impls by impl_key_u64 of the self type.
+    pub inherent: Option<Ref<HashMap<u64, Vec<Mut<ImplInfo>>>>>,
     next_synth: u32,
     /// A worker checking bodies on its own thread (see check_bodies): the
     /// bodies and hidden types it finds wait in these lists.
@@ -240,6 +316,7 @@ impl Collector {
             lang_of: self.lang_of,
             param_owner: self.param_owner,
             lazy_types: self.lazy_types,
+            lazy_types_order: self.lazy_types_order,
             inherent: self.inherent,
             next_synth: self.next_synth,
             worker: true,
@@ -288,17 +365,22 @@ impl Collector {
 
     /// A definition made up by the type checker (the parameter of an
     /// argument-position impl Trait).
-    pub fn synth_def(
-        &mut self,
+    pub fn reserve_synth_ids(&mut self, n: u32) -> u32 {
+        let base = self.next_synth;
+        self.next_synth += n;
+        base
+    }
+
+    pub fn make_synth_def(
+        id: u32,
         kind: resolve::DefKind,
         name: &str,
         krate: Mut<Crate>,
         file: Option<Ref<File>>,
         pos: Pos,
     ) -> Mut<Def> {
-        self.next_synth += 1;
         alloc_mut(Def {
-            id: 0x40000000 + self.next_synth,
+            id,
             kind,
             name: name.to_string(),
             krate,
@@ -315,6 +397,18 @@ impl Collector {
             flags: 0,
             lazy_file: -1,
         })
+    }
+
+    pub fn synth_def(
+        &mut self,
+        kind: resolve::DefKind,
+        name: &str,
+        krate: Mut<Crate>,
+        file: Option<Ref<File>>,
+        pos: Pos,
+    ) -> Mut<Def> {
+        self.next_synth += 1;
+        Collector::make_synth_def(0x40000000 + self.next_synth, kind, name, krate, file, pos)
     }
 
     /// Checks that a signature table (what) is not written while threads
@@ -373,6 +467,9 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
         sel_cache: new_cache(),
         sel_cache_n: new_cache(),
         checked_mir: HashMap::new(),
+        preloaded_variances: HashMap::new(),
+        preloaded_static_traits: Vec::new(),
+        preloaded_drop_dangle: HashMap::new(),
     });
     let mut c = alloc_mut(Collector {
         info,
@@ -387,6 +484,7 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
         lang_of: alloc_mut(HashMap::new()),
         param_owner: alloc_mut(HashMap::new()),
         lazy_types: alloc_mut(HashMap::new()),
+        lazy_types_order: alloc_mut(Vec::new()),
         inherent: None,
         next_synth: 0,
         worker: false,
@@ -402,7 +500,11 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
             || d.kind == resolve::DEF_ASSOC_CONST
             || d.kind == resolve::DEF_ASSOC_TYPE
         {
-            let pid = d.parent.unwrap().id;
+            let p = d.parent.unwrap();
+            if d.krate.preloaded && p.kind == resolve::DEF_IMPL {
+                continue;
+            }
+            let pid = p.id;
             if !c.children.contains_key(&pid) {
                 c.children.insert(pid, Vec::new());
             }
@@ -1060,6 +1162,11 @@ impl Collector {
         if let Some(ai) = self.info.adts.get(&d.id) {
             return *ai;
         }
+        if d.krate.preloaded_types {
+            if let Some(ai) = crate::navih_types::load_lazy_adt(Mut::from_mut(self), d) {
+                return ai;
+            }
+        }
         let g = self.generics_of(d);
         let is_enum = d.kind == resolve::DEF_ENUM;
         let is_union = match d.node {
@@ -1483,6 +1590,11 @@ impl Collector {
         if let Some(t) = self.impl_self.get(&d.id) {
             return *t;
         }
+        if d.krate.preloaded_types {
+            if let Some(ii) = crate::navih_types::load_lazy_impl(Mut::from_mut(self), d) {
+                return ii.self_ty;
+            }
+        }
         let err = self.ctx().err;
         self.sealed("impl_self");
         self.impl_self.insert(d.id, err); // guards against cycles through Self
@@ -1502,6 +1614,11 @@ impl Collector {
 
     /// An impl's self type with regions.
     pub fn impl_rself_type(&mut self, d: Mut<Def>) -> Option<Ref<Type>> {
+        if d.krate.preloaded_types {
+            if let Some(ii) = crate::navih_types::load_lazy_impl(Mut::from_mut(self), d) {
+                return ii.rself_ty;
+            }
+        }
         self.impl_self_type(d);
         self.impl_rself.get(&d.id).map(|t| *t)
     }
@@ -1509,6 +1626,11 @@ impl Collector {
     pub fn impl_info(&mut self, d: Mut<Def>) -> Mut<ImplInfo> {
         if let Some(ii) = self.info.impls.get(&d.id) {
             return *ii;
+        }
+        if d.krate.preloaded_types {
+            if let Some(ii) = crate::navih_types::load_lazy_impl(Mut::from_mut(self), d) {
+                return ii;
+            }
         }
         let n = impl_decl(d);
         let g = self.generics_of(d);

@@ -21,7 +21,7 @@ use crate::{
 };
 
 // The format of an entry (a different one is a miss).
-const MAGIC: &str = "navilib5";
+const MAGIC: &str = "navilib6";
 
 /// The key of crate name, whose files are under root, compiled for target
 /// on dependencies with the given keys ("name key" each, sorted): known
@@ -467,6 +467,9 @@ pub fn load(key: &str, dwarf: bool) -> Option<Mut<Object>> {
         if !dwarf {
             o.lines = Vec::new();
             o.funcs = Vec::new();
+            if let Some(mut pre) = o.pre {
+                pre.dwarf = false;
+            }
         }
         return Some(o);
     }
@@ -476,19 +479,7 @@ pub fn load(key: &str, dwarf: bool) -> Option<Mut<Object>> {
 fn load_direct(key: &str, dwarf: bool) -> Option<Mut<Object>> {
     let p = path(key)?;
     let data = std::fs::read(p.as_str()).ok()?;
-    let mut reader = Reader {
-        b: data,
-        at: 0,
-        bad: false,
-    };
-    let r = &mut reader;
-    if r.str() != MAGIC {
-        return None;
-    }
-    let o = decode(r, dwarf)?;
-    if r.bad || r.at != r.b.len() {
-        return None;
-    }
+    let o = decode_lazy(data, dwarf)?;
     cache::mark_used(p.as_str());
     Some(o)
 }
@@ -546,33 +537,710 @@ fn strw(w: &mut Vec<u8>, s: &str) {
     bytesw(w, s.as_bytes());
 }
 
+pub const NAME_PART_LOCAL: u8 = 1;
+pub const NAME_PROGRAM_WIDE: u8 = 2;
+
+pub fn fnv1a_64(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for c in b.iter() {
+        h = (h ^ (*c as u64)).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn rd_u32(b: &[u8], a: usize) -> u32 {
+    (b[a] as u32) | ((b[a + 1] as u32) << 8) | ((b[a + 2] as u32) << 16) | ((b[a + 3] as u32) << 24)
+}
+
+fn rd_u64(b: &[u8], a: usize) -> u64 {
+    (rd_u32(b, a) as u64) | ((rd_u32(b, a + 4) as u64) << 32)
+}
+
+fn lib_program_wide(name: &str) -> bool {
+    name == "_navi_ftab" || name == "_navi_text0"
+}
+
+fn lib_numbered(name: &str, prefix: &str) -> bool {
+    if !name.starts_with(prefix) || name.len() == prefix.len() {
+        return false;
+    }
+    for c in name[prefix.len()..].bytes() {
+        if c < b'0' || c > b'9' {
+            return false;
+        }
+    }
+    true
+}
+
+fn lib_part_local(name: &str) -> bool {
+    lib_numbered(name, "_navi_str") || lib_numbered(name, "_navi_loc")
+}
+
+fn lib_inner_label(name: &str, sec: obj::Section) -> bool {
+    sec == obj::TEXT && (name.ends_with(".r") || name.ends_with(".c"))
+}
+
+fn lib_find_atom(starts: &Vec<u64>, off: u64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = starts.len();
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if starts[mid] <= off {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn rd_le(b: &Vec<u8>, at: usize, n: usize) -> u64 {
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < n {
+        v = v | (b[at + i] as u64) << (8 * i) as u32;
+        i += 1;
+    }
+    v
+}
+
+/// Zero-copy, pre-indexed library object (`navilib6`). `merge::merge` queries
+/// only reachable atoms directly from `raw` without decoding unused symbols,
+/// relocations, or debug info.
+pub struct LazyLib {
+    pub raw: Vec<u8>,
+    pub dwarf: bool,
+    pub sect_from: [usize; 4],
+    pub sect_len: [usize; 4],
+    pub num_names: usize,
+    pub name_offs_at: usize,
+    pub names_blob_at: usize,
+    pub name_flags_at: usize,
+    pub local_def_at: usize,
+    pub num_def_index: usize,
+    pub def_index_at: usize,
+    pub global_syms: Vec<u32>,
+    pub register_syms: Vec<u32>,
+    pub bare: [bool; 4],
+    pub num_atoms: [usize; 4],
+    pub starts_at: [usize; 4],
+    pub sym_first_at: [usize; 4],
+    pub syms_at: [usize; 4],
+    pub reloc_first_at: [usize; 4],
+    pub relocs_at: [usize; 4],
+    pub num_dyn_slots: usize,
+    pub dyn_slots_at: usize,
+    pub ftab_atom: i64,
+    pub maps: u64,
+    pub maps_end: u64,
+    pub ftab_first_at: usize,
+    pub ftab_entries_at: usize,
+    pub undef: Vec<String>,
+    pub libs: Vec<(String, String)>,
+    pub num_files: usize,
+    pub file_offs_at: usize,
+    pub files_blob_at: usize,
+    pub line_first_at: usize,
+    pub lines_at: usize,
+    pub func_first_at: usize,
+    pub func_offs_at: usize,
+    pub funcs_blob_at: usize,
+    pub frame_first_at: usize,
+    pub frames_at: usize,
+}
+
+impl LazyLib {
+    pub fn name_bytes(&self, id: u32) -> &[u8] {
+        let i = id as usize;
+        let a = rd_u32(self.raw.as_slice(), self.name_offs_at + i * 4) as usize;
+        let b = rd_u32(self.raw.as_slice(), self.name_offs_at + (i + 1) * 4) as usize;
+        &self.raw[self.names_blob_at + a..self.names_blob_at + b]
+    }
+
+    pub fn name_str(&self, id: u32) -> &str {
+        std::str::from_utf8(self.name_bytes(id)).unwrap()
+    }
+
+    pub fn name_flags(&self, id: u32) -> u8 {
+        self.raw[self.name_flags_at + id as usize]
+    }
+
+    pub fn local_def(&self, id: u32) -> (i64, usize, usize) {
+        let v = rd_u32(self.raw.as_slice(), self.local_def_at + id as usize * 4);
+        if v == 0xFFFFFFFF {
+            return (-1, 0, 0);
+        }
+        (0, (v >> 29) as usize, (v & 0x1FFFFFFF) as usize)
+    }
+
+    /// Looks up a non-local defined symbol by exact name via binary search on
+    /// `def_index`. Returns `Some((local_name_id, sec, atom))`.
+    pub fn find_def(&self, name: &str) -> Option<(u32, usize, usize)> {
+        let n = self.num_def_index;
+        if n == 0 {
+            return None;
+        }
+        let target = name.as_bytes();
+        let h = fnv1a_64(target);
+        let b = self.raw.as_slice();
+        let base = self.def_index_at;
+        let mut lo: usize = 0;
+        let mut hi: usize = n;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let mh = rd_u64(b, base + mid * 12);
+            if mh < h {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut i = lo;
+        while i < n {
+            let mh = rd_u64(b, base + i * 12);
+            if mh != h {
+                break;
+            }
+            let nid = rd_u32(b, base + i * 12 + 8);
+            if self.name_bytes(nid) == target {
+                let (_, sec, atom) = self.local_def(nid);
+                return Some((nid, sec, atom));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn atom_start(&self, s: usize, a: usize) -> u64 {
+        rd_u64(self.raw.as_slice(), self.starts_at[s] + a * 8)
+    }
+
+    pub fn atom_end(&self, s: usize, a: usize) -> u64 {
+        if a + 1 < self.num_atoms[s] {
+            self.atom_start(s, a + 1)
+        } else {
+            self.sect_len[s] as u64
+        }
+    }
+
+    pub fn atom_bytes(&self, s: usize, a: usize) -> &[u8] {
+        let st = self.atom_start(s, a) as usize;
+        let en = self.atom_end(s, a) as usize;
+        &self.raw[self.sect_from[s] + st..self.sect_from[s] + en]
+    }
+
+    pub fn sym_range(&self, s: usize, a: usize) -> (usize, usize) {
+        let base = self.sym_first_at[s];
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(orig_idx, name_id, off, global)`
+    pub fn sym_at(&self, s: usize, idx: usize) -> (u32, u32, u64, bool) {
+        let p = self.syms_at[s] + idx * 20;
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, p),
+            rd_u32(b, p + 4),
+            rd_u64(b, p + 8),
+            rd_u32(b, p + 16) != 0,
+        )
+    }
+
+    pub fn reloc_range(&self, s: usize, a: usize) -> (usize, usize) {
+        let base = self.reloc_first_at[s];
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(off, kind, sym_id)`
+    pub fn reloc_at(&self, s: usize, idx: usize) -> (u32, u8, u32) {
+        let p = self.relocs_at[s] + idx * 12;
+        let b = self.raw.as_slice();
+        (rd_u32(b, p), rd_u32(b, p + 4) as u8, rd_u32(b, p + 8))
+    }
+
+    pub fn dyn_slot_of(&self, off: u64) -> Option<u32> {
+        let n = self.num_dyn_slots;
+        if n == 0 {
+            return None;
+        }
+        let b = self.raw.as_slice();
+        let base = self.dyn_slots_at;
+        let mut lo: usize = 0;
+        let mut hi: usize = n;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let mo = rd_u64(b, base + mid * 12);
+            if mo == off {
+                return Some(rd_u32(b, base + mid * 12 + 8));
+            }
+            if mo < off {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        None
+    }
+
+    pub fn ftab_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.ftab_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(orig_idx, text_off, size, map_off, map_end)`
+    pub fn ftab_entry_at(&self, idx: usize) -> (u32, u64, u64, u64, u64) {
+        let p = self.ftab_entries_at + idx * 36;
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, p),
+            rd_u64(b, p + 4),
+            rd_u64(b, p + 12),
+            rd_u64(b, p + 20),
+            rd_u64(b, p + 28),
+        )
+    }
+
+    pub fn map_slice(&self, map_off: u64, map_end: u64) -> &[u8] {
+        let dc_base = self.sect_from[obj::DATA_CONST];
+        let from = dc_base + (self.maps + map_off) as usize;
+        let to = dc_base + (self.maps + map_end) as usize;
+        &self.raw[from..to]
+    }
+
+    pub fn file_str(&self, fi: u32) -> &str {
+        let i = fi as usize;
+        let a = rd_u32(self.raw.as_slice(), self.file_offs_at + i * 4) as usize;
+        let b = rd_u32(self.raw.as_slice(), self.file_offs_at + (i + 1) * 4) as usize;
+        std::str::from_utf8(&self.raw[self.files_blob_at + a..self.files_blob_at + b]).unwrap()
+    }
+
+    pub fn line_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.line_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(off, file, line, inl)`
+    pub fn line_at(&self, idx: usize) -> (u64, u32, u32, i64) {
+        let p = self.lines_at + idx * 24;
+        let b = self.raw.as_slice();
+        (
+            rd_u64(b, p),
+            rd_u32(b, p + 8),
+            rd_u32(b, p + 12),
+            rd_u64(b, p + 16) as i64,
+        )
+    }
+
+    pub fn func_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.func_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    pub fn decode_func(&self, idx: usize) -> (u32, obj::FuncRange) {
+        let b = self.raw.as_slice();
+        let rel = rd_u32(b, self.func_offs_at + idx * 4) as usize;
+        let mut p = self.funcs_blob_at + rel;
+        let orig_idx = rd_u32(b, p);
+        p += 4;
+        let nlen = rd_u32(b, p) as usize;
+        p += 4;
+        let name = std::str::from_utf8(&self.raw[p..p + nlen])
+            .unwrap()
+            .to_string();
+        p += nlen;
+        let off = rd_u64(b, p);
+        p += 8;
+        let size = rd_u64(b, p);
+        p += 8;
+        let ni = rd_u32(b, p) as usize;
+        p += 4;
+        let mut inl: Vec<obj::InlNode> = Vec::with_capacity(ni);
+        let mut j = 0;
+        while j < ni {
+            let ilen = rd_u32(b, p) as usize;
+            p += 4;
+            let iname = std::str::from_utf8(&self.raw[p..p + ilen])
+                .unwrap()
+                .to_string();
+            p += ilen;
+            let parent = rd_u64(b, p) as i64;
+            p += 8;
+            let file = rd_u32(b, p);
+            p += 4;
+            let line = rd_u32(b, p);
+            p += 4;
+            inl.push(obj::InlNode {
+                name: iname,
+                parent,
+                file,
+                line,
+            });
+            j += 1;
+        }
+        (
+            orig_idx,
+            obj::FuncRange {
+                name,
+                off,
+                size,
+                inl,
+            },
+        )
+    }
+
+    pub fn frame_range(&self, a: usize) -> (usize, usize) {
+        let b = self.raw.as_slice();
+        let base = self.frame_first_at;
+        (
+            rd_u32(b, base + a * 4) as usize,
+            rd_u32(b, base + (a + 1) * 4) as usize,
+        )
+    }
+
+    /// `(orig_idx, off, size, push)`
+    pub fn frame_at(&self, idx: usize) -> (u32, u64, u64, u64) {
+        let p = self.frames_at + idx * 28;
+        let b = self.raw.as_slice();
+        (
+            rd_u32(b, p),
+            rd_u64(b, p + 4),
+            rd_u64(b, p + 12),
+            rd_u64(b, p + 20),
+        )
+    }
+}
+
 fn encode(w: &mut Vec<u8>, o: &Object) {
-    strw(w, o.arch.as_str());
+    // 1. Pre-cut atoms (exact same boundaries as merge::cut).
+    let mut starts: Vec<Vec<u64>> = Vec::new();
     let mut s = 0;
     while s < obj::NUM_SECTIONS {
-        bytesw(w, o.sects[s].as_slice());
-        u32w(w, o.align[s]);
+        starts.push(Vec::new());
         s += 1;
     }
-    u64w(w, o.names.len() as u64);
-    for n in o.names.iter() {
-        strw(w, n.as_str());
-    }
-    u64w(w, o.syms.len() as u64);
+    let mut ftab_off = -1i64;
     for sy in o.syms.iter() {
-        u32w(w, sy.id);
-        u32w(w, sy.sec as u32);
-        u64w(w, sy.off);
-        u32w(w, if sy.global { 1 } else { 0 });
+        if sy.name == "_navi_ftab" {
+            ftab_off = sy.off as i64;
+        }
+        if (lib_program_wide(sy.name.as_str()) && sy.name != "_navi_ftab")
+            || lib_inner_label(sy.name.as_str(), sy.sec)
+        {
+            continue;
+        }
+        starts[sy.sec].push(sy.off);
     }
-    u64w(w, o.relocs.len() as u64);
+    let mut bare: Vec<bool> = Vec::new();
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        let v = &mut starts[s];
+        bare.push(!v.contains(&0));
+        v.push(0);
+        v.sort();
+        v.dedup();
+        s += 1;
+    }
+
+    // 2. Per-name flags, local_def, def_index, global_syms, register_syms.
+    let nn = o.names.len();
+    let mut name_flags: Vec<u8> = Vec::with_capacity(nn);
+    let mut local_def: Vec<u32> = Vec::with_capacity(nn);
+    let mut register_syms: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < nn {
+        let n = &o.names[i];
+        let mut fl: u8 = 0;
+        if lib_part_local(n.as_str()) {
+            fl = fl | NAME_PART_LOCAL;
+        }
+        if lib_program_wide(n.as_str()) {
+            fl = fl | NAME_PROGRAM_WIDE;
+        }
+        if n.contains("__NAVI_REGISTER_") && !n.ends_with(".i") {
+            register_syms.push(i as u32);
+        }
+        name_flags.push(fl);
+        local_def.push(0xFFFFFFFF);
+        i += 1;
+    }
+    let mut global_syms: Vec<u32> = Vec::new();
+    let mut syms_by_atom: Vec<Vec<Vec<(u32, u32, u64, bool)>>> = Vec::new();
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        let mut by_a: Vec<Vec<(u32, u32, u64, bool)>> = Vec::with_capacity(starts[s].len());
+        let mut a = 0;
+        while a < starts[s].len() {
+            by_a.push(Vec::new());
+            a += 1;
+        }
+        syms_by_atom.push(by_a);
+        s += 1;
+    }
+    let mut def_index: Vec<(u64, u32)> = Vec::new();
+    i = 0;
+    while i < o.syms.len() {
+        let sy = &o.syms[i];
+        if !lib_program_wide(sy.name.as_str()) {
+            let a = lib_find_atom(&starts[sy.sec], sy.off);
+            let nid = sy.id as usize;
+            if local_def[nid] == 0xFFFFFFFF {
+                local_def[nid] = ((sy.sec as u32) << 29) | (a as u32);
+                if (name_flags[nid] & NAME_PART_LOCAL) == 0 {
+                    def_index.push((fnv1a_64(o.names[nid].as_bytes()), sy.id));
+                }
+            }
+            if sy.global {
+                global_syms.push(sy.id);
+            }
+            syms_by_atom[sy.sec][a].push((i as u32, sy.id, sy.off, sy.global));
+        }
+        i += 1;
+    }
+    def_index.sort_by(|a, b| {
+        if a.0 != b.0 {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.cmp(&b.1)
+        }
+    });
+
+    // 3. Relocs grouped by (sec, atom) + sorted dyn_slots.
+    let mut relocs_by_atom: Vec<Vec<Vec<(u32, u8, u32)>>> = Vec::new();
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        let mut by_a: Vec<Vec<(u32, u8, u32)>> = Vec::with_capacity(starts[s].len());
+        let mut a = 0;
+        while a < starts[s].len() {
+            by_a.push(Vec::new());
+            a += 1;
+        }
+        relocs_by_atom.push(by_a);
+        s += 1;
+    }
+    let mut dyn_slots: Vec<(u64, u32)> = Vec::new();
     for r in o.relocs.iter() {
-        u32w(w, r.sec as u32);
-        u32w(w, r.off);
-        u32w(w, r.kind as u32);
-        u32w(w, r.sym);
+        let a = lib_find_atom(&starts[r.sec], r.off as u64);
+        relocs_by_atom[r.sec][a].push((r.off, r.kind, r.sym));
+        if r.kind == obj::DYN_SLOT {
+            dyn_slots.push((r.off as u64, r.sym));
+        }
     }
-    // (Sorted: the maps' order is not the same from one run to the next.)
+    dyn_slots.sort_by(|a, b| {
+        if a.0 != b.0 {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.cmp(&b.1)
+        }
+    });
+
+    // 4. Stack map table entries grouped by TEXT atom with precomputed map_end.
+    let nt = starts[obj::TEXT].len();
+    let mut ftab_atom: i64 = -1;
+    let mut maps: u64 = 0;
+    let mut maps_end: u64 = 0;
+    let mut ftab_by_atom: Vec<Vec<(u32, u64, u64, u64, u64)>> = Vec::with_capacity(nt);
+    let mut a = 0;
+    while a < nt {
+        ftab_by_atom.push(Vec::new());
+        a += 1;
+    }
+    if ftab_off >= 0 {
+        let dc = &o.sects[obj::DATA_CONST];
+        let off = ftab_off as u64;
+        let fa = lib_find_atom(&starts[obj::DATA_CONST], off);
+        ftab_atom = fa as i64;
+        let n = rd_le(dc, off as usize, 4) as usize;
+        maps = off + rd_le(dc, off as usize + 16, 4);
+        maps_end = if fa + 1 < starts[obj::DATA_CONST].len() {
+            starts[obj::DATA_CONST][fa + 1]
+        } else {
+            dc.len() as u64
+        };
+        let mut raw_entries: Vec<(u64, u64, u64)> = Vec::with_capacity(n);
+        let mut mos: Vec<u64> = Vec::with_capacity(n);
+        let mut e = 0;
+        while e < n {
+            let at = off as usize + 24 + 12 * e;
+            let toff = rd_le(dc, at, 4);
+            let sz = rd_le(dc, at + 4, 4);
+            let moff = rd_le(dc, at + 8, 4);
+            raw_entries.push((toff, sz, moff));
+            mos.push(moff);
+            e += 1;
+        }
+        mos.sort();
+        mos.dedup();
+        e = 0;
+        while e < n {
+            let (toff, sz, moff) = raw_entries[e];
+            let mi = lib_find_atom(&mos, moff);
+            let mend = if mi + 1 < mos.len() {
+                mos[mi + 1]
+            } else {
+                maps_end - maps
+            };
+            let ta = lib_find_atom(&starts[obj::TEXT], toff);
+            ftab_by_atom[ta].push((e as u32, toff, sz, moff, mend));
+            e += 1;
+        }
+    }
+
+    // 5. Debug info (lines, funcs, frames) grouped by TEXT atom.
+    let mut lines_by_atom: Vec<Vec<(u64, u32, u32, i64)>> = Vec::with_capacity(nt);
+    let mut funcs_by_atom: Vec<Vec<usize>> = Vec::with_capacity(nt);
+    let mut frames_by_atom: Vec<Vec<(u32, u64, u64, u64)>> = Vec::with_capacity(nt);
+    a = 0;
+    while a < nt {
+        lines_by_atom.push(Vec::new());
+        funcs_by_atom.push(Vec::new());
+        frames_by_atom.push(Vec::new());
+        a += 1;
+    }
+    let ts = &starts[obj::TEXT];
+    let mut cur_a = 0usize;
+    for l in o.lines.iter() {
+        if l.off < ts[cur_a] || cur_a + 1 < ts.len() && l.off >= ts[cur_a + 1] {
+            cur_a = lib_find_atom(ts, l.off);
+        }
+        lines_by_atom[cur_a].push((l.off, l.file, l.line, l.inl));
+    }
+    i = 0;
+    while i < o.funcs.len() {
+        let ta = lib_find_atom(ts, o.funcs[i].off);
+        funcs_by_atom[ta].push(i);
+        i += 1;
+    }
+    i = 0;
+    while i < o.frames.len() {
+        let (off, size, push) = o.frames[i];
+        let ta = lib_find_atom(ts, off);
+        frames_by_atom[ta].push((i as u32, off, size, push));
+        i += 1;
+    }
+
+    // 6. Emit navilib6 stream.
+    strw(w, o.arch.as_str());
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        u32w(w, o.align[s]);
+        bytesw(w, o.sects[s].as_slice());
+        s += 1;
+    }
+    // Names pool (flat offsets + UTF-8 blob + flags + local_def).
+    u64w(w, nn as u64);
+    let mut names_blob: Vec<u8> = Vec::new();
+    for n in o.names.iter() {
+        u32w(w, names_blob.len() as u32);
+        names_blob.extend_from_slice(n.as_bytes());
+    }
+    u32w(w, names_blob.len() as u32);
+    bytesw(w, names_blob.as_slice());
+    w.extend_from_slice(name_flags.as_slice());
+    for d in local_def.iter() {
+        u32w(w, *d);
+    }
+    // def_index
+    u64w(w, def_index.len() as u64);
+    for (h, nid) in def_index.iter() {
+        u64w(w, *h);
+        u32w(w, *nid);
+    }
+    // global_syms & register_syms
+    u64w(w, global_syms.len() as u64);
+    for id in global_syms.iter() {
+        u32w(w, *id);
+    }
+    u64w(w, register_syms.len() as u64);
+    for id in register_syms.iter() {
+        u32w(w, *id);
+    }
+    // Per-section atoms, syms, relocs.
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        u32w(w, if bare[s] { 1 } else { 0 });
+        let na = starts[s].len();
+        u64w(w, na as u64);
+        for st in starts[s].iter() {
+            u64w(w, *st);
+        }
+        let mut cnt: u32 = 0;
+        for v in syms_by_atom[s].iter() {
+            u32w(w, cnt);
+            cnt += v.len() as u32;
+        }
+        u32w(w, cnt);
+        u64w(w, cnt as u64);
+        for v in syms_by_atom[s].iter() {
+            for (oi, nid, off, gl) in v.iter() {
+                u32w(w, *oi);
+                u32w(w, *nid);
+                u64w(w, *off);
+                u32w(w, if *gl { 1 } else { 0 });
+            }
+        }
+        cnt = 0;
+        for v in relocs_by_atom[s].iter() {
+            u32w(w, cnt);
+            cnt += v.len() as u32;
+        }
+        u32w(w, cnt);
+        u64w(w, cnt as u64);
+        for v in relocs_by_atom[s].iter() {
+            for (off, kind, sym) in v.iter() {
+                u32w(w, *off);
+                u32w(w, *kind as u32);
+                u32w(w, *sym);
+            }
+        }
+        s += 1;
+    }
+    // dyn_slots
+    u64w(w, dyn_slots.len() as u64);
+    for (off, sym) in dyn_slots.iter() {
+        u64w(w, *off);
+        u32w(w, *sym);
+    }
+    // ftab
+    u64w(w, ftab_atom as u64);
+    u64w(w, maps);
+    u64w(w, maps_end);
+    let mut fcnt: u32 = 0;
+    for v in ftab_by_atom.iter() {
+        u32w(w, fcnt);
+        fcnt += v.len() as u32;
+    }
+    u32w(w, fcnt);
+    u64w(w, fcnt as u64);
+    for v in ftab_by_atom.iter() {
+        for (oi, toff, sz, moff, mend) in v.iter() {
+            u32w(w, *oi);
+            u64w(w, *toff);
+            u64w(w, *sz);
+            u64w(w, *moff);
+            u64w(w, *mend);
+        }
+    }
+    // undef & libs (sorted for determinism).
     let mut undef: Vec<String> = Vec::new();
     for (n, _) in o.undef.iter() {
         undef.push(n.clone());
@@ -592,35 +1260,75 @@ fn encode(w: &mut Vec<u8>, o: &Object) {
         strw(w, n.as_str());
         strw(w, l.as_str());
     }
+    // files pool
     u64w(w, o.files.len() as u64);
+    let mut files_blob: Vec<u8> = Vec::new();
     for f in o.files.iter() {
-        strw(w, f.as_str());
+        u32w(w, files_blob.len() as u32);
+        files_blob.extend_from_slice(f.as_bytes());
     }
-    u64w(w, o.lines.len() as u64);
-    for l in o.lines.iter() {
-        u64w(w, l.off);
-        u32w(w, l.file);
-        u32w(w, l.line);
-        u64w(w, l.inl as u64);
+    u32w(w, files_blob.len() as u32);
+    bytesw(w, files_blob.as_slice());
+    // lines by TEXT atom
+    let mut lcnt: u32 = 0;
+    for v in lines_by_atom.iter() {
+        u32w(w, lcnt);
+        lcnt += v.len() as u32;
     }
-    u64w(w, o.funcs.len() as u64);
-    for f in o.funcs.iter() {
-        strw(w, f.name.as_str());
-        u64w(w, f.off);
-        u64w(w, f.size);
-        u64w(w, f.inl.len() as u64);
-        for n in f.inl.iter() {
-            strw(w, n.name.as_str());
-            u64w(w, n.parent as u64);
-            u32w(w, n.file);
-            u32w(w, n.line);
+    u32w(w, lcnt);
+    u64w(w, lcnt as u64);
+    for v in lines_by_atom.iter() {
+        for (off, file, line, inl) in v.iter() {
+            u64w(w, *off);
+            u32w(w, *file);
+            u32w(w, *line);
+            u64w(w, *inl as u64);
         }
     }
-    u64w(w, o.frames.len() as u64);
-    for (off, size, push) in o.frames.iter() {
-        u64w(w, *off);
-        u64w(w, *size);
-        u64w(w, *push);
+    // funcs by TEXT atom
+    let mut fucnt: u32 = 0;
+    for v in funcs_by_atom.iter() {
+        u32w(w, fucnt);
+        fucnt += v.len() as u32;
+    }
+    u32w(w, fucnt);
+    u64w(w, fucnt as u64);
+    let mut funcs_blob: Vec<u8> = Vec::new();
+    for v in funcs_by_atom.iter() {
+        for fi in v.iter() {
+            u32w(w, funcs_blob.len() as u32);
+            let f = &o.funcs[*fi];
+            u32w(&mut funcs_blob, *fi as u32);
+            u32w(&mut funcs_blob, f.name.len() as u32);
+            funcs_blob.extend_from_slice(f.name.as_bytes());
+            u64w(&mut funcs_blob, f.off);
+            u64w(&mut funcs_blob, f.size);
+            u32w(&mut funcs_blob, f.inl.len() as u32);
+            for n in f.inl.iter() {
+                u32w(&mut funcs_blob, n.name.len() as u32);
+                funcs_blob.extend_from_slice(n.name.as_bytes());
+                u64w(&mut funcs_blob, n.parent as u64);
+                u32w(&mut funcs_blob, n.file);
+                u32w(&mut funcs_blob, n.line);
+            }
+        }
+    }
+    bytesw(w, funcs_blob.as_slice());
+    // frames by TEXT atom
+    let mut frcnt: u32 = 0;
+    for v in frames_by_atom.iter() {
+        u32w(w, frcnt);
+        frcnt += v.len() as u32;
+    }
+    u32w(w, frcnt);
+    u64w(w, frcnt as u64);
+    for v in frames_by_atom.iter() {
+        for (oi, off, size, push) in v.iter() {
+            u32w(w, *oi);
+            u64w(w, *off);
+            u64w(w, *size);
+            u64w(w, *push);
+        }
     }
 }
 
@@ -642,24 +1350,13 @@ impl Reader {
     fn u32_raw(&mut self) -> u32 {
         let a = self.at;
         self.at = a + 4;
-        (self.b[a] as u32)
-            | ((self.b[a + 1] as u32) << 8)
-            | ((self.b[a + 2] as u32) << 16)
-            | ((self.b[a + 3] as u32) << 24)
+        rd_u32(self.b.as_slice(), a)
     }
 
     fn u64_raw(&mut self) -> u64 {
         let a = self.at;
         self.at = a + 8;
-        let lo = (self.b[a] as u32)
-            | ((self.b[a + 1] as u32) << 8)
-            | ((self.b[a + 2] as u32) << 16)
-            | ((self.b[a + 3] as u32) << 24);
-        let hi = (self.b[a + 4] as u32)
-            | ((self.b[a + 5] as u32) << 8)
-            | ((self.b[a + 6] as u32) << 16)
-            | ((self.b[a + 7] as u32) << 24);
-        (lo as u64) | ((hi as u64) << 32)
+        rd_u64(self.b.as_slice(), a)
     }
 
     fn u32(&mut self) -> u32 {
@@ -676,16 +1373,15 @@ impl Reader {
         self.u64_raw()
     }
 
-    fn skip_bytes(&mut self) {
-        let n = self.u64();
+    fn skip(&mut self, n: u64) -> usize {
+        let start = self.at;
         if !self.has(n) {
-            return;
+            return start;
         }
         self.at += n as usize;
+        start
     }
 
-    // A count of items of at least min bytes each (bounded by what is
-    // left, so a damaged entry allocates nothing large).
     fn count(&mut self, min: u64) -> usize {
         let n = self.u64();
         if !self.has(n * min) {
@@ -715,175 +1411,164 @@ impl Reader {
     }
 }
 
-fn decode(r: &mut Reader, dwarf: bool) -> Option<Mut<Object>> {
+fn decode_lazy(data: Vec<u8>, dwarf: bool) -> Option<Mut<Object>> {
+    let mut r = Reader {
+        b: data,
+        at: 0,
+        bad: false,
+    };
+    if r.str() != MAGIC {
+        return None;
+    }
     let arch = r.str();
     let mut o = obj::new_object(arch.as_str());
+    let mut sect_from: [usize; 4] = [0, 0, 0, 0];
+    let mut sect_len: [usize; 4] = [0, 0, 0, 0];
     let mut s = 0;
     while s < obj::NUM_SECTIONS {
-        o.sects[s] = r.bytes();
         o.align[s] = r.u32();
+        let n = r.u64();
+        sect_from[s] = r.skip(n);
+        sect_len[s] = n as usize;
         s += 1;
     }
-    let nn = r.count(8);
-    o.names = Vec::with_capacity(nn);
+    let num_names = r.count(5);
+    let name_offs_at = r.skip((num_names + 1) as u64 * 4);
+    let names_blob_len = r.u64();
+    let names_blob_at = r.skip(names_blob_len);
+    let name_flags_at = r.skip(num_names as u64);
+    let local_def_at = r.skip(num_names as u64 * 4);
+
+    let num_def_index = r.count(12);
+    let def_index_at = r.skip(num_def_index as u64 * 12);
+
+    let nglob = r.count(4);
+    let mut global_syms: Vec<u32> = Vec::with_capacity(nglob);
     let mut i = 0;
-    while i < nn {
-        o.names.push(r.str());
+    while i < nglob {
+        global_syms.push(r.u32_raw());
         i += 1;
     }
-    let ns = r.count(20);
-    o.syms = Vec::with_capacity(ns);
+    let nreg = r.count(4);
+    let mut register_syms: Vec<u32> = Vec::with_capacity(nreg);
     i = 0;
-    while i < ns {
-        let id = r.u32_raw();
-        let sec = r.u32_raw() as usize;
-        let off = r.u64_raw();
-        let global = r.u32_raw() == 1;
-        if id as usize >= o.names.len() || sec >= obj::NUM_SECTIONS {
-            return None;
-        }
-        let sym_name = o.names[id as usize].clone();
-        o.syms.push(obj::Symbol {
-            name: sym_name,
-            id,
-            sec,
-            off,
-            global,
-        });
+    while i < nreg {
+        register_syms.push(r.u32_raw());
         i += 1;
     }
-    let nr = r.count(16);
-    o.relocs = Vec::with_capacity(nr);
-    i = 0;
-    while i < nr {
-        let sec = r.u32_raw() as usize;
-        let off = r.u32_raw();
-        let kind = r.u32_raw() as u8;
-        let sym = r.u32_raw();
-        if sym as usize >= o.names.len() || sec >= obj::NUM_SECTIONS {
-            return None;
-        }
-        o.relocs.push(obj::SymReloc {
-            sec,
-            off,
-            kind,
-            sym,
-        });
-        i += 1;
+
+    let mut bare: [bool; 4] = [false, false, false, false];
+    let mut num_atoms: [usize; 4] = [0, 0, 0, 0];
+    let mut starts_at: [usize; 4] = [0, 0, 0, 0];
+    let mut sym_first_at: [usize; 4] = [0, 0, 0, 0];
+    let mut syms_at: [usize; 4] = [0, 0, 0, 0];
+    let mut reloc_first_at: [usize; 4] = [0, 0, 0, 0];
+    let mut relocs_at: [usize; 4] = [0, 0, 0, 0];
+    s = 0;
+    while s < obj::NUM_SECTIONS {
+        bare[s] = r.u32() != 0;
+        let na = r.count(8);
+        num_atoms[s] = na;
+        starts_at[s] = r.skip(na as u64 * 8);
+        sym_first_at[s] = r.skip((na + 1) as u64 * 4);
+        let ns = r.count(20);
+        syms_at[s] = r.skip(ns as u64 * 20);
+        reloc_first_at[s] = r.skip((na + 1) as u64 * 4);
+        let nr = r.count(12);
+        relocs_at[s] = r.skip(nr as u64 * 12);
+        s += 1;
     }
+
+    let num_dyn_slots = r.count(12);
+    let dyn_slots_at = r.skip(num_dyn_slots as u64 * 12);
+
+    let ftab_atom = r.u64() as i64;
+    let maps = r.u64();
+    let maps_end = r.u64();
+    let nt = num_atoms[obj::TEXT];
+    let ftab_first_at = r.skip((nt + 1) as u64 * 4);
+    let nftab = r.count(36);
+    let ftab_entries_at = r.skip(nftab as u64 * 36);
+
     let nu = r.count(8);
+    let mut undef: Vec<String> = Vec::with_capacity(nu);
     i = 0;
     while i < nu {
-        let n = r.str();
-        o.undefined(n.as_str());
+        undef.push(r.str());
         i += 1;
     }
     let nl = r.count(16);
+    let mut libs: Vec<(String, String)> = Vec::with_capacity(nl);
     i = 0;
     while i < nl {
         let n = r.str();
         let l = r.str();
-        o.import_from(n.as_str(), l.as_str());
+        libs.push((n, l));
         i += 1;
     }
-    let nf = r.count(8);
-    o.files = Vec::with_capacity(nf);
-    i = 0;
-    while i < nf {
-        o.files.push(r.str());
-        i += 1;
-    }
-    let nli = r.count(24);
-    if dwarf {
-        o.lines = Vec::with_capacity(nli);
-        i = 0;
-        while i < nli {
-            let off = r.u64_raw();
-            let file = r.u32_raw();
-            let line = r.u32_raw();
-            let inl = r.u64_raw() as i64;
-            if file as usize >= o.files.len() {
-                return None;
-            }
-            o.lines.push(obj::Line {
-                off,
-                file,
-                line,
-                inl,
-            });
-            i += 1;
-        }
-    } else {
-        r.at += nli * 24;
-    }
-    let nfu = r.count(24);
-    if dwarf {
-        o.funcs = Vec::with_capacity(nfu);
-        i = 0;
-        while i < nfu {
-            let name = r.str();
-            let off = r.u64();
-            let size = r.u64();
-            let ni = r.count(24);
-            let mut inl: Vec<obj::InlNode> = Vec::with_capacity(ni);
-            let mut j = 0;
-            while j < ni {
-                let n = r.str();
-                let parent = r.u64();
-                let file = r.u32();
-                let line = r.u32();
-                if file as usize >= o.files.len() {
-                    return None;
-                }
-                inl.push(obj::InlNode {
-                    name: n,
-                    parent: parent as i64,
-                    file,
-                    line,
-                });
-                j += 1;
-            }
-            o.funcs.push(obj::FuncRange {
-                name,
-                off,
-                size,
-                inl,
-            });
-            i += 1;
-        }
-    } else {
-        i = 0;
-        while i < nfu {
-            r.skip_bytes();
-            if !r.has(16) {
-                return None;
-            }
-            r.at += 16;
-            let ni = r.count(24);
-            let mut j = 0;
-            while j < ni {
-                r.skip_bytes();
-                if !r.has(16) {
-                    return None;
-                }
-                r.at += 16;
-                j += 1;
-            }
-            i += 1;
-        }
-    }
-    let nfr = r.count(24);
-    o.frames = Vec::with_capacity(nfr);
-    i = 0;
-    while i < nfr {
-        let off = r.u64_raw();
-        let size = r.u64_raw();
-        let push = r.u64_raw();
-        o.frames.push((off, size, push));
-        i += 1;
-    }
-    if r.bad {
+
+    let num_files = r.count(4);
+    let file_offs_at = r.skip((num_files + 1) as u64 * 4);
+    let files_blob_len = r.u64();
+    let files_blob_at = r.skip(files_blob_len);
+
+    let line_first_at = r.skip((nt + 1) as u64 * 4);
+    let nlines = r.count(24);
+    let lines_at = r.skip(nlines as u64 * 24);
+
+    let func_first_at = r.skip((nt + 1) as u64 * 4);
+    let nfuncs = r.count(4);
+    let func_offs_at = r.skip(nfuncs as u64 * 4);
+    let funcs_blob_len = r.u64();
+    let funcs_blob_at = r.skip(funcs_blob_len);
+
+    let frame_first_at = r.skip((nt + 1) as u64 * 4);
+    let nframes = r.count(28);
+    let frames_at = r.skip(nframes as u64 * 28);
+
+    if r.bad || r.at != r.b.len() {
         return None;
     }
+    o.pre = Some(alloc_mut(LazyLib {
+        raw: r.b,
+        dwarf,
+        sect_from,
+        sect_len,
+        num_names,
+        name_offs_at,
+        names_blob_at,
+        name_flags_at,
+        local_def_at,
+        num_def_index,
+        def_index_at,
+        global_syms,
+        register_syms,
+        bare,
+        num_atoms,
+        starts_at,
+        sym_first_at,
+        syms_at,
+        reloc_first_at,
+        relocs_at,
+        num_dyn_slots,
+        dyn_slots_at,
+        ftab_atom,
+        maps,
+        maps_end,
+        ftab_first_at,
+        ftab_entries_at,
+        undef,
+        libs,
+        num_files,
+        file_offs_at,
+        files_blob_at,
+        line_first_at,
+        lines_at,
+        func_first_at,
+        func_offs_at,
+        funcs_blob_at,
+        frame_first_at,
+        frames_at,
+    }));
     Some(o)
 }

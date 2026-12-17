@@ -36,7 +36,7 @@ fn is_prim_ref(t: Ref<Type>) -> bool {
 }
 
 pub fn variant_index(info: Mut<Info>, d: Mut<Def>) -> usize {
-    let ai = info.adts[&d.parent.unwrap().id];
+    let ai = info.adt_of(d.parent.unwrap());
     let mut i = 0;
     while i < ai.variants.len() {
         if ai.variants[i].def.id == d.id {
@@ -1004,7 +1004,7 @@ impl Builder {
                 }
                 // (A field more: RangeInclusive's exhausted, as Rust's.)
                 let rt = self.type_of(x);
-                let nf = self.info.adts[&rt.d().id].fields.len();
+                let nf = self.info.adt_of(rt.d()).fields.len();
                 if ops.len() < nf {
                     let b = self.ctx().bool_;
                     ops.push(int_const(C_BOOL, 0, b));
@@ -2015,7 +2015,7 @@ impl Builder {
         if t.kind != types::K_ADT {
             return;
         }
-        let ai = self.info.adts[&t.d().id];
+        let ai = self.info.adt_of(t.d());
         let mut variant: i64 = -1;
         let mut fields: &[Mut<types::Field>] = ai.r().fields.as_slice();
         if ai.is_enum {
@@ -2530,7 +2530,7 @@ impl Builder {
     }
 
     pub fn some_def(&self) -> Mut<Def> {
-        let ai = self.info.adts[&self.info.lang_def("Option").unwrap().id];
+        let ai = self.info.adt_of(self.info.lang_def("Option").unwrap());
         for v in ai.variants.iter() {
             if v.def.name == "Some" {
                 return v.def;
@@ -2561,7 +2561,7 @@ impl Builder {
         let t = self.type_of(inner);
         let v = self.place_or_temp(inner);
         let is_option = t.d().id == self.info.lang_def("Option").unwrap().id;
-        let ai = self.info.adts[&t.d().id];
+        let ai = self.info.adt_of(t.d());
         let mut ok_idx = 0;
         let mut err_idx = 1;
         let mut i = 0;
@@ -2617,7 +2617,7 @@ impl Builder {
                 conv = copy(tmp);
             }
             let mut ret_err = 1;
-            let rai = self.info.adts[&ret_ty.d().id];
+            let rai = self.info.adt_of(ret_ty.d());
             let mut j = 0;
             while j < rai.variants.len() {
                 if rai.variants[j].def.name == "Err" {

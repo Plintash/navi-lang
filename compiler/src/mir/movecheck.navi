@@ -249,7 +249,7 @@ impl Checker {
     // How many fields variant v of the enum at place p has.
     fn variant_fields(&mut self, p: &Place, v: usize) -> usize {
         match place_type(self.info, self.f, p) {
-            Some(t) if t.kind == types::K_ADT => match self.info.adts.get(&t.d().id) {
+            Some(t) if t.kind == types::K_ADT => match self.info.get_adt(t.d()) {
                 Some(ai) if ai.is_enum && v < ai.variants.len() => ai.variants[v].fields.len(),
                 _ => 0,
             },
@@ -732,16 +732,7 @@ impl Checker {
     }
 
     fn has_drop(&mut self, t: Ref<Type>) -> bool {
-        let drop = match self.info.lang_def("Drop") {
-            Some(d) => d,
-            None => return false,
-        };
-        for ii in self.info.impls_of_trait(drop.id).iter() {
-            if ii.self_ty.kind == types::K_ADT && ii.self_ty.d().id == t.d().id {
-                return true;
-            }
-        }
-        false
+        self.info.has_drop_impl(t.d())
     }
 
     // An assignment to place: a field of a binding never initialized, or a
@@ -836,7 +827,7 @@ impl Checker {
                 }
                 P_FIELD => {
                     let fname = match place_type(self.info, self.f, &base) {
-                        Some(t) if t.kind == types::K_ADT => match self.info.adts.get(&t.d().id) {
+                        Some(t) if t.kind == types::K_ADT => match self.info.get_adt(t.d()) {
                             Some(ai) => {
                                 let fs = if variant >= 0 {
                                     &ai.variants[variant as usize].fields
@@ -1164,7 +1155,7 @@ impl Checker {
         if t.kind != types::K_ADT || self.has_drop(t) {
             return None;
         }
-        let ai = *self.info.adts.get(&t.d().id)?;
+        let ai = self.info.get_adt(t.d())?;
         if ai.is_enum {
             return None;
         }

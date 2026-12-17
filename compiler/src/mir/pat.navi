@@ -397,9 +397,9 @@ impl Builder {
                     let vi = variant_index(self.info, def.unwrap());
                     self.discr_test(sp.clone(), t, vi, fail);
                     fp = sp.downcast(vi);
-                    n = self.info.adts[&t.d().id].variants[vi].fields.len();
+                    n = self.info.adt_of(t.d()).variants[vi].fields.len();
                 } else if t.kind == types::K_ADT {
-                    n = self.info.adts[&t.d().id].fields.len();
+                    n = self.info.adt_of(t.d()).fields.len();
                 }
                 self.positional(elems, fp, n, fail);
             }
@@ -414,7 +414,7 @@ impl Builder {
                 if t.kind != types::K_ADT {
                     return;
                 }
-                let ai = self.info.adts[&t.d().id];
+                let ai = self.info.adt_of(t.d());
                 let mut fp = sp.clone();
                 let is_variant = match def {
                     Some(d) => d.kind == resolve::DEF_VARIANT,
@@ -448,7 +448,7 @@ impl Builder {
     }
 
     fn variant_by_name(&self, t: Ref<Type>, name: &str) -> Option<Mut<Def>> {
-        let ai = self.info.adts[&t.d().id];
+        let ai = self.info.adt_of(t.d());
         for v in ai.variants.iter() {
             if v.def.name == name {
                 return Some(v.def);
@@ -465,7 +465,7 @@ impl Builder {
     }
 
     fn discr_test(&mut self, sp: Place, t: Ref<Type>, variant: usize, fail: usize) {
-        if self.info.adts[&t.d().id].variants.len() == 1 {
+        if self.info.adt_of(t.d()).variants.len() == 1 {
             return;
         }
         let isize_ = self.ctx().int(types::ISIZE);

@@ -25,8 +25,11 @@ use std::collections::HashMap;
 use crate::{
     arena::{Mut, alloc_mut},
     backend::rtgen::INIT_NOP,
+    libcache::{LazyLib, NAME_PART_LOCAL},
     obj::{self, Object},
 };
+
+const UNASSIGNED: u32 = 0xFFFFFFFF;
 
 // Names each part defines for itself that the merged object defines once.
 fn program_wide(name: &str) -> bool {
@@ -99,13 +102,15 @@ fn find(starts: &Vec<u64>, off: u64) -> usize {
 // A part cut into atoms: per section, the atoms' starts (sorted; the first
 // at 0), whether each is reached and where it went.
 struct Part {
+    lazy: Option<Mut<LazyLib>>,
     starts: Vec<Vec<u64>>,
     live: Vec<Vec<bool>>,
     to: Vec<Vec<u64>>,
     // The relocations of each atom: rels[sec][first[sec][a]..first[sec][a + 1]].
     first: Vec<Vec<u32>>,
     rels: Vec<Vec<u32>>,
-    // The merged name (Names) of each of the part's names.
+    // The merged name (Names) of each of the part's names (UNASSIGNED for
+    // untouched names in a LazyLib).
     gid: Vec<u32>,
     // The atom of the stack map table (DATA_CONST; -1: none): never
     // copied, its entries and maps are taken one function at a time.
@@ -120,11 +125,30 @@ struct Part {
 }
 
 impl Part {
+    fn num_atoms(&self, s: usize) -> usize {
+        match self.lazy {
+            Some(lib) => lib.num_atoms[s],
+            None => self.starts[s].len(),
+        }
+    }
+
+    fn atom_start(&self, s: usize, a: usize) -> u64 {
+        match self.lazy {
+            Some(lib) => lib.atom_start(s, a),
+            None => self.starts[s][a],
+        }
+    }
+
     fn end(&self, p: Mut<Object>, s: usize, a: usize) -> u64 {
-        if a + 1 < self.starts[s].len() {
-            self.starts[s][a + 1]
-        } else {
-            p.sects[s].len() as u64
+        match self.lazy {
+            Some(lib) => lib.atom_end(s, a),
+            None => {
+                if a + 1 < self.starts[s].len() {
+                    self.starts[s][a + 1]
+                } else {
+                    p.sects[s].len() as u64
+                }
+            }
         }
     }
 
@@ -137,6 +161,48 @@ impl Part {
     fn reached(&self, s: usize, off: u64) -> bool {
         self.live[s][find(&self.starts[s], off)]
     }
+}
+
+fn cut_lazy(lib: Mut<LazyLib>) -> Mut<Part> {
+    let mut live: Vec<Vec<bool>> = Vec::with_capacity(obj::NUM_SECTIONS);
+    let mut to: Vec<Vec<u64>> = Vec::with_capacity(obj::NUM_SECTIONS);
+    let mut bare: Vec<bool> = Vec::with_capacity(obj::NUM_SECTIONS);
+    let mut s = 0;
+    while s < obj::NUM_SECTIONS {
+        let na = lib.num_atoms[s];
+        let mut l: Vec<bool> = Vec::with_capacity(na);
+        let mut t: Vec<u64> = Vec::with_capacity(na);
+        let mut a = 0;
+        while a < na {
+            l.push(false);
+            t.push(0);
+            a += 1;
+        }
+        live.push(l);
+        to.push(t);
+        bare.push(lib.bare[s]);
+        s += 1;
+    }
+    let mut gid: Vec<u32> = Vec::with_capacity(lib.num_names);
+    let mut i = 0;
+    while i < lib.num_names {
+        gid.push(UNASSIGNED);
+        i += 1;
+    }
+    alloc_mut(Part {
+        lazy: Some(lib),
+        starts: Vec::new(),
+        live,
+        to,
+        first: Vec::new(),
+        rels: Vec::new(),
+        gid,
+        ftab: lib.ftab_atom,
+        entries: Vec::new(),
+        maps: lib.maps,
+        maps_end: lib.maps_end,
+        bare,
+    })
 }
 
 // The merged object's names, numbered (the parts' names map to them once,
@@ -213,6 +279,7 @@ fn cut(p: Mut<Object>, pi: usize, g: &mut Names) -> Mut<Part> {
         }
     }
     let mut part = alloc_mut(Part {
+        lazy: None,
         starts,
         live,
         to,
@@ -306,7 +373,7 @@ fn slot_of(slots: &HashMap<u64, u32>, off: u64) -> Option<u32> {
 // Whether a relocation kept refers to name.
 fn is_used(g: &Names, used: &Vec<bool>, n: &String) -> bool {
     match g.ids.get(n) {
-        Some(i) => used[*i as usize],
+        Some(i) => (*i as usize) < used.len() && used[*i as usize],
         None => false,
     }
 }
@@ -316,11 +383,188 @@ fn is_used(g: &Names, used: &Vec<bool>, n: &String) -> bool {
 fn wasm_import_used(g: &Names, used: &Vec<bool>, n: &String) -> bool {
     let prefix = `${n}#`.to_string();
     for (name, i) in g.ids.iter() {
-        if used[*i as usize] && name.starts_with(prefix.as_str()) {
+        if (*i as usize) < used.len() && used[*i as usize] && name.starts_with(prefix.as_str()) {
             return true;
         }
     }
     false
+}
+
+// Dynamic symbol table shared across eager and lazy parts during merge::merge.
+// Names from LazyLib parts are interned into `g` only when reached by a live
+// atom or referenced by an eager part.
+struct MergeState {
+    g: Names,
+    // Each name's first definition: (-2, 0, 0) = not yet searched in lazy
+    // parts; (-1, 0, 0) = undefined across all parts; (pi, sec, atom) = def.
+    defs: Vec<(i64, usize, usize)>,
+    // Static initialized by `<name>.i`: -2 = uncomputed; -1 = none; >=0 = gid.
+    init_of: Vec<i64>,
+    // Whether a dyn method key has been called.
+    called: Vec<bool>,
+}
+
+impl MergeState {
+    fn new() -> MergeState {
+        MergeState {
+            g: Names {
+                ids: HashMap::new(),
+                names: Vec::new(),
+            },
+            defs: Vec::new(),
+            init_of: Vec::new(),
+            called: Vec::new(),
+        }
+    }
+
+    fn sync_slots(&mut self) {
+        let ng = self.g.names.len();
+        while self.defs.len() < ng {
+            self.defs.push((-2, 0, 0));
+            self.init_of.push(-2);
+            self.called.push(false);
+        }
+    }
+
+    fn alloc_name(&mut self, n: String, def: (i64, usize, usize), init: i64) -> u32 {
+        let id = self.g.names.len() as u32;
+        self.g.ids.insert(n.clone(), id);
+        self.g.names.push(n);
+        self.defs.push(def);
+        self.init_of.push(init);
+        self.called.push(false);
+        id
+    }
+
+    /// Resolves `defs[id]`, searching lazy parts on first demand.
+    fn resolve_def(&mut self, cuts: &Vec<Mut<Part>>, id: usize) -> (i64, usize, usize) {
+        let cur = self.defs[id];
+        if cur.0 != -2 {
+            return cur;
+        }
+        let name = self.g.names[id].clone();
+        let mut pj = 0;
+        while pj < cuts.len() {
+            if let Some(lib) = cuts[pj].lazy {
+                if let Some((lid, sec, atom)) = lib.find_def(name.as_str()) {
+                    let mut cp = cuts[pj];
+                    cp.gid[lid as usize] = id as u32;
+                    let d = (pj as i64, sec, atom);
+                    self.defs[id] = d;
+                    return d;
+                }
+            }
+            pj += 1;
+        }
+        self.defs[id] = (-1, 0, 0);
+        (-1, 0, 0)
+    }
+
+    /// Finds or interns a shared symbol by name, resolving its first def.
+    fn lookup_shared(&mut self, cuts: &Vec<Mut<Part>>, name: &str) -> Option<u32> {
+        if let Some(i) = self.g.ids.get(&name.to_string()) {
+            let id = *i;
+            self.resolve_def(cuts, id as usize);
+            return Some(id);
+        }
+        let mut pj = 0;
+        while pj < cuts.len() {
+            if let Some(lib) = cuts[pj].lazy {
+                if let Some((lid, sec, atom)) = lib.find_def(name) {
+                    let id = self.alloc_name(name.to_string(), (pj as i64, sec, atom), -2);
+                    let mut cp = cuts[pj];
+                    cp.gid[lid as usize] = id;
+                    return Some(id);
+                }
+            }
+            pj += 1;
+        }
+        None
+    }
+
+    /// Resolves `init_of[id]` (the static `<base>` that `<base>.i`
+    /// initializes).
+    fn resolve_init_of(&mut self, cuts: &Vec<Mut<Part>>, id: usize) -> i64 {
+        let cur = self.init_of[id];
+        if cur != -2 {
+            return cur;
+        }
+        let name = self.g.names[id].clone();
+        if !name.ends_with(".i") {
+            self.init_of[id] = -1;
+            return -1;
+        }
+        let base = &name[..name.len() - 2];
+        let st = match self.lookup_shared(cuts, base) {
+            Some(bi) => bi as i64,
+            None => -1,
+        };
+        self.init_of[id] = st;
+        st
+    }
+
+    /// Returns the global id of local symbol `lid` in lazy part `pi`,
+    /// interning it on demand.
+    fn local_gid(&mut self, cuts: &Vec<Mut<Part>>, pi: usize, lid: u32) -> u32 {
+        let cur = cuts[pi].gid[lid as usize];
+        if cur != UNASSIGNED {
+            return cur;
+        }
+        let lib = cuts[pi].lazy.unwrap();
+        let fl = lib.name_flags(lid);
+        let raw_name = lib.name_str(lid);
+        if (fl & NAME_PART_LOCAL) != 0 {
+            let (ok, sec, atom) = lib.local_def(lid);
+            let def = if ok >= 0 {
+                (pi as i64, sec, atom)
+            } else {
+                (-1, 0, 0)
+            };
+            let id = self.alloc_name(`${raw_name}.p${pi}`.to_string(), def, -1);
+            let mut cp = cuts[pi];
+            cp.gid[lid as usize] = id;
+            return id;
+        }
+        if let Some(existing) = self.g.ids.get(&raw_name.to_string()) {
+            let id = *existing;
+            let mut cp = cuts[pi];
+            cp.gid[lid as usize] = id;
+            return id;
+        }
+        // Not in `g` yet (so no eager part defined it). Find its first def
+        // across lazy parts in order, reusing O(1) `lib.local_def(lid)` at pi.
+        let mut def: (i64, usize, usize) = (-1, 0, 0);
+        let mut pj = 0;
+        while pj < cuts.len() {
+            if pj == pi {
+                let (ok, sec, atom) = lib.local_def(lid);
+                if ok >= 0 {
+                    def = (pi as i64, sec, atom);
+                    break;
+                }
+            } else if let Some(olib) = cuts[pj].lazy {
+                if let Some((olid, sec, atom)) = olib.find_def(raw_name) {
+                    def = (pj as i64, sec, atom);
+                    let id = self.alloc_name(raw_name.to_string(), def, -2);
+                    let mut cp1 = cuts[pj];
+                    cp1.gid[olid as usize] = id;
+                    let mut cp2 = cuts[pi];
+                    cp2.gid[lid as usize] = id;
+                    return id;
+                }
+            }
+            pj += 1;
+        }
+        let id = self.alloc_name(raw_name.to_string(), def, -2);
+        let mut cp = cuts[pi];
+        cp.gid[lid as usize] = id;
+        id
+    }
+
+    fn reached_id(&mut self, cuts: &Vec<Mut<Part>>, id: usize) -> bool {
+        let d = self.resolve_def(cuts, id);
+        d.0 >= 0 && cuts[d.0 as usize].live[d.1][d.2]
+    }
 }
 
 /// The parts as one object.
@@ -341,52 +585,36 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
         o.align[k] = a;
         k += 1;
     }
-    let mut g = Names {
-        ids: HashMap::new(),
-        names: Vec::new(),
-    };
-    let mut cuts: Vec<Mut<Part>> = Vec::new();
+    let mut ms = MergeState::new();
+    let mut cuts: Vec<Mut<Part>> = Vec::with_capacity(parts.len());
     let mut pi = 0;
     while pi < parts.len() {
-        cuts.push(cut(parts[pi], pi, &mut g));
-        pi += 1;
-    }
-    let ng = g.names.len();
-    // Each name's definition (part, section, atom; part -1: none): the
-    // first part's.
-    let mut defs: Vec<(i64, usize, usize)> = Vec::with_capacity(ng);
-    // The static a name initializes (rtgen::static_init_sym; -1: none).
-    let mut init_of: Vec<i64> = Vec::with_capacity(ng);
-    let mut k2 = 0;
-    while k2 < ng {
-        defs.push((-1, 0, 0));
-        let n = &g.names[k2];
-        let st = if n.ends_with(".i") {
-            match g.ids.get(&n[..n.len() - 2].to_string()) {
-                Some(i) => *i as i64,
-                None => -1,
-            }
-        } else {
-            -1
-        };
-        init_of.push(st);
-        k2 += 1;
-    }
-    pi = 0;
-    while pi < parts.len() {
-        let c = cuts[pi];
-        for sy in parts[pi].syms.iter() {
-            if program_wide(sy.name.as_str()) {
-                continue;
-            }
-            let id = c.gid[sy.id as usize] as usize;
-            if defs[id].0 >= 0 {
-                continue;
-            }
-            defs[id] = (pi as i64, sy.sec, find(&c.starts[sy.sec], sy.off));
+        match parts[pi].pre {
+            Some(lib) => cuts.push(cut_lazy(lib)),
+            None => cuts.push(cut(parts[pi], pi, &mut ms.g)),
         }
         pi += 1;
     }
+    ms.sync_slots();
+    // Register eager parts' definitions up front (first part wins).
+    pi = 0;
+    while pi < parts.len() {
+        let c = cuts[pi];
+        if c.lazy.is_none() {
+            for sy in parts[pi].syms.iter() {
+                if program_wide(sy.name.as_str()) {
+                    continue;
+                }
+                let id = c.gid[sy.id as usize] as usize;
+                if ms.defs[id].0 >= 0 {
+                    continue;
+                }
+                ms.defs[id] = (pi as i64, sy.sec, find(&c.starts[sy.sec], sy.off));
+            }
+        }
+        pi += 1;
+    }
+
     // The atoms reached: from the global symbols (the entry point) and any
     // bytes before a section's first symbol, through relocations.
     let all = crate::dflags::on("nostrip");
@@ -395,65 +623,107 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
     while pi < parts.len() {
         let p = parts[pi];
         let c = cuts[pi];
-        for sy in p.syms.iter() {
-            if sy.global {
-                work.push(defs[c.gid[sy.id as usize] as usize]);
-            }
-        }
-        let mut s = 0;
-        while s < obj::NUM_SECTIONS {
-            let mut a = 0;
-            while a < c.starts[s].len() {
-                let skip = s == obj::DATA_CONST && a as i64 == c.ftab;
-                let bare = a == 0 && c.bare[s] && p.sects[s].len() > 0;
-                if !skip && (all || bare) {
-                    work.push((pi as i64, s, a));
+        match c.lazy {
+            Some(lib) => {
+                for lid in lib.global_syms.iter() {
+                    let id = ms.local_gid(&cuts, pi, *lid) as usize;
+                    let d = ms.resolve_def(&cuts, id);
+                    work.push(d);
                 }
-                a += 1;
+                for lid in lib.register_syms.iter() {
+                    let id = ms.local_gid(&cuts, pi, *lid) as usize;
+                    let d = ms.resolve_def(&cuts, id);
+                    if d.0 >= 0 {
+                        work.push(d);
+                    }
+                }
+                let mut s = 0;
+                while s < obj::NUM_SECTIONS {
+                    let na = lib.num_atoms[s];
+                    if all {
+                        let mut a = 0;
+                        while a < na {
+                            let skip = s == obj::DATA_CONST && a as i64 == c.ftab;
+                            if !skip {
+                                work.push((pi as i64, s, a));
+                            }
+                            a += 1;
+                        }
+                    } else if na > 0 && c.bare[s] && lib.sect_len[s] > 0 {
+                        let skip = s == obj::DATA_CONST && 0 == c.ftab;
+                        if !skip {
+                            work.push((pi as i64, s, 0));
+                        }
+                    }
+                    s += 1;
+                }
             }
-            s += 1;
+            None => {
+                for sy in p.syms.iter() {
+                    if sy.global {
+                        let id = c.gid[sy.id as usize] as usize;
+                        let d = ms.resolve_def(&cuts, id);
+                        work.push(d);
+                    }
+                }
+                let mut s = 0;
+                while s < obj::NUM_SECTIONS {
+                    let mut a = 0;
+                    while a < c.starts[s].len() {
+                        let skip = s == obj::DATA_CONST && a as i64 == c.ftab;
+                        let bare = a == 0 && c.bare[s] && p.sects[s].len() > 0;
+                        if !skip && (all || bare) {
+                            work.push((pi as i64, s, a));
+                        }
+                        a += 1;
+                    }
+                    s += 1;
+                }
+            }
         }
         pi += 1;
     }
     // A static's initialization (rtgen::static_init_sym) counts only if
     // the static is reached: the crate's initializer calls
     // rtgen::INIT_NOP instead.
-    let nop = match g.ids.get(&INIT_NOP.to_string()) {
-        Some(i) => *i as i64,
+    let nop: i64 = match ms.lookup_shared(&cuts, INIT_NOP) {
+        Some(i) => {
+            let d = ms.resolve_def(&cuts, i as usize);
+            work.push(d);
+            i as i64
+        }
         None => -1,
     };
-    if nop >= 0 {
-        work.push(defs[nop as usize]);
-    }
-    // The statics #[register] makes (driver::is_registration) are kept
-    // whatever uses them: their initialization adds to a registry.
-    k2 = 0;
-    while k2 < ng {
-        let n = &g.names[k2];
-        if n.contains("__NAVI_REGISTER_") && !n.ends_with(".i") && defs[k2].0 >= 0 {
-            work.push(defs[k2]);
+    // The statics #[register] makes (driver::is_registration) in eager parts
+    // are kept whatever uses them: their initialization adds to a registry.
+    let neager = ms.g.names.len();
+    let mut k2 = 0;
+    while k2 < neager {
+        let is_reg = {
+            let n = &ms.g.names[k2];
+            n.contains("__NAVI_REGISTER_") && !n.ends_with(".i")
+        };
+        if is_reg {
+            let d = ms.resolve_def(&cuts, k2);
+            if d.0 >= 0 {
+                work.push(d);
+            }
         }
         k2 += 1;
     }
-    // Each part's vtable slots: the offset of a slot (in DATA_CONST) and
-    // its method's name.
-    let mut slots: Vec<HashMap<u64, u32>> = Vec::new();
+    // Each eager part's vtable slots: the offset of a slot (in DATA_CONST) and
+    // its method's name. Lazy parts query `lib.dyn_slot_of(off)` directly.
+    let mut slots: Vec<HashMap<u64, u32>> = Vec::with_capacity(parts.len());
     for (k, p) in parts.iter().enumerate() {
         let mut m: HashMap<u64, u32> = HashMap::new();
-        for r in p.relocs.iter() {
-            if r.kind == obj::DYN_SLOT {
-                m.insert(r.off as u64, cuts[k].gid[r.sym as usize]);
+        if cuts[k].lazy.is_none() {
+            for r in p.relocs.iter() {
+                if r.kind == obj::DYN_SLOT {
+                    m.insert(r.off as u64, cuts[k].gid[r.sym as usize]);
+                }
             }
         }
         slots.push(m);
-    }
-    // The dyn methods called (by name), and the slots' code waiting for
-    // their method to be.
-    let mut called: Vec<bool> = Vec::with_capacity(ng);
-    k2 = 0;
-    while k2 < ng {
-        called.push(false);
-        k2 += 1;
     }
     let mut pending: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut weak: Vec<u32> = Vec::new();
@@ -462,55 +732,106 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
             if wp < 0 {
                 continue;
             }
-            let mut c = cuts[wp as usize];
+            let wpu = wp as usize;
+            let mut c = cuts[wpu];
             if c.live[ws][wa] {
                 continue;
             }
             c.live[ws][wa] = true;
-            let p = parts[wp as usize];
-            let mut i = c.first[ws][wa];
-            let end_i = c.first[ws][wa + 1];
-            while i < end_i {
-                let r = &p.relocs[c.rels[ws][i as usize] as usize];
-                let id = c.gid[r.sym as usize];
-                i += 1;
-                if r.kind == obj::DYN_SLOT {
-                    continue;
-                }
-                if r.kind == obj::DYN_USE {
-                    if !called[id as usize] {
-                        called[id as usize] = true;
-                        if let Some(ts) = pending.remove(&id) {
-                            for t in ts.iter() {
-                                work.push(defs[*t as usize]);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if !all && ws == obj::DATA_CONST {
-                    if let Some(key) = slot_of(&slots[wp as usize], r.off as u64) {
-                        if !called[key as usize] {
-                            if !pending.contains_key(&key) {
-                                pending.insert(key, Vec::new());
-                            }
-                            pending.get_mut(&key).unwrap().push(id);
+            match c.lazy {
+                Some(lib) => {
+                    let (r0, r1) = lib.reloc_range(ws, wa);
+                    let mut ri = r0;
+                    while ri < r1 {
+                        let (roff, rkind, rsym) = lib.reloc_at(ws, ri);
+                        ri += 1;
+                        if rkind == obj::DYN_SLOT {
                             continue;
                         }
+                        let id = ms.local_gid(&cuts, wpu, rsym);
+                        if rkind == obj::DYN_USE {
+                            if !ms.called[id as usize] {
+                                ms.called[id as usize] = true;
+                                if let Some(ts) = pending.remove(&id) {
+                                    for t in ts.iter() {
+                                        let d = ms.resolve_def(&cuts, *t as usize);
+                                        work.push(d);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if !all && ws == obj::DATA_CONST {
+                            if let Some(lkey) = lib.dyn_slot_of(roff as u64) {
+                                let key = ms.local_gid(&cuts, wpu, lkey);
+                                if !ms.called[key as usize] {
+                                    if !pending.contains_key(&key) {
+                                        pending.insert(key, Vec::new());
+                                    }
+                                    pending.get_mut(&key).unwrap().push(id);
+                                    continue;
+                                }
+                            }
+                        }
+                        if ms.resolve_init_of(&cuts, id as usize) >= 0 {
+                            weak.push(id);
+                        } else {
+                            let d = ms.resolve_def(&cuts, id as usize);
+                            work.push(d);
+                        }
                     }
                 }
-                if init_of[id as usize] >= 0 {
-                    weak.push(id);
-                } else {
-                    work.push(defs[id as usize]);
+                None => {
+                    let p = parts[wpu];
+                    let mut i = c.first[ws][wa];
+                    let end_i = c.first[ws][wa + 1];
+                    while i < end_i {
+                        let r = &p.relocs[c.rels[ws][i as usize] as usize];
+                        let id = c.gid[r.sym as usize];
+                        i += 1;
+                        if r.kind == obj::DYN_SLOT {
+                            continue;
+                        }
+                        if r.kind == obj::DYN_USE {
+                            if !ms.called[id as usize] {
+                                ms.called[id as usize] = true;
+                                if let Some(ts) = pending.remove(&id) {
+                                    for t in ts.iter() {
+                                        let d = ms.resolve_def(&cuts, *t as usize);
+                                        work.push(d);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if !all && ws == obj::DATA_CONST {
+                            if let Some(key) = slot_of(&slots[wpu], r.off as u64) {
+                                if !ms.called[key as usize] {
+                                    if !pending.contains_key(&key) {
+                                        pending.insert(key, Vec::new());
+                                    }
+                                    pending.get_mut(&key).unwrap().push(id);
+                                    continue;
+                                }
+                            }
+                        }
+                        if ms.resolve_init_of(&cuts, id as usize) >= 0 {
+                            weak.push(id);
+                        } else {
+                            let d = ms.resolve_def(&cuts, id as usize);
+                            work.push(d);
+                        }
+                    }
                 }
             }
         }
         // (Those whose static is not reached yet wait for the next round.)
         let mut wait: Vec<u32> = Vec::new();
         for si in weak.iter() {
-            if reached(&cuts, &defs, init_of[*si as usize] as usize) {
-                work.push(defs[*si as usize]);
+            let base = ms.resolve_init_of(&cuts, *si as usize) as usize;
+            if ms.reached_id(&cuts, base) {
+                let d = ms.resolve_def(&cuts, *si as usize);
+                work.push(d);
             } else {
                 wait.push(*si);
             }
@@ -520,15 +841,46 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
             break;
         }
     }
+
     // Stack map entries of the functions reached; the merged table first
     // in DATA_CONST, then their maps, then the parts' data.
+    // For lazy parts, collect only live TEXT atoms' entries sorted by orig_idx.
+    let mut lazy_ftab: Vec<Vec<(u32, u64, u64, u64, u64, usize)>> = Vec::with_capacity(parts.len());
     let mut nentries = 0usize;
-    for c in cuts.iter() {
-        for e in c.entries.iter() {
-            if c.reached(obj::TEXT, e.0) {
-                nentries += 1;
+    pi = 0;
+    while pi < parts.len() {
+        let c = cuts[pi];
+        match c.lazy {
+            Some(lib) => {
+                let mut list: Vec<(u32, u64, u64, u64, u64, usize)> = Vec::new();
+                let nt = lib.num_atoms[obj::TEXT];
+                let mut a = 0;
+                while a < nt {
+                    if c.live[obj::TEXT][a] {
+                        let (f0, f1) = lib.ftab_range(a);
+                        let mut fi = f0;
+                        while fi < f1 {
+                            let (oi, toff, sz, moff, mend) = lib.ftab_entry_at(fi);
+                            list.push((oi, toff, sz, moff, mend, a));
+                            fi += 1;
+                        }
+                    }
+                    a += 1;
+                }
+                list.sort_by_key(|e| e.0);
+                nentries += list.len();
+                lazy_ftab.push(list);
+            }
+            None => {
+                for e in c.entries.iter() {
+                    if c.reached(obj::TEXT, e.0) {
+                        nentries += 1;
+                    }
+                }
+                lazy_ftab.push(Vec::new());
             }
         }
+        pi += 1;
     }
     let mut head_len = 24 + 12 * nentries;
     while head_len % 8 != 0 {
@@ -537,35 +889,52 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
     let ftab_at = o.define("_navi_ftab", obj::DATA_CONST, 8, false);
     o.zeros(obj::DATA_CONST, head_len as i64);
     // The maps: per part, each reached function's (until the next map).
-    let mut map_at: Vec<HashMap<u64, u64>> = Vec::new();
+    let mut map_at: Vec<HashMap<u64, u64>> = Vec::with_capacity(parts.len());
     pi = 0;
     while pi < parts.len() {
         let c = cuts[pi];
-        let dc = &parts[pi].sects[obj::DATA_CONST];
-        let mut mos: Vec<u64> = Vec::new();
-        for e in c.entries.iter() {
-            mos.push(e.2);
-        }
-        mos.sort();
-        mos.dedup();
-        let mut at: HashMap<u64, u64> = HashMap::new();
-        for e in c.entries.iter() {
-            if !c.reached(obj::TEXT, e.0) || at.contains_key(&e.2) {
-                continue;
+        match c.lazy {
+            Some(lib) => {
+                let mut at: HashMap<u64, u64> = HashMap::new();
+                for (_, _, _, moff, mend, _) in lazy_ftab[pi].iter() {
+                    if at.contains_key(moff) {
+                        continue;
+                    }
+                    let sect = &mut o.sects[obj::DATA_CONST];
+                    at.insert(*moff, sect.len() as u64 - head_len as u64);
+                    sect.extend_from_slice(lib.map_slice(*moff, *mend));
+                    align_to(sect, 8);
+                }
+                map_at.push(at);
             }
-            let i = find(&mos, e.2);
-            let from = c.maps + e.2;
-            let to = if i + 1 < mos.len() {
-                c.maps + mos[i + 1]
-            } else {
-                c.maps_end
-            };
-            let sect = &mut o.sects[obj::DATA_CONST];
-            at.insert(e.2, sect.len() as u64 - head_len as u64);
-            sect.extend_from_slice(&dc[from as usize..to as usize]);
-            align_to(sect, 8);
+            None => {
+                let dc = &parts[pi].sects[obj::DATA_CONST];
+                let mut mos: Vec<u64> = Vec::new();
+                for e in c.entries.iter() {
+                    mos.push(e.2);
+                }
+                mos.sort();
+                mos.dedup();
+                let mut at: HashMap<u64, u64> = HashMap::new();
+                for e in c.entries.iter() {
+                    if !c.reached(obj::TEXT, e.0) || at.contains_key(&e.2) {
+                        continue;
+                    }
+                    let i = find(&mos, e.2);
+                    let from = c.maps + e.2;
+                    let to = if i + 1 < mos.len() {
+                        c.maps + mos[i + 1]
+                    } else {
+                        c.maps_end
+                    };
+                    let sect = &mut o.sects[obj::DATA_CONST];
+                    at.insert(e.2, sect.len() as u64 - head_len as u64);
+                    sect.extend_from_slice(&dc[from as usize..to as usize]);
+                    align_to(sect, 8);
+                }
+                map_at.push(at);
+            }
         }
-        map_at.push(at);
         pi += 1;
     }
     o.define("_navi_text0", obj::TEXT, 4, false);
@@ -576,21 +945,26 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
         let mut c = cuts[pi];
         let mut s = 0;
         while s < obj::NUM_SECTIONS {
-            let src = &p.sects[s];
             let cap = 1u64 << o.align[s];
             let sect = &mut o.sects[s];
+            let na = c.num_atoms(s);
             let mut a = 0;
-            while a < c.starts[s].len() {
+            while a < na {
                 if c.live[s][a] {
-                    let st = c.starts[s][a];
+                    let st = c.atom_start(s, a);
                     let mut al = 1u64;
                     while al < cap && st % (al * 2) == 0 {
                         al = al * 2;
                     }
                     align_to(sect, al as usize);
                     c.to[s][a] = sect.len() as u64;
-                    let en = c.end(p, s, a);
-                    sect.extend_from_slice(&src[st as usize..en as usize]);
+                    match c.lazy {
+                        Some(lib) => sect.extend_from_slice(lib.atom_bytes(s, a)),
+                        None => {
+                            let en = c.end(p, s, a);
+                            sect.extend_from_slice(&p.sects[s][st as usize..en as usize]);
+                        }
+                    }
                 }
                 a += 1;
             }
@@ -610,19 +984,40 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
         pi = 0;
         while pi < parts.len() {
             let c = cuts[pi];
-            for e in c.entries.iter() {
-                if !c.reached(obj::TEXT, e.0) {
-                    continue;
+            match c.lazy {
+                Some(lib) => {
+                    for (_, toff, sz, moff, _, ta) in lazy_ftab[pi].iter() {
+                        let fo = c.to[obj::TEXT][*ta] + *toff - lib.atom_start(obj::TEXT, *ta);
+                        let mo = map_at[pi][moff];
+                        if fo > 0xffffffff || mo > 0xffffffff {
+                            return Err(
+                                "merge: the text or the stack maps exceed 4 GiB".to_string()
+                            );
+                        }
+                        put(&mut t, fo, 4);
+                        put(&mut t, *sz, 4);
+                        put(&mut t, mo, 4);
+                        funcs.push((fo, *sz));
+                    }
                 }
-                let fo = c.at(obj::TEXT, e.0);
-                let mo = map_at[pi][&e.2];
-                if fo > 0xffffffff || mo > 0xffffffff {
-                    return Err("merge: the text or the stack maps exceed 4 GiB".to_string());
+                None => {
+                    for e in c.entries.iter() {
+                        if !c.reached(obj::TEXT, e.0) {
+                            continue;
+                        }
+                        let fo = c.at(obj::TEXT, e.0);
+                        let mo = map_at[pi][&e.2];
+                        if fo > 0xffffffff || mo > 0xffffffff {
+                            return Err(
+                                "merge: the text or the stack maps exceed 4 GiB".to_string()
+                            );
+                        }
+                        put(&mut t, fo, 4);
+                        put(&mut t, e.1, 4);
+                        put(&mut t, mo, 4);
+                        funcs.push((fo, e.1));
+                    }
                 }
-                put(&mut t, fo, 4);
-                put(&mut t, e.1, 4);
-                put(&mut t, mo, 4);
-                funcs.push((fo, e.1));
             }
             pi += 1;
         }
@@ -634,13 +1029,14 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
         }
         o.reloc(obj::DATA_CONST, 8, obj::ABS64, "_navi_text0");
     }
+
     // Symbols (each name once), relocations and debug information of the
     // atoms reached.
-    let mut defined: Vec<bool> = Vec::with_capacity(ng);
-    let mut used: Vec<bool> = Vec::with_capacity(ng);
-    let mut oid: Vec<i64> = Vec::with_capacity(ng);
+    let mut defined: Vec<bool> = Vec::with_capacity(ms.g.names.len());
+    let mut used: Vec<bool> = Vec::with_capacity(ms.g.names.len());
+    let mut oid: Vec<i64> = Vec::with_capacity(ms.g.names.len());
     k2 = 0;
-    while k2 < ng {
+    while k2 < ms.g.names.len() {
         defined.push(false);
         used.push(false);
         oid.push(-1);
@@ -650,131 +1046,326 @@ pub fn merge(parts: &Vec<Mut<Object>>) -> Result<Mut<Object>, String> {
     while pi < parts.len() {
         let p = parts[pi];
         let c = cuts[pi];
-        for sy in p.syms.iter() {
-            let id = c.gid[sy.id as usize] as usize;
-            if program_wide(sy.name.as_str()) || defined[id] || !c.reached(sy.sec, sy.off) {
-                continue;
-            }
-            defined[id] = true;
-            o.define_at(
-                g.names[id].as_str(),
-                sy.sec,
-                c.at(sy.sec, sy.off),
-                sy.global,
-            );
-        }
-        // Each atom's relocations, moved with it.
-        let mut s = 0;
-        while s < obj::NUM_SECTIONS {
-            let f = &c.first[s];
-            let rl = &c.rels[s];
-            let mut a = 0;
-            while a < c.starts[s].len() {
-                if c.live[s][a] {
-                    let delta = c.to[s][a] as i64 - c.starts[s][a] as i64;
-                    let mut i = f[a];
-                    while i < f[a + 1] {
-                        let r = &p.relocs[rl[i as usize] as usize];
-                        let mut id = c.gid[r.sym as usize] as usize;
-                        i += 1;
-                        if r.kind == obj::DYN_USE || r.kind == obj::DYN_SLOT {
-                            continue;
-                        }
-                        // (A slot of a method nothing calls: left 0.)
-                        if s == obj::DATA_CONST && !reached(&cuts, &defs, id) {
-                            if let Some(key) = slot_of(&slots[pi], r.off as u64) {
-                                if !called[key as usize] {
-                                    continue;
-                                }
+        match c.lazy {
+            Some(lib) => {
+                // Collect live symbols across all 4 sections and sort by
+                // orig_idx to preserve exact symbol table
+                // ordering.
+                let mut live_syms: Vec<(u32, u32, usize, u64, bool, usize)> = Vec::new();
+                let mut s = 0;
+                while s < obj::NUM_SECTIONS {
+                    let na = lib.num_atoms[s];
+                    let mut a = 0;
+                    while a < na {
+                        if c.live[s][a] {
+                            let (s0, s1) = lib.sym_range(s, a);
+                            let mut si = s0;
+                            while si < s1 {
+                                let (oi, nid, off, gl) = lib.sym_at(s, si);
+                                live_syms.push((oi, nid, s, off, gl, a));
+                                si += 1;
                             }
                         }
-                        if init_of[id] >= 0 && !reached(&cuts, &defs, id) {
-                            id = nop as usize;
+                        a += 1;
+                    }
+                    s += 1;
+                }
+                live_syms.sort_by_key(|x| x.0);
+                for (_, nid, sec, off, gl, a) in live_syms.iter() {
+                    let id = ms.local_gid(&cuts, pi, *nid) as usize;
+                    while defined.len() <= id {
+                        defined.push(false);
+                        used.push(false);
+                        oid.push(-1);
+                    }
+                    if defined[id] {
+                        continue;
+                    }
+                    defined[id] = true;
+                    let new_off = c.to[*sec][*a] + *off - lib.atom_start(*sec, *a);
+                    o.define_at(ms.g.names[id].as_str(), *sec, new_off, *gl);
+                }
+                // Relocations of live atoms in exact (sec, atom, reloc) order.
+                s = 0;
+                while s < obj::NUM_SECTIONS {
+                    let na = lib.num_atoms[s];
+                    let mut a = 0;
+                    while a < na {
+                        if c.live[s][a] {
+                            let delta = c.to[s][a] as i64 - lib.atom_start(s, a) as i64;
+                            let (r0, r1) = lib.reloc_range(s, a);
+                            let mut ri = r0;
+                            while ri < r1 {
+                                let (roff, rkind, rsym) = lib.reloc_at(s, ri);
+                                ri += 1;
+                                if rkind == obj::DYN_USE || rkind == obj::DYN_SLOT {
+                                    continue;
+                                }
+                                let mut id = ms.local_gid(&cuts, pi, rsym) as usize;
+                                if s == obj::DATA_CONST && !ms.reached_id(&cuts, id) {
+                                    if let Some(lkey) = lib.dyn_slot_of(roff as u64) {
+                                        let key = ms.local_gid(&cuts, pi, lkey) as usize;
+                                        if !ms.called[key] {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if ms.resolve_init_of(&cuts, id) >= 0 && !ms.reached_id(&cuts, id) {
+                                    id = nop as usize;
+                                }
+                                while used.len() <= id {
+                                    defined.push(false);
+                                    used.push(false);
+                                    oid.push(-1);
+                                }
+                                used[id] = true;
+                                if oid[id] < 0 {
+                                    oid[id] = o.id_s(&ms.g.names[id]) as i64;
+                                }
+                                let off = roff as i64 + delta;
+                                if off > 0xffffffff {
+                                    return Err("merge: a section exceeds 4 GiB".to_string());
+                                }
+                                o.reloc_id(s, off as u32, rkind, oid[id] as u32);
+                            }
                         }
-                        used[id] = true;
-                        if oid[id] < 0 {
-                            oid[id] = o.id_s(&g.names[id]) as i64;
-                        }
-                        let off = r.off as i64 + delta;
-                        if off > 0xffffffff {
-                            return Err("merge: a section exceeds 4 GiB".to_string());
-                        }
-                        o.reloc_id(r.sec, off as u32, r.kind, oid[id] as u32);
+                        a += 1;
+                    }
+                    s += 1;
+                }
+                for n in lib.undef.iter() {
+                    if is_used(&ms.g, &used, n) {
+                        o.undefined(n.as_str());
                     }
                 }
-                a += 1;
-            }
-            s += 1;
-        }
-        for (n, _) in p.undef.iter() {
-            if is_used(&g, &used, n) {
-                o.undefined(n.as_str());
-            }
-        }
-        for (n, l) in p.libs.iter() {
-            if is_used(&g, &used, n) || wasm_import_used(&g, &used, n) {
-                o.import_from(n.as_str(), l.as_str());
-            }
-        }
-        let mut fmap: HashMap<u32, u32> = HashMap::new();
-        // (Lines come by address: the atom found once for each run.)
-        let ts = &c.starts[obj::TEXT];
-        let mut a = 0usize;
-        for l in p.lines.iter() {
-            if l.off < ts[a] || a + 1 < ts.len() && l.off >= ts[a + 1] {
-                a = find(ts, l.off);
-            }
-            if !c.live[obj::TEXT][a] {
-                continue;
-            }
-            let fi = match fmap.get(&l.file) {
-                Some(f) => *f,
-                None => {
-                    let f = o.file_id(&p.files[l.file as usize]);
-                    fmap.insert(l.file, f);
-                    f
+                for (n, l) in lib.libs.iter() {
+                    if is_used(&ms.g, &used, n) || wasm_import_used(&ms.g, &used, n) {
+                        o.import_from(n.as_str(), l.as_str());
+                    }
                 }
-            };
-            o.lines.push(obj::Line {
-                off: c.to[obj::TEXT][a] + l.off - ts[a],
-                file: fi,
-                line: l.line,
-                inl: l.inl,
-            });
-        }
-        for f in p.funcs.iter() {
-            if !c.reached(obj::TEXT, f.off) {
-                continue;
+                let nt = lib.num_atoms[obj::TEXT];
+                if lib.dwarf {
+                    let mut fmap: HashMap<u32, u32> = HashMap::new();
+                    let mut a = 0usize;
+                    while a < nt {
+                        if c.live[obj::TEXT][a] {
+                            let base_to = c.to[obj::TEXT][a];
+                            let base_st = lib.atom_start(obj::TEXT, a);
+                            let (l0, l1) = lib.line_range(a);
+                            let mut li = l0;
+                            while li < l1 {
+                                let (loff, lfile, lline, linl) = lib.line_at(li);
+                                let fi = match fmap.get(&lfile) {
+                                    Some(f) => *f,
+                                    None => {
+                                        let f = o.file_id(&lib.file_str(lfile).to_string());
+                                        fmap.insert(lfile, f);
+                                        f
+                                    }
+                                };
+                                o.lines.push(obj::Line {
+                                    off: base_to + loff - base_st,
+                                    file: fi,
+                                    line: lline,
+                                    inl: linl,
+                                });
+                                li += 1;
+                            }
+                        }
+                        a += 1;
+                    }
+                    let mut live_funcs: Vec<(u32, obj::FuncRange, usize)> = Vec::new();
+                    a = 0;
+                    while a < nt {
+                        if c.live[obj::TEXT][a] {
+                            let (f0, f1) = lib.func_range(a);
+                            let mut fi = f0;
+                            while fi < f1 {
+                                let (oi, fr) = lib.decode_func(fi);
+                                live_funcs.push((oi, fr, a));
+                                fi += 1;
+                            }
+                        }
+                        a += 1;
+                    }
+                    live_funcs.sort_by_key(|x| x.0);
+                    for (_, mut fr, a) in live_funcs.into_iter() {
+                        for n in fr.inl.iter_mut() {
+                            let fi = match fmap.get(&n.file) {
+                                Some(f) => *f,
+                                None => {
+                                    let f = o.file_id(&lib.file_str(n.file).to_string());
+                                    fmap.insert(n.file, f);
+                                    f
+                                }
+                            };
+                            n.file = fi;
+                        }
+                        fr.off = c.to[obj::TEXT][a] + fr.off - lib.atom_start(obj::TEXT, a);
+                        o.funcs.push(fr);
+                    }
+                }
+                let mut live_frames: Vec<(u32, u64, u64, u64, usize)> = Vec::new();
+                let mut a = 0usize;
+                while a < nt {
+                    if c.live[obj::TEXT][a] {
+                        let (fr0, fr1) = lib.frame_range(a);
+                        let mut fri = fr0;
+                        while fri < fr1 {
+                            let (oi, off, size, push) = lib.frame_at(fri);
+                            live_frames.push((oi, off, size, push, a));
+                            fri += 1;
+                        }
+                    }
+                    a += 1;
+                }
+                live_frames.sort_by_key(|x| x.0);
+                for (_, off, size, push, a) in live_frames.iter() {
+                    let new_off = c.to[obj::TEXT][*a] + *off - lib.atom_start(obj::TEXT, *a);
+                    o.frames.push((new_off, *size, *push));
+                }
             }
-            let mut inl: Vec<obj::InlNode> = Vec::with_capacity(f.inl.len());
-            for n in f.inl.iter() {
-                inl.push(obj::InlNode {
-                    name: n.name.clone(),
-                    parent: n.parent,
-                    file: o.file_id(&p.files[n.file as usize]),
-                    line: n.line,
-                });
+            None => {
+                for sy in p.syms.iter() {
+                    let id = c.gid[sy.id as usize] as usize;
+                    if program_wide(sy.name.as_str()) || !c.reached(sy.sec, sy.off) {
+                        continue;
+                    }
+                    while defined.len() <= id {
+                        defined.push(false);
+                        used.push(false);
+                        oid.push(-1);
+                    }
+                    if defined[id] {
+                        continue;
+                    }
+                    defined[id] = true;
+                    o.define_at(
+                        ms.g.names[id].as_str(),
+                        sy.sec,
+                        c.at(sy.sec, sy.off),
+                        sy.global,
+                    );
+                }
+                // Each atom's relocations, moved with it.
+                let mut s = 0;
+                while s < obj::NUM_SECTIONS {
+                    let f = &c.first[s];
+                    let rl = &c.rels[s];
+                    let mut a = 0;
+                    while a < c.starts[s].len() {
+                        if c.live[s][a] {
+                            let delta = c.to[s][a] as i64 - c.starts[s][a] as i64;
+                            let mut i = f[a];
+                            while i < f[a + 1] {
+                                let r = &p.relocs[rl[i as usize] as usize];
+                                let mut id = c.gid[r.sym as usize] as usize;
+                                i += 1;
+                                if r.kind == obj::DYN_USE || r.kind == obj::DYN_SLOT {
+                                    continue;
+                                }
+                                // (A slot of a method nothing calls: left 0.)
+                                if s == obj::DATA_CONST && !ms.reached_id(&cuts, id) {
+                                    if let Some(key) = slot_of(&slots[pi], r.off as u64) {
+                                        if !ms.called[key as usize] {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if ms.resolve_init_of(&cuts, id) >= 0 && !ms.reached_id(&cuts, id) {
+                                    id = nop as usize;
+                                }
+                                while used.len() <= id {
+                                    defined.push(false);
+                                    used.push(false);
+                                    oid.push(-1);
+                                }
+                                used[id] = true;
+                                if oid[id] < 0 {
+                                    oid[id] = o.id_s(&ms.g.names[id]) as i64;
+                                }
+                                let off = r.off as i64 + delta;
+                                if off > 0xffffffff {
+                                    return Err("merge: a section exceeds 4 GiB".to_string());
+                                }
+                                o.reloc_id(r.sec, off as u32, r.kind, oid[id] as u32);
+                            }
+                        }
+                        a += 1;
+                    }
+                    s += 1;
+                }
+                for (n, _) in p.undef.iter() {
+                    if is_used(&ms.g, &used, n) {
+                        o.undefined(n.as_str());
+                    }
+                }
+                for (n, l) in p.libs.iter() {
+                    if is_used(&ms.g, &used, n) || wasm_import_used(&ms.g, &used, n) {
+                        o.import_from(n.as_str(), l.as_str());
+                    }
+                }
+                let mut fmap: HashMap<u32, u32> = HashMap::new();
+                // (Lines come by address: the atom found once for each run.)
+                let ts = &c.starts[obj::TEXT];
+                let mut a = 0usize;
+                for l in p.lines.iter() {
+                    if l.off < ts[a] || a + 1 < ts.len() && l.off >= ts[a + 1] {
+                        a = find(ts, l.off);
+                    }
+                    if !c.live[obj::TEXT][a] {
+                        continue;
+                    }
+                    let fi = match fmap.get(&l.file) {
+                        Some(f) => *f,
+                        None => {
+                            let f = o.file_id(&p.files[l.file as usize]);
+                            fmap.insert(l.file, f);
+                            f
+                        }
+                    };
+                    o.lines.push(obj::Line {
+                        off: c.to[obj::TEXT][a] + l.off - ts[a],
+                        file: fi,
+                        line: l.line,
+                        inl: l.inl,
+                    });
+                }
+                for f in p.funcs.iter() {
+                    if !c.reached(obj::TEXT, f.off) {
+                        continue;
+                    }
+                    let mut inl: Vec<obj::InlNode> = Vec::with_capacity(f.inl.len());
+                    for n in f.inl.iter() {
+                        inl.push(obj::InlNode {
+                            name: n.name.clone(),
+                            parent: n.parent,
+                            file: o.file_id(&p.files[n.file as usize]),
+                            line: n.line,
+                        });
+                    }
+                    o.funcs.push(obj::FuncRange {
+                        name: f.name.clone(),
+                        off: c.at(obj::TEXT, f.off),
+                        size: f.size,
+                        inl,
+                    });
+                }
+                for (off, size, push) in p.frames.iter() {
+                    if !c.reached(obj::TEXT, *off) {
+                        continue;
+                    }
+                    o.frames.push((c.at(obj::TEXT, *off), *size, *push));
+                }
             }
-            o.funcs.push(obj::FuncRange {
-                name: f.name.clone(),
-                off: c.at(obj::TEXT, f.off),
-                size: f.size,
-                inl,
-            });
-        }
-        for (off, size, push) in p.frames.iter() {
-            if !c.reached(obj::TEXT, *off) {
-                continue;
-            }
-            o.frames.push((c.at(obj::TEXT, *off), *size, *push));
         }
         pi += 1;
     }
     // Symbols defined by some part are not undefined.
     let mut gone: Vec<String> = Vec::new();
     for (n, _) in o.undef.iter() {
-        if let Some(i) = g.ids.get(n) {
-            if defined[*i as usize] {
+        if let Some(i) = ms.g.ids.get(n) {
+            if (*i as usize) < defined.len() && defined[*i as usize] {
                 gone.push(n.clone());
             }
         }

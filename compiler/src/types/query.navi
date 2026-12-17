@@ -447,15 +447,11 @@ impl Info {
                 if ln == "PhantomData" || ln == "ManuallyDrop" {
                     return false;
                 }
-                if let Some(drop) = self.lang_def("Drop") {
-                    for ii in self.impls_of_trait(drop.id).iter() {
-                        if ii.self_ty.kind == K_ADT && ii.self_ty.d().id == d.id {
-                            return true;
-                        }
-                    }
+                if self.has_drop_impl(d) {
+                    return true;
                 }
-                let ai = match self.adts.get(&d.id) {
-                    Some(a) => *a,
+                let ai = match self.get_adt(d) {
+                    Some(a) => a,
                     None => return true,
                 };
                 let m = crate::types::lower::param_map(Some(ai.generics), &t.args);

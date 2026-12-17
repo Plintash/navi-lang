@@ -145,7 +145,7 @@ impl Builder {
 
     // The field types of variant v of enum t.
     fn field_types_of(&mut self, t: Ref<Type>, v: usize) -> Vec<Ref<Type>> {
-        let ai = self.info.adts[&t.d().id];
+        let ai = self.info.adt_of(t.d());
         let mut out: Vec<Ref<Type>> = Vec::new();
         for f in ai.variants[v].fields.iter() {
             out.push(f.ty);
@@ -315,7 +315,7 @@ impl Builder {
         let u8_ = self.ctx().int(types::U8);
         let fmtr_new = self.p.inherent_fn(fmtr_def, "new");
         let dyn_ref = self.info.fn_sig_of(fmtr_new).params[0];
-        let ai = self.info.adts[&res_ty.d().id];
+        let ai = self.info.adt_of(res_ty.d());
         let mut ok_idx = 0;
         let mut i = 0;
         while i < ai.variants.len() {
@@ -340,7 +340,7 @@ impl Builder {
         // What the holes' Formatters write to.
         let w = self.temp(dyn_ref);
         if fmtr {
-            let fi = self.info.adts[&fmtr_def.id];
+            let fi = self.info.adt_of(fmtr_def);
             let mut oi = 0;
             let mut k = 0;
             while k < fi.fields.len() {
@@ -478,7 +478,7 @@ impl Builder {
     /// The element type of the slice in field i of a struct type
     /// (Arguments.pieces: &[Piece] -> Piece).
     fn field_elem_type(&self, t: Ref<Type>, i: usize) -> Ref<Type> {
-        let mut ft = self.info.adts[&t.d().id].fields[i].ty;
+        let mut ft = self.info.adt_of(t.d()).fields[i].ty;
         while ft.kind == types::K_REF {
             ft = ft.el();
         }

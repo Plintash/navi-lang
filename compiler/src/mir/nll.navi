@@ -98,7 +98,7 @@ pub struct NllTables {
     pub drop_dangle: HashMap<u32, Vec<bool>>,
 }
 
-fn mentions_static(t: Ref<Type>) -> bool {
+pub(crate) fn mentions_static(t: Ref<Type>) -> bool {
     if t.kind == types::K_REGION {
         return t.int == types::R_STATIC;
     }
@@ -134,6 +134,9 @@ fn mentions_static(t: Ref<Type>) -> bool {
 
 pub fn build_tables(info: Mut<Info>) -> NllTables {
     let mut static_traits: HashMap<u32, bool> = HashMap::new();
+    for tid in info.preloaded_static_traits.iter() {
+        static_traits.insert(*tid, true);
+    }
     for (tid, impls) in info.impls_of.iter() {
         for ii in impls.iter() {
             let mut has_static = match ii.rself_ty {
@@ -156,36 +159,39 @@ pub fn build_tables(info: Mut<Info>) -> NllTables {
             }
         }
     }
-    let mut drop_dangle: HashMap<u32, Vec<bool>> = HashMap::new();
+    let mut drop_dangle: HashMap<u32, Vec<bool>> = info.preloaded_drop_dangle.clone();
     if let Some(drop) = info.lang_def("Drop") {
-        for ii in info.impls_of_trait(drop.id).iter() {
-            let st = ii.rself_ty.unwrap_or(ii.self_ty);
-            if st.kind != types::K_ADT {
-                continue;
-            }
-            let mut names: Vec<String> = Vec::new();
-            if ii.def.krate.is_std && ii.def.has_may_dangle() {
-                crate::resolve::ensure_loaded(info.res, ii.def);
-                if let crate::resolve::Node::Item(crate::syntax::ast::Item::Impl(x)) = &ii.def.node
-                {
-                    for a in x.base.attrs.iter() {
-                        if a.path.segments.len() == 1
-                            && a.path.segments[0].name.value == "may_dangle"
-                        {
-                            for tk in a.args.iter() {
-                                if tk.kind == crate::syntax::token::IDENT {
-                                    names.push(tk.text.to_string());
+        if let Some(eager_drops) = info.impls_of.get(&drop.id) {
+            for ii in eager_drops.iter() {
+                let st = ii.rself_ty.unwrap_or(ii.self_ty);
+                if st.kind != types::K_ADT {
+                    continue;
+                }
+                let mut names: Vec<String> = Vec::new();
+                if ii.def.krate.is_std && ii.def.has_may_dangle() {
+                    crate::resolve::ensure_loaded(info.res, ii.def);
+                    if let crate::resolve::Node::Item(crate::syntax::ast::Item::Impl(x)) =
+                        &ii.def.node
+                    {
+                        for a in x.base.attrs.iter() {
+                            if a.path.segments.len() == 1
+                                && a.path.segments[0].name.value == "may_dangle"
+                            {
+                                for tk in a.args.iter() {
+                                    if tk.kind == crate::syntax::token::IDENT {
+                                        names.push(tk.text.to_string());
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                let mut out: Vec<bool> = Vec::new();
+                for a in st.args.iter() {
+                    out.push(a.kind == types::K_PARAM && names.contains(&a.d().name));
+                }
+                drop_dangle.insert(st.d().id, out);
             }
-            let mut out: Vec<bool> = Vec::new();
-            for a in st.args.iter() {
-                out.push(a.kind == types::K_PARAM && names.contains(&a.d().name));
-            }
-            drop_dangle.insert(st.d().id, out);
         }
     }
     NllTables {
@@ -354,7 +360,7 @@ impl<'a> Nll<'a> {
                 self.ctx().tuple(es)
             }
             types::K_ADT => {
-                let nl = match self.info.adts.get(&t.d().id) {
+                let nl = match self.info.get_adt(t.d()) {
                     Some(ai) => ai.generics.lifetimes.len(),
                     None => 0,
                 };
@@ -520,7 +526,7 @@ impl<'a> Nll<'a> {
                     }
                     t = t.elems[pr.field];
                 } else if k == types::K_ADT {
-                    let ai = *self.info.adts.get(&t.d().id)?;
+                    let ai = self.info.get_adt(t.d())?;
                     let fields = if variant >= 0 {
                         &ai.variants[variant as usize].fields
                     } else {
@@ -954,7 +960,7 @@ impl<'a> Nll<'a> {
             } => {
                 let t = self.renumber(*ty);
                 if *kind == AGG_ADT && t.kind == types::K_ADT {
-                    let ai = *self.info.adts.get(&t.d().id)?;
+                    let ai = self.info.get_adt(t.d())?;
                     let fields = if ai.is_enum {
                         &ai.variants[*variant].fields
                     } else {
@@ -1217,8 +1223,8 @@ impl<'a> Nll<'a> {
                     }
                     return;
                 }
-                let ai = match self.info.adts.get(&t.d().id) {
-                    Some(a) => *a,
+                let ai = match self.info.get_adt(t.d()) {
+                    Some(a) => a,
                     None => {
                         self.regions_in(t, out);
                         return;

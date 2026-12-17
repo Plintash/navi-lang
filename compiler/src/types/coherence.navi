@@ -303,16 +303,7 @@ impl Collector {
 
     // Whether struct or enum adt has a Drop impl.
     fn has_drop(&mut self, adt: Mut<Def>) -> bool {
-        let drop = match self.info.lang_def("Drop") {
-            Some(x) => x,
-            None => return false,
-        };
-        for ii in self.info.impls_of_trait(drop.id).iter() {
-            if ii.self_ty.kind == K_ADT && ii.self_ty.d().id == adt.id {
-                return true;
-            }
-        }
-        false
+        self.info.has_drop_impl(adt)
     }
 
     fn lang_name_def(&self, name: &str) -> Option<Mut<Def>> {
@@ -326,6 +317,13 @@ impl Collector {
         for key in keys.iter() {
             if *key == INHERENT {
                 continue;
+            }
+            if self.info.lazy_std {
+                if let Some(eager) = self.info.impls_of.get(key) {
+                    if !eager.iter().any(|ii| !ii.def.krate.lazy()) {
+                        continue;
+                    }
+                }
             }
             let impls = self.info.impls_of_trait(*key);
             let mut i = 0;

@@ -15,31 +15,25 @@ use crate::{
 
 /// Groups types for inherent impl lookup: the ADT definition or the kind
 /// of primitive.
-fn impl_key(t: Ref<Type>) -> String {
+pub fn impl_key_u64(t: Ref<Type>) -> u64 {
     match t.kind {
-        K_ADT => `adt${t.d().id}`.to_string(),
-        K_INT => int_name(t.int).to_string(),
-        K_FLOAT => {
-            if t.f64 {
-                "f64".to_string()
-            } else {
-                "f32".to_string()
-            }
-        }
-        K_BOOL => "bool".to_string(),
-        K_CHAR => "char".to_string(),
-        K_STR => "str".to_string(),
-        K_SLICE => "slice".to_string(),
-        K_ARRAY => "array".to_string(),
-        K_PTR => "ptr".to_string(),
+        K_ADT => (1u64 << 32) | t.d().id as u64,
         K_DYN => {
             if t.bounds.len() > 0 {
-                `dyn${t.bounds[0].trait_def().id}`.to_string()
+                (2u64 << 32) | t.bounds[0].trait_def().id as u64
             } else {
-                String::new()
+                0
             }
         }
-        _ => String::new(),
+        K_INT => (3u64 << 32) | t.int as u64,
+        K_FLOAT => (4u64 << 32) | if t.f64 { 1 } else { 0 },
+        K_BOOL => 5,
+        K_CHAR => 6,
+        K_STR => 7,
+        K_SLICE => 8,
+        K_ARRAY => 9,
+        K_PTR => 10,
+        _ => 0,
     }
 }
 
@@ -79,22 +73,34 @@ impl Collector {
     /// The inherent impls that may apply to t.
     pub fn inherent_impls(&mut self, t: Ref<Type>) -> Vec<Mut<ImplInfo>> {
         if self.inherent.is_none() {
-            let mut m: HashMap<String, Vec<Mut<ImplInfo>>> = HashMap::new();
-            for ii in self.info.impls_of_trait(INHERENT).iter() {
-                let k = impl_key(ii.self_ty);
-                if k.len() > 0 {
-                    if !m.contains_key(&k) {
-                        m.insert(k.clone(), Vec::new());
+            let mut m: HashMap<u64, Vec<Mut<ImplInfo>>> = HashMap::new();
+            if let Some(v) = self.info.impls_of.get(&INHERENT) {
+                for ii in v.iter() {
+                    let k = impl_key_u64(ii.self_ty);
+                    if k != 0 {
+                        if !m.contains_key(&k) {
+                            m.insert(k, Vec::new());
+                        }
+                        m.get_mut(&k).unwrap().push(*ii);
                     }
-                    m.get_mut(&k).unwrap().push(*ii);
                 }
             }
             self.inherent = Some(alloc(m));
         }
-        match self.inherent.unwrap().get(&impl_key(t)) {
-            Some(v) => v.clone(),
-            None => Vec::new(),
+        let k = impl_key_u64(t);
+        if k == 0 {
+            return Vec::new();
         }
+        let mut out: Vec<Mut<ImplInfo>> = Vec::new();
+        if self.lazy_types_order.len() > 0 {
+            crate::navih_types::append_lazy_inherent_impls(Mut::from_mut(self), k, &mut out);
+        }
+        if let Some(v) = self.inherent.unwrap().get(&k) {
+            for ii in v.iter() {
+                out.push(*ii);
+            }
+        }
+        out
     }
 }
 

@@ -552,7 +552,7 @@ impl Sb {
                 parts.push((p.field(i), t.elems[i]));
                 i += 1;
             }
-        } else if t.kind == types::K_ADT && !info.adts[&t.d().id].is_enum {
+        } else if t.kind == types::K_ADT && !info.adt_of(t.d()).is_enum {
             let fts = self.lay.field_types(t, -1);
             let mut i = 0;
             while i < fts.len() {
@@ -659,7 +659,7 @@ impl Sb {
                 }
             }
             types::K_ADT => {
-                let ai = info.adts[&t.d().id];
+                let ai = info.adt_of(t.d());
                 if !ai.is_enum {
                     let fts = self.lay.field_types(t, -1);
                     let mut i = 0;
@@ -912,7 +912,7 @@ impl Sb {
     }
 
     fn variant_named(&self, t: Ref<Type>, name: &str) -> usize {
-        let ai = self.p.info.adts[&t.d().id];
+        let ai = self.p.info.adt_of(t.d());
         let mut i = 0;
         while i < ai.variants.len() {
             if ai.variants[i].def.name == name {
@@ -1478,7 +1478,7 @@ impl Sb {
             self.assign(n.clone(), Rvalue::Len(recv.deref()));
             copy(n)
         };
-        let ai = self.p.info.adts[&idx_ty.d().id];
+        let ai = self.p.info.adt_of(idx_ty.d());
         let ln = self.p.info.lang_name(idx_ty.d());
         let inclusive = ln == "RangeInclusive" || ln == "RangeToInclusive";
         let mut i = 0;
@@ -1537,11 +1537,7 @@ impl Program {
 
     /// An inherent method of a std ADT.
     pub fn inherent_fn(&self, adt: Mut<Def>, name: &str) -> Mut<Def> {
-        for ii in self
-            .info
-            .impls_of_trait(crate::types::collect::INHERENT)
-            .iter()
-        {
+        for ii in self.info.inherent_impls_of_adt(adt).iter() {
             if ii.self_ty.kind == types::K_ADT && ii.self_ty.d().id == adt.id {
                 if let Some(it) = ii.items.get(&name.to_string()) {
                     return *it;

@@ -372,7 +372,7 @@ fn has_atomic(mut p: Mut<Plan>, t: Ref<Type>, seen: &mut HashMap<u32, bool>) -> 
             if d.krate.is_std && d.name.starts_with("Atomic") {
                 return true;
             }
-            let ai = p.info.adts[&d.id];
+            let ai = p.info.adt_of(d);
             let n = if ai.is_enum {
                 ai.variants.len() as i64
             } else {
@@ -1357,7 +1357,7 @@ impl Interp {
                 if *kind == mir::AGG_CLOSURE {
                     return Err("makes a closure".to_string());
                 }
-                let is_enum = t.kind == types::K_ADT && self.p.info.adts[&t.d().id].is_enum;
+                let is_enum = t.kind == types::K_ADT && self.p.info.adt_of(t.d()).is_enum;
                 let l = self.p.lay.of(t);
                 let mut i = 0;
                 while i < ops.len() {
@@ -1638,7 +1638,7 @@ impl Interp {
             }
             mir::CAST_ENUM => {
                 let k = self.variant_of(v, from)?;
-                let d = self.p.info.adts[&from.d().id].variants[k].discr;
+                let d = self.p.info.adt_of(from.d()).variants[k].discr;
                 Ok(int_val(d as u64 & mask(tn), tn))
             }
             _ => Err("a closure's environment".to_string()),
@@ -1650,7 +1650,7 @@ impl Interp {
     fn set_tag(&mut self, v: &mut Val, t: Ref<Type>, variant: usize) -> Result<(), String> {
         let l = self.p.lay.of(t);
         if l.tag == layout::TAG_INT {
-            let d = self.p.info.adts[&t.d().id].variants[variant].discr;
+            let d = self.p.info.adt_of(t.d()).variants[variant].discr;
             put(
                 v,
                 l.tag_off,
@@ -1674,7 +1674,7 @@ impl Interp {
             return Ok(0);
         }
         let b = bits(v, l.tag_off, l.tag_size)?;
-        let ai = self.p.info.adts[&t.d().id];
+        let ai = self.p.info.adt_of(t.d());
         let mut k = 0;
         while k < ai.variants.len() {
             if ai.variants[k].discr as u64 & mask(l.tag_size) == b {
