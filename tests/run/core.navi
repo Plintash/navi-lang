@@ -13,7 +13,7 @@ struct N {
 }
 impl Drop for N {
     fn drop(&mut self) {
-        println(`drop ${self.name}`);
+        println!("drop {}", self.name);
     }
 }
 
@@ -32,42 +32,42 @@ fn h<T: Hash>(x: &T) -> u64 {
 fn main() {
     let c = Cell::new(5);
     c.set(c.get() + 1);
-    println(c.get());
+    println!("{}", c.get());
     let r = RefCell::new(10);
     {
         let mut m = r.borrow_mut();
         *m += 1;
     }
-    println(*r.borrow());
+    println!("{}", *r.borrow());
     let bad = std::panic::catch_unwind(|| {
         let x = RefCell::new(1);
         let _a = x.borrow_mut();
         let _b = x.borrow_mut();
     });
-    println(bad.is_err());
+    println!("{}", bad.is_err());
 
     let a = Rc::new(N { name: "shared" });
     let b = a.clone();
     let w = Rc::downgrade(&a);
-    println(Rc::strong_count(&a));
+    println!("{}", Rc::strong_count(&a));
     drop(a);
-    println(w.upgrade().is_some());
+    println!("{}", w.upgrade().is_some());
     drop(b);
-    println(w.upgrade().is_none());
+    println!("{}", w.upgrade().is_none());
 
     let md = ManuallyDrop::new(N { name: "never" });
-    println(md.name);
+    println!("{}", md.name);
     let mut v = 7;
     let t = std::mem::take(&mut v);
-    println(`${t} ${v}`);
+    println!("{} {}", t, v);
 
-    println(h(&Key { a: 1, b: "x" }) == h(&Key { a: 1, b: "x" }));
-    println(h(&Key { a: 1, b: "x" }) != h(&Key { a: 2, b: "x" }));
-    println(h(&(1u8, "ab")) != h(&(1u8, "ba")));
+    println!("{}", h(&Key { a: 1, b: "x" }) == h(&Key { a: 1, b: "x" }));
+    println!("{}", h(&Key { a: 1, b: "x" }) != h(&Key { a: 2, b: "x" }));
+    println!("{}", h(&(1u8, "ab")) != h(&(1u8, "ba")));
 
     let p = std::panic::catch_unwind(|| std::panic::panic_any(42i32))
         .err()
         .unwrap();
-    println(p.downcast_ref::<i32>().copied().unwrap_or(0));
-    println(p.is::<u8>());
+    println!("{}", p.downcast_ref::<i32>().copied().unwrap_or(0));
+    println!("{}", p.is::<u8>());
 }

@@ -61,39 +61,41 @@ pub trait Error: Sized + StdError {
     /// An error for input of the wrong kind: `unexp` is what was found,
     /// `exp` what was wanted (usually the visitor, `&self`).
     fn invalid_type(unexp: Unexpected, exp: &dyn Expected) -> Self {
-        Self::custom(`invalid type: ${unexp}, expected ${ExpectedText(exp)}`)
+        Self::custom(crate::format_args!("invalid type: {}, expected {}", unexp, ExpectedText(exp)))
     }
 
     /// An error for input of the right kind but a wrong value: `unexp` is
     /// what was found, `exp` what was wanted.
     fn invalid_value(unexp: Unexpected, exp: &dyn Expected) -> Self {
-        Self::custom(`invalid value: ${unexp}, expected ${ExpectedText(exp)}`)
+        Self::custom(
+            crate::format_args!("invalid value: {}, expected {}", unexp, ExpectedText(exp)),
+        )
     }
 
     /// An error for a sequence or map with the wrong number of elements:
     /// `len` is how many were found, `exp` what was wanted.
     fn invalid_length(len: usize, exp: &dyn Expected) -> Self {
-        Self::custom(`invalid length ${len}, expected ${ExpectedText(exp)}`)
+        Self::custom(crate::format_args!("invalid length {}, expected {}", len, ExpectedText(exp)))
     }
 
     /// An error for an enum variant that is not one of `expected`.
     fn unknown_variant(variant: &str, expected: &[&str]) -> Self {
-        Self::custom(`unknown variant \`${variant}\`, ${one_of(expected)}`)
+        Self::custom(crate::format_args!("unknown variant `{}`, {}", variant, one_of(expected)))
     }
 
     /// An error for a struct field that is not one of `expected`.
     fn unknown_field(field: &str, expected: &[&str]) -> Self {
-        Self::custom(`unknown field \`${field}\`, ${one_of(expected)}`)
+        Self::custom(crate::format_args!("unknown field `{}`, {}", field, one_of(expected)))
     }
 
     /// An error for a struct field missing from the input.
     fn missing_field(field: &str) -> Self {
-        Self::custom(`missing field \`${field}\``)
+        Self::custom(crate::format_args!("missing field `{}`", field))
     }
 
     /// An error for a struct field given more than once in the input.
     fn duplicate_field(field: &str) -> Self {
-        Self::custom(`duplicate field \`${field}\``)
+        Self::custom(crate::format_args!("duplicate field `{}`", field))
     }
 }
 
@@ -166,12 +168,12 @@ pub enum Unexpected<'a> {
 impl<'a> Display for Unexpected<'a> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match *self {
-            Unexpected::Bool(b) => f.write_fmt(`boolean \`${b}\``),
-            Unexpected::Unsigned(n) => f.write_fmt(`integer \`${n}\``),
-            Unexpected::Signed(n) => f.write_fmt(`integer \`${n}\``),
-            Unexpected::Float(x) => f.write_fmt(`floating point \`${x}\``),
-            Unexpected::Char(c) => f.write_fmt(`character \`${c}\``),
-            Unexpected::Str(s) => f.write_fmt(`string ${s:?}`),
+            Unexpected::Bool(b) => f.write_fmt(crate::format_args!("boolean `{}`", b)),
+            Unexpected::Unsigned(n) => f.write_fmt(crate::format_args!("integer `{}`", n)),
+            Unexpected::Signed(n) => f.write_fmt(crate::format_args!("integer `{}`", n)),
+            Unexpected::Float(x) => f.write_fmt(crate::format_args!("floating point `{}`", x)),
+            Unexpected::Char(c) => f.write_fmt(crate::format_args!("character `{}`", c)),
+            Unexpected::Str(s) => f.write_fmt(crate::format_args!("string {:?}", s)),
             Unexpected::Bytes(_) => f.write_str("byte array"),
             Unexpected::Unit => f.write_str("unit value"),
             Unexpected::Option => f.write_str("Option value"),
@@ -509,7 +511,7 @@ pub trait Visitor<'de>: Sized {
 
     /// The input holds an `i128`. The default rejects it.
     fn visit_i128<E: Error>(self, v: i128) -> Result<Self::Value, E> {
-        let s = `integer \`${v}\``.to_string();
+        let s = crate::format!("integer `{}`", v);
         Err(E::invalid_type(Unexpected::Other(s.as_str()), &self))
     }
 
@@ -538,7 +540,7 @@ pub trait Visitor<'de>: Sized {
 
     /// The input holds a `u128`. The default rejects it.
     fn visit_u128<E: Error>(self, v: u128) -> Result<Self::Value, E> {
-        let s = `integer \`${v}\``.to_string();
+        let s = crate::format!("integer `{}`", v);
         Err(E::invalid_type(Unexpected::Other(s.as_str()), &self))
     }
 
@@ -1051,7 +1053,7 @@ impl<'de, T: FromI128> Visitor<'de> for IntVisitor<T> {
 
     fn visit_i128<E: Error>(self, v: i128) -> Result<T, E> {
         if v < self.lo || v > self.hi {
-            let s = `integer \`${v}\``.to_string();
+            let s = crate::format!("integer `{}`", v);
             return Err(E::invalid_value(Unexpected::Other(s.as_str()), &self));
         }
         Ok(T::from_i128(v))
@@ -1067,12 +1069,12 @@ impl<'de, T: FromI128> Visitor<'de> for IntVisitor<T> {
 
     fn visit_u128<E: Error>(self, v: u128) -> Result<T, E> {
         if self.hi < 0 || v > self.hi as u128 {
-            let s = `integer \`${v}\``.to_string();
+            let s = crate::format!("integer `{}`", v);
             return Err(E::invalid_value(Unexpected::Other(s.as_str()), &self));
         }
         let w = v as i128;
         if w < self.lo {
-            let s = `integer \`${v}\``.to_string();
+            let s = crate::format!("integer `{}`", v);
             return Err(E::invalid_value(Unexpected::Other(s.as_str()), &self));
         }
         Ok(T::from_i128(w))
@@ -1187,7 +1189,9 @@ impl<'de> Visitor<'de> for Int128Visitor {
 
     fn visit_u128<E: Error>(self, v: u128) -> Result<i128, E> {
         if v > i128::MAX as u128 {
-            return Err(E::custom(`integer ${v} out of range for i128`));
+            return Err(E::custom(
+                crate::format_args!("integer {} out of range for i128", v),
+            ));
         }
         Ok(v as i128)
     }
@@ -1221,7 +1225,9 @@ impl<'de> Visitor<'de> for Uint128Visitor {
 
     fn visit_i128<E: Error>(self, v: i128) -> Result<u128, E> {
         if v < 0 {
-            return Err(E::custom(`integer ${v} out of range for u128`));
+            return Err(E::custom(
+                crate::format_args!("integer {} out of range for u128", v),
+            ));
         }
         Ok(v as u128)
     }
@@ -1819,7 +1825,7 @@ impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for ArrayVisitor<T, 
     type Value = [T; N];
 
     fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`an array of length ${N}`)
+        f.write_fmt(crate::format_args!("an array of length {}", N))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<[T; N], A::Error> {

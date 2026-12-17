@@ -48,16 +48,16 @@ fn ep_child() {
     };
     match mode.as_str() {
         "fail" => {
-            println("out");
-            eprintln("err");
+            println!("out");
+            eprintln!("err");
             std::process::exit(3);
         }
         "env" => {
             let x = env::var("NAVI_EP_X").unwrap_or(String::from("<unset>"));
             let path = env::var_os("PATH").is_some();
             let dir = env::current_dir().unwrap();
-            println(`x=${x} path=${path}`);
-            println(`dir=${dir.display()}`);
+            println!("x={} path={}", x, path);
+            println!("dir={}", dir.display());
         }
         "upper" => {
             let s = block_on(async {
@@ -65,7 +65,7 @@ fn ep_child() {
                 std::io::stdin().read_to_string(&mut s).await.unwrap();
                 s
             });
-            println(s.to_uppercase());
+            println!("{}", s.to_uppercase());
         }
         "lines" => {
             let got = block_on(async {
@@ -76,7 +76,7 @@ fn ep_child() {
                 }
                 got
             });
-            println(`read ${got.len()} lines: ${got.join("|")}`);
+            println!("read {} lines: {}", got.len(), got.join("|"));
         }
         "tasks" => {
             // Four tasks take turns reading stdin's lines: the lock makes
@@ -110,19 +110,19 @@ fn ep_child() {
                 }
                 (all, whole)
             });
-            println(`${all} lines, ${whole} whole`);
+            println!("{} lines, {} whole", all, whole);
         }
         "sleep" => {
             std::thread::sleep(Duration::from_secs(30));
         }
         "echo" => {
             std::thread::sleep(Duration::from_millis(200));
-            println(`child ${env::var("NAVI_EP_N").unwrap()}`);
+            println!("child {}", env::var("NAVI_EP_N").unwrap());
         }
         "produce" => {
-            println("a");
-            println("b");
-            println("c");
+            println!("a");
+            println!("b");
+            println!("c");
         }
         "count" => {
             let n = block_on(async {
@@ -130,20 +130,20 @@ fn ep_child() {
                 std::io::stdin().read_to_string(&mut s).await.unwrap();
                 s.lines().count()
             });
-            println(`${n}`);
+            println!("{}", n);
         }
         "flood" => {
             // More than a pipe holds, to both: read one after the other,
             // the child would wait for room in the other.
             let line = "y".repeat(63);
             for i in 0..3000 {
-                println(line.as_str());
+                println!("{}", line.as_str());
                 if i % 2 == 0 {
-                    eprintln(line.as_str());
+                    eprintln!("{}", line.as_str());
                 }
             }
         }
-        _ => panic(`unknown mode ${mode}`),
+        _ => panic!("unknown mode {}", mode),
     }
 }
 
@@ -157,13 +157,10 @@ fn variables() {
     unsafe {
         env::remove_var("NAVI_EP_VAR");
     }
-    assert_eq(v, Ok("1".to_string()));
-    assert(listed);
-    assert_eq(
-        env::var("NAVI_EP_VAR").unwrap_err(),
-        env::VarError::NotPresent,
-    );
-    assert(!env::vars().any(|kv| kv.0 == "NAVI_EP_VAR"));
+    assert_eq!(v, Ok("1".to_string()));
+    assert!(listed);
+    assert_eq!(env::var("NAVI_EP_VAR").unwrap_err(), env::VarError::NotPresent);
+    assert!(!env::vars().any(|kv| kv.0 == "NAVI_EP_VAR"));
 }
 
 #[test]
@@ -173,17 +170,14 @@ fn directories() {
     env::set_current_dir(&tmp).unwrap();
     let now = env::current_dir().unwrap();
     env::set_current_dir(&start).unwrap();
-    assert(now == tmp);
-    assert(env::current_dir().unwrap() == start);
-    assert_eq(
-        env::consts::FAMILY,
-        if env::consts::OS == "windows" {
+    assert!(now == tmp);
+    assert!(env::current_dir().unwrap() == start);
+    assert_eq!(env::consts::FAMILY, if env::consts::OS == "windows" {
             "windows"
         } else {
             "unix"
-        },
-    );
-    assert(env::current_exe().unwrap().is_absolute());
+        });
+    assert!(env::current_exe().unwrap().is_absolute());
 }
 
 #[test]
@@ -195,18 +189,18 @@ fn status_and_output() {
             .status()
             .await
             .unwrap();
-        assert_eq(st.code(), Some(3));
-        assert(!st.success());
-        assert_eq(st.to_string(), exited_with(3));
+        assert_eq!(st.code(), Some(3));
+        assert!(!st.success());
+        assert_eq!(st.to_string(), exited_with(3));
         let out = child("fail").output().await.unwrap();
-        assert_eq(out.status.code(), Some(3));
-        assert_eq(text(out.stdout), "out\n");
-        assert_eq(text(out.stderr), "err\n");
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(text(out.stdout), "out\n");
+        assert_eq!(text(out.stderr), "err\n");
         // Ended normally: the harness's lines after the child's.
         let ok = child("produce").output().await.unwrap();
-        assert(ok.status.success());
+        assert!(ok.status.success());
         let s = text(ok.stdout);
-        assert_msg(s.starts_with("a\nb\nc\nok   ep_child\n"), s);
+        assert!(s.starts_with("a\nb\nc\nok   ep_child\n"), "{}", s);
     });
 }
 
@@ -220,10 +214,10 @@ fn environment_and_working_directory() {
             .await
             .unwrap();
         let s1 = text(e1.stdout);
-        assert_msg(s1.starts_with("x=<unset> path=true\n"), s1);
+        assert!(s1.starts_with("x=<unset> path=true\n"), "{}", s1);
         let e2 = child("env").env("NAVI_EP_X", "2").output().await.unwrap();
         let s2 = text(e2.stdout);
-        assert_msg(s2.starts_with("x=2 path=true\n"), s2);
+        assert!(s2.starts_with("x=2 path=true\n"), "{}", s2);
         // Cleared: only what is set after it.
         let e3 = child("env")
             .env_clear()
@@ -232,13 +226,13 @@ fn environment_and_working_directory() {
             .await
             .unwrap();
         let s3 = text(e3.stdout);
-        assert_msg(s3.starts_with("x=<unset> path=false\n"), s3);
+        assert!(s3.starts_with("x=<unset> path=false\n"), "{}", s3);
         // The directory it starts in.
         let tmp = std::fs::canonicalize(env::temp_dir()).unwrap();
         let d = child("env").current_dir(&tmp).output().await.unwrap();
         let s = text(d.stdout);
         let shown = s.lines().nth(1).unwrap().strip_prefix("dir=").unwrap();
-        assert(std::fs::canonicalize(shown).unwrap() == tmp);
+        assert!(std::fs::canonicalize(shown).unwrap() == tmp);
     });
 }
 
@@ -260,8 +254,8 @@ fn pipes() {
             .read_to_string(&mut upper)
             .await
             .unwrap();
-        assert(up.wait().await.unwrap().success());
-        assert_msg(upper.starts_with("HELLO PIPE\n"), upper);
+        assert!(up.wait().await.unwrap().success());
+        assert!(upper.starts_with("HELLO PIPE\n"), "{}", upper);
 
         // One child's stdout as another's stdin (tokio's TryInto<Stdio>).
         let mut producer = child("produce").stdout(Stdio::piped()).spawn().unwrap();
@@ -272,10 +266,10 @@ fn pipes() {
             .spawn()
             .unwrap();
         let counted = counter.wait_with_output().await.unwrap();
-        assert(producer.wait().await.unwrap().success());
+        assert!(producer.wait().await.unwrap().success());
         // a, b, c and the harness's two lines.
         let s = text(counted.stdout);
-        assert_msg(s.starts_with("5\n"), s);
+        assert!(s.starts_with("5\n"), "{}", s);
     });
 }
 
@@ -292,7 +286,7 @@ fn stdin_of_a_child() {
         drop(w);
         let mo = me.wait_with_output().await.unwrap();
         let out = text(mo.stdout);
-        assert_msg(out.starts_with("read 3 lines: alpha|beta|gamma\n"), out);
+        assert!(out.starts_with("read 3 lines: alpha|beta|gamma\n"), "{}", out);
     });
 }
 
@@ -309,56 +303,56 @@ fn stdin_lines_from_tasks() {
         // written while the child reads.
         let writer = task::spawn(async move {
             for i in 0..3000 {
-                let line = `${i:06}${"x".repeat(54)}\n`.to_string();
+                let line = format!("{:06}{}\n", i, "x".repeat(54));
                 w.write_all(line.as_bytes()).await.unwrap();
             }
         });
         let mo = me.wait_with_output().await.unwrap();
         writer.await.unwrap();
         let out = text(mo.stdout);
-        assert_msg(out.starts_with("3000 lines, 3000 whole\n"), out);
+        assert!(out.starts_with("3000 lines, 3000 whole\n"), "{}", out);
     });
 }
 
 // How ExitStatus shows an exit code (as Rust's).
 #[cfg(not(target_os = "windows"))]
 fn exited_with(c: i32) -> String {
-    `exit status: ${c}`.to_string()
+    format!("exit status: {}", c)
 }
 
 #[cfg(target_os = "windows")]
 fn exited_with(c: i32) -> String {
-    `exit code: ${c}`.to_string()
+    format!("exit code: {}", c)
 }
 
 #[cfg(not(target_os = "windows"))]
 fn killed(ks: &ExitStatus) {
-    assert_eq(ks.code(), None);
-    assert_eq(ks.signal(), Some(9));
-    assert_eq(ks.to_string(), "signal: 9 (SIGKILL)");
+    assert_eq!(ks.code(), None);
+    assert_eq!(ks.signal(), Some(9));
+    assert_eq!(ks.to_string(), "signal: 9 (SIGKILL)");
 }
 
 // TerminateProcess ends it with exit code 1.
 #[cfg(target_os = "windows")]
 fn killed(ks: &ExitStatus) {
-    assert_eq(ks.code(), Some(1));
-    assert_eq(ks.to_string(), "exit code: 1");
+    assert_eq!(ks.code(), Some(1));
+    assert_eq!(ks.to_string(), "exit code: 1");
 }
 
 #[test]
 fn kill_and_try_wait() {
     block_on(async {
         let mut sl = child("sleep").stdout(Stdio::null()).spawn().unwrap();
-        assert(sl.id().is_some());
+        assert!(sl.id().is_some());
         sl.kill().await.unwrap();
         let ks = sl.wait().await.unwrap();
-        assert(!ks.success());
+        assert!(!ks.success());
         killed(&ks);
         // Waited for: no id, the same status again, nothing to kill.
-        assert(sl.id().is_none());
-        assert_eq(sl.wait().await.unwrap(), ks);
-        assert_eq(sl.try_wait().unwrap(), Some(ks));
-        assert(sl.start_kill().is_err());
+        assert!(sl.id().is_none());
+        assert_eq!(sl.wait().await.unwrap(), ks);
+        assert_eq!(sl.try_wait().unwrap(), Some(ks));
+        assert!(sl.start_kill().is_err());
 
         let mut quick = child("produce").stdout(Stdio::null()).spawn().unwrap();
         // (Polled for up to 60 s: slow machines start processes slowly.)
@@ -370,7 +364,7 @@ fn kill_and_try_wait() {
                 sleep(Duration::from_millis(5)).await;
             }
         }
-        assert(done.unwrap().success());
+        assert!(done.unwrap().success());
     });
 }
 
@@ -387,14 +381,14 @@ fn pipe_read_ends_when_the_child_is_killed() {
             out.read_to_end(&mut v).await.map(|_| v.len())
         });
         sleep(Duration::from_millis(100)).await;
-        assert(!reader.is_finished());
+        assert!(!reader.is_finished());
         sl.kill().await.unwrap();
         let n = timeout(Duration::from_secs(20), reader)
             .await
             .unwrap()
             .unwrap();
         // (Killed while sleeping: it wrote nothing.)
-        assert_eq(n.unwrap(), 0);
+        assert_eq!(n.unwrap(), 0);
     });
 }
 
@@ -404,10 +398,10 @@ fn many_children_at_once() {
     block_on(async {
         let mut hs = Vec::new();
         for n in 0..40 {
-            let k = `${n}`.to_string();
+            let k = format!("{}", n);
             hs.push(task::spawn(async move {
                 let o = child("echo").env("NAVI_EP_N", k).output().await.unwrap();
-                assert(o.status.success());
+                assert!(o.status.success());
                 text(o.stdout)
             }));
         }
@@ -415,10 +409,10 @@ fn many_children_at_once() {
         for r in join_all(hs).await {
             got.push(r.unwrap());
         }
-        assert_eq(got.len(), 40);
+        assert_eq!(got.len(), 40);
         for n in 0..40 {
-            let want = `child ${n}\n`.to_string();
-            assert_msg(got[n].starts_with(want.as_str()), got[n].clone());
+            let want = format!("child {}\n", n);
+            assert!(got[n].starts_with(want.as_str()), "{}", got[n].clone());
         }
     });
 }
@@ -448,32 +442,26 @@ fn stdout_and_stderr_read_at_once() {
             },
         )
         .await;
-        assert(c.wait().await.unwrap().success());
+        assert!(c.wait().await.unwrap().success());
         // 3000 and 1500 lines of 64 bytes (the harness's lines after the
         // first).
-        assert(o.len() > 3000 * 64);
-        assert(o[..3000 * 64].iter().all(|b| *b == b'y' || *b == b'\n'));
-        assert_eq(e.len(), 1500 * 64);
+        assert!(o.len() > 3000 * 64);
+        assert!(o[..3000 * 64].iter().all(|b| *b == b'y' || *b == b'\n'));
+        assert_eq!(e.len(), 1500 * 64);
     });
 }
 
 #[test]
 fn missing_program() {
     block_on(async {
-        assert_eq(
-            Command::new("navi-surely-missing-program")
+        assert_eq!(Command::new("navi-surely-missing-program")
                 .output()
                 .await
                 .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound,
-        );
-        assert_eq(
-            Command::new("navi-surely-missing-program")
+                .kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(Command::new("navi-surely-missing-program")
                 .spawn()
                 .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound,
-        );
+                .kind(), std::io::ErrorKind::NotFound);
     });
 }

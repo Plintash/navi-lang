@@ -21,9 +21,9 @@
 //!     log::init(); // NAVI_LOG=info, NAVI_LOG=net=debug,warn, ...
 //!
 //!     let workers = 4;
-//!     log::info(`starting with ${workers} workers`);
+//!     log::info(format_args!("starting with {} workers", workers));
 //!     if log::log_enabled(log::Level::Debug) {
-//!         log::debug(`state: ${expensive_dump()}`);
+//!         log::debug(format_args!("state: {}", expensive_dump()));
 //!     }
 //!     log::log(log::Level::Warn, "low disk space");
 //!     log::log_target("net", log::Level::Error, "connection reset");
@@ -77,7 +77,7 @@
 //!             self.lines
 //!                 .lock()
 //!                 .unwrap()
-//!                 .push(`${record.level()}: ${record.args()}`.to_string());
+//!                 .push(format!("{}: {}", record.level(), record.args()));
 //!         }
 //!     }
 //!     fn flush(&self) {}
@@ -93,19 +93,16 @@
 //! logger.log(
 //!     &Record::builder()
 //!         .level(Level::Warn)
-//!         .args(`disk almost full`)
+//!         .args(format_args!("disk almost full"))
 //!         .build(),
 //! );
 //! logger.log(
 //!     &Record::builder()
 //!         .level(Level::Debug)
-//!         .args(`not kept`)
+//!         .args(format_args!("not kept"))
 //!         .build(),
 //! );
-//! assert_eq(
-//!     &*logger.lines.lock().unwrap(),
-//!     &Vec::from(["WARN: disk almost full".to_string()]),
-//! );
+//! assert_eq!(&*logger.lines.lock().unwrap(), &Vec::from(["WARN: disk almost full".to_string()]));
 //! ```
 //!
 //! # Targets
@@ -154,14 +151,14 @@ pub use env::{
 /// ```
 /// use std::log::{Level, LevelFilter};
 ///
-/// assert(Level::Error < Level::Warn);
-/// assert(!(Level::Debug <= LevelFilter::Info));
-/// assert(Level::Warn <= LevelFilter::Info);
+/// assert!(Level::Error < Level::Warn);
+/// assert!(!(Level::Debug <= LevelFilter::Info));
+/// assert!(Level::Warn <= LevelFilter::Info);
 ///
 /// let l: Level = "info".parse().unwrap();
-/// assert_eq(l, Level::Info);
-/// assert_eq(l.to_string(), "INFO");
-/// assert("off".parse::<Level>().is_err());
+/// assert_eq!(l, Level::Info);
+/// assert_eq!(l.to_string(), "INFO");
+/// assert!("off".parse::<Level>().is_err());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
@@ -189,10 +186,10 @@ pub enum Level {
 /// ```
 /// use std::log::{Level, LevelFilter};
 ///
-/// assert(LevelFilter::Off < LevelFilter::Error);
-/// assert(Level::Error <= LevelFilter::Warn);
-/// assert_eq("OFF".parse::<LevelFilter>(), Ok(LevelFilter::Off));
-/// assert_eq(LevelFilter::from(Level::Debug), LevelFilter::Debug);
+/// assert!(LevelFilter::Off < LevelFilter::Error);
+/// assert!(Level::Error <= LevelFilter::Warn);
+/// assert_eq!("OFF".parse::<LevelFilter>(), Ok(LevelFilter::Off));
+/// assert_eq!(LevelFilter::from(Level::Debug), LevelFilter::Debug);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LevelFilter {
@@ -246,7 +243,7 @@ impl Level {
     /// ```
     /// use std::log::Level;
     ///
-    /// assert_eq(Level::max(), Level::Trace);
+    /// assert_eq!(Level::max(), Level::Trace);
     /// ```
     pub fn max() -> Level {
         Level::Trace
@@ -259,7 +256,7 @@ impl Level {
     /// ```
     /// use std::log::{Level, LevelFilter};
     ///
-    /// assert_eq(Level::Warn.to_level_filter(), LevelFilter::Warn);
+    /// assert_eq!(Level::Warn.to_level_filter(), LevelFilter::Warn);
     /// ```
     pub fn to_level_filter(&self) -> LevelFilter {
         filter_from(self.idx())
@@ -273,7 +270,7 @@ impl Level {
     /// ```
     /// use std::log::Level;
     ///
-    /// assert_eq(Level::Debug.as_str(), "DEBUG");
+    /// assert_eq!(Level::Debug.as_str(), "DEBUG");
     /// ```
     pub fn as_str(&self) -> &'static str {
         LEVEL_NAMES[self.idx()]
@@ -287,7 +284,7 @@ impl Level {
     /// use std::log::Level;
     ///
     /// let names: Vec<String> = Level::iter().map(|l| l.to_string()).collect();
-    /// assert_eq(names.join(" "), "ERROR WARN INFO DEBUG TRACE");
+    /// assert_eq!(names.join(" "), "ERROR WARN INFO DEBUG TRACE");
     /// ```
     pub fn iter() -> crate::vec::IntoIter<Level> {
         Vec::from([
@@ -313,7 +310,7 @@ impl LevelFilter {
     /// ```
     /// use std::log::LevelFilter;
     ///
-    /// assert_eq(LevelFilter::max(), LevelFilter::Trace);
+    /// assert_eq!(LevelFilter::max(), LevelFilter::Trace);
     /// ```
     pub fn max() -> LevelFilter {
         LevelFilter::Trace
@@ -326,8 +323,8 @@ impl LevelFilter {
     /// ```
     /// use std::log::{Level, LevelFilter};
     ///
-    /// assert_eq(LevelFilter::Info.to_level(), Some(Level::Info));
-    /// assert_eq(LevelFilter::Off.to_level(), None);
+    /// assert_eq!(LevelFilter::Info.to_level(), Some(Level::Info));
+    /// assert_eq!(LevelFilter::Off.to_level(), None);
     /// ```
     pub fn to_level(&self) -> Option<Level> {
         level_from(self.idx())
@@ -341,7 +338,7 @@ impl LevelFilter {
     /// ```
     /// use std::log::LevelFilter;
     ///
-    /// assert_eq(LevelFilter::Off.as_str(), "OFF");
+    /// assert_eq!(LevelFilter::Off.as_str(), "OFF");
     /// ```
     pub fn as_str(&self) -> &'static str {
         LEVEL_NAMES[self.idx()]
@@ -354,7 +351,7 @@ impl LevelFilter {
     /// ```
     /// use std::log::LevelFilter;
     ///
-    /// assert_eq(LevelFilter::iter().count(), 6);
+    /// assert_eq!(LevelFilter::iter().count(), 6);
     /// ```
     pub fn iter() -> crate::vec::IntoIter<LevelFilter> {
         Vec::from([
@@ -419,7 +416,7 @@ impl From<Level> for LevelFilter {
 /// ```
 /// use std::log::{Level, ParseLevelError};
 ///
-/// assert_eq("verbose".parse::<Level>(), Err(ParseLevelError));
+/// assert_eq!("verbose".parse::<Level>(), Err(ParseLevelError));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseLevelError;
@@ -488,8 +485,8 @@ pub const STATIC_MAX_LEVEL: LevelFilter = LevelFilter::Trace;
 ///     .level(Level::Debug)
 ///     .target("net")
 ///     .build();
-/// assert_eq(m.level(), Level::Debug);
-/// assert_eq(m.target(), "net");
+/// assert_eq!(m.level(), Level::Debug);
+/// assert_eq!(m.target(), "net");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Metadata<'a> {
@@ -531,8 +528,8 @@ impl<'a> Metadata<'a> {
 ///     .level(Level::Error)
 ///     .target("db")
 ///     .build();
-/// assert_eq(m.level(), Level::Error);
-/// assert_eq(m.target(), "db");
+/// assert_eq!(m.level(), Level::Error);
+/// assert_eq!(m.target(), "db");
 /// ```
 #[derive(Debug)]
 pub struct MetadataBuilder<'a> {
@@ -591,17 +588,17 @@ fn empty_args<'a>() -> fmt::Arguments<'a> {
 ///
 /// let n = 90;
 /// let check = |r: Record| {
-///     assert_eq(r.level(), Level::Warn);
-///     assert_eq(r.target(), "app::db");
-///     assert_eq(r.args().to_string(), "pool at 90%");
-///     assert_eq(r.line(), Some(42));
-///     assert_eq(r.file(), None);
+///     assert_eq!(r.level(), Level::Warn);
+///     assert_eq!(r.target(), "app::db");
+///     assert_eq!(r.args().to_string(), "pool at 90%");
+///     assert_eq!(r.line(), Some(42));
+///     assert_eq!(r.file(), None);
 /// };
 /// check(
 ///     Record::builder()
 ///         .level(Level::Warn)
 ///         .target("app::db")
-///         .args(`pool at ${n}%`)
+///         .args(format_args!("pool at {}%", n))
 ///         .line(Some(42))
 ///         .build(),
 /// );
@@ -685,14 +682,14 @@ impl<'a> Debug for Record<'a> {
 ///     .target("net")
 ///     .build();
 /// let check = |r: Record| {
-///     assert_eq(r.level(), Level::Error);
-///     assert_eq(r.target(), "net");
-///     assert_eq(r.file(), Some("src/net.navi"));
+///     assert_eq!(r.level(), Level::Error);
+///     assert_eq!(r.target(), "net");
+///     assert_eq!(r.file(), Some("src/net.navi"));
 /// };
 /// check(
 ///     RecordBuilder::new()
 ///         .metadata(m)
-///         .args(`reset`)
+///         .args(format_args!("reset"))
 ///         .file(Some("src/net.navi"))
 ///         .build(),
 /// );
@@ -881,7 +878,7 @@ static MAX_LEVEL: AtomicUsize = AtomicUsize::new(0);
 ///         true
 ///     }
 ///     fn log(&self, r: &Record<'_>) {
-///         eprintln(`${r.level()} ${r.target()}: ${r.args()}`);
+///         eprintln!("{} {}: {}", r.level(), r.target(), r.args());
 ///     }
 ///     fn flush(&self) {}
 /// }
@@ -951,7 +948,7 @@ pub fn logger() -> &'static dyn Log {
 /// use std::log::{self, LevelFilter};
 ///
 /// log::set_max_level(LevelFilter::Warn);
-/// assert_eq(log::max_level(), LevelFilter::Warn);
+/// assert_eq!(log::max_level(), LevelFilter::Warn);
 /// ```
 pub fn set_max_level(level: LevelFilter) {
     MAX_LEVEL.store(level.idx(), AtomicOrdering::Relaxed);
@@ -1060,7 +1057,7 @@ fn emit(level: Level, target: Option<&str>, msg: impl Display, loc: Location<'_>
     };
     logger().log(&Record {
         metadata: Metadata { level, target: t },
-        args: `${msg}`,
+        args: crate::format_args!("{}", msg),
         module_path: Some(module),
         file: Some(loc.file()),
         line: Some(loc.line()),
@@ -1079,7 +1076,7 @@ fn emit(level: Level, target: Option<&str>, msg: impl Display, loc: Location<'_>
 /// use std::log;
 ///
 /// let path = "/etc/app.toml";
-/// log::error(`cannot read ${path}`);
+/// log::error(format_args!("cannot read {}", path));
 /// ```
 #[track_caller]
 pub fn error(msg: impl Display) {
@@ -1098,7 +1095,7 @@ pub fn error(msg: impl Display) {
 /// use std::log;
 ///
 /// let used = 93;
-/// log::warn(`disk ${used}% full`);
+/// log::warn(format_args!("disk {}% full", used));
 /// ```
 #[track_caller]
 pub fn warn(msg: impl Display) {
@@ -1117,7 +1114,7 @@ pub fn warn(msg: impl Display) {
 /// use std::log;
 ///
 /// let port = 8080;
-/// log::info(`listening on port ${port}`);
+/// log::info(format_args!("listening on port {}", port));
 /// ```
 #[track_caller]
 pub fn info(msg: impl Display) {
@@ -1136,7 +1133,7 @@ pub fn info(msg: impl Display) {
 /// use std::log;
 ///
 /// let req = Vec::from(["GET", "/"]);
-/// log::debug(`request: ${req:?}`);
+/// log::debug(format_args!("request: {:?}", req));
 /// ```
 #[track_caller]
 pub fn debug(msg: impl Display) {
@@ -1208,7 +1205,7 @@ pub fn log_target(target: &str, level: Level, msg: impl Display) {
 /// }
 ///
 /// if log::log_enabled(Level::Debug) {
-///     log::debug(`state: ${expensive_dump()}`);
+///     log::debug(format_args!("state: {}", expensive_dump()));
 /// }
 /// ```
 #[track_caller]
@@ -1253,71 +1250,71 @@ impl crate::error::Error for ParseLevelError {}
 
 impl crate::error::Error for SetLoggerError {}
 
-/// Logs a message at the given [`Level`], skipping evaluation of `$msg`
-/// when logging at that level is disabled (Rust's `log::log!`).
+/// Logs a message at the given [`Level`], skipping evaluation of format
+/// arguments when logging at that level is disabled (Rust's `log::log!`).
 pub macro_rules! log {
-    (target: $target:expr, $lvl:expr, $msg:expr $(,)?) => {{
+    (target: $target:expr, $lvl:expr, $($arg:tt)+) => {{
         let __lvl = $lvl;
         let __target = $target;
         if $crate::log::log_enabled_target(__target, __lvl) {
-            $crate::log::log_target(__target, __lvl, $msg);
+            $crate::log::log_target(__target, __lvl, $crate::format_args!($($arg)+));
         }
     }};
-    ($lvl:expr, $msg:expr $(,)?) => {{
+    ($lvl:expr, $($arg:tt)+) => {{
         let __lvl = $lvl;
         if $crate::log::log_enabled(__lvl) {
-            $crate::log::log(__lvl, $msg);
+            $crate::log::log(__lvl, $crate::format_args!($($arg)+));
         }
     }};
 }
 
-/// Logs a message at [`Level::Error`], lazily evaluating `$msg`.
+/// Logs a message at [`Level::Error`], lazily evaluating format arguments.
 pub macro_rules! error {
-    (target: $target:expr, $msg:expr $(,)?) => {
-        $crate::log::log!(target: $target, $crate::log::Level::Error, $msg)
+    (target: $target:expr, $($arg:tt)+) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Error, $($arg)+)
     };
-    ($msg:expr $(,)?) => {
-        $crate::log::log!($crate::log::Level::Error, $msg)
+    ($($arg:tt)+) => {
+        $crate::log::log!($crate::log::Level::Error, $($arg)+)
     };
 }
 
-/// Logs a message at [`Level::Warn`], lazily evaluating `$msg`.
+/// Logs a message at [`Level::Warn`], lazily evaluating format arguments.
 pub macro_rules! warn {
-    (target: $target:expr, $msg:expr $(,)?) => {
-        $crate::log::log!(target: $target, $crate::log::Level::Warn, $msg)
+    (target: $target:expr, $($arg:tt)+) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Warn, $($arg)+)
     };
-    ($msg:expr $(,)?) => {
-        $crate::log::log!($crate::log::Level::Warn, $msg)
+    ($($arg:tt)+) => {
+        $crate::log::log!($crate::log::Level::Warn, $($arg)+)
     };
 }
 
-/// Logs a message at [`Level::Info`], lazily evaluating `$msg`.
+/// Logs a message at [`Level::Info`], lazily evaluating format arguments.
 pub macro_rules! info {
-    (target: $target:expr, $msg:expr $(,)?) => {
-        $crate::log::log!(target: $target, $crate::log::Level::Info, $msg)
+    (target: $target:expr, $($arg:tt)+) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Info, $($arg)+)
     };
-    ($msg:expr $(,)?) => {
-        $crate::log::log!($crate::log::Level::Info, $msg)
+    ($($arg:tt)+) => {
+        $crate::log::log!($crate::log::Level::Info, $($arg)+)
     };
 }
 
-/// Logs a message at [`Level::Debug`], lazily evaluating `$msg`.
+/// Logs a message at [`Level::Debug`], lazily evaluating format arguments.
 pub macro_rules! debug {
-    (target: $target:expr, $msg:expr $(,)?) => {
-        $crate::log::log!(target: $target, $crate::log::Level::Debug, $msg)
+    (target: $target:expr, $($arg:tt)+) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Debug, $($arg)+)
     };
-    ($msg:expr $(,)?) => {
-        $crate::log::log!($crate::log::Level::Debug, $msg)
+    ($($arg:tt)+) => {
+        $crate::log::log!($crate::log::Level::Debug, $($arg)+)
     };
 }
 
-/// Logs a message at [`Level::Trace`], lazily evaluating `$msg`.
+/// Logs a message at [`Level::Trace`], lazily evaluating format arguments.
 pub macro_rules! trace {
-    (target: $target:expr, $msg:expr $(,)?) => {
-        $crate::log::log!(target: $target, $crate::log::Level::Trace, $msg)
+    (target: $target:expr, $($arg:tt)+) => {
+        $crate::log::log!(target: $target, $crate::log::Level::Trace, $($arg)+)
     };
-    ($msg:expr $(,)?) => {
-        $crate::log::log!($crate::log::Level::Trace, $msg)
+    ($($arg:tt)+) => {
+        $crate::log::log!($crate::log::Level::Trace, $($arg)+)
     };
 }
 

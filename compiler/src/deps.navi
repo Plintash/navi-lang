@@ -161,7 +161,7 @@ impl Loaded {
                 }
             }
             let tname = if back {
-                `${name}__test`.to_string()
+                format!("{}__test", name)
             } else {
                 name.to_string()
             };
@@ -194,8 +194,7 @@ pub fn load_graph(path: &str, offline: bool, update: bool) -> Result<Vec<Ref<Cra
     let p = project::find(path)?;
     if p.selected.len() != 1 {
         return Err(
-            `${path}: the root of a workspace: name one of its members (${member_names(p)})`
-                .to_string(),
+            format!("{}: the root of a workspace: name one of its members ({})", path, member_names(p)),
         );
     }
     let l = load_project(p, offline, update, false)?;
@@ -251,7 +250,7 @@ pub fn load_project(
         // Loaded::test_program.)
         for t in m.targets().iter() {
             g.names.insert(t.krate.clone(), true);
-            g.names.insert(`${t.krate}__test`.to_string(), true);
+            g.names.insert(format!("{}__test", t.krate), true);
         }
         g.members.insert(m.dir.clone(), m.name.clone());
     }
@@ -286,7 +285,7 @@ pub fn load_project(
         for b in m.bins.iter() {
             let mut bd = deps.clone();
             if m.has_lib() {
-                bd.push(`${m.name}=${m.name}`.to_string());
+                bd.push(format!("{}={}", m.name, m.name));
             }
             crate::driver::note_package(b.krate.as_str(), *m);
             g.specs.push(alloc_mut(CrateSpec {
@@ -313,13 +312,15 @@ pub fn load_project(
                     .split_once('=')
                     .map(|(a, _)| a.to_string())
                     .unwrap_or(String::new());
-                let alias_eq = `${alias}=`.to_string();
+                let alias_eq = format!("{}=", alias);
                 match normal
                     .iter()
                     .find(|n: &&String| -> bool { n.starts_with(alias_eq.as_str()) })
                 {
                     Some(n) if *n != *x => {
-                        return Err(`${m.dir}: dev-dependency ${alias} is another package than dependency ${alias}`.to_string());
+                        return Err(
+                            format!("{}: dev-dependency {} is another package than dependency {}", m.dir, alias, alias),
+                        );
                     }
                     Some(_) => {}
                     None => out.push(x.clone()),
@@ -355,7 +356,7 @@ pub fn load_project(
         let text = render_lock(&lock_used);
         if text != lock_text && (g.used.len() > 0 || lock_text.len() > 0) {
             if let Err(e) = std::fs::write(lock.as_str(), text.as_bytes()) {
-                return Err(`${lock}: ${e}`.to_string());
+                return Err(format!("{}: {}", lock, e));
             }
             crate::cache::note(lock.as_str(), &text);
         }
@@ -485,7 +486,7 @@ impl Graph {
                 *dd
             };
             let c = self.package(dir, d)?;
-            out.push(`${d.alias.replace("-", "_")}=${c}`.to_string());
+            out.push(format!("{}={}", d.alias.replace("-", "_"), c));
         }
         Ok(out)
     }
@@ -513,7 +514,7 @@ impl Graph {
             match canonical(p.as_str()) {
                 Ok(c) => c,
                 Err(_) => {
-                    return Err(`${dir}: dependency ${d.alias}: no directory ${p}`.to_string());
+                    return Err(format!("{}: dependency {}: no directory {}", dir, d.alias, p));
                 }
             }
         } else {
@@ -521,14 +522,14 @@ impl Graph {
         };
         if let Some(c) = self.by_dir.get(&pdir) {
             if self.stack.contains(&pdir) {
-                return Err(`${pdir}: a dependency cycle reaches this crate again`.to_string());
+                return Err(format!("{}: a dependency cycle reaches this crate again", pdir));
             }
             return Ok(c.clone());
         }
         let mem = project::crate_at(pdir.as_str())?;
         if !mem.has_lib() {
             return Err(
-                `${pdir}: dependency ${d.alias} is not a library (no src/lib.navi)`.to_string(),
+                format!("{}: dependency {} is not a library (no src/lib.navi)", pdir, d.alias),
             );
         }
         let mut spec = spec_of(mem);
@@ -545,10 +546,10 @@ impl Graph {
             } else {
                 "path".to_string()
             };
-            name = `${spec.name}@${label}`.to_string();
+            name = format!("{}@{}", spec.name, label);
             let mut k = 2;
             while self.names.contains_key(&name) {
-                name = `${spec.name}@${label}-${k}`.to_string();
+                name = format!("{}@{}-{}", spec.name, label, k);
                 k += 1;
             }
         }
@@ -575,7 +576,7 @@ impl Graph {
         };
         let repo = util::path_join(
             base.as_str(),
-            `git/${short_hash(d.git.as_str())}`.to_string().as_str(),
+            format!("git/{}", short_hash(d.git.as_str())).as_str(),
         );
         let dir = util::path_join(repo.as_str(), commit.as_str());
         let ok = util::path_join(dir.as_str(), ".navi-ok");
@@ -583,13 +584,13 @@ impl Graph {
             return Ok(canonical(dir.as_str())?);
         }
         if self.offline {
-            return Err(`${d.git} ${describe(d)}: not fetched yet (run navi build)`.to_string());
+            return Err(format!("{} {}: not fetched yet (run navi build)", d.git, describe(d)));
         }
-        eprintln(`navi: fetching ${d.git} ${describe(d)}`);
-        let tmp = `${dir}.tmp${std::process::id()}`.to_string();
+        eprintln!("navi: fetching {} {}", d.git, describe(d));
+        let tmp = format!("{}.tmp{}", dir, std::process::id());
         let _ = std::fs::remove_dir_all(tmp.as_str());
         if let Err(e) = std::fs::create_dir_all(tmp.as_str()) {
-            return Err(`${tmp}: ${e}`.to_string());
+            return Err(format!("{}: {}", tmp, e));
         }
         git(&["init", "-q", tmp.as_str()])?;
         // The commit alone; servers that refuse that send everything.
@@ -628,13 +629,13 @@ impl Graph {
             util::path_join(tmp.as_str(), ".navi-ok").as_str(),
             commit.as_bytes(),
         ) {
-            return Err(`${tmp}: ${e}`.to_string());
+            return Err(format!("{}: {}", tmp, e));
         }
         // Another navi may have fetched it meanwhile.
         if std::fs::rename(tmp.as_str(), dir.as_str()).is_err() {
             let _ = std::fs::remove_dir_all(tmp.as_str());
             if !std::path::Path::new(ok.as_str()).exists() {
-                return Err(`${dir}: cannot move the checkout there`.to_string());
+                return Err(format!("{}: cannot move the checkout there", dir));
             }
         }
         Ok(canonical(dir.as_str())?)
@@ -657,12 +658,14 @@ impl Graph {
         if commit.len() == 0 {
             if d.rev.len() > 0 {
                 if d.rev.len() != 40 || !d.rev.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(`${d.git}: rev ${util::quote(d.rev.as_str())} must be a full commit hash (40 hex digits)`.to_string());
+                    return Err(
+                        format!("{}: rev {} must be a full commit hash (40 hex digits)", d.git, util::quote(d.rev.as_str())),
+                    );
                 }
                 commit = d.rev.to_lowercase();
             } else if self.offline {
                 return Err(
-                    `${d.git} ${describe(d)}: not in navi.lock (run navi build)`.to_string()
+                    format!("{} {}: not in navi.lock (run navi build)", d.git, describe(d)),
                 );
             } else {
                 commit = remote_commit(d)?;
@@ -680,9 +683,9 @@ impl Graph {
 
 fn describe(d: Ref<Dep>) -> String {
     if d.tag.len() > 0 {
-        `tag ${d.tag}`.to_string()
+        format!("tag {}", d.tag)
     } else if d.rev.len() > 0 {
-        `rev ${d.rev}`.to_string()
+        format!("rev {}", d.rev)
     } else {
         "(default branch)".to_string()
     }
@@ -692,8 +695,8 @@ fn describe(d: Ref<Dep>) -> String {
 // tag peeled.
 fn remote_commit(d: Ref<Dep>) -> Result<String, String> {
     let out = if d.tag.len() > 0 {
-        let r = `refs/tags/${d.tag}`.to_string();
-        let peeled = `refs/tags/${d.tag}^{}`.to_string();
+        let r = format!("refs/tags/{}", d.tag);
+        let peeled = format!("refs/tags/{}^{{}}", d.tag);
         git(&["ls-remote", d.git.as_str(), r.as_str(), peeled.as_str()])?
     } else {
         git(&["ls-remote", d.git.as_str(), "HEAD"])?
@@ -710,7 +713,7 @@ fn remote_commit(d: Ref<Dep>) -> Result<String, String> {
         }
     }
     if commit.len() == 0 {
-        return Err(`${d.git}: no ${describe(d)}`.to_string());
+        return Err(format!("{}: no {}", d.git, describe(d)));
     }
     Ok(commit)
 }
@@ -729,9 +732,9 @@ fn git(args: &[&str]) -> Result<String, String> {
                 return Ok(String::from_utf8_lossy(o.stdout.as_slice()).into_owned());
             }
             let msg = String::from_utf8_lossy(o.stderr.as_slice()).into_owned();
-            Err(`git ${args.join(" ")}: ${msg.trim()}`.to_string())
+            Err(format!("git {}: {}", args.join(" "), msg.trim()))
         }
-        Err(e) => Err(`git: ${e} (dependencies from git need git installed)`.to_string()),
+        Err(e) => Err(format!("git: {} (dependencies from git need git installed)", e)),
     }
 }
 
@@ -740,7 +743,7 @@ fn parse_lock(text: &str, file: &str) -> Result<Vec<Locked>, String> {
     let mut out: Vec<Locked> = Vec::new();
     let t = match crate::toml::parse(text) {
         Ok(t) => t,
-        Err(e) => return Err(`${file}: ${e} (navi update writes it again)`.to_string()),
+        Err(e) => return Err(format!("{}: {} (navi update writes it again)", file, e)),
     };
     if let Some(crate::toml::Value::Array(a)) = t.get("git") {
         for v in a.iter() {
@@ -775,8 +778,7 @@ fn inherited(dir: &str, d: Ref<Dep>) -> Result<Ref<Dep>, String> {
         Some(x) => x,
         None => {
             return Err(
-                `${dir}: dependency ${d.alias}: { workspace = true } outside a workspace`
-                    .to_string(),
+                format!("{}: dependency {}: {{ workspace = true }} outside a workspace", dir, d.alias),
             );
         }
     };
@@ -798,7 +800,7 @@ fn inherited(dir: &str, d: Ref<Dep>) -> Result<Ref<Dep>, String> {
             workspace: false,
         }));
     }
-    Err(`${dir}: dependency ${d.alias}: not in [workspace.dependencies] of ${rm.file}`.to_string())
+    Err(format!("{}: dependency {}: not in [workspace.dependencies] of {}", dir, d.alias, rm.file))
 }
 
 fn render_lock(used: &Vec<Locked>) -> String {
@@ -814,30 +816,14 @@ fn render_lock(used: &Vec<Locked>) -> String {
     });
     let mut s = "# The commits of the git dependencies (written by navi: keep it with the code;\n# navi update resolves them again).\n".to_string();
     for l in ls.iter() {
-        s.push_str(
-            `\n[[git]]\nurl = ${crate::toml::quote(l.url.as_str())}\n`
-                .to_string()
-                .as_str(),
-        );
+        s.push_str(format!("\n[[git]]\nurl = {}\n", crate::toml::quote(l.url.as_str())).as_str());
         if l.tag.len() > 0 {
-            s.push_str(
-                `tag = ${crate::toml::quote(l.tag.as_str())}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            s.push_str(format!("tag = {}\n", crate::toml::quote(l.tag.as_str())).as_str());
         }
         if l.rev.len() > 0 {
-            s.push_str(
-                `rev = ${crate::toml::quote(l.rev.as_str())}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            s.push_str(format!("rev = {}\n", crate::toml::quote(l.rev.as_str())).as_str());
         }
-        s.push_str(
-            `commit = ${crate::toml::quote(l.commit.as_str())}\n`
-                .to_string()
-                .as_str(),
-        );
+        s.push_str(format!("commit = {}\n", crate::toml::quote(l.commit.as_str())).as_str());
     }
     s
 }

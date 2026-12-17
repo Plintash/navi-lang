@@ -45,9 +45,9 @@
 //!
 //! let file: String = m.get_one("file").unwrap();
 //! let port: u16 = m.get_one("port").unwrap(); // parsed with u16's FromStr
-//! assert_eq(file, "in.txt");
-//! assert_eq(port, 8080);
-//! assert_eq(m.get_count("verbose"), 2);
+//! assert_eq!(file, "in.txt");
+//! assert_eq!(port, 8080);
+//! assert_eq!(m.get_count("verbose"), 2);
 //! ```
 //!
 //! # Derive API
@@ -75,12 +75,9 @@
 //!
 //! // A real program calls `Cli::parse()`.
 //! let cli = Cli::parse_from(["copy", "-v", "a.txt", "b.txt"]);
-//! assert(cli.verbose);
-//! assert_eq(cli.port, 8080);
-//! assert_eq(
-//!     cli.files,
-//!     Vec::from(["a.txt".to_string(), "b.txt".to_string()]),
-//! );
+//! assert!(cli.verbose);
+//! assert_eq!(cli.port, 8080);
+//! assert_eq!(cli.files, Vec::from(["a.txt".to_string(), "b.txt".to_string()]));
 //! ```
 //!
 //! See the [`derive`] module for the attributes the derives take.
@@ -100,12 +97,10 @@
 //! let err = cmd
 //!     .try_get_matches_from(["prog", "--nme", "x"])
 //!     .unwrap_err();
-//! assert_eq(err.kind(), ErrorKind::UnknownArgument);
-//! assert(
-//!     err.render()
-//!         .contains("tip: a similar argument exists: '--name'"),
-//! );
-//! assert_eq(err.exit_code(), 2);
+//! assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+//! assert!(err.render()
+//!         .contains("tip: a similar argument exists: '--name'"));
+//! assert_eq!(err.exit_code(), 2);
 //! ```
 //!
 //! # Differences from clap
@@ -144,8 +139,8 @@ use crate::{
 ///     .arg(Arg::new("verbose").short('v').action(ArgAction::Count))
 ///     .arg(Arg::new("quiet").long("quiet").action(ArgAction::SetTrue));
 /// let m = cmd.get_matches_from(["prog", "-vvv", "--quiet"]);
-/// assert_eq(m.get_count("verbose"), 3);
-/// assert(m.get_flag("quiet"));
+/// assert_eq!(m.get_count("verbose"), 3);
+/// assert!(m.get_flag("quiet"));
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArgAction {
@@ -159,12 +154,12 @@ pub enum ArgAction {
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("name").long("name").action(ArgAction::Set));
     /// let m = cmd.get_matches_from(["prog", "--name", "ann"]);
-    /// assert_eq(m.get_one::<String>("name"), Some("ann".to_string()));
+    /// assert_eq!(m.get_one::<String>("name"), Some("ann".to_string()));
     ///
     /// let err = cmd
     ///     .try_get_matches_from(["prog", "--name", "a", "--name", "b"])
     ///     .unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::ArgumentConflict);
+    /// assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     /// ```
     Set,
     /// Takes a value every time the argument is given, keeping them all.
@@ -177,7 +172,7 @@ pub enum ArgAction {
     /// let cmd = Command::new("prog").arg(Arg::new("tag").short('t').action(ArgAction::Append));
     /// let m = cmd.get_matches_from(["prog", "-t", "a", "-t", "b"]);
     /// let tags: Vec<String> = m.get_many("tag").unwrap().collect();
-    /// assert_eq(tags, Vec::from(["a".to_string(), "b".to_string()]));
+    /// assert_eq!(tags, Vec::from(["a".to_string(), "b".to_string()]));
     /// ```
     Append,
     /// A flag: `true` when given, `false` otherwise (read with
@@ -189,8 +184,8 @@ pub enum ArgAction {
     /// use std::cli::{Arg, ArgAction, Command};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("force").short('f').action(ArgAction::SetTrue));
-    /// assert(cmd.get_matches_from(["prog", "-f"]).get_flag("force"));
-    /// assert(!cmd.get_matches_from(["prog"]).get_flag("force"));
+    /// assert!(cmd.get_matches_from(["prog", "-f"]).get_flag("force"));
+    /// assert!(!cmd.get_matches_from(["prog"]).get_flag("force"));
     /// ```
     SetTrue,
     /// A flag: `false` when given, `true` otherwise.
@@ -205,11 +200,9 @@ pub enum ArgAction {
     ///         .long("no-color")
     ///         .action(ArgAction::SetFalse),
     /// );
-    /// assert(
-    ///     !cmd.get_matches_from(["prog", "--no-color"])
-    ///         .get_flag("color"),
-    /// );
-    /// assert(cmd.get_matches_from(["prog"]).get_flag("color"));
+    /// assert!(!cmd.get_matches_from(["prog", "--no-color"])
+    ///         .get_flag("color"));
+    /// assert!(cmd.get_matches_from(["prog"]).get_flag("color"));
     /// ```
     SetFalse,
     /// Counts how often the argument is given, as in `-vvv` (read with
@@ -233,8 +226,8 @@ pub enum ArgAction {
 /// ```
 /// use std::cli::ValueRange;
 ///
-/// assert_eq(ValueRange::from(2), ValueRange::from(2..=2));
-/// assert_eq(ValueRange::from(0..4), ValueRange::from(0..=3));
+/// assert_eq!(ValueRange::from(2), ValueRange::from(2..=2));
+/// assert_eq!(ValueRange::from(0..4), ValueRange::from(0..=3));
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ValueRange {
@@ -293,7 +286,7 @@ where
             // (clap parses these as i64, then checks the range.)
             if let Some((lo, hi)) = small_int_bounds(crate::any::type_name::<T>()) {
                 if let Ok(x) = v.parse::<i64>() {
-                    return Err(`${x} is not in ${lo}..=${hi}`.to_string());
+                    return Err(crate::format!("{} is not in {}..={}", x, lo, hi));
                 }
             }
             Err(e.to_string())
@@ -324,16 +317,14 @@ where
 /// );
 ///
 /// let m = cmd.get_matches_from(["prog", "--port", "8080"]);
-/// assert_eq(m.get_one::<u16>("port"), Some(8080));
+/// assert_eq!(m.get_one::<u16>("port"), Some(8080));
 ///
 /// let err = cmd
 ///     .try_get_matches_from(["prog", "--port", "0"])
 ///     .unwrap_err();
-/// assert_eq(err.kind(), ErrorKind::InvalidValue);
-/// assert(
-///     err.render()
-///         .starts_with("error: invalid value '0' for '--port <port>': 0 is not in 1..=65535\n"),
-/// );
+/// assert_eq!(err.kind(), ErrorKind::InvalidValue);
+/// assert!(err.render()
+///         .starts_with("error: invalid value '0' for '--port <port>': 0 is not in 1..=65535\n"));
 /// ```
 #[derive(Clone)]
 pub struct ValueParser {
@@ -355,7 +346,7 @@ impl ValueParser {
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("name").value_parser(ValueParser::string()));
     /// let m = cmd.get_matches_from(["prog", "anything"]);
-    /// assert_eq(m.get_one::<String>("name"), Some("anything".to_string()));
+    /// assert_eq!(m.get_one::<String>("name"), Some("anything".to_string()));
     /// ```
     pub fn string() -> ValueParser {
         ValueParser {
@@ -383,21 +374,16 @@ impl ValueParser {
     ///         .long("n")
     ///         .value_parser(ValueParser::of::<u8>()),
     /// );
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "--n", "7"])
-    ///         .get_one::<u8>("n"),
-    ///     Some(7),
-    /// );
+    /// assert_eq!(cmd.get_matches_from(["prog", "--n", "7"])
+    ///         .get_one::<u8>("n"), Some(7));
     ///
     /// let err = cmd.try_get_matches_from(["prog", "--n", "x"]).unwrap_err();
-    /// assert(
-    ///     err.render()
-    ///         .starts_with("error: invalid value 'x' for '--n <n>': invalid digit found in string\n"),
-    /// );
+    /// assert!(err.render()
+    ///         .starts_with("error: invalid value 'x' for '--n <n>': invalid digit found in string\n"));
     /// let err = cmd
     ///     .try_get_matches_from(["prog", "--n", "300"])
     ///     .unwrap_err();
-    /// assert(err.render().contains("300 is not in 0..=255"));
+    /// assert!(err.render().contains("300 is not in 0..=255"));
     /// ```
     pub fn of<T: FromStr>() -> ValueParser
     where
@@ -418,11 +404,8 @@ impl ValueParser {
     /// use std::cli::{Arg, Command, ValueParser};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("n").long("n").value_parser(ValueParser::i64()));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "--n=-3"]).get_one::<i64>("n"),
-    ///     Some(-3),
-    /// );
-    /// assert(cmd.try_get_matches_from(["prog", "--n", "three"]).is_err());
+    /// assert_eq!(cmd.get_matches_from(["prog", "--n=-3"]).get_one::<i64>("n"), Some(-3));
+    /// assert!(cmd.try_get_matches_from(["prog", "--n", "three"]).is_err());
     /// ```
     pub fn i64() -> ValueParser {
         ValueParser::of::<i64>()
@@ -436,11 +419,8 @@ impl ValueParser {
     /// use std::cli::{Arg, Command, ValueParser};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("n").value_parser(ValueParser::u64()));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "42"]).get_one::<u64>("n"),
-    ///     Some(42),
-    /// );
-    /// assert(cmd.try_get_matches_from(["prog", "x"]).is_err());
+    /// assert_eq!(cmd.get_matches_from(["prog", "42"]).get_one::<u64>("n"), Some(42));
+    /// assert!(cmd.try_get_matches_from(["prog", "x"]).is_err());
     /// ```
     pub fn u64() -> ValueParser {
         ValueParser::of::<u64>()
@@ -454,12 +434,9 @@ impl ValueParser {
     /// use std::cli::{Arg, Command, ValueParser};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("ratio").value_parser(ValueParser::f64()));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "0.5"])
-    ///         .get_one::<f64>("ratio"),
-    ///     Some(0.5),
-    /// );
-    /// assert(cmd.try_get_matches_from(["prog", "half"]).is_err());
+    /// assert_eq!(cmd.get_matches_from(["prog", "0.5"])
+    ///         .get_one::<f64>("ratio"), Some(0.5));
+    /// assert!(cmd.try_get_matches_from(["prog", "half"]).is_err());
     /// ```
     pub fn f64() -> ValueParser {
         ValueParser::of::<f64>()
@@ -474,15 +451,12 @@ impl ValueParser {
     /// use std::cli::{Arg, Command, ValueParser};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("on").long("on").value_parser(ValueParser::bool()));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "--on", "false"])
-    ///         .get_one::<bool>("on"),
-    ///     Some(false),
-    /// );
+    /// assert_eq!(cmd.get_matches_from(["prog", "--on", "false"])
+    ///         .get_one::<bool>("on"), Some(false));
     /// let err = cmd
     ///     .try_get_matches_from(["prog", "--on", "yes"])
     ///     .unwrap_err();
-    /// assert(err.render().contains("[possible values: true, false]"));
+    /// assert!(err.render().contains("[possible values: true, false]"));
     /// ```
     pub fn bool() -> ValueParser {
         let mut p = ValueParser::possible(&["true", "false"]);
@@ -502,16 +476,13 @@ impl ValueParser {
     ///         .long("level")
     ///         .value_parser(ValueParser::i64_range(-1, 9)),
     /// );
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "--level", "9"])
-    ///         .get_one::<i32>("level"),
-    ///     Some(9),
-    /// );
+    /// assert_eq!(cmd.get_matches_from(["prog", "--level", "9"])
+    ///         .get_one::<i32>("level"), Some(9));
     ///
     /// let err = cmd
     ///     .try_get_matches_from(["prog", "--level", "10"])
     ///     .unwrap_err();
-    /// assert(err.render().contains("10 is not in -1..=9"));
+    /// assert!(err.render().contains("10 is not in -1..=9"));
     /// ```
     pub fn i64_range(lo: i64, hi: i64) -> ValueParser {
         ValueParser {
@@ -534,12 +505,9 @@ impl ValueParser {
     ///         .short('j')
     ///         .value_parser(ValueParser::u64_range(1, 64)),
     /// );
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "-j", "8"])
-    ///         .get_one::<usize>("jobs"),
-    ///     Some(8),
-    /// );
-    /// assert(cmd.try_get_matches_from(["prog", "-j", "0"]).is_err());
+    /// assert_eq!(cmd.get_matches_from(["prog", "-j", "8"])
+    ///         .get_one::<usize>("jobs"), Some(8));
+    /// assert!(cmd.try_get_matches_from(["prog", "-j", "0"]).is_err());
     /// ```
     pub fn u64_range(lo: u64, hi: u64) -> ValueParser {
         ValueParser {
@@ -566,20 +534,16 @@ impl ValueParser {
     ///         .value_parser(ValueParser::possible(&["auto", "always", "never"])),
     /// );
     /// let m = cmd.get_matches_from(["prog", "--color", "never"]);
-    /// assert_eq(m.get_one::<String>("color"), Some("never".to_string()));
+    /// assert_eq!(m.get_one::<String>("color"), Some("never".to_string()));
     ///
     /// let err = cmd
     ///     .try_get_matches_from(["prog", "--color", "nevr"])
     ///     .unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::InvalidValue);
-    /// assert(
-    ///     err.render()
-    ///         .contains("[possible values: auto, always, never]"),
-    /// );
-    /// assert(
-    ///     err.render()
-    ///         .contains("tip: a similar value exists: 'never'"),
-    /// );
+    /// assert_eq!(err.kind(), ErrorKind::InvalidValue);
+    /// assert!(err.render()
+    ///         .contains("[possible values: auto, always, never]"));
+    /// assert!(err.render()
+    ///         .contains("tip: a similar value exists: 'never'"));
     /// ```
     pub fn possible(values: &[&str]) -> ValueParser {
         let mut v = Vec::with_capacity(values.len());
@@ -661,7 +625,7 @@ impl Debug for ValueParser {
 ///         .value_parser(value_parser::<u16>()),
 /// );
 /// let m = cmd.get_matches_from(["prog", "--port", "80"]);
-/// assert_eq(m.get_one::<u16>("port"), Some(80));
+/// assert_eq!(m.get_one::<u16>("port"), Some(80));
 /// ```
 pub fn value_parser<T: FromStr>() -> ValueParser
 where
@@ -686,11 +650,11 @@ fn small_int_bounds(ty: &str) -> Option<(i64, i64)> {
 
 fn range_msg(x: i128, lo: i128, hi: i128, min: i128, max: i128) -> String {
     if hi == max {
-        `${x} is not in ${lo}..`.to_string()
+        crate::format!("{} is not in {}..", x, lo)
     } else if lo == min {
-        `${x} is not in ..=${hi}`.to_string()
+        crate::format!("{} is not in ..={}", x, hi)
     } else {
-        `${x} is not in ${lo}..=${hi}`.to_string()
+        crate::format!("{} is not in {}..={}", x, lo, hi)
     }
 }
 
@@ -718,7 +682,7 @@ fn range_msg(x: i128, lo: i128, hi: i128, min: i128, max: i128) -> String {
 /// let m = Command::new("prog")
 ///     .arg(cfg)
 ///     .get_matches_from(["prog", "-c", "my.toml"]);
-/// assert_eq(m.get_one::<String>("config"), Some("my.toml".to_string()));
+/// assert_eq!(m.get_one::<String>("config"), Some("my.toml".to_string()));
 /// ```
 #[derive(Clone, Debug)]
 pub struct Arg {
@@ -763,7 +727,7 @@ impl Arg {
     /// let m = Command::new("prog")
     ///     .arg(Arg::new("input"))
     ///     .get_matches_from(["prog", "a.txt"]);
-    /// assert_eq(m.get_one::<String>("input"), Some("a.txt".to_string()));
+    /// assert_eq!(m.get_one::<String>("input"), Some("a.txt".to_string()));
     /// ```
     pub fn new(id: &str) -> Arg {
         Arg {
@@ -804,16 +768,10 @@ impl Arg {
     /// use std::cli::{Arg, Command};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("port").short('p'));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "-p", "80"])
-    ///         .get_one::<u16>("port"),
-    ///     Some(80),
-    /// );
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "-p80"])
-    ///         .get_one::<u16>("port"),
-    ///     Some(80),
-    /// );
+    /// assert_eq!(cmd.get_matches_from(["prog", "-p", "80"])
+    ///         .get_one::<u16>("port"), Some(80));
+    /// assert_eq!(cmd.get_matches_from(["prog", "-p80"])
+    ///         .get_one::<u16>("port"), Some(80));
     /// ```
     pub fn short(mut self, c: char) -> Self {
         self.short = Some(c);
@@ -832,7 +790,7 @@ impl Arg {
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("cfg").long("config"));
     /// let m = cmd.get_matches_from(["prog", "--config=app.toml"]);
-    /// assert_eq(m.get_one::<String>("cfg"), Some("app.toml".to_string()));
+    /// assert_eq!(m.get_one::<String>("cfg"), Some("app.toml".to_string()));
     /// ```
     pub fn long(mut self, s: &str) -> Self {
         self.long = Some(s.to_string());
@@ -847,10 +805,8 @@ impl Arg {
     /// use std::cli::{Arg, Command};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("cfg").long("config").help("Some help text"));
-    /// assert(
-    ///     cmd.render_help()
-    ///         .contains("      --config <cfg>  Some help text\n"),
-    /// );
+    /// assert!(cmd.render_help()
+    ///         .contains("      --config <cfg>  Some help text\n"));
     /// ```
     pub fn help(mut self, s: &str) -> Self {
         self.help = s.to_string();
@@ -870,7 +826,7 @@ impl Arg {
     /// let a = Arg::new("cfg")
     ///     .help("The config")
     ///     .long_help("The config file, in TOML.");
-    /// assert_eq(a.get_help(), "The config");
+    /// assert_eq!(a.get_help(), "The config");
     /// ```
     pub fn long_help(mut self, s: &str) -> Self {
         self.long_help = Some(s.to_string());
@@ -887,11 +843,11 @@ impl Arg {
     /// use std::cli::{Arg, Command, ErrorKind};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("cfg").long("config").required(true));
-    /// assert(cmd.try_get_matches_from(["prog", "--config", "a.toml"]).is_ok());
+    /// assert!(cmd.try_get_matches_from(["prog", "--config", "a.toml"]).is_ok());
     ///
     /// let err = cmd.try_get_matches_from(["prog"]).unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::MissingRequiredArgument);
-    /// assert_eq(err.to_string(), "error: the following required arguments were not provided:\n  --config <cfg>\n\nUsage: prog --config <cfg>\n\nFor more information, try '--help'.");
+    /// assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    /// assert_eq!(err.to_string(), "error: the following required arguments were not provided:\n  --config <cfg>\n\nUsage: prog --config <cfg>\n\nFor more information, try '--help'.");
     /// ```
     pub fn required(mut self, yes: bool) -> Self {
         self.required = yes;
@@ -911,12 +867,12 @@ impl Arg {
     /// let cmd = Command::new("prog").arg(Arg::new("port").long("port").default_value("80"));
     ///
     /// let m = cmd.get_matches_from(["prog"]);
-    /// assert_eq(m.get_one::<u16>("port"), Some(80));
-    /// assert_eq(m.value_source("port"), Some(ValueSource::DefaultValue));
+    /// assert_eq!(m.get_one::<u16>("port"), Some(80));
+    /// assert_eq!(m.value_source("port"), Some(ValueSource::DefaultValue));
     ///
     /// let m = cmd.get_matches_from(["prog", "--port", "8080"]);
-    /// assert_eq(m.get_one::<u16>("port"), Some(8080));
-    /// assert_eq(m.value_source("port"), Some(ValueSource::CommandLine));
+    /// assert_eq!(m.get_one::<u16>("port"), Some(8080));
+    /// assert_eq!(m.value_source("port"), Some(ValueSource::CommandLine));
     /// ```
     pub fn default_value(mut self, v: &str) -> Self {
         self.default = Vec::from([v.to_string()]);
@@ -931,7 +887,7 @@ impl Arg {
     /// use std::cli::{Arg, ArgAction, Command};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("flag").long("flag").action(ArgAction::SetTrue));
-    /// assert(cmd.get_matches_from(["prog", "--flag"]).get_flag("flag"));
+    /// assert!(cmd.get_matches_from(["prog", "--flag"]).get_flag("flag"));
     /// ```
     pub fn action(mut self, act: ArgAction) -> Self {
         self.action = Some(act);
@@ -955,8 +911,8 @@ impl Arg {
     ///     .arg(Arg::new("files").num_args(0..));
     /// let m = cmd.get_matches_from(["prog", "--point", "3", "4", "a", "b", "c"]);
     /// let p: Vec<i32> = m.get_many("point").unwrap().collect();
-    /// assert_eq(p, Vec::from([3, 4]));
-    /// assert_eq(m.get_many::<String>("files").unwrap().count(), 3);
+    /// assert_eq!(p, Vec::from([3, 4]));
+    /// assert_eq!(m.get_many::<String>("files").unwrap().count(), 3);
     /// ```
     pub fn num_args<R: Into<ValueRange>>(mut self, n: R) -> Self {
         self.num_args = Some(n.into());
@@ -972,7 +928,7 @@ impl Arg {
     /// use std::cli::{Arg, Command};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("cfg").long("config").value_name("FILE"));
-    /// assert(cmd.render_help().contains("--config <FILE>"));
+    /// assert!(cmd.render_help().contains("--config <FILE>"));
     /// ```
     pub fn value_name(mut self, s: &str) -> Self {
         self.value_name = Some(s.to_string());
@@ -990,10 +946,10 @@ impl Arg {
     /// use std::cli::{Arg, Command};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("pair").long("pair").value_names(&["K", "V"]));
-    /// assert(cmd.render_help().contains("--pair <K> <V>"));
+    /// assert!(cmd.render_help().contains("--pair <K> <V>"));
     /// let m = cmd.get_matches_from(["prog", "--pair", "name", "ann"]);
     /// let kv: Vec<String> = m.get_many("pair").unwrap().collect();
-    /// assert_eq(kv, Vec::from(["name".to_string(), "ann".to_string()]));
+    /// assert_eq!(kv, Vec::from(["name".to_string(), "ann".to_string()]));
     /// ```
     pub fn value_names(mut self, names: &[&str]) -> Self {
         self.value_names = Vec::with_capacity(names.len());
@@ -1023,8 +979,8 @@ impl Arg {
     ///     .arg(Arg::new("dst").index(2))
     ///     .arg(Arg::new("src").index(1));
     /// let m = cmd.get_matches_from(["prog", "a", "b"]);
-    /// assert_eq(m.get_one::<String>("src"), Some("a".to_string()));
-    /// assert_eq(m.get_one::<String>("dst"), Some("b".to_string()));
+    /// assert_eq!(m.get_one::<String>("src"), Some("a".to_string()));
+    /// assert_eq!(m.get_one::<String>("dst"), Some("b".to_string()));
     /// ```
     pub fn index(mut self, i: usize) -> Self {
         self.index = Some(i);
@@ -1053,11 +1009,11 @@ impl Arg {
     /// );
     ///
     /// let m = cmd.get_matches_from(["prog"]);
-    /// assert_eq(m.get_one::<u16>("port"), Some(8080));
-    /// assert_eq(m.value_source("port"), Some(ValueSource::EnvVariable));
+    /// assert_eq!(m.get_one::<u16>("port"), Some(8080));
+    /// assert_eq!(m.value_source("port"), Some(ValueSource::EnvVariable));
     ///
     /// let m = cmd.get_matches_from(["prog", "--port", "9000"]);
-    /// assert_eq(m.get_one::<u16>("port"), Some(9000));
+    /// assert_eq!(m.get_one::<u16>("port"), Some(9000));
     /// ```
     pub fn env(mut self, var: &str) -> Self {
         self.env = Some(var.to_string());
@@ -1077,8 +1033,8 @@ impl Arg {
     ///         .action(ArgAction::SetTrue)
     ///         .hide(true),
     /// );
-    /// assert(!cmd.render_help().contains("--debug"));
-    /// assert(cmd.get_matches_from(["prog", "--debug"]).get_flag("debug"));
+    /// assert!(!cmd.render_help().contains("--debug"));
+    /// assert!(cmd.get_matches_from(["prog", "--debug"]).get_flag("debug"));
     /// ```
     pub fn hide(mut self, yes: bool) -> Self {
         self.hide = yes;
@@ -1095,7 +1051,7 @@ impl Arg {
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("test").long("test").alias("alias"));
     /// let m = cmd.get_matches_from(["prog", "--alias", "cool"]);
-    /// assert_eq(m.get_one::<String>("test"), Some("cool".to_string()));
+    /// assert_eq!(m.get_one::<String>("test"), Some("cool".to_string()));
     /// ```
     pub fn alias(mut self, s: &str) -> Self {
         self.aliases.push(s.to_string());
@@ -1112,7 +1068,7 @@ impl Arg {
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("test").short('t').short_alias('e'));
     /// let m = cmd.get_matches_from(["prog", "-e", "cool"]);
-    /// assert_eq(m.get_one::<String>("test"), Some("cool".to_string()));
+    /// assert_eq!(m.get_one::<String>("test"), Some("cool".to_string()));
     /// ```
     pub fn short_alias(mut self, c: char) -> Self {
         self.short_aliases.push(c);
@@ -1133,11 +1089,9 @@ impl Arg {
     /// let err = cmd
     ///     .try_get_matches_from(["prog", "--debug", "--config", "a.toml"])
     ///     .unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::ArgumentConflict);
-    /// assert(
-    ///     err.render()
-    ///         .starts_with("error: the argument '--config <cfg>' cannot be used with '--debug'\n"),
-    /// );
+    /// assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    /// assert!(err.render()
+    ///         .starts_with("error: the argument '--config <cfg>' cannot be used with '--debug'\n"));
     /// ```
     pub fn conflicts_with(mut self, id: &str) -> Self {
         self.conflicts.push(id.to_string());
@@ -1154,16 +1108,14 @@ impl Arg {
     /// let cmd = Command::new("prog")
     ///     .arg(Arg::new("cfg").long("config").requires("input"))
     ///     .arg(Arg::new("input"));
-    /// assert(cmd.try_get_matches_from(["prog"]).is_ok());
-    /// assert(
-    ///     cmd.try_get_matches_from(["prog", "--config", "a.toml", "in.txt"])
-    ///         .is_ok(),
-    /// );
+    /// assert!(cmd.try_get_matches_from(["prog"]).is_ok());
+    /// assert!(cmd.try_get_matches_from(["prog", "--config", "a.toml", "in.txt"])
+    ///         .is_ok());
     ///
     /// let err = cmd
     ///     .try_get_matches_from(["prog", "--config", "a.toml"])
     ///     .unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::MissingRequiredArgument);
+    /// assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
     /// ```
     pub fn requires(mut self, id: &str) -> Self {
         self.requires.push(id.to_string());
@@ -1182,11 +1134,9 @@ impl Arg {
     ///         .long("mode")
     ///         .value_parser(ValueParser::possible(&["fast", "slow"])),
     /// );
-    /// assert(cmd.try_get_matches_from(["prog", "--mode", "fast"]).is_ok());
-    /// assert(
-    ///     cmd.try_get_matches_from(["prog", "--mode", "medium"])
-    ///         .is_err(),
-    /// );
+    /// assert!(cmd.try_get_matches_from(["prog", "--mode", "fast"]).is_ok());
+    /// assert!(cmd.try_get_matches_from(["prog", "--mode", "medium"])
+    ///         .is_err());
     /// ```
     pub fn value_parser(mut self, p: ValueParser) -> Self {
         self.parser = p;
@@ -1208,10 +1158,7 @@ impl Arg {
     /// );
     /// let m = cmd.get_matches_from(["prog", "--tag", "a,b", "--tag", "c"]);
     /// let tags: Vec<String> = m.get_many("tag").unwrap().collect();
-    /// assert_eq(
-    ///     tags,
-    ///     Vec::from(["a".to_string(), "b".to_string(), "c".to_string()]),
-    /// );
+    /// assert_eq!(tags, Vec::from(["a".to_string(), "b".to_string(), "c".to_string()]));
     /// ```
     pub fn value_delimiter(mut self, c: char) -> Self {
         self.delimiter = Some(c);
@@ -1230,7 +1177,7 @@ impl Arg {
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("pat").long("pattern").allow_hyphen_values(true));
     /// let m = cmd.get_matches_from(["prog", "--pattern", "-foo"]);
-    /// assert_eq(m.get_one::<String>("pat"), Some("-foo".to_string()));
+    /// assert_eq!(m.get_one::<String>("pat"), Some("-foo".to_string()));
     /// ```
     pub fn allow_hyphen_values(mut self, yes: bool) -> Self {
         self.hyphen_values = yes;
@@ -1249,10 +1196,10 @@ impl Arg {
     ///     .arg(Arg::new("prog"))
     ///     .arg(Arg::new("args").action(ArgAction::Append).last(true));
     /// let m = cmd.get_matches_from(["run", "app", "--", "-v", "x"]);
-    /// assert_eq(m.get_one::<String>("prog"), Some("app".to_string()));
+    /// assert_eq!(m.get_one::<String>("prog"), Some("app".to_string()));
     /// let rest: Vec<String> = m.get_many("args").unwrap().collect();
-    /// assert_eq(rest, Vec::from(["-v".to_string(), "x".to_string()]));
-    /// assert(cmd.render_usage().ends_with("[prog] [-- <args>...]"));
+    /// assert_eq!(rest, Vec::from(["-v".to_string(), "x".to_string()]));
+    /// assert!(cmd.render_usage().ends_with("[prog] [-- <args>...]"));
     /// ```
     pub fn last(mut self, yes: bool) -> Self {
         self.last = yes;
@@ -1280,7 +1227,7 @@ impl Arg {
     ///     )
     ///     .subcommand(Command::new("run"));
     /// let m = cmd.get_matches_from(["prog", "-v", "run"]);
-    /// assert(m.get_flag("verbose"));
+    /// assert!(m.get_flag("verbose"));
     /// ```
     pub fn global(mut self, yes: bool) -> Self {
         self.global = yes;
@@ -1294,7 +1241,7 @@ impl Arg {
     /// ```
     /// use std::cli::Arg;
     ///
-    /// assert_eq(Arg::new("config").long("cfg").get_id(), "config");
+    /// assert_eq!(Arg::new("config").long("cfg").get_id(), "config");
     /// ```
     pub fn get_id(&self) -> &str {
         self.id.as_str()
@@ -1307,11 +1254,8 @@ impl Arg {
     /// ```
     /// use std::cli::Arg;
     ///
-    /// assert_eq(
-    ///     Arg::new("config").help("The config file").get_help(),
-    ///     "The config file",
-    /// );
-    /// assert_eq(Arg::new("config").get_help(), "");
+    /// assert_eq!(Arg::new("config").help("The config file").get_help(), "The config file");
+    /// assert_eq!(Arg::new("config").get_help(), "");
     /// ```
     pub fn get_help(&self) -> &str {
         self.help.as_str()
@@ -1361,7 +1305,7 @@ impl Arg {
         if !self.value_names.is_empty() {
             let mut s = String::new();
             for n in self.value_names.iter() {
-                s.push_str(` <${n}>`.to_string().as_str());
+                s.push_str(crate::format!(" <{}>", n).as_str());
             }
             return s;
         }
@@ -1370,12 +1314,12 @@ impl Arg {
             let mut s = String::new();
             let mut k = 0;
             while k < r.min {
-                s.push_str(` <${self.vname()}>`.to_string().as_str());
+                s.push_str(crate::format!(" <{}>", self.vname()).as_str());
                 k += 1;
             }
             return s;
         }
-        ` <${self.vname()}>`.to_string()
+        crate::format!(" <{}>", self.vname())
     }
 
     fn vname(&self) -> String {
@@ -1392,27 +1336,27 @@ impl Arg {
             let multi = r.max > 1 || self.act() == ArgAction::Append;
             let req = self.required || r.min > 0 && self.num_args.is_some();
             if self.last {
-                let inner = `<${self.vname()}>${if multi { "..." } else { "" }}`.to_string();
+                let inner = crate::format!("<{}>{}", self.vname(), if multi { "..." } else { "" });
                 return if self.required {
-                    `-- ${inner}`.to_string()
+                    crate::format!("-- {}", inner)
                 } else {
-                    `[-- ${inner}]`.to_string()
+                    crate::format!("[-- {}]", inner)
                 };
             }
             let base = if req && self.required {
-                `<${self.vname()}>`.to_string()
+                crate::format!("<{}>", self.vname())
             } else {
-                `[${self.vname()}]`.to_string()
+                crate::format!("[{}]", self.vname())
             };
             return if multi {
-                `${base}...`.to_string()
+                crate::format!("{}...", base)
             } else {
                 base
             };
         }
         let mut s = match &self.long {
-            Some(l) => `--${l}`.to_string(),
-            None => `-${self.short.unwrap()}`.to_string(),
+            Some(l) => crate::format!("--{}", l),
+            None => crate::format!("-{}", self.short.unwrap()),
         };
         if self.takes_value() {
             s.push_str(self.value_part().as_str());
@@ -1428,7 +1372,7 @@ impl Arg {
         let mut s = String::new();
         match self.short {
             Some(c) => {
-                s.push_str(`-${c}`.to_string().as_str());
+                s.push_str(crate::format!("-{}", c).as_str());
                 if self.long.is_some() {
                     s.push_str(", ");
                 }
@@ -1436,7 +1380,7 @@ impl Arg {
             None => s.push_str("    "),
         }
         if let Some(l) = &self.long {
-            s.push_str(`--${l}`.to_string().as_str());
+            s.push_str(crate::format!("--{}", l).as_str());
         }
         if self.takes_value() {
             let r = self.range();
@@ -1457,10 +1401,10 @@ impl Arg {
 
     fn flag_name(&self) -> String {
         match &self.long {
-            Some(l) => `--${l}`.to_string(),
+            Some(l) => crate::format!("--{}", l),
             None => match self.short {
-                Some(c) => `-${c}`.to_string(),
-                None => `<${self.vname()}>`.to_string(),
+                Some(c) => crate::format!("-{}", c),
+                None => crate::format!("<{}>", self.vname()),
             },
         }
     }
@@ -1475,7 +1419,7 @@ impl Arg {
 ///
 /// let verbose = Arg::new("verbose").short('v');
 /// let cmd = Command::new("prog").arg(&verbose);
-/// assert(cmd.render_help().contains("-v <verbose>"));
+/// assert!(cmd.render_help().contains("-v <verbose>"));
 /// ```
 impl From<&Arg> for Arg {
     fn from(a: &Arg) -> Arg {
@@ -1493,9 +1437,9 @@ impl From<&Arg> for Arg {
 ///
 /// let cmd = Command::new("prog").arg(Arg::new("mode").long("mode").default_value("fast"));
 /// let m = cmd.get_matches_from(["prog"]);
-/// assert_eq(m.value_source("mode"), Some(ValueSource::DefaultValue));
+/// assert_eq!(m.value_source("mode"), Some(ValueSource::DefaultValue));
 /// let m = cmd.get_matches_from(["prog", "--mode", "slow"]);
-/// assert_eq(m.value_source("mode"), Some(ValueSource::CommandLine));
+/// assert_eq!(m.value_source("mode"), Some(ValueSource::CommandLine));
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ValueSource {
@@ -1536,11 +1480,11 @@ struct Matched {
 ///     .subcommand(Command::new("build").arg(Arg::new("target")));
 /// let m = cmd.get_matches_from(["prog", "-v", "-o", "dist", "build", "wasm"]);
 ///
-/// assert_eq(m.get_one::<String>("out"), Some("dist".to_string()));
-/// assert(m.get_flag("verbose"));
+/// assert_eq!(m.get_one::<String>("out"), Some("dist".to_string()));
+/// assert!(m.get_flag("verbose"));
 /// let (name, sub) = m.subcommand().unwrap();
-/// assert_eq(name, "build");
-/// assert_eq(sub.get_one::<String>("target"), Some("wasm".to_string()));
+/// assert_eq!(name, "build");
+/// assert_eq!(sub.get_one::<String>("target"), Some("wasm".to_string()));
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct ArgMatches {
@@ -1591,14 +1535,14 @@ impl ArgMatches {
     ///     )
     ///     .arg(Arg::new("name").long("name"));
     /// let m = cmd.get_matches_from(["prog", "--port", "8080"]);
-    /// assert_eq(m.get_one::<u16>("port"), Some(8080));
-    /// assert_eq(m.get_one::<String>("port"), Some("8080".to_string()));
-    /// assert_eq(m.get_one::<String>("name"), None);
+    /// assert_eq!(m.get_one::<u16>("port"), Some(8080));
+    /// assert_eq!(m.get_one::<String>("port"), Some("8080".to_string()));
+    /// assert_eq!(m.get_one::<String>("name"), None);
     /// ```
     pub fn get_one<T: FromStr>(&self, id: &str) -> Option<T> {
         match self.try_get_one::<T>(id) {
             Ok(x) => x,
-            Err(e) => panic(e.msg),
+            Err(e) => crate::panic!("{}", e.msg),
         }
     }
 
@@ -1620,12 +1564,9 @@ impl ArgMatches {
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("port").long("port"));
     /// let m = cmd.get_matches_from(["prog", "--port", "http"]);
-    /// assert_eq(
-    ///     m.try_get_one::<String>("port").unwrap(),
-    ///     Some("http".to_string()),
-    /// );
-    /// assert(m.try_get_one::<u16>("port").is_err());
-    /// assert_eq(m.try_get_one::<u16>("missing").unwrap(), None);
+    /// assert_eq!(m.try_get_one::<String>("port").unwrap(), Some("http".to_string()));
+    /// assert!(m.try_get_one::<u16>("port").is_err());
+    /// assert_eq!(m.try_get_one::<u16>("missing").unwrap(), None);
     /// ```
     pub fn try_get_one<T: FromStr>(&self, id: &str) -> Result<Option<T>, MatchesError> {
         let m = match self.find(id) {
@@ -1673,13 +1614,11 @@ impl ArgMatches {
     /// );
     /// let m = cmd.get_matches_from(["prog", "-n", "1", "-n", "2", "-n", "3"]);
     /// let sum: i32 = m.get_many::<i32>("n").unwrap().sum();
-    /// assert_eq(sum, 6);
+    /// assert_eq!(sum, 6);
     ///
-    /// assert(
-    ///     cmd.get_matches_from(["prog"])
+    /// assert!(cmd.get_matches_from(["prog"])
     ///         .get_many::<i32>("n")
-    ///         .is_none(),
-    /// );
+    ///         .is_none());
     /// ```
     pub fn get_many<T: FromStr>(&self, id: &str) -> Option<crate::vec::IntoIter<T>> {
         let m = self.find(id)?;
@@ -1690,7 +1629,7 @@ impl ArgMatches {
         for v in m.values.iter() {
             match v.as_str().parse::<T>() {
                 Ok(t) => out.push(t),
-                Err(_) => panic(mismatch::<T>(id, v.as_str()).msg),
+                Err(_) => crate::panic!("{}", mismatch::<T>(id, v.as_str()).msg),
             }
         }
         Some(out.into_iter())
@@ -1707,7 +1646,7 @@ impl ArgMatches {
     /// let cmd = Command::new("prog").arg(Arg::new("files").num_args(1..));
     /// let m = cmd.get_matches_from(["prog", "a.txt", "b.txt"]);
     /// let raw: Vec<&str> = m.get_raw("files").unwrap().collect();
-    /// assert_eq(raw, Vec::from(["a.txt", "b.txt"]));
+    /// assert_eq!(raw, Vec::from(["a.txt", "b.txt"]));
     /// ```
     pub fn get_raw<'a>(&'a self, id: &str) -> Option<crate::vec::IntoIter<&'a str>> {
         let m = self.find(id)?;
@@ -1729,8 +1668,8 @@ impl ArgMatches {
     /// use std::cli::{Arg, ArgAction, Command};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("all").short('a').action(ArgAction::SetTrue));
-    /// assert(cmd.get_matches_from(["prog", "-a"]).get_flag("all"));
-    /// assert(!cmd.get_matches_from(["prog"]).get_flag("all"));
+    /// assert!(cmd.get_matches_from(["prog", "-a"]).get_flag("all"));
+    /// assert!(!cmd.get_matches_from(["prog"]).get_flag("all"));
     /// ```
     pub fn get_flag(&self, id: &str) -> bool {
         match self.find(id) {
@@ -1755,12 +1694,9 @@ impl ArgMatches {
     ///         .long("verbose")
     ///         .action(ArgAction::Count),
     /// );
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "-vv", "--verbose"])
-    ///         .get_count("verbose"),
-    ///     3,
-    /// );
-    /// assert_eq(cmd.get_matches_from(["prog"]).get_count("verbose"), 0);
+    /// assert_eq!(cmd.get_matches_from(["prog", "-vv", "--verbose"])
+    ///         .get_count("verbose"), 3);
+    /// assert_eq!(cmd.get_matches_from(["prog"]).get_count("verbose"), 0);
     /// ```
     pub fn get_count(&self, id: &str) -> u8 {
         match self.find(id) {
@@ -1789,8 +1725,8 @@ impl ArgMatches {
     ///     .arg(Arg::new("out").short('o'))
     ///     .arg(Arg::new("level").short('l').default_value("1"));
     /// let m = cmd.get_matches_from(["prog"]);
-    /// assert(!m.contains_id("out"));
-    /// assert(m.contains_id("level"));
+    /// assert!(!m.contains_id("out"));
+    /// assert!(m.contains_id("level"));
     /// ```
     pub fn contains_id(&self, id: &str) -> bool {
         self.find(id).is_some()
@@ -1805,16 +1741,10 @@ impl ArgMatches {
     /// use std::cli::{Arg, Command, ValueSource};
     ///
     /// let cmd = Command::new("prog").arg(Arg::new("level").short('l').default_value("1"));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog"]).value_source("level"),
-    ///     Some(ValueSource::DefaultValue),
-    /// );
-    /// assert_eq(
-    ///     cmd.get_matches_from(["prog", "-l", "2"])
-    ///         .value_source("level"),
-    ///     Some(ValueSource::CommandLine),
-    /// );
-    /// assert_eq(cmd.get_matches_from(["prog"]).value_source("other"), None);
+    /// assert_eq!(cmd.get_matches_from(["prog"]).value_source("level"), Some(ValueSource::DefaultValue));
+    /// assert_eq!(cmd.get_matches_from(["prog", "-l", "2"])
+    ///         .value_source("level"), Some(ValueSource::CommandLine));
+    /// assert_eq!(cmd.get_matches_from(["prog"]).value_source("other"), None);
     /// ```
     pub fn value_source(&self, id: &str) -> Option<ValueSource> {
         match self.find(id) {
@@ -1835,12 +1765,11 @@ impl ArgMatches {
     ///     .subcommand(Command::new("push"));
     /// let m = cmd.get_matches_from(["git", "clone", "https://example.com/r.git"]);
     /// match m.subcommand() {
-    ///     Some(("clone", sub)) => assert_eq(
-    ///         sub.get_one::<String>("repo"),
-    ///         Some("https://example.com/r.git".to_string()),
-    ///     ),
-    ///     Some(("push", _)) => panic("not pushed"),
-    ///     _ => panic("no subcommand"),
+    ///     Some(("clone", sub)) => {
+    ///         assert_eq!(sub.get_one::<String>("repo"), Some("https://example.com/r.git".to_string()))
+    ///     }
+    ///     Some(("push", _)) => panic!("not pushed"),
+    ///     _ => panic!("no subcommand"),
     /// }
     /// ```
     pub fn subcommand(&self) -> Option<(&str, &ArgMatches)> {
@@ -1858,11 +1787,8 @@ impl ArgMatches {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("git").subcommand(Command::new("status"));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["git", "status"]).subcommand_name(),
-    ///     Some("status"),
-    /// );
-    /// assert_eq(cmd.get_matches_from(["git"]).subcommand_name(), None);
+    /// assert_eq!(cmd.get_matches_from(["git", "status"]).subcommand_name(), Some("status"));
+    /// assert_eq!(cmd.get_matches_from(["git"]).subcommand_name(), None);
     /// ```
     pub fn subcommand_name(&self) -> Option<&str> {
         match &self.sub {
@@ -1882,8 +1808,8 @@ impl ArgMatches {
     ///     Command::new("commit").arg(Arg::new("all").short('a').action(ArgAction::SetTrue)),
     /// );
     /// let m = cmd.get_matches_from(["git", "commit", "-a"]);
-    /// assert(m.subcommand_matches("commit").unwrap().get_flag("all"));
-    /// assert(m.subcommand_matches("push").is_none());
+    /// assert!(m.subcommand_matches("commit").unwrap().get_flag("all"));
+    /// assert!(m.subcommand_matches("push").is_none());
     /// ```
     pub fn subcommand_matches(&self, name: &str) -> Option<&ArgMatches> {
         match &self.sub {
@@ -1910,7 +1836,7 @@ impl ArgMatches {
     ///     .arg(Arg::new("b").short('b'));
     /// let m = cmd.get_matches_from(["prog", "-b", "1"]);
     /// let ids: Vec<&str> = m.ids().collect();
-    /// assert_eq(ids, Vec::from(["b"]));
+    /// assert_eq!(ids, Vec::from(["b"]));
     /// ```
     pub fn ids<'a>(&'a self) -> crate::vec::IntoIter<&'a str> {
         let mut v = Vec::with_capacity(self.args.len());
@@ -1924,7 +1850,7 @@ impl ArgMatches {
 // The error for the value v of id that does not convert to T.
 fn mismatch<T>(id: &str, v: &str) -> MatchesError {
     MatchesError {
-        msg: `Mismatch between definition and access of '${id}': '${v}' does not convert to ${crate::any::type_name::<T>()}`.to_string(),
+        msg: crate::format!("Mismatch between definition and access of '{}': '{}' does not convert to {}", id, v, crate::any::type_name::<T>()),
     }
 }
 
@@ -1940,10 +1866,7 @@ fn mismatch<T>(id: &str, v: &str) -> MatchesError {
 ///     .arg(Arg::new("n"))
 ///     .get_matches_from(["prog", "ten"]);
 /// let err = m.try_get_one::<i32>("n").unwrap_err();
-/// assert_eq(
-///     err.to_string(),
-///     "Mismatch between definition and access of 'n': 'ten' does not convert to i32",
-/// );
+/// assert_eq!(err.to_string(), "Mismatch between definition and access of 'n': 'ten' does not convert to i32");
 /// ```
 #[derive(Clone, Debug)]
 pub struct MatchesError {
@@ -1972,10 +1895,10 @@ impl Display for MatchesError {
 ///     v.extend_from_slice(args);
 ///     cmd.try_get_matches_from(v).unwrap_err().kind()
 /// };
-/// assert_eq(kind(&["--x"]), ErrorKind::UnknownArgument);
-/// assert_eq(kind(&["--n"]), ErrorKind::InvalidValue);
-/// assert_eq(kind(&["--help"]), ErrorKind::DisplayHelp);
-/// assert_eq(kind(&["--version"]), ErrorKind::DisplayVersion);
+/// assert_eq!(kind(&["--x"]), ErrorKind::UnknownArgument);
+/// assert_eq!(kind(&["--n"]), ErrorKind::InvalidValue);
+/// assert_eq!(kind(&["--help"]), ErrorKind::DisplayHelp);
+/// assert_eq!(kind(&["--version"]), ErrorKind::DisplayVersion);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ErrorKind {
@@ -2040,9 +1963,9 @@ pub enum ErrorKind {
 ///
 /// let cmd = Command::new("prog").arg(Arg::new("file").required(true));
 /// let err = cmd.try_get_matches_from(["prog"]).unwrap_err();
-/// assert_eq(err.kind(), ErrorKind::MissingRequiredArgument);
-/// assert_eq(err.exit_code(), 2);
-/// assert_eq(err.render(), "error: the following required arguments were not provided:\n  <file>\n\nUsage: prog <file>\n\nFor more information, try '--help'.\n");
+/// assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+/// assert_eq!(err.exit_code(), 2);
+/// assert_eq!(err.render(), "error: the following required arguments were not provided:\n  <file>\n\nUsage: prog <file>\n\nFor more information, try '--help'.\n");
 /// ```
 #[derive(Clone)]
 pub struct Error {
@@ -2060,13 +1983,13 @@ impl Error {
     /// use std::cli::{Error, ErrorKind};
     ///
     /// let err = Error::raw(ErrorKind::InvalidValue, "the port must be even");
-    /// assert_eq(err.kind(), ErrorKind::InvalidValue);
-    /// assert_eq(err.to_string(), "error: the port must be even");
+    /// assert_eq!(err.kind(), ErrorKind::InvalidValue);
+    /// assert_eq!(err.to_string(), "error: the port must be even");
     /// ```
     pub fn raw<M: Display>(kind: ErrorKind, message: M) -> Error {
         Error {
             kind,
-            text: `error: ${message}\n`.to_string(),
+            text: crate::format!("error: {}\n", message),
         }
     }
 
@@ -2080,7 +2003,7 @@ impl Error {
     /// let err = Command::new("prog")
     ///     .try_get_matches_from(["prog", "extra"])
     ///     .unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::UnknownArgument);
+    /// assert_eq!(err.kind(), ErrorKind::UnknownArgument);
     /// ```
     pub fn kind(&self) -> ErrorKind {
         self.kind
@@ -2095,18 +2018,12 @@ impl Error {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("prog");
-    /// assert_eq(
-    ///     cmd.try_get_matches_from(["prog", "--help"])
+    /// assert_eq!(cmd.try_get_matches_from(["prog", "--help"])
     ///         .unwrap_err()
-    ///         .exit_code(),
-    ///     0,
-    /// );
-    /// assert_eq(
-    ///     cmd.try_get_matches_from(["prog", "--bad"])
+    ///         .exit_code(), 0);
+    /// assert_eq!(cmd.try_get_matches_from(["prog", "--bad"])
     ///         .unwrap_err()
-    ///         .exit_code(),
-    ///     2,
-    /// );
+    ///         .exit_code(), 2);
     /// ```
     pub fn exit_code(&self) -> i32 {
         match self.kind {
@@ -2124,12 +2041,9 @@ impl Error {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("prog").version("2.1");
-    /// assert_eq(
-    ///     cmd.try_get_matches_from(["prog", "-V"])
+    /// assert_eq!(cmd.try_get_matches_from(["prog", "-V"])
     ///         .unwrap_err()
-    ///         .render(),
-    ///     "prog 2.1\n",
-    /// );
+    ///         .render(), "prog 2.1\n");
     /// ```
     pub fn render(&self) -> String {
         self.text.clone()
@@ -2144,16 +2058,12 @@ impl Error {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("prog");
-    /// assert(
-    ///     !cmd.try_get_matches_from(["prog", "--help"])
+    /// assert!(!cmd.try_get_matches_from(["prog", "--help"])
     ///         .unwrap_err()
-    ///         .use_stderr(),
-    /// );
-    /// assert(
-    ///     cmd.try_get_matches_from(["prog", "--bad"])
+    ///         .use_stderr());
+    /// assert!(cmd.try_get_matches_from(["prog", "--bad"])
     ///         .unwrap_err()
-    ///         .use_stderr(),
-    /// );
+    ///         .use_stderr());
     /// ```
     pub fn use_stderr(&self) -> bool {
         self.exit_code() != 0
@@ -2173,9 +2083,9 @@ impl Error {
     /// ```
     pub fn print(&self) {
         if self.use_stderr() {
-            crate::io::eprint(self.text.as_str());
+            crate::io::eprint!("{}", self.text.as_str());
         } else {
-            crate::io::print(self.text.as_str());
+            crate::io::print!("{}", self.text.as_str());
         }
     }
 
@@ -2206,7 +2116,7 @@ impl Display for Error {
 
 impl Debug for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`Error { kind: ${self.kind:?} }`)
+        f.write_fmt(crate::format_args!("Error {{ kind: {:?} }}", self.kind))
     }
 }
 
@@ -2236,14 +2146,12 @@ impl Debug for Error {
 ///     .subcommand(Command::new("test").about("Runs the tests"));
 ///
 /// let m = cmd.get_matches_from(["myprog", "-v", "test"]);
-/// assert(m.get_flag("verbose"));
-/// assert_eq(m.subcommand_name(), Some("test"));
+/// assert!(m.get_flag("verbose"));
+/// assert_eq!(m.subcommand_name(), Some("test"));
 ///
 /// let help = cmd.render_help();
 /// let lines: Vec<&str> = help.lines().collect();
-/// assert_eq(
-///     lines,
-///     Vec::from([
+/// assert_eq!(lines, Vec::from([
 ///         "Does great things",
 ///         "",
 ///         "Usage: myprog [OPTIONS] [COMMAND]",
@@ -2256,8 +2164,7 @@ impl Debug for Error {
 ///         "  -v, --verbose  Say more",
 ///         "  -h, --help     Print help",
 ///         "  -V, --version  Print version",
-///     ]),
-/// );
+///     ]));
 /// ```
 #[derive(Clone, Debug)]
 pub struct Command {
@@ -2291,8 +2198,8 @@ impl Command {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("myprog");
-    /// assert_eq(cmd.get_name(), "myprog");
-    /// assert_eq(cmd.render_usage(), "Usage: myprog [OPTIONS]");
+    /// assert_eq!(cmd.get_name(), "myprog");
+    /// assert_eq!(cmd.render_usage(), "Usage: myprog [OPTIONS]");
     /// ```
     pub fn new(name: &str) -> Command {
         Command {
@@ -2323,11 +2230,11 @@ impl Command {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("myprog").version("1.2.3");
-    /// assert_eq(cmd.render_version(), "myprog 1.2.3\n");
+    /// assert_eq!(cmd.render_version(), "myprog 1.2.3\n");
     /// let err = cmd
     ///     .try_get_matches_from(["myprog", "--version"])
     ///     .unwrap_err();
-    /// assert_eq(err.render(), "myprog 1.2.3\n");
+    /// assert_eq!(err.render(), "myprog 1.2.3\n");
     /// ```
     pub fn version(mut self, v: &str) -> Self {
         self.version = Some(v.to_string());
@@ -2343,10 +2250,8 @@ impl Command {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("myprog").about("Does really amazing things");
-    /// assert(
-    ///     cmd.render_help()
-    ///         .starts_with("Does really amazing things\n\nUsage: myprog"),
-    /// );
+    /// assert!(cmd.render_help()
+    ///         .starts_with("Does really amazing things\n\nUsage: myprog"));
     /// ```
     pub fn about(mut self, s: &str) -> Self {
         self.about = Some(s.to_string());
@@ -2365,10 +2270,8 @@ impl Command {
     /// let cmd = Command::new("myprog")
     ///     .about("Does things")
     ///     .long_about("Does things.\n\nAll of them, in order.");
-    /// assert(
-    ///     cmd.render_help()
-    ///         .starts_with("Does things.\n\nAll of them, in order.\n\nUsage:"),
-    /// );
+    /// assert!(cmd.render_help()
+    ///         .starts_with("Does things.\n\nAll of them, in order.\n\nUsage:"));
     /// ```
     pub fn long_about(mut self, s: &str) -> Self {
         self.long_about = Some(s.to_string());
@@ -2384,7 +2287,7 @@ impl Command {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("myprog").author("Ann <ann@example.com>");
-    /// assert(!cmd.render_help().contains("Ann"));
+    /// assert!(!cmd.render_help().contains("Ann"));
     /// ```
     pub fn author(mut self, s: &str) -> Self {
         self.author = Some(s.to_string());
@@ -2399,10 +2302,8 @@ impl Command {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("myprog").after_help("See https://example.com for more.");
-    /// assert(
-    ///     cmd.render_help()
-    ///         .ends_with("\nSee https://example.com for more.\n"),
-    /// );
+    /// assert!(cmd.render_help()
+    ///         .ends_with("\nSee https://example.com for more.\n"));
     /// ```
     pub fn after_help(mut self, s: &str) -> Self {
         self.after_help = Some(s.to_string());
@@ -2421,7 +2322,7 @@ impl Command {
     ///     .bin_name("cargo-tool")
     ///     .arg(Arg::new("x").required(true));
     /// let err = cmd.try_get_matches_from(["cargo-tool"]).unwrap_err();
-    /// assert(err.render().contains("Usage: cargo-tool <x>"));
+    /// assert!(err.render().contains("Usage: cargo-tool <x>"));
     /// ```
     pub fn bin_name(mut self, s: &str) -> Self {
         self.bin_name = Some(s.to_string());
@@ -2437,7 +2338,7 @@ impl Command {
     ///
     /// let cmd = Command::new("myprog").arg(Arg::new("config").short('c').long("config"));
     /// let m = cmd.get_matches_from(["myprog", "-c", "a.toml"]);
-    /// assert_eq(m.get_one::<String>("config"), Some("a.toml".to_string()));
+    /// assert_eq!(m.get_one::<String>("config"), Some("a.toml".to_string()));
     /// ```
     pub fn arg<A: Into<Arg>>(mut self, a: A) -> Self {
         self.args.push(a.into());
@@ -2453,7 +2354,7 @@ impl Command {
     ///
     /// let cmd = Command::new("myprog").args([Arg::new("input"), Arg::new("output")]);
     /// let m = cmd.get_matches_from(["myprog", "in.txt", "out.txt"]);
-    /// assert_eq(m.get_one::<String>("output"), Some("out.txt".to_string()));
+    /// assert_eq!(m.get_one::<String>("output"), Some("out.txt".to_string()));
     /// ```
     pub fn args<I>(mut self, xs: I) -> Self
     where
@@ -2484,7 +2385,7 @@ impl Command {
     /// );
     /// let m = cmd.get_matches_from(["git", "config", "user.name"]);
     /// let sub = m.subcommand_matches("config").unwrap();
-    /// assert_eq(sub.get_one::<String>("key"), Some("user.name".to_string()));
+    /// assert_eq!(sub.get_one::<String>("key"), Some("user.name".to_string()));
     /// ```
     pub fn subcommand<S: Into<Command>>(mut self, s: S) -> Self {
         self.subs.push(s.into());
@@ -2499,10 +2400,7 @@ impl Command {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("git").subcommands([Command::new("fetch"), Command::new("push")]);
-    /// assert_eq(
-    ///     cmd.get_matches_from(["git", "push"]).subcommand_name(),
-    ///     Some("push"),
-    /// );
+    /// assert_eq!(cmd.get_matches_from(["git", "push"]).subcommand_name(), Some("push"));
     /// ```
     pub fn subcommands<I>(mut self, xs: I) -> Self
     where
@@ -2531,12 +2429,9 @@ impl Command {
     ///     .arg(Arg::new("file").required(true))
     ///     .arg_required_else_help(true);
     /// let err = cmd.try_get_matches_from(["myprog"]).unwrap_err();
-    /// assert_eq(
-    ///     err.kind(),
-    ///     ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
-    /// );
-    /// assert(err.render().starts_with("Usage: myprog [OPTIONS] <file>"));
-    /// assert_eq(err.exit_code(), 2);
+    /// assert_eq!(err.kind(), ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand);
+    /// assert!(err.render().starts_with("Usage: myprog [OPTIONS] <file>"));
+    /// assert_eq!(err.exit_code(), 2);
     /// ```
     pub fn arg_required_else_help(mut self, yes: bool) -> Self {
         self.required_else_help = yes;
@@ -2555,11 +2450,9 @@ impl Command {
     ///     .subcommand(Command::new("test"))
     ///     .subcommand_required(true);
     /// let err = cmd.try_get_matches_from(["myprog"]).unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::MissingSubcommand);
-    /// assert(
-    ///     err.render()
-    ///         .starts_with("error: 'myprog' requires a subcommand but one was not provided\n"),
-    /// );
+    /// assert_eq!(err.kind(), ErrorKind::MissingSubcommand);
+    /// assert!(err.render()
+    ///         .starts_with("error: 'myprog' requires a subcommand but one was not provided\n"));
     /// ```
     pub fn subcommand_required(mut self, yes: bool) -> Self {
         self.subcommand_required = yes;
@@ -2575,7 +2468,7 @@ impl Command {
     ///
     /// let cmd = Command::new("myprog").disable_help_flag(true);
     /// let err = cmd.try_get_matches_from(["myprog", "--help"]).unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::UnknownArgument);
+    /// assert_eq!(err.kind(), ErrorKind::UnknownArgument);
     /// ```
     pub fn disable_help_flag(mut self, yes: bool) -> Self {
         self.no_help_flag = yes;
@@ -2593,7 +2486,7 @@ impl Command {
     ///     .version("1.0")
     ///     .disable_version_flag(true);
     /// let err = cmd.try_get_matches_from(["myprog", "-V"]).unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::UnknownArgument);
+    /// assert_eq!(err.kind(), ErrorKind::UnknownArgument);
     /// ```
     pub fn disable_version_flag(mut self, yes: bool) -> Self {
         self.no_version_flag = yes;
@@ -2610,11 +2503,8 @@ impl Command {
     /// let cmd = Command::new("myprog")
     ///     .subcommand(Command::new("run"))
     ///     .subcommand(Command::new("debug").hide(true));
-    /// assert(!cmd.render_help().contains("debug"));
-    /// assert_eq(
-    ///     cmd.get_matches_from(["myprog", "debug"]).subcommand_name(),
-    ///     Some("debug"),
-    /// );
+    /// assert!(!cmd.render_help().contains("debug"));
+    /// assert_eq!(cmd.get_matches_from(["myprog", "debug"]).subcommand_name(), Some("debug"));
     /// ```
     pub fn hide(mut self, yes: bool) -> Self {
         self.hide = yes;
@@ -2635,12 +2525,9 @@ impl Command {
     ///     .arg(Arg::new("cmd").num_args(1..))
     ///     .trailing_var_arg(true);
     /// let m = cmd.get_matches_from(["exec", "-v", "ls", "-l", "-a"]);
-    /// assert(m.get_flag("verbose"));
+    /// assert!(m.get_flag("verbose"));
     /// let argv: Vec<String> = m.get_many("cmd").unwrap().collect();
-    /// assert_eq(
-    ///     argv,
-    ///     Vec::from(["ls".to_string(), "-l".to_string(), "-a".to_string()]),
-    /// );
+    /// assert_eq!(argv, Vec::from(["ls".to_string(), "-l".to_string(), "-a".to_string()]));
     /// ```
     pub fn trailing_var_arg(mut self, yes: bool) -> Self {
         self.trailing = yes;
@@ -2654,7 +2541,7 @@ impl Command {
     /// ```
     /// use std::cli::Command;
     ///
-    /// assert_eq(Command::new("myprog").get_name(), "myprog");
+    /// assert_eq!(Command::new("myprog").get_name(), "myprog");
     /// ```
     pub fn get_name(&self) -> &str {
         self.name.as_str()
@@ -2692,7 +2579,7 @@ impl Command {
     ///
     /// let cmd = Command::new("myprog").arg(Arg::new("file"));
     /// let m = cmd.get_matches_from(["myprog", "a.txt"]);
-    /// assert_eq(m.get_one::<String>("file"), Some("a.txt".to_string()));
+    /// assert_eq!(m.get_one::<String>("file"), Some("a.txt".to_string()));
     /// ```
     pub fn get_matches_from<I, T>(&self, args: I) -> ArgMatches
     where
@@ -2746,11 +2633,11 @@ impl Command {
     ///
     /// let cmd = Command::new("myprog").arg(Arg::new("n").long("n"));
     /// let m = cmd.try_get_matches_from(["myprog", "--n", "3"]).unwrap();
-    /// assert_eq(m.get_one::<i32>("n"), Some(3));
+    /// assert_eq!(m.get_one::<i32>("n"), Some(3));
     ///
     /// let err = cmd.try_get_matches_from(["myprog", "--help"]).unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::DisplayHelp);
-    /// assert(err.render().starts_with("Usage: myprog [OPTIONS]"));
+    /// assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+    /// assert!(err.render().starts_with("Usage: myprog [OPTIONS]"));
     /// ```
     pub fn try_get_matches_from<I, T>(&self, args: I) -> Result<ArgMatches, Error>
     where
@@ -2794,9 +2681,7 @@ impl Command {
     ///     );
     /// let help = cmd.render_help();
     /// let lines: Vec<&str> = help.lines().collect();
-    /// assert_eq(
-    ///     lines,
-    ///     Vec::from([
+    /// assert_eq!(lines, Vec::from([
     ///         "Counts lines",
     ///         "",
     ///         "Usage: myprog [OPTIONS] <file>",
@@ -2807,8 +2692,7 @@ impl Command {
     ///         "Options:",
     ///         "  -m, --max <max>  Stop after this many [default: 10]",
     ///         "  -h, --help       Print help",
-    ///     ]),
-    /// );
+    ///     ]));
     /// ```
     pub fn render_help(&self) -> String {
         self.built(true).help_text(self.name.as_str(), &[])
@@ -2823,7 +2707,7 @@ impl Command {
     /// use std::cli::Command;
     ///
     /// let cmd = Command::new("myprog").about("Does things");
-    /// assert_eq(cmd.render_long_help(), cmd.render_help());
+    /// assert_eq!(cmd.render_long_help(), cmd.render_help());
     /// ```
     pub fn render_long_help(&self) -> String {
         self.render_help()
@@ -2837,15 +2721,12 @@ impl Command {
     /// ```
     /// use std::cli::Command;
     ///
-    /// assert_eq(
-    ///     Command::new("myprog").version("0.3.1").render_version(),
-    ///     "myprog 0.3.1\n",
-    /// );
+    /// assert_eq!(Command::new("myprog").version("0.3.1").render_version(), "myprog 0.3.1\n");
     /// ```
     pub fn render_version(&self) -> String {
         match &self.version {
-            Some(v) => `${self.name} ${v}\n`.to_string(),
-            None => `${self.name}\n`.to_string(),
+            Some(v) => crate::format!("{} {}\n", self.name, v),
+            None => crate::format!("{}\n", self.name),
         }
     }
 
@@ -2859,10 +2740,10 @@ impl Command {
     /// let cmd = Command::new("cp")
     ///     .arg(Arg::new("src").required(true))
     ///     .arg(Arg::new("dst").required(true));
-    /// assert_eq(cmd.render_usage(), "Usage: cp [OPTIONS] <src> <dst>");
+    /// assert_eq!(cmd.render_usage(), "Usage: cp [OPTIONS] <src> <dst>");
     /// ```
     pub fn render_usage(&self) -> String {
-        `Usage: ${self.built(true).full_usage(self.name.as_str(), &[])}`.to_string()
+        crate::format!("Usage: {}", self.built(true).full_usage(self.name.as_str(), &[]))
     }
 
     /// Prints the help text to the standard output.
@@ -2882,7 +2763,7 @@ impl Command {
     ///     .unwrap();
     /// ```
     pub fn print_help(&self) -> crate::io::Result<()> {
-        crate::io::print(self.render_help());
+        crate::io::print!("{}", self.render_help());
         Ok(())
     }
 
@@ -3032,11 +2913,7 @@ impl Command {
             out.push_str(a.as_str());
             out.push_str("\n\n");
         }
-        out.push_str(
-            `Usage: ${self.full_usage(prog, path)}\n`
-                .to_string()
-                .as_str(),
-        );
+        out.push_str(crate::format!("Usage: {}\n", self.full_usage(prog, path)).as_str());
         if !self.subs.is_empty() {
             out.push_str("\nCommands:\n");
             let mut rows: Vec<(String, String)> = Vec::new();
@@ -3116,10 +2993,7 @@ impl Command {
 ///
 /// let push = Command::new("push");
 /// let cmd = Command::new("git").subcommand(&push);
-/// assert_eq(
-///     cmd.get_matches_from(["git", "push"]).subcommand_name(),
-///     Some("push"),
-/// );
+/// assert_eq!(cmd.get_matches_from(["git", "push"]).subcommand_name(), Some("push"));
 /// ```
 impl From<&Command> for Command {
     fn from(c: &Command) -> Command {
@@ -3133,24 +3007,24 @@ fn help_of(a: &Arg) -> String {
     if !ps.is_empty() {
         let list = ps.join(", ");
         h = if !h.is_empty() {
-            `${h} [possible values: ${list}]`.to_string()
+            crate::format!("{} [possible values: {}]", h, list)
         } else {
-            `[possible values: ${list}]`.to_string()
+            crate::format!("[possible values: {}]", list)
         };
     }
     if !a.default.is_empty() && a.takes_value() {
         let d = a.default.join(" ");
         h = if !h.is_empty() {
-            `${h} [default: ${d}]`.to_string()
+            crate::format!("{} [default: {}]", h, d)
         } else {
-            `[default: ${d}]`.to_string()
+            crate::format!("[default: {}]", d)
         };
     }
     if let Some(e) = &a.env {
         h = if !h.is_empty() {
-            `${h} [env: ${e}=]`.to_string()
+            crate::format!("{} [env: {}=]", h, e)
         } else {
-            `[env: ${e}=]`.to_string()
+            crate::format!("[env: {}=]", e)
         };
     }
     h
@@ -3274,12 +3148,10 @@ pub use self::derive::{Args, Parser, Subcommand, ValueEnum};
 /// }
 ///
 /// let cmd = Cli::command();
-/// assert_eq(cmd.get_name(), "greet");
-/// assert(
-///     cmd.render_help()
-///         .starts_with("Greets people\n\nUsage: greet"),
-/// );
-/// assert(cmd.render_help().contains("  <NAME>  Who to greet\n"));
+/// assert_eq!(cmd.get_name(), "greet");
+/// assert!(cmd.render_help()
+///         .starts_with("Greets people\n\nUsage: greet"));
+/// assert!(cmd.render_help().contains("  <NAME>  Who to greet\n"));
 /// ```
 pub trait CommandFactory {
     /// Returns the type's command, with all its arguments and subcommands.
@@ -3305,7 +3177,7 @@ pub trait CommandFactory {
 ///
 /// let m = Cli::command().get_matches_from(["prog", "--level", "3"]);
 /// let cli = Cli::from_arg_matches(&m).unwrap();
-/// assert_eq(cli.level, 3);
+/// assert_eq!(cli.level, 3);
 /// ```
 pub trait FromArgMatches: Sized {
     /// Makes the value from parsed matches.
@@ -3344,9 +3216,9 @@ pub trait FromArgMatches: Sized {
 ///
 /// // A real program calls `Cli::parse()`.
 /// let cli = Cli::parse_from(["copy", "-p", "9000", "a", "b"]);
-/// assert(!cli.verbose);
-/// assert_eq(cli.port, 9000);
-/// assert_eq(cli.files.len(), 2);
+/// assert!(!cli.verbose);
+/// assert_eq!(cli.port, 9000);
+/// assert_eq!(cli.files.len(), 2);
 /// ```
 pub trait Parser: FromArgMatches + CommandFactory {
     /// Parses the program's arguments ([`std::env::args`]).
@@ -3366,7 +3238,7 @@ pub trait Parser: FromArgMatches + CommandFactory {
     /// }
     ///
     /// let cli = Cli::parse();
-    /// println(`hello, ${cli.name}`);
+    /// println!("hello, {}", cli.name);
     /// ```
     fn parse() -> Self {
         Self::parse_from(crate::env::args())
@@ -3419,7 +3291,7 @@ pub trait Parser: FromArgMatches + CommandFactory {
     /// }
     ///
     /// let cli = Cli::parse_from(["prog", "--name", "ann"]);
-    /// assert_eq(cli.name, "ann");
+    /// assert_eq!(cli.name, "ann");
     /// ```
     fn parse_from<I, T>(args: I) -> Self
     where
@@ -3453,12 +3325,12 @@ pub trait Parser: FromArgMatches + CommandFactory {
     ///     count: u32,
     /// }
     ///
-    /// assert_eq(Cli::try_parse_from(["prog", "-c", "3"]).unwrap().count, 3);
+    /// assert_eq!(Cli::try_parse_from(["prog", "-c", "3"]).unwrap().count, 3);
     ///
     /// let err = Cli::try_parse_from(["prog", "-c", "three"]).unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::InvalidValue);
+    /// assert_eq!(err.kind(), ErrorKind::InvalidValue);
     /// let err = Cli::try_parse_from(["prog"]).unwrap_err();
-    /// assert_eq(err.kind(), ErrorKind::MissingRequiredArgument);
+    /// assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
     /// ```
     fn try_parse_from<I, T>(args: I) -> Result<Self, Error>
     where
@@ -3499,9 +3371,9 @@ pub trait Parser: FromArgMatches + CommandFactory {
 /// }
 ///
 /// let cli = Cli::parse_from(["serve", "--port", "8080", "-v"]);
-/// assert_eq(cli.net.host, "127.0.0.1");
-/// assert_eq(cli.net.port, 8080);
-/// assert(cli.verbose);
+/// assert_eq!(cli.net.host, "127.0.0.1");
+/// assert_eq!(cli.net.port, 8080);
+/// assert!(cli.verbose);
 /// ```
 pub trait Args: FromArgMatches {
     /// Adds the group's arguments to `cmd` and returns it.
@@ -3518,7 +3390,7 @@ pub trait Args: FromArgMatches {
     /// }
     ///
     /// let cmd = Opts::augment_args(Command::new("rm"));
-    /// assert(cmd.render_help().contains("-f, --force"));
+    /// assert!(cmd.render_help().contains("-f, --force"));
     /// ```
     fn augment_args(cmd: Command) -> Command;
 }
@@ -3550,13 +3422,10 @@ pub trait Args: FromArgMatches {
 /// }
 ///
 /// let cli = Cli::parse_from(["git", "add", "a.txt"]);
-/// assert_eq(
-///     cli.command,
-///     Commands::Add {
+/// assert_eq!(cli.command, Commands::Add {
 ///         files: Vec::from(["a.txt".to_string()]),
-///     },
-/// );
-/// assert_eq(Cli::parse_from(["git", "status"]).command, Commands::Status);
+///     });
+/// assert_eq!(Cli::parse_from(["git", "status"]).command, Commands::Status);
 /// ```
 pub trait Subcommand: FromArgMatches {
     /// Adds the subcommands to `cmd` and returns it.
@@ -3576,8 +3445,8 @@ pub trait Subcommand: FromArgMatches {
     ///
     /// let cmd = Op::augment_subcommands(Command::new("svc"));
     /// let help = cmd.render_help();
-    /// assert(help.contains("  start  Starts it\n"));
-    /// assert(help.contains("  stop   Stops it\n"));
+    /// assert!(help.contains("  start  Starts it\n"));
+    /// assert!(help.contains("  stop   Stops it\n"));
     /// ```
     fn augment_subcommands(cmd: Command) -> Command;
 }
@@ -3611,15 +3480,12 @@ pub trait Subcommand: FromArgMatches {
 ///     mode: Mode,
 /// }
 ///
-/// assert_eq(
-///     Cli::parse_from(["prog", "--mode", "slow-and-safe"]).mode,
-///     Mode::SlowAndSafe,
-/// );
-/// assert_eq(Cli::parse_from(["prog"]).mode, Mode::Fast);
-/// assert(Cli::try_parse_from(["prog", "--mode", "medium"]).is_err());
+/// assert_eq!(Cli::parse_from(["prog", "--mode", "slow-and-safe"]).mode, Mode::SlowAndSafe);
+/// assert_eq!(Cli::parse_from(["prog"]).mode, Mode::Fast);
+/// assert!(Cli::try_parse_from(["prog", "--mode", "medium"]).is_err());
 ///
-/// assert_eq("x".parse::<Mode>(), Ok(Mode::Other));
-/// assert_eq(Mode::SlowAndSafe.to_string(), "slow-and-safe");
+/// assert_eq!("x".parse::<Mode>(), Ok(Mode::Other));
+/// assert_eq!(Mode::SlowAndSafe.to_string(), "slow-and-safe");
 /// ```
 pub trait ValueEnum {
     /// Returns the names of the values, as written on the command line.
@@ -3636,7 +3502,7 @@ pub trait ValueEnum {
     ///     Never,
     /// }
     ///
-    /// assert_eq(Color::value_names(), Vec::from(["auto", "always", "never"]));
+    /// assert_eq!(Color::value_names(), Vec::from(["auto", "always", "never"]));
     /// ```
     fn value_names() -> Vec<&'static str>;
 }
@@ -3649,8 +3515,8 @@ pub trait ValueEnum {
 ///
 /// ```
 /// let name = std::cli::program_name();
-/// assert(!name.is_empty());
-/// assert(!name.contains('/'));
+/// assert!(!name.is_empty());
+/// assert!(!name.contains('/'));
 /// ```
 pub fn program_name() -> String {
     let a0 = match crate::env::args().next() {
@@ -3680,9 +3546,9 @@ struct Scan {
 
 impl Scan {
     fn err(&self, kind: ErrorKind, msg: String, usage: Option<String>) -> Error {
-        let mut t = `error: ${msg}`.to_string();
+        let mut t = crate::format!("error: {}", msg);
         if let Some(u) = usage {
-            t.push_str(`\nUsage: ${u}\n`.to_string().as_str());
+            t.push_str(crate::format!("\nUsage: {}\n", u).as_str());
         }
         t.push_str("\nFor more information, try '--help'.\n");
         Error { kind, text: t }
@@ -3748,13 +3614,12 @@ impl Scan {
                                 longs.push(l.clone());
                             }
                         }
-                        let mut msg = `unexpected argument '${t}' found\n`.to_string();
+                        let mut msg = crate::format!("unexpected argument '{}' found\n", t);
                         let mut u = used.clone();
                         match suggest(name, longs.as_slice()) {
                             Some(s) => {
                                 msg.push_str(
-                                    `\n  tip: a similar argument exists: '--${s}'\n`
-                                        .to_string()
+                                    crate::format!("\n  tip: a similar argument exists: '--{}'\n", s)
                                         .as_str(),
                                 );
                                 if let Some(x) = c.find_long(s.as_str()) {
@@ -3764,8 +3629,7 @@ impl Scan {
                             None => {
                                 if !pos.is_empty() {
                                     msg.push_str(
-                                        `\n  tip: to pass '${t}' as a value, use '-- ${t}'\n`
-                                            .to_string()
+                                        crate::format!("\n  tip: to pass '{}' as a value, use '-- {}'\n", t, t)
                                             .as_str(),
                                     );
                                 }
@@ -3793,11 +3657,10 @@ impl Scan {
                     let a = match c.find_short(ch) {
                         Some(a) => a,
                         None => {
-                            let mut msg = `unexpected argument '-${ch}' found\n`.to_string();
+                            let mut msg = crate::format!("unexpected argument '-{}' found\n", ch);
                             if !pos.is_empty() {
                                 msg.push_str(
-                                    `\n  tip: to pass '-${ch}' as a value, use '-- -${ch}'\n`
-                                        .to_string()
+                                    crate::format!("\n  tip: to pass '-{}' as a value, use '-- -{}'\n", ch, ch)
                                         .as_str(),
                                 );
                             }
@@ -3808,7 +3671,7 @@ impl Scan {
                             ));
                         }
                     };
-                    let flag_str = `-${ch}`.to_string();
+                    let flag_str = crate::format!("-{}", ch);
                     if a.takes_value() {
                         let rest: String = cs[k + 1..].iter().collect();
                         let rest = if rest.starts_with("=") {
@@ -3889,11 +3752,10 @@ impl Scan {
                     names.push(s.name.clone());
                 }
                 if !c.subs.is_empty() {
-                    let mut msg = `unrecognized subcommand '${t}'\n`.to_string();
+                    let mut msg = crate::format!("unrecognized subcommand '{}'\n", t);
                     if let Some(s) = suggest(t.as_str(), names.as_slice()) {
                         msg.push_str(
-                            `\n  tip: a similar subcommand exists: '${s}'\n`
-                                .to_string()
+                            crate::format!("\n  tip: a similar subcommand exists: '{}'\n", s)
                                 .as_str(),
                         );
                     }
@@ -3905,7 +3767,7 @@ impl Scan {
                 }
                 return Err(self.err(
                     ErrorKind::UnknownArgument,
-                    `unexpected argument '${t}' found\n`.to_string(),
+                    crate::format!("unexpected argument '{}' found\n", t),
                     Some(c.full_usage(prog, path)),
                 ));
             }
@@ -4012,7 +3874,7 @@ impl Scan {
         if !missing.is_empty() {
             let mut msg = "the following required arguments were not provided:\n".to_string();
             for m in missing.iter() {
-                msg.push_str(`  ${m}\n`.to_string().as_str());
+                msg.push_str(crate::format!("  {}\n", m).as_str());
             }
             return Err(self.err(
                 ErrorKind::MissingRequiredArgument,
@@ -4027,7 +3889,7 @@ impl Scan {
             for x in a.conflicts.iter() {
                 if used.contains(x) {
                     let other = c.args.iter().find(|y| y.id.as_str() == x.as_str()).unwrap();
-                    let msg = `the argument '${a.err_name()}' cannot be used with '${other.err_name()}'\n`.to_string();
+                    let msg = crate::format!("the argument '{}' cannot be used with '{}'\n", a.err_name(), other.err_name());
                     let only = Vec::from([a.id.clone()]);
                     return Err(self.err(
                         ErrorKind::ArgumentConflict,
@@ -4039,9 +3901,7 @@ impl Scan {
             for x in a.requires.iter() {
                 if !used.contains(x) {
                     let other = c.args.iter().find(|y| y.id.as_str() == x.as_str()).unwrap();
-                    let msg =
-                        `the following required arguments were not provided:\n  ${other.usage()}\n`
-                            .to_string();
+                    let msg = crate::format!("the following required arguments were not provided:\n  {}\n", other.usage());
                     let req = Vec::from([other.id.clone()]);
                     return Err(self.err(
                         ErrorKind::MissingRequiredArgument,
@@ -4056,7 +3916,7 @@ impl Scan {
             for s in c.subs.iter() {
                 names.push(s.name.clone());
             }
-            let msg = `'${prog}' requires a subcommand but one was not provided\n  [subcommands: ${names.join(", ")}]\n`.to_string();
+            let msg = crate::format!("'{}' requires a subcommand but one was not provided\n  [subcommands: {}]\n", prog, names.join(", "));
             return Err(self.err(
                 ErrorKind::MissingSubcommand,
                 msg,
@@ -4077,23 +3937,15 @@ impl Scan {
         c: &Command,
     ) -> Error {
         let mut msg = if !why.is_empty() {
-            `invalid value '${v}' for '${a.err_name()}': ${why}\n`.to_string()
+            crate::format!("invalid value '{}' for '{}': {}\n", v, a.err_name(), why)
         } else {
-            `invalid value '${v}' for '${a.err_name()}'\n`.to_string()
+            crate::format!("invalid value '{}' for '{}'\n", v, a.err_name())
         };
         let ps = &a.parser.possible;
         if !ps.is_empty() {
-            msg.push_str(
-                `  [possible values: ${ps.join(", ")}]\n`
-                    .to_string()
-                    .as_str(),
-            );
+            msg.push_str(crate::format!("  [possible values: {}]\n", ps.join(", ")).as_str());
             if let Some(s) = suggest(v, ps.as_slice()) {
-                msg.push_str(
-                    `\n  tip: a similar value exists: '${s}'\n`
-                        .to_string()
-                        .as_str(),
-                );
+                msg.push_str(crate::format!("\n  tip: a similar value exists: '{}'\n", s).as_str());
             }
         }
         let _ = (prog, path, used, c);
@@ -4128,12 +3980,12 @@ impl Scan {
                 let v = c.version.clone().unwrap_or(String::new());
                 return Err(Error {
                     kind: ErrorKind::DisplayVersion,
-                    text: `${c.name} ${v}\n`.to_string(),
+                    text: crate::format!("{} {}\n", c.name, v),
                 });
             }
             ArgAction::SetTrue | ArgAction::SetFalse | ArgAction::Count => {
                 if let Some(v) = inline {
-                    let msg = `unexpected value '${v}' for '${a.flag_name()}' found; no more were expected\n`.to_string();
+                    let msg = crate::format!("unexpected value '{}' for '{}' found; no more were expected\n", v, a.flag_name());
                     return Err(self.err(
                         ErrorKind::TooManyValues,
                         msg,
@@ -4141,8 +3993,7 @@ impl Scan {
                     ));
                 }
                 if act != ArgAction::Count && used.contains(&a.id) {
-                    let msg = `the argument '${a.flag_name()}' cannot be used multiple times\n`
-                        .to_string();
+                    let msg = crate::format!("the argument '{}' cannot be used multiple times\n", a.flag_name());
                     return Err(self.err(
                         ErrorKind::ArgumentConflict,
                         msg,
@@ -4178,8 +4029,7 @@ impl Scan {
             }
             _ => {
                 if act == ArgAction::Set && used.contains(&a.id) {
-                    let msg = `the argument '${a.err_name()}' cannot be used multiple times\n`
-                        .to_string();
+                    let msg = crate::format!("the argument '{}' cannot be used multiple times\n", a.err_name());
                     return Err(self.err(
                         ErrorKind::ArgumentConflict,
                         msg,
@@ -4224,11 +4074,10 @@ impl Scan {
                         } else {
                             n[0..1 + n[1..].chars().next().unwrap().len_utf8()].to_string()
                         };
-                        let mut msg = `unexpected argument '${shown}' found\n`.to_string();
+                        let mut msg = crate::format!("unexpected argument '{}' found\n", shown);
                         if !c.positionals().is_empty() {
                             msg.push_str(
-                                `\n  tip: to pass '${shown}' as a value, use '-- ${shown}'\n`
-                                    .to_string()
+                                crate::format!("\n  tip: to pass '{}' as a value, use '-- {}'\n", shown, shown)
                                     .as_str(),
                             );
                         }
@@ -4240,15 +4089,14 @@ impl Scan {
                     }
                 }
                 if vals.is_empty() && r.min > 0 {
-                    let msg = `a value is required for '${a.err_name()}' but none was supplied\n`
-                        .to_string();
+                    let msg = crate::format!("a value is required for '{}' but none was supplied\n", a.err_name());
                     return Err(Error {
                         kind: ErrorKind::InvalidValue,
-                        text: `error: ${msg}\nFor more information, try '--help'.\n`.to_string(),
+                        text: crate::format!("error: {}\nFor more information, try '--help'.\n", msg),
                     });
                 }
                 if vals.len() < r.min {
-                    let msg = `${r.min} values required for '${a.err_name()}' but ${vals.len()} ${if vals.len() == 1 { "was" } else { "were" }} provided\n`.to_string();
+                    let msg = crate::format!("{} values required for '{}' but {} {} provided\n", r.min, a.err_name(), vals.len(), if vals.len() == 1 { "was" } else { "were" });
                     return Err(self.err(
                         ErrorKind::WrongNumberOfValues,
                         msg,

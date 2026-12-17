@@ -71,7 +71,7 @@ async fn serve(h2: bool) -> (Server, String, JoinHandle<io::Result<()>>) {
     let mut p = Protocols::default();
     p.set_unencrypted_http2(h2);
     let server = Server::bind("127.0.0.1:0").await.unwrap().protocols(p);
-    let base = `http://${server.local_addr()}`.to_string();
+    let base = format!("http://{}", server.local_addr());
     let srv = server.clone();
     let h = task::spawn(async move { srv.serve(handler).await });
     (server, base, h)
@@ -88,65 +88,56 @@ fn total_timeout(h2: bool) {
         };
         // Fast: fine, and the connection is reused after it. (Its own timeout:
         // a slow machine took more than 300 ms for it.)
-        assert_eq(
-            c.get(`${base}/`.to_string())
+        assert_eq!(c.get(format!("{}/", base))
                 .timeout(Duration::from_secs(20))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
+                .unwrap(), "ok");
         // The head comes at once, the body over a second: reading it fails at
         // the request's deadline, though each byte comes within 20 ms.
         let t0 = Instant::now();
-        let resp = c.get(`${base}/slow`.to_string()).send().await.unwrap();
+        let resp = c.get(format!("{}/slow", base)).send().await.unwrap();
         let e = resp.text().await.unwrap_err();
-        assert(e.is_timeout());
+        assert!(e.is_timeout());
         let took = t0.elapsed();
-        assert(took >= Duration::from_millis(300) && took < Duration::from_secs(5));
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(5));
         // A late head.
-        let e = c.get(`${base}/late`.to_string()).send().await.unwrap_err();
-        assert(e.is_timeout());
+        let e = c.get(format!("{}/late", base)).send().await.unwrap_err();
+        assert!(e.is_timeout());
         // The client goes on, and a request's own timeout replaces the
         // client's.
-        assert_eq(
-            c.get(`${base}/`.to_string())
+        assert_eq!(c.get(format!("{}/", base))
                 .timeout(Duration::from_secs(20))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
+                .unwrap(), "ok");
         let r = c
-            .get(`${base}/slow`.to_string())
+            .get(format!("{}/slow", base))
             .timeout(Duration::from_secs(20))
             .send()
             .await
             .unwrap();
-        assert_eq(r.text().await.unwrap().len(), 50);
+        assert_eq!(r.text().await.unwrap().len(), 50);
         // Without a timeout the slow body is read whole.
         let c2 = if h2 {
             Client::builder().http2_prior_knowledge().build().unwrap()
         } else {
             Client::new()
         };
-        assert_eq(
-            c2.get(`${base}/slow`.to_string())
+        assert_eq!(c2.get(format!("{}/slow", base))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
                 .unwrap()
-                .len(),
-            50,
-        );
+                .len(), 50);
         server.close();
         h.await.unwrap().unwrap();
     });
@@ -184,10 +175,10 @@ fn a_silent_server_times_out() {
     block_on(async {
         let (port, holder) = silent().await;
         let cases = [
-            (`http://127.0.0.1:${port}/`.to_string(), false),
-            (`http://127.0.0.1:${port}/`.to_string(), true),
+            (format!("http://127.0.0.1:{}/", port), false),
+            (format!("http://127.0.0.1:{}/", port), true),
             // (The TLS handshake waits for the server's hello.)
-            (`https://127.0.0.1:${port}/`.to_string(), false),
+            (format!("https://127.0.0.1:{}/", port), false),
         ];
         for (url, h2) in cases.iter() {
             let b = Client::builder().timeout(Duration::from_millis(200));
@@ -198,8 +189,8 @@ fn a_silent_server_times_out() {
             };
             let t0 = Instant::now();
             let e = c.get(url.as_str()).send().await.unwrap_err();
-            assert(e.is_timeout());
-            assert(t0.elapsed() < Duration::from_secs(5));
+            assert!(e.is_timeout());
+            assert!(t0.elapsed() < Duration::from_secs(5));
         }
         // The connect timeout bounds the TLS handshake too.
         let c = Client::builder()
@@ -208,11 +199,11 @@ fn a_silent_server_times_out() {
             .build()
             .unwrap();
         let e = c
-            .get(`https://127.0.0.1:${port}/`.to_string())
+            .get(format!("https://127.0.0.1:{}/", port))
             .send()
             .await
             .unwrap_err();
-        assert(e.is_timeout());
+        assert!(e.is_timeout());
         holder.abort();
     });
 }
@@ -245,8 +236,8 @@ fn server_read_timeout_is_a_deadline() {
         let mut out: Vec<u8> = Vec::new();
         let _ = time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await;
         let text = String::from_utf8_lossy(out.as_slice());
-        assert(!text.starts_with("HTTP/1.1 200"));
-        assert(t0.elapsed() < Duration::from_secs(10));
+        assert!(!text.starts_with("HTTP/1.1 200"));
+        assert!(t0.elapsed() < Duration::from_secs(10));
         drop(s);
         server.close();
         h.await.unwrap().unwrap();

@@ -47,10 +47,10 @@
 //!
 //! let p = Point { x: 1, y: 2.5 };
 //! let s = json::to_string(&p).unwrap();
-//! assert_eq(s.as_str(), "{\"x\":1,\"y\":2.5}");
+//! assert_eq!(s.as_str(), "{\"x\":1,\"y\":2.5}");
 //!
 //! let q: Point = json::from_str(s.as_str()).unwrap();
-//! assert_eq(q, p);
+//! assert_eq!(q, p);
 //! ```
 
 mod read;
@@ -105,15 +105,12 @@ pub type Result<T> = StdResult<T, Error>;
 /// use std::json::{self, Category};
 ///
 /// let e = json::from_str::<Vec<i32>>("[1, 2").unwrap_err();
-/// assert_eq(e.to_string(), "json: expected ']' at offset 5");
-/// assert_eq(e.classify(), Category::Eof);
-/// assert_eq((e.line(), e.column()), (1, 6));
+/// assert_eq!(e.to_string(), "json: expected ']' at offset 5");
+/// assert_eq!(e.classify(), Category::Eof);
+/// assert_eq!((e.line(), e.column()), (1, 6));
 ///
 /// let e = json::from_str::<u8>("300").unwrap_err();
-/// assert_eq(
-///     e.to_string(),
-///     "json: invalid value: integer `300`, expected u8 at offset 3",
-/// );
+/// assert_eq!(e.to_string(), "json: invalid value: integer `300`, expected u8 at offset 3");
 /// ```
 pub struct Error {
     msg: String,
@@ -156,7 +153,7 @@ impl Display for Error {
         if self.pos == usize::MAX {
             f.write_str(self.msg.as_str())
         } else {
-            f.write_fmt(`${self.msg} at offset ${self.pos}`)
+            f.write_fmt(crate::format_args!("{} at offset {}", self.msg, self.pos))
         }
     }
 }
@@ -197,18 +194,9 @@ impl Error {
     /// ```
     /// use std::json::{self, Category};
     ///
-    /// assert_eq(
-    ///     json::from_str::<i32>("tru").unwrap_err().classify(),
-    ///     Category::Syntax,
-    /// );
-    /// assert_eq(
-    ///     json::from_str::<i32>("true").unwrap_err().classify(),
-    ///     Category::Data,
-    /// );
-    /// assert_eq(
-    ///     json::from_str::<Vec<i32>>("[1,").unwrap_err().classify(),
-    ///     Category::Eof,
-    /// );
+    /// assert_eq!(json::from_str::<i32>("tru").unwrap_err().classify(), Category::Syntax);
+    /// assert_eq!(json::from_str::<i32>("true").unwrap_err().classify(), Category::Data);
+    /// assert_eq!(json::from_str::<Vec<i32>>("[1,").unwrap_err().classify(), Category::Eof);
     /// ```
     pub fn classify(&self) -> Category {
         self.category
@@ -223,7 +211,7 @@ impl Error {
     /// use std::json;
     ///
     /// let e = json::from_str::<Vec<i32>>("[\n  1,\n  x]").unwrap_err();
-    /// assert_eq((e.line(), e.column()), (3, 3));
+    /// assert_eq!((e.line(), e.column()), (3, 3));
     /// ```
     pub fn line(&self) -> usize {
         self.line
@@ -270,13 +258,13 @@ impl From<Error> for io::Error {
 
 impl ser::Error for Error {
     fn custom<T: Display>(msg: T) -> Error {
-        error(`json: ${msg}`.to_string(), usize::MAX, Category::Data)
+        error(crate::format!("json: {}", msg), usize::MAX, Category::Data)
     }
 }
 
 impl de::Error for Error {
     fn custom<T: Display>(msg: T) -> Error {
-        error(`json: ${msg}`.to_string(), usize::MAX, Category::Data)
+        error(crate::format!("json: {}", msg), usize::MAX, Category::Data)
     }
 }
 
@@ -317,13 +305,10 @@ impl crate::error::Error for Error {
 ///     age: 30,
 ///     tags: Vec::from(["admin".to_string()]),
 /// };
-/// assert_eq(
-///     json::to_string(&u).unwrap(),
-///     "{\"name\":\"Ann\",\"age\":30,\"tags\":[\"admin\"]}",
-/// );
+/// assert_eq!(json::to_string(&u).unwrap(), "{\"name\":\"Ann\",\"age\":30,\"tags\":[\"admin\"]}");
 ///
-/// assert_eq(json::to_string(&Some(1.5)).unwrap(), "1.5");
-/// assert_eq(json::to_string(&(1, "a", true)).unwrap(), "[1,\"a\",true]");
+/// assert_eq!(json::to_string(&Some(1.5)).unwrap(), "1.5");
+/// assert_eq!(json::to_string(&(1, "a", true)).unwrap(), "[1,\"a\",true]");
 /// ```
 pub fn to_string<T: Serialize + ?Sized>(x: &T) -> Result<String> {
     let v = to_buf(x, CompactFormatter)?;
@@ -365,7 +350,7 @@ fn to_buf<T: Serialize + ?Sized, F: Formatter>(x: &T, formatter: F) -> Result<Ve
 /// }
 ///
 /// let s = json::to_string_pretty(&Point { x: 1, y: 2 }).unwrap();
-/// assert_eq(s, "{\n  \"x\": 1,\n  \"y\": 2\n}");
+/// assert_eq!(s, "{\n  \"x\": 1,\n  \"y\": 2\n}");
 /// ```
 pub fn to_string_pretty<T: Serialize + ?Sized>(x: &T) -> Result<String> {
     let v = to_buf(x, PrettyFormatter::new())?;
@@ -403,20 +388,17 @@ pub fn to_string_pretty<T: Serialize + ?Sized>(x: &T) -> Result<String> {
 /// }
 ///
 /// let p: Point = json::from_str(" { \"y\": 2, \"x\": 1, \"extra\": [true] } ").unwrap();
-/// assert_eq(
-///     p,
-///     Point {
+/// assert_eq!(p, Point {
 ///         x: 1,
 ///         y: 2,
 ///         label: None,
-///     },
-/// );
+///     });
 ///
 /// let v: Vec<f64> = json::from_str("[1, 2.5, -3e2]").unwrap();
-/// assert_eq(v, Vec::from([1.0, 2.5, -300.0]));
+/// assert_eq!(v, Vec::from([1.0, 2.5, -300.0]));
 ///
-/// assert(json::from_str::<Point>("{\"x\": 1}").is_err());
-/// assert(json::from_str::<i32>("1 2").is_err());
+/// assert!(json::from_str::<Point>("{\"x\": 1}").is_err());
+/// assert!(json::from_str::<i32>("1 2").is_err());
 /// ```
 pub fn from_str<'a, T: Deserialize<'a>>(s: &'a str) -> Result<T> {
     read::from_trait(Deserializer::from_str(s))
@@ -432,8 +414,8 @@ pub fn from_str<'a, T: Deserialize<'a>>(s: &'a str) -> Result<T> {
 /// use std::json;
 ///
 /// let v: Vec<u8> = json::from_slice(b"[1, 2]").unwrap();
-/// assert_eq(v, [1, 2]);
-/// assert(json::from_slice::<String>(b"\"\xff\"").is_err());
+/// assert_eq!(v, [1, 2]);
+/// assert!(json::from_slice::<String>(b"\"\xff\"").is_err());
 /// ```
 pub fn from_slice<'a, T: Deserialize<'a>>(v: &'a [u8]) -> Result<T> {
     read::from_trait(Deserializer::from_slice(v))
@@ -458,7 +440,7 @@ pub fn from_slice<'a, T: Deserialize<'a>>(v: &'a [u8]) -> Result<T> {
 ///
 /// let r = Cursor::new(b"{\"a\": 1}".to_vec());
 /// let v: json::Value = json::from_reader(r).unwrap();
-/// assert_eq(v.get("a").unwrap().as_i64(), Some(1));
+/// assert_eq!(v.get("a").unwrap().as_i64(), Some(1));
 /// ```
 pub fn from_reader<R: io::Read, T: DeserializeOwned>(rdr: R) -> Result<T> {
     read::from_trait(Deserializer::from_reader(rdr))
@@ -471,7 +453,7 @@ pub fn from_reader<R: io::Read, T: DeserializeOwned>(rdr: R) -> Result<T> {
 /// ```
 /// use std::json;
 ///
-/// assert_eq(json::to_vec(&[1, 2]).unwrap(), b"[1,2]".to_vec());
+/// assert_eq!(json::to_vec(&[1, 2]).unwrap(), b"[1,2]".to_vec());
 /// ```
 pub fn to_vec<T: Serialize + ?Sized>(x: &T) -> Result<Vec<u8>> {
     to_buf(x, CompactFormatter)
@@ -502,7 +484,7 @@ pub fn to_vec_pretty<T: Serialize + ?Sized>(x: &T) -> Result<Vec<u8>> {
 ///
 /// let mut out: Vec<u8> = Vec::new();
 /// json::to_writer(&mut out, &(1, "a")).unwrap();
-/// assert_eq(out, b"[1,\"a\"]".to_vec());
+/// assert_eq!(out, b"[1,\"a\"]".to_vec());
 /// ```
 pub fn to_writer<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -> Result<()> {
     let mut ser = Serializer::new(writer);
@@ -543,11 +525,11 @@ pub fn to_writer_pretty<W: io::Write, T: Serialize + ?Sized>(writer: W, x: &T) -
 /// let mut ser = Serializer::new(Vec::<u8>::new());
 /// (1, "a").serialize(&mut ser).unwrap();
 /// true.serialize(&mut ser).unwrap();
-/// assert_eq(ser.into_inner(), b"[1,\"a\"]true".to_vec());
+/// assert_eq!(ser.into_inner(), b"[1,\"a\"]true".to_vec());
 ///
 /// let mut ser = Serializer::pretty(Vec::<u8>::new());
 /// (1, 2).serialize(&mut ser).unwrap();
-/// assert_eq(ser.into_inner(), b"[\n  1,\n  2\n]".to_vec());
+/// assert_eq!(ser.into_inner(), b"[\n  1,\n  2\n]".to_vec());
 /// ```
 pub struct Serializer<W, F = CompactFormatter> {
     writer: W,
@@ -607,10 +589,7 @@ impl<W: io::Write, F: Formatter> Serializer<W, F> {
     ///
     /// let mut ser = Serializer::with_formatter(Vec::<u8>::new(), PrettyFormatter::with_indent(b"\t"));
     /// (1, (2, 3)).serialize(&mut ser).unwrap();
-    /// assert_eq(
-    ///     ser.into_inner(),
-    ///     b"[\n\t1,\n\t[\n\t\t2,\n\t\t3\n\t]\n]".to_vec(),
-    /// );
+    /// assert_eq!(ser.into_inner(), b"[\n\t1,\n\t[\n\t\t2,\n\t\t3\n\t]\n]".to_vec());
     /// ```
     pub fn with_formatter(writer: W, formatter: F) -> Serializer<W, F> {
         Serializer {
@@ -983,12 +962,14 @@ impl<'a, W: io::Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F
     }
 
     fn serialize_i128(self, v: i128) -> Result<()> {
-        self.out.extend_from_slice(`${v}`.to_string().as_bytes());
+        self.out
+            .extend_from_slice(crate::format!("{}", v).as_bytes());
         self.done()
     }
 
     fn serialize_u128(self, v: u128) -> Result<()> {
-        self.out.extend_from_slice(`${v}`.to_string().as_bytes());
+        self.out
+            .extend_from_slice(crate::format!("{}", v).as_bytes());
         self.done()
     }
 
@@ -1287,11 +1268,11 @@ impl<'a, W: io::Write, F: Formatter> ser::Serializer for KeyWriter<'a, W, F> {
     }
 
     fn serialize_i128(self, v: i128) -> Result<()> {
-        self.serialize_str(`${v}`.to_string().as_str())
+        self.serialize_str(crate::format!("{}", v).as_str())
     }
 
     fn serialize_u128(self, v: u128) -> Result<()> {
-        self.serialize_str(`${v}`.to_string().as_str())
+        self.serialize_str(crate::format!("{}", v).as_str())
     }
 
     fn serialize_f64(self, _v: f64) -> Result<()> {
@@ -1415,16 +1396,13 @@ impl<'de> de::Deserializer<'de> for Name {
 ///
 /// let v: Value =
 ///     json::from_str("{\"name\": \"Ann\", \"age\": 30, \"tags\": [\"a\", \"b\"]}").unwrap();
-/// assert_eq(v.get("name").unwrap().as_str(), Some("Ann"));
-/// assert_eq(v.get("age").unwrap().as_i64(), Some(30));
-/// assert_eq(v.get("tags").unwrap().as_array().unwrap().len(), 2);
-/// assert(v.get("missing").is_none());
+/// assert_eq!(v.get("name").unwrap().as_str(), Some("Ann"));
+/// assert_eq!(v.get("age").unwrap().as_i64(), Some(30));
+/// assert_eq!(v.get("tags").unwrap().as_array().unwrap().len(), 2);
+/// assert!(v.get("missing").is_none());
 ///
 /// // Display writes compact JSON, with the keys sorted.
-/// assert_eq(
-///     v.to_string(),
-///     "{\"age\":30,\"name\":\"Ann\",\"tags\":[\"a\",\"b\"]}",
-/// );
+/// assert_eq!(v.to_string(), "{\"age\":30,\"name\":\"Ann\",\"tags\":[\"a\",\"b\"]}");
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -1454,9 +1432,9 @@ pub enum Value {
 /// use std::json::{self, Number, Value};
 ///
 /// let v: Vec<Value> = json::from_str("[7, -7, 0.5]").unwrap();
-/// assert_eq(&v[0], &Value::Number(Number::PosInt(7)));
-/// assert_eq(&v[1], &Value::Number(Number::NegInt(-7)));
-/// assert_eq(&v[2], &Value::Number(Number::Float(0.5)));
+/// assert_eq!(&v[0], &Value::Number(Number::PosInt(7)));
+/// assert_eq!(&v[1], &Value::Number(Number::NegInt(-7)));
+/// assert_eq!(&v[2], &Value::Number(Number::Float(0.5)));
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum Number {
@@ -1476,10 +1454,10 @@ impl Number {
     /// ```
     /// use std::json::Number;
     ///
-    /// assert_eq(Number::PosInt(64).as_i64(), Some(64));
-    /// assert_eq(Number::NegInt(-1).as_i64(), Some(-1));
-    /// assert_eq(Number::PosInt(u64::MAX).as_i64(), None);
-    /// assert_eq(Number::Float(1.0).as_i64(), None);
+    /// assert_eq!(Number::PosInt(64).as_i64(), Some(64));
+    /// assert_eq!(Number::NegInt(-1).as_i64(), Some(-1));
+    /// assert_eq!(Number::PosInt(u64::MAX).as_i64(), None);
+    /// assert_eq!(Number::Float(1.0).as_i64(), None);
     /// ```
     pub fn as_i64(&self) -> Option<i64> {
         match self {
@@ -1502,9 +1480,9 @@ impl Number {
     /// ```
     /// use std::json::Number;
     ///
-    /// assert_eq(Number::PosInt(64).as_u64(), Some(64));
-    /// assert_eq(Number::NegInt(-1).as_u64(), None);
-    /// assert_eq(Number::Float(1.0).as_u64(), None);
+    /// assert_eq!(Number::PosInt(64).as_u64(), Some(64));
+    /// assert_eq!(Number::NegInt(-1).as_u64(), None);
+    /// assert_eq!(Number::Float(1.0).as_u64(), None);
     /// ```
     pub fn as_u64(&self) -> Option<u64> {
         match self {
@@ -1522,9 +1500,9 @@ impl Number {
     /// ```
     /// use std::json::Number;
     ///
-    /// assert_eq(Number::PosInt(2).as_f64(), Some(2.0));
-    /// assert_eq(Number::NegInt(-3).as_f64(), Some(-3.0));
-    /// assert_eq(Number::Float(0.5).as_f64(), Some(0.5));
+    /// assert_eq!(Number::PosInt(2).as_f64(), Some(2.0));
+    /// assert_eq!(Number::NegInt(-3).as_f64(), Some(-3.0));
+    /// assert_eq!(Number::Float(0.5).as_f64(), Some(0.5));
     /// ```
     pub fn as_f64(&self) -> Option<f64> {
         match self {
@@ -1544,8 +1522,8 @@ impl Value {
     /// use std::json::{self, Value};
     ///
     /// let v: Value = json::from_str("{\"a\": null, \"b\": false}").unwrap();
-    /// assert(v.get("a").unwrap().is_null());
-    /// assert(!v.get("b").unwrap().is_null());
+    /// assert!(v.get("a").unwrap().is_null());
+    /// assert!(!v.get("b").unwrap().is_null());
     /// ```
     pub fn is_null(&self) -> bool {
         match self {
@@ -1561,8 +1539,8 @@ impl Value {
     /// ```
     /// use std::json::Value;
     ///
-    /// assert_eq(Value::Bool(true).as_bool(), Some(true));
-    /// assert_eq(Value::Null.as_bool(), None);
+    /// assert_eq!(Value::Bool(true).as_bool(), Some(true));
+    /// assert_eq!(Value::Null.as_bool(), None);
     /// ```
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -1581,9 +1559,9 @@ impl Value {
     ///
     /// let v: Value = json::from_str("[-5, 1.5, \"7\"]").unwrap();
     /// let a = v.as_array().unwrap();
-    /// assert_eq(a[0].as_i64(), Some(-5));
-    /// assert_eq(a[1].as_i64(), None);
-    /// assert_eq(a[2].as_i64(), None);
+    /// assert_eq!(a[0].as_i64(), Some(-5));
+    /// assert_eq!(a[1].as_i64(), None);
+    /// assert_eq!(a[2].as_i64(), None);
     /// ```
     pub fn as_i64(&self) -> Option<i64> {
         match self {
@@ -1602,8 +1580,8 @@ impl Value {
     ///
     /// let v: Value = json::from_str("[18446744073709551615, -1]").unwrap();
     /// let a = v.as_array().unwrap();
-    /// assert_eq(a[0].as_u64(), Some(u64::MAX));
-    /// assert_eq(a[1].as_u64(), None);
+    /// assert_eq!(a[0].as_u64(), Some(u64::MAX));
+    /// assert_eq!(a[1].as_u64(), None);
     /// ```
     pub fn as_u64(&self) -> Option<u64> {
         match self {
@@ -1622,9 +1600,9 @@ impl Value {
     ///
     /// let v: Value = json::from_str("[2, 0.25, null]").unwrap();
     /// let a = v.as_array().unwrap();
-    /// assert_eq(a[0].as_f64(), Some(2.0));
-    /// assert_eq(a[1].as_f64(), Some(0.25));
-    /// assert_eq(a[2].as_f64(), None);
+    /// assert_eq!(a[0].as_f64(), Some(2.0));
+    /// assert_eq!(a[1].as_f64(), Some(0.25));
+    /// assert_eq!(a[2].as_f64(), None);
     /// ```
     pub fn as_f64(&self) -> Option<f64> {
         match self {
@@ -1641,8 +1619,8 @@ impl Value {
     /// use std::json::{self, Value};
     ///
     /// let v: Value = json::from_str("{\"s\": \"hi\", \"n\": 1}").unwrap();
-    /// assert_eq(v.get("s").unwrap().as_str(), Some("hi"));
-    /// assert_eq(v.get("n").unwrap().as_str(), None);
+    /// assert_eq!(v.get("s").unwrap().as_str(), Some("hi"));
+    /// assert_eq!(v.get("n").unwrap().as_str(), None);
     /// ```
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -1660,9 +1638,9 @@ impl Value {
     ///
     /// let v: Value = json::from_str("[1, \"two\", [3]]").unwrap();
     /// let a = v.as_array().unwrap();
-    /// assert_eq(a.len(), 3);
-    /// assert_eq(a[1].as_str(), Some("two"));
-    /// assert(Value::Null.as_array().is_none());
+    /// assert_eq!(a.len(), 3);
+    /// assert_eq!(a[1].as_str(), Some("two"));
+    /// assert!(Value::Null.as_array().is_none());
     /// ```
     pub fn as_array(&self) -> Option<&Vec<Value>> {
         match self {
@@ -1680,8 +1658,8 @@ impl Value {
     ///
     /// let v: Value = json::from_str("{\"b\": 2, \"a\": 1}").unwrap();
     /// let o = v.as_object().unwrap();
-    /// assert_eq(o.len(), 2);
-    /// assert_eq(o.get("a").unwrap().as_i64(), Some(1));
+    /// assert_eq!(o.len(), 2);
+    /// assert_eq!(o.get("a").unwrap().as_i64(), Some(1));
     /// ```
     pub fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
         match self {
@@ -1703,20 +1681,17 @@ impl Value {
     /// use std::json::{self, Value};
     ///
     /// let v: Value = json::from_str("{\"user\": {\"id\": 7, \"tags\": [\"a\"]}}").unwrap();
-    /// assert_eq(v.get("user").unwrap().get("id").unwrap().as_u64(), Some(7));
-    /// assert_eq(
-    ///     v.get("user")
+    /// assert_eq!(v.get("user").unwrap().get("id").unwrap().as_u64(), Some(7));
+    /// assert_eq!(v.get("user")
     ///         .unwrap()
     ///         .get("tags")
     ///         .unwrap()
     ///         .get(0)
     ///         .unwrap()
-    ///         .as_str(),
-    ///     Some("a"),
-    /// );
-    /// assert(v.get("id").is_none());
-    /// assert(v.get(0).is_none());
-    /// assert(Value::Bool(true).get("user").is_none());
+    ///         .as_str(), Some("a"));
+    /// assert!(v.get("id").is_none());
+    /// assert!(v.get(0).is_none());
+    /// assert!(Value::Bool(true).get("user").is_none());
     /// ```
     pub fn get<I: Index>(&self, index: I) -> Option<&Value> {
         index.index_into(self)
@@ -1863,12 +1838,12 @@ pub type Map<K, V> = BTreeMap<K, V>;
 ///     tags: Vec::from(["x".to_string()]),
 /// })
 /// .unwrap();
-/// assert_eq(&v["name"], &Value::from("Ann"));
-/// assert_eq(v["tags"][0].as_str(), Some("x"));
+/// assert_eq!(&v["name"], &Value::from("Ann"));
+/// assert_eq!(v["tags"][0].as_str(), Some("x"));
 ///
 /// let v = json::to_value(&(1, "a")).unwrap();
-/// assert_eq(v[0].as_i64(), Some(1));
-/// assert_eq(&v[1], &Value::from("a"));
+/// assert_eq!(v[0].as_i64(), Some(1));
+/// assert_eq!(&v[1], &Value::from("a"));
 /// ```
 pub fn to_value<T: Serialize + ?Sized>(x: &T) -> Result<Value> {
     x.serialize(ValueSerializer)
@@ -1898,14 +1873,11 @@ pub fn to_value<T: Serialize + ?Sized>(x: &T) -> Result<Value> {
 ///
 /// let v: Value = json::from_str("[1, 2, 3]").unwrap();
 /// let xs: Vec<i32> = json::from_value(v).unwrap();
-/// assert_eq(xs, [1, 2, 3]);
+/// assert_eq!(xs, [1, 2, 3]);
 ///
 /// let v: Value = json::from_str("{\"Rect\": {\"w\": 2, \"h\": 3}}").unwrap();
-/// assert_eq(
-///     json::from_value::<Shape>(v).unwrap(),
-///     Shape::Rect { w: 2, h: 3 },
-/// );
-/// assert(json::from_value::<u8>(Value::from(300)).is_err());
+/// assert_eq!(json::from_value::<Shape>(v).unwrap(), Shape::Rect { w: 2, h: 3 });
+/// assert!(json::from_value::<u8>(Value::from(300)).is_err());
 /// ```
 pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T> {
     T::deserialize(value)
@@ -2348,7 +2320,7 @@ impl<'de> VariantAccess<'de> for ValueVariantRef<'de> {
 /// };
 ///
 /// let v = Some(Vec::from([1, 2])).serialize(ValueSerializer).unwrap();
-/// assert_eq(v, Value::from(Vec::from([1, 2])));
+/// assert_eq!(v, Value::from(Vec::from([1, 2])));
 /// ```
 pub struct ValueSerializer;
 
@@ -2817,8 +2789,8 @@ impl<'a> crate::ops::Index<&'a str> for Value {
     /// use std::json::{self, Value};
     ///
     /// let v: Value = json::from_str("{\"a\": {\"b\": [10, 20]}}").unwrap();
-    /// assert_eq(v["a"]["b"][1].as_i64(), Some(20));
-    /// assert(v["missing"]["x"].is_null());
+    /// assert_eq!(v["a"]["b"][1].as_i64(), Some(20));
+    /// assert!(v["missing"]["x"].is_null());
     /// ```
     fn index(&self, key: &'a str) -> &Value {
         match self.get(key) {
@@ -2863,7 +2835,7 @@ impl<'a> crate::ops::IndexMut<&'a str> for Value {
     /// let mut v = Value::Null;
     /// v["a"]["b"] = Value::from(1);
     /// v["c"] = Value::from(true);
-    /// assert_eq(v.to_string(), "{\"a\":{\"b\":1},\"c\":true}");
+    /// assert_eq!(v.to_string(), "{\"a\":{\"b\":1},\"c\":true}");
     /// ```
     fn index_mut(&mut self, key: &'a str) -> &mut Value {
         if self.is_null() {
@@ -2878,7 +2850,7 @@ impl<'a> crate::ops::IndexMut<&'a str> for Value {
             }
             _ => {
                 let kind = self.kind();
-                panic(`cannot access key ${key:?} in JSON ${kind}`)
+                crate::panic!("cannot access key {:?} in JSON {}", key, kind)
             }
         }
     }
@@ -2896,11 +2868,11 @@ impl crate::ops::IndexMut<usize> for Value {
             Value::Array(a) => {
                 let n = a.len();
                 if i >= n {
-                    panic(`cannot access index ${i} of JSON array of length ${n}`);
+                    crate::panic!("cannot access index {} of JSON array of length {}", i, n);
                 }
                 &mut a[i]
             }
-            _ => panic(`cannot access index ${i} of JSON ${kind}`),
+            _ => crate::panic!("cannot access index {} of JSON {}", i, kind),
         }
     }
 }
@@ -2991,7 +2963,7 @@ impl Value {
     ///
     /// let mut v: Value = json::from_str("{\"a\": [1, 2]}").unwrap();
     /// *v.get_mut("a").unwrap().get_mut(1).unwrap() = Value::from("two");
-    /// assert_eq(v.to_string(), "{\"a\":[1,\"two\"]}");
+    /// assert_eq!(v.to_string(), "{\"a\":[1,\"two\"]}");
     /// ```
     pub fn get_mut<I: Index>(&mut self, index: I) -> Option<&mut Value> {
         index.index_into_mut(self)
@@ -3084,8 +3056,8 @@ impl Number {
     /// ```
     /// use std::json::Number;
     ///
-    /// assert_eq(Number::from_f64(0.5), Some(Number::Float(0.5)));
-    /// assert_eq(Number::from_f64(f64::NAN), None);
+    /// assert_eq!(Number::from_f64(0.5), Some(Number::Float(0.5)));
+    /// assert_eq!(Number::from_f64(f64::NAN), None);
     /// ```
     pub fn from_f64(x: f64) -> Option<Number> {
         if x.is_finite() {
@@ -3138,9 +3110,9 @@ impl Value {
     /// use std::json::{self, Value};
     ///
     /// let v: Value = json::from_str("{\"a/b\": [1, {\"c\": true}]}").unwrap();
-    /// assert_eq(v.pointer("/a~1b/1/c"), Some(&Value::Bool(true)));
-    /// assert(v.pointer("/a~1b/5").is_none());
-    /// assert(v.pointer("").is_some());
+    /// assert_eq!(v.pointer("/a~1b/1/c"), Some(&Value::Bool(true)));
+    /// assert!(v.pointer("/a~1b/5").is_none());
+    /// assert!(v.pointer("").is_some());
     /// ```
     pub fn pointer(&self, ptr: &str) -> Option<&Value> {
         if ptr.len() == 0 {

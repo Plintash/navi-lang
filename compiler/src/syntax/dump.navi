@@ -41,7 +41,7 @@ struct Dumper {
 
 // 'a ('_, 'static).
 fn lt(n: Ref<Name>) -> String {
-    `'${n.value}`.to_string()
+    format!("'{}", n.value)
 }
 
 // for<'a, 'b> and a space, if any.
@@ -50,7 +50,7 @@ fn binder(ls: &Vec<Ref<Name>>) -> String {
         return String::new();
     }
     let parts: Vec<String> = ls.iter().map(|l| lt(*l)).collect();
-    `for<${parts.join(",")}> `.to_string()
+    format!("for<{}> ", parts.join(","))
 }
 
 fn lifetimes(ls: &Vec<Ref<Name>>) -> String {
@@ -60,7 +60,7 @@ fn lifetimes(ls: &Vec<Ref<Name>>) -> String {
 
 fn label(n: Option<Ref<Name>>) -> String {
     match n {
-        Some(l) => ` '${l.value}`.to_string(),
+        Some(l) => format!(" '{}", l.value),
         None => String::new(),
     }
 }
@@ -105,9 +105,9 @@ impl Dumper {
             parts.push(dump_type(*t));
         }
         for bd in a.bindings.iter() {
-            parts.push(`${bd.name.value}=${dump_type(bd.ty)}`.to_string());
+            parts.push(format!("{}={}", bd.name.value, dump_type(bd.ty)));
         }
-        `<${parts.join(",")}>`.to_string()
+        format!("<{}>", parts.join(","))
     }
 
     fn bounds(&mut self, bs: &Vec<Ref<Bound>>) -> String {
@@ -120,7 +120,7 @@ impl Dumper {
                     path,
                 } => {
                     let q = if *maybe { "?" } else { "" };
-                    parts.push(`${binder(bd)}${q}${self.path(*path)}`.to_string());
+                    parts.push(format!("{}{}{}", binder(bd), q, self.path(*path)));
                 }
                 Bound::Lifetime(l) => parts.push(lt(*l)),
             }
@@ -156,7 +156,7 @@ impl Dumper {
             } => {
                 match lifetime {
                     Some(l) => {
-                        self.w(&`(&${lt(*l)} `.to_string());
+                        self.w(&format!("(&{} ", lt(*l)));
                         if *is_mut {
                             self.w("mut ");
                         }
@@ -213,11 +213,11 @@ impl Dumper {
             }
             TypeKind::Dyn { bounds, .. } => {
                 let s = self.bounds(bounds);
-                self.w(&`(dyn ${s})`.to_string());
+                self.w(&format!("(dyn {})", s));
             }
             TypeKind::Impl { bounds, .. } => {
                 let s = self.bounds(bounds);
-                self.w(&`(impl ${s})`.to_string());
+                self.w(&format!("(impl {})", s));
             }
             TypeKind::Never(_) => self.w("!"),
             TypeKind::Infer(_) => self.w("_"),
@@ -274,27 +274,6 @@ impl Dumper {
     pub fn expr(&mut self, x: Ref<Expr>) {
         match &x.kind {
             ExprKind::Lit { value, .. } => self.w(value.as_str()),
-            ExprKind::Template { parts, .. } => {
-                self.w("(template");
-                for p in parts.iter() {
-                    match p.x {
-                        None => {
-                            self.w(" ");
-                            self.w(util::quote(p.text.as_str()).as_str());
-                        }
-                        Some(e) => {
-                            self.w(" ${");
-                            self.expr(e);
-                            if p.spec.len() > 0 {
-                                self.w(":");
-                                self.w(p.spec.as_str());
-                            }
-                            self.w("}");
-                        }
-                    }
-                }
-                self.w(")");
-            }
             ExprKind::FormatArgs { args, .. } => {
                 self.w("(format_args");
                 for a in args.iter() {
@@ -342,7 +321,7 @@ impl Dumper {
                 type_args,
                 args,
             } => {
-                let mut tag = `.${name.value}`.to_string();
+                let mut tag = format!(".{}", name.value);
                 if let Some(ta) = type_args {
                     tag.push_str(self.generic_args(*ta).as_str());
                 }
@@ -356,14 +335,14 @@ impl Dumper {
                 }
                 self.w(")");
             }
-            ExprKind::Field { x, name } => self.list1(&`.${name.value}`.to_string(), *x),
+            ExprKind::Field { x, name } => self.list1(&format!(".{}", name.value), *x),
             ExprKind::Index { x, index, .. } => self.list2("index", *x, *index),
             ExprKind::Try { x, .. } => self.list1("?", *x),
             ExprKind::StructLit { path, fields, base } => {
                 let s = self.path(*path);
-                self.w(&`(struct ${s}`.to_string());
+                self.w(&format!("(struct {}", s));
                 for f in fields.iter() {
-                    self.w(&` ${f.name.value}:`.to_string());
+                    self.w(&format!(" {}:", f.name.value));
                     self.expr(f.value);
                 }
                 if let Some(b) = base {
@@ -441,7 +420,7 @@ impl Dumper {
                 self.w(")");
             }
             ExprKind::Loop { label: l, body, .. } => {
-                let t = `loop${label(*l)}`.to_string();
+                let t = format!("loop{}", label(*l));
                 self.list1(t.as_str(), *body);
             }
             ExprKind::While {
@@ -450,7 +429,7 @@ impl Dumper {
                 body,
                 ..
             } => {
-                let t = `while${label(*l)}`.to_string();
+                let t = format!("while{}", label(*l));
                 self.list2(t.as_str(), *cond, *body);
             }
             ExprKind::For {
@@ -460,7 +439,7 @@ impl Dumper {
                 body,
                 ..
             } => {
-                self.w(&`(for${label(*l)} `.to_string());
+                self.w(&format!("(for{} ", label(*l)));
                 self.pat(*pat);
                 self.w(" ");
                 self.expr(*iter);
@@ -472,12 +451,12 @@ impl Dumper {
                 label: l, value, ..
             } => match value {
                 Some(v) => {
-                    let t = `break${label(*l)}`.to_string();
+                    let t = format!("break{}", label(*l));
                     self.list1(t.as_str(), *v);
                 }
-                None => self.w(&`(break${label(*l)})`.to_string()),
+                None => self.w(&format!("(break{})", label(*l))),
             },
-            ExprKind::Continue { label: l, .. } => self.w(&`(continue${label(*l)})`.to_string()),
+            ExprKind::Continue { label: l, .. } => self.w(&format!("(continue{})", label(*l))),
             ExprKind::Return { value, .. } => match value {
                 Some(v) => self.list1("return", *v),
                 None => self.w("(return)"),
@@ -580,14 +559,14 @@ impl Dumper {
             } => {
                 let mut nm = name.value.clone();
                 if *is_mut {
-                    nm = `mut ${nm}`.to_string();
+                    nm = format!("mut {}", nm);
                 }
                 if *by_ref {
-                    nm = `ref ${nm}`.to_string();
+                    nm = format!("ref {}", nm);
                 }
                 match sub {
                     Some(s) => {
-                        self.w(&`(@ ${nm} `.to_string());
+                        self.w(&format!("(@ {} ", nm));
                         self.pat(*s);
                         self.w(")");
                     }
@@ -615,13 +594,13 @@ impl Dumper {
             }
             PatKind::Struct { path, fields, rest } => {
                 let s = self.path(*path);
-                self.w(&`(${s} {`.to_string());
+                self.w(&format!("({} {{", s));
                 let mut i = 0;
                 while i < fields.len() {
                     if i > 0 {
                         self.w(",");
                     }
-                    self.w(&` ${fields[i].name.value}:`.to_string());
+                    self.w(&format!(" {}:", fields[i].name.value));
                     self.pat(fields[i].pat);
                     i += 1;
                 }
@@ -658,7 +637,7 @@ impl Dumper {
             first = false;
             self.w(lt(lp.name).as_str());
             if lp.bounds.len() > 0 {
-                self.w(&`:${lifetimes(&lp.bounds)}`.to_string());
+                self.w(&format!(":{}", lifetimes(&lp.bounds)));
             }
         }
         let mut i = 0;
@@ -669,17 +648,17 @@ impl Dumper {
             }
             first = false;
             if let Some(t) = p.ty {
-                self.w(&`const ${p.name.value}:${dump_type(t)}`.to_string());
+                self.w(&format!("const {}:{}", p.name.value, dump_type(t)));
                 i += 1;
                 continue;
             }
             self.w(p.name.value.as_str());
             if p.bounds.len() > 0 {
                 let s = self.bounds(&p.bounds);
-                self.w(&`:${s}`.to_string());
+                self.w(&format!(":{}", s));
             }
             if let Some(d) = p.default {
-                self.w(&`=${dump_type(d)}`.to_string());
+                self.w(&format!("={}", dump_type(d)));
             }
             i += 1;
         }
@@ -695,10 +674,10 @@ impl Dumper {
                     self.w(binder(bd).as_str());
                     self.typ(*ty);
                     let s = self.bounds(bounds);
-                    self.w(&`:${s}`.to_string());
+                    self.w(&format!(":{}", s));
                 }
                 WherePredicate::Lifetime { name, bounds } => {
-                    self.w(&`${lt(*name)}:${lifetimes(bounds)}`.to_string());
+                    self.w(&format!("{}:{}", lt(*name), lifetimes(bounds)));
                 }
             }
         }
@@ -723,7 +702,7 @@ impl Dumper {
                 self.w("pub ");
             }
             if let Some(n) = f.name {
-                self.w(&`${n.value}:`.to_string());
+                self.w(&format!("{}:", n.value));
             }
             self.typ(f.ty);
             i += 1;
@@ -757,7 +736,7 @@ impl Dumper {
             self.w("}");
         }
         if let Some(a) = t.alias {
-            self.w(&` as ${a.value}`.to_string());
+            self.w(&format!(" as {}", a.value));
         }
     }
 
@@ -772,7 +751,7 @@ impl Dumper {
         match it {
             Item::Fn(f) => {
                 let a = if f.is_async { "async " } else { "" };
-                self.w(&`(${a}fn ${f.name.value}`.to_string());
+                self.w(&format!("({}fn {}", a, f.name.value));
                 self.generics(f.generics);
                 self.w(" (");
                 let mut sep = "";
@@ -780,7 +759,7 @@ impl Dumper {
                     if s.is_ref {
                         self.w("&");
                         if let Some(l) = s.lifetime {
-                            self.w(&`${lt(l)} `.to_string());
+                            self.w(&format!("{} ", lt(l)));
                         }
                     }
                     if s.is_mut {
@@ -813,16 +792,16 @@ impl Dumper {
             }
             Item::Struct(s) => {
                 let kw = if s.is_union { "union" } else { "struct" };
-                self.w(&`(${kw} ${s.name.value}`.to_string());
+                self.w(&format!("({} {}", kw, s.name.value));
                 self.generics(s.generics);
                 self.fields(&s.kind, &s.fields);
                 self.w(")");
             }
             Item::Enum(e) => {
-                self.w(&`(enum ${e.name.value}`.to_string());
+                self.w(&format!("(enum {}", e.name.value));
                 self.generics(e.generics);
                 for v in e.variants.iter() {
-                    self.w(&` (${v.name.value}`.to_string());
+                    self.w(&format!(" ({}", v.name.value));
                     self.fields(&v.kind, &v.fields);
                     if let Some(d) = v.discriminant {
                         self.w(" = ");
@@ -833,11 +812,11 @@ impl Dumper {
                 self.w(")");
             }
             Item::TypeAlias(t) => {
-                self.w(&`(type ${t.name.value}`.to_string());
+                self.w(&format!("(type {}", t.name.value));
                 self.generics(t.generics);
                 if t.bounds.len() > 0 {
                     let s = self.bounds(&t.bounds);
-                    self.w(&` : ${s}`.to_string());
+                    self.w(&format!(" : {}", s));
                 }
                 if let Some(x) = t.ty {
                     self.w(" = ");
@@ -846,7 +825,7 @@ impl Dumper {
                 self.w(")");
             }
             Item::Const(c) => {
-                self.w(&`(const ${c.name.value} `.to_string());
+                self.w(&format!("(const {} ", c.name.value));
                 self.typ(c.ty);
                 self.w(" ");
                 self.opt_expr(c.value);
@@ -854,7 +833,7 @@ impl Dumper {
             }
             Item::Static(s) => {
                 self.w(if s.is_mut { "(static mut " } else { "(static " });
-                self.w(&`${s.name.value} `.to_string());
+                self.w(&format!("{} ", s.name.value));
                 self.typ(s.ty);
                 self.w(" ");
                 self.opt_expr(s.value);
@@ -866,7 +845,7 @@ impl Dumper {
                 if let Some(tp) = im.trait_path {
                     let s = self.path(tp);
                     let neg = if im.negative { "!" } else { "" };
-                    self.w(&` ${neg}${s} for`.to_string());
+                    self.w(&format!(" {}{} for", neg, s));
                 }
                 self.w(" ");
                 self.typ(im.ty);
@@ -874,17 +853,17 @@ impl Dumper {
                 self.w(")");
             }
             Item::Trait(t) => {
-                self.w(&`(trait ${t.name.value}`.to_string());
+                self.w(&format!("(trait {}", t.name.value));
                 self.generics(t.generics);
                 if t.supers.len() > 0 {
                     let s = self.bounds(&t.supers);
-                    self.w(&` : ${s}`.to_string());
+                    self.w(&format!(" : {}", s));
                 }
                 self.items(&t.items);
                 self.w(")");
             }
             Item::Mod(m) => {
-                self.w(&`(mod ${m.name.value}`.to_string());
+                self.w(&format!("(mod {}", m.name.value));
                 self.items(&m.items);
                 self.w(")");
             }
@@ -894,12 +873,12 @@ impl Dumper {
                 self.w(")");
             }
             Item::Extern(e) => {
-                self.w(&`(extern ${e.abi}`.to_string());
+                self.w(&format!("(extern {}", e.abi));
                 self.items(&e.items);
                 self.w(")");
             }
             Item::MacroDef(m) => {
-                self.w(&`(macro_rules ${m.name.value})`.to_string());
+                self.w(&format!("(macro_rules {})", m.name.value));
             }
             Item::MacroCall(m) => {
                 self.w("(macro-item ");

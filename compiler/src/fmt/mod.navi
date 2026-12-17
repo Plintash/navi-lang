@@ -44,11 +44,10 @@ pub fn format_source(name: &str, src: String) -> Result<String, String> {
     let (sf2, errs2) = parser::parse_file(g);
     if errs2.len() > 0 {
         if crate::dflags::on("fmtdebug") {
-            eprintln(out.clone());
+            eprintln!("{}", out.clone());
         }
         return Err(
-            `${name}: internal error: the formatted text does not parse:\n${errs2.to_string()}`
-                .to_string(),
+            format!("{}: internal error: the formatted text does not parse:\n{}", name, errs2.to_string()),
         );
     }
     // And mean what the source does.
@@ -56,10 +55,12 @@ pub fn format_source(name: &str, src: String) -> Result<String, String> {
     let d2 = crate::syntax::dump::dump_file(sf2);
     if !verify::same_dump(d1.as_str(), d2.as_str()) {
         if crate::dflags::on("fmtdebug") {
-            eprintln(verify::canon(d1.as_str()));
-            eprintln(verify::canon(d2.as_str()));
+            eprintln!("{}", verify::canon(d1.as_str()));
+            eprintln!("{}", verify::canon(d2.as_str()));
         }
-        return Err(`${name}: internal error: formatting would change the program; the file is left as it is`.to_string());
+        return Err(
+            format!("{}: internal error: formatting would change the program; the file is left as it is", name),
+        );
     }
     Ok(out)
 }
@@ -96,7 +97,7 @@ pub fn fmt_command(a: &crate::cli::FmtArgs) -> i32 {
     for p in paths.iter() {
         let path = std::path::Path::new(p.as_str());
         if !path.exists() {
-            eprintln(`navi fmt: ${p}: no such file or directory`);
+            eprintln!("navi fmt: {}: no such file or directory", p);
             return 2;
         }
         if path.is_dir() {
@@ -135,7 +136,7 @@ pub fn fmt_command(a: &crate::cli::FmtArgs) -> i32 {
         let src = match fs::read_to_string(f.as_str()) {
             Ok(s) => s,
             Err(e) => {
-                eprintln(`navi fmt: ${f}: ${e}`);
+                eprintln!("navi fmt: {}: {}", f, e);
                 code = 1;
                 continue;
             }
@@ -147,7 +148,7 @@ pub fn fmt_command(a: &crate::cli::FmtArgs) -> i32 {
         let out = match format_source(f.as_str(), src.clone()) {
             Ok(o) => o,
             Err(e) => {
-                eprintln(e);
+                eprintln!("{}", e);
                 code = 1;
                 continue;
             }
@@ -156,13 +157,13 @@ pub fn fmt_command(a: &crate::cli::FmtArgs) -> i32 {
             continue;
         }
         if check {
-            println(`Diff in ${f}:`);
+            println!("Diff in {}:", f);
             print_diff(src.as_str(), out.as_str());
             code = 1;
             continue;
         }
         if let Err(e) = fs::write(f.as_str(), out.as_str()) {
-            eprintln(`navi fmt: ${f}: ${e}`);
+            eprintln!("navi fmt: {}: {}", f, e);
             code = 1;
         }
     }
@@ -187,24 +188,24 @@ fn read_stdin() -> Result<String, String> {
     });
     match r {
         Ok(s) => Ok(s),
-        Err(e) => Err(`${e}`.to_string()),
+        Err(e) => Err(format!("{}", e)),
     }
 }
 fn fmt_stdin() -> i32 {
     let src = match read_stdin() {
         Ok(s) => s,
         Err(e) => {
-            eprintln(`navi fmt: stdin: ${e}`);
+            eprintln!("navi fmt: stdin: {}", e);
             return 1;
         }
     };
     match format_source("<stdin>", src) {
         Ok(o) => {
-            print(o);
+            print!("{}", o);
             0
         }
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             1
         }
     }
@@ -341,7 +342,7 @@ fn collect_mods(items: &Vec<crate::syntax::ast::Item>, dir: &str, files: &mut Ve
                 collect_mods(&m.items, util::path_join(dir, name).as_str(), files);
                 continue;
             }
-            let a = util::path_join(dir, `${name}.navi`.to_string().as_str());
+            let a = util::path_join(dir, format!("{}.navi", name).as_str());
             let b = util::path_join(util::path_join(dir, name).as_str(), "mod.navi");
             if std::path::Path::new(a.as_str()).exists() {
                 collect(a.as_str(), false, files);
@@ -368,15 +369,15 @@ fn print_diff(a: &str, b: &str) {
     {
         tail += 1;
     }
-    println(`@@ line ${head + 1}`);
+    println!("@@ line {}", head + 1);
     let mut i = head;
     while i < x.len() - tail {
-        println(`-${x[i]}`);
+        println!("-{}", x[i]);
         i += 1;
     }
     let mut j = head;
     while j < y.len() - tail {
-        println(`+${y[j]}`);
+        println!("+{}", y[j]);
         j += 1;
     }
 }
@@ -406,34 +407,34 @@ mod tests {
             let p = to_slash(f.as_path());
             let src = read_text(f.as_path());
             let want = read_text(
-                root.join(`tests/fmt/${stem}.out`.to_string().as_str())
+                root.join(format!("tests/fmt/{}.out", stem).as_str())
                     .as_path(),
             );
             let r1 = match format_source(p.as_str(), src) {
                 Ok(o) => o,
                 Err(e) => {
-                    failures.push(`FAIL ${p} (pass 1): ${e}`.to_string());
+                    failures.push(format!("FAIL {} (pass 1): {}", p, e));
                     continue;
                 }
             };
             if r1 != want {
-                failures.push(`FAIL ${p} (mismatch)`.to_string());
+                failures.push(format!("FAIL {} (mismatch)", p));
                 continue;
             }
             let r2 = match format_source(p.as_str(), want.clone()) {
                 Ok(o) => o,
                 Err(e) => {
-                    failures.push(`FAIL ${p} (idempotence): ${e}`.to_string());
+                    failures.push(format!("FAIL {} (idempotence): {}", p, e));
                     continue;
                 }
             };
             if r2 != want {
-                failures.push(`FAIL ${p} (not idempotent)`.to_string());
+                failures.push(format!("FAIL {} (not idempotent)", p));
             }
         }
         check(
             failures.len() == 0,
-            `${failures.len()} fmt failures:\n${failures.join("\n")}`.to_string(),
+            format!("{} fmt failures:\n{}", failures.len(), failures.join("\n")),
         );
     }
 
@@ -460,12 +461,12 @@ mod tests {
                         unformatted.push(f.clone());
                     }
                 }
-                Err(e) => unformatted.push(`${f}: ${e}`.to_string()),
+                Err(e) => unformatted.push(format!("{}: {}", f, e)),
             }
         }
         check(
             unformatted.len() == 0,
-            `unformatted files:\n${unformatted.join("\n")}`.to_string(),
+            format!("unformatted files:\n{}", unformatted.join("\n")),
         );
     }
 }

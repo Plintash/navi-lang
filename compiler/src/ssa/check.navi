@@ -22,18 +22,18 @@ pub fn check(f: Mut<Func>) -> String {
         while i < b.values.len() {
             let v = b.values[i];
             if v.op == OP_INVALID {
-                errs.push_str(&`b${b.id}: removed value v${v.id}\n`.to_string());
+                errs.push_str(&format!("b{}: removed value v{}\n", b.id, v.id));
             }
             match v.block {
                 Some(vb) => {
                     if vb.id != b.id {
-                        errs.push_str(&`v${v.id} is in b${b.id} but says b${vb.id}\n`.to_string());
+                        errs.push_str(&format!("v{} is in b{} but says b{}\n", v.id, b.id, vb.id));
                     }
                 }
-                None => errs.push_str(&`v${v.id} has no block\n`.to_string()),
+                None => errs.push_str(&format!("v{} has no block\n", v.id)),
             }
             if f.values[v.id as usize].id != v.id {
-                errs.push_str(&`v${v.id} is not values[${v.id}]\n`.to_string());
+                errs.push_str(&format!("v{} is not values[{}]\n", v.id, v.id));
             }
             at[v.id as usize] = i as i32;
             for a in v.args.iter() {
@@ -59,7 +59,7 @@ pub fn check(f: Mut<Func>) -> String {
             }
             if k != m {
                 errs.push_str(
-                    &`edge b${b.id} -> b${s.id} is not among b${s.id}'s predecessors\n`.to_string(),
+                    &format!("edge b{} -> b{} is not among b{}'s predecessors\n", b.id, s.id, s.id),
                 );
             }
         }
@@ -69,31 +69,31 @@ pub fn check(f: Mut<Func>) -> String {
             _ => 0,
         };
         if b.succs.len() != want {
-            errs.push_str(&`b${b.id}: ${b.succs.len()} successors\n`.to_string());
+            errs.push_str(&format!("b{}: {} successors\n", b.id, b.succs.len()));
         }
         match b.kind {
             B_PLAIN => {
                 if b.control.is_some() {
-                    errs.push_str(&`b${b.id}: plain block with a control\n`.to_string());
+                    errs.push_str(&format!("b{}: plain block with a control\n", b.id));
                 }
             }
             B_IF => match b.control {
                 Some(c) => {
                     if c.ty != T_BOOL && c.ty != T_FLAGS {
                         errs.push_str(
-                            &`b${b.id}: if on v${c.id} of type ${ty_name(c.ty)}\n`.to_string(),
+                            &format!("b{}: if on v{} of type {}\n", b.id, c.id, ty_name(c.ty)),
                         );
                     }
                 }
-                None => errs.push_str(&`b${b.id}: if without a control\n`.to_string()),
+                None => errs.push_str(&format!("b{}: if without a control\n", b.id)),
             },
             _ => match b.control {
                 Some(c) => {
                     if c.ty != T_MEM {
-                        errs.push_str(&`b${b.id}: ends with v${c.id}, not memory\n`.to_string());
+                        errs.push_str(&format!("b{}: ends with v{}, not memory\n", b.id, c.id));
                     }
                 }
-                None => errs.push_str(&`b${b.id}: no memory at the end\n`.to_string()),
+                None => errs.push_str(&format!("b{}: no memory at the end\n", b.id)),
             },
         }
     }
@@ -109,7 +109,7 @@ pub fn check(f: Mut<Func>) -> String {
         }
         if uses[v.id as usize] != v.uses {
             errs.push_str(
-                &`v${v.id}: ${v.uses} uses recorded, ${uses[v.id as usize]} found\n`.to_string(),
+                &format!("v{}: {} uses recorded, {} found\n", v.id, v.uses, uses[v.id as usize]),
             );
         }
     }
@@ -121,14 +121,14 @@ pub fn check(f: Mut<Func>) -> String {
         let mut seen_other = false;
         for v in b.values.iter() {
             if v.op == OP_FWDREF {
-                errs.push_str(&`v${v.id}: forward reference left\n`.to_string());
+                errs.push_str(&format!("v{}: forward reference left\n", v.id));
             }
             if v.op == OP_PHI {
                 if seen_other {
-                    errs.push_str(&`v${v.id}: phi after other values\n`.to_string());
+                    errs.push_str(&format!("v{}: phi after other values\n", v.id));
                 }
                 if v.args.len() != b.preds.len() {
-                    errs.push_str(&`v${v.id}: phi with ${v.args.len()} args, b${b.id} has ${b.preds.len()} predecessors\n`.to_string());
+                    errs.push_str(&format!("v{}: phi with {} args, b{} has {} predecessors\n", v.id, v.args.len(), b.id, b.preds.len()));
                 }
             } else if !(v.op == OP_COPY && v.uses == 0) {
                 // Dead copies (trivial phis) go before code generation.
@@ -138,7 +138,7 @@ pub fn check(f: Mut<Func>) -> String {
             while i < v.args.len() {
                 let a = v.args[i];
                 if a.op == OP_INVALID {
-                    errs.push_str(&`v${v.id}: argument v${a.id} was removed\n`.to_string());
+                    errs.push_str(&format!("v{}: argument v{} was removed\n", v.id, a.id));
                     i += 1;
                     continue;
                 }
@@ -148,19 +148,19 @@ pub fn check(f: Mut<Func>) -> String {
                         let p = b.preds[i];
                         if d.order[p.id as usize] >= 0 && !d.dominates(ab.id, p.id) {
                             errs.push_str(
-                                &`v${v.id}: v${a.id} does not reach b${p.id}\n`.to_string(),
+                                &format!("v{}: v{} does not reach b{}\n", v.id, a.id, p.id),
                             );
                         }
                     }
                 } else if ab.id == b.id {
                     if at[a.id as usize] >= at[v.id as usize] {
                         errs.push_str(
-                            &`v${v.id}: v${a.id} is used before it is defined\n`.to_string(),
+                            &format!("v{}: v{} is used before it is defined\n", v.id, a.id),
                         );
                     }
                 } else if !d.dominates(ab.id, b.id) {
                     errs.push_str(
-                        &`v${v.id}: v${a.id} (b${ab.id}) does not dominate b${b.id}\n`.to_string(),
+                        &format!("v{}: v{} (b{}) does not dominate b{}\n", v.id, a.id, ab.id, b.id),
                     );
                 }
                 i += 1;
@@ -170,7 +170,7 @@ pub fn check(f: Mut<Func>) -> String {
         if let Some(c) = b.control {
             let cb = c.block.unwrap();
             if !d.dominates(cb.id, b.id) {
-                errs.push_str(&`b${b.id}: control v${c.id} does not dominate it\n`.to_string());
+                errs.push_str(&format!("b{}: control v{} does not dominate it\n", b.id, c.id));
             }
         }
     }
@@ -199,19 +199,17 @@ fn check_types(v: Mut<Value>, errs: &mut String) {
         || v.op == OP_RETURN;
     if takes_mem {
         if n == 0 || v.args[n - 1].ty != T_MEM {
-            errs.push_str(
-                &`v${v.id} (${op_name(v.op)}): last argument is not memory\n`.to_string(),
-            );
+            errs.push_str(&format!("v{} ({}): last argument is not memory\n", v.id, op_name(v.op)));
         }
     }
     let mut i = 0;
     while i < n {
         if v.args[i].ty == T_MEM && (!takes_mem || i != n - 1) && v.op != OP_PHI && v.op != OP_COPY
         {
-            errs.push_str(&`v${v.id} (${op_name(v.op)}): memory as argument ${i}\n`.to_string());
+            errs.push_str(&format!("v{} ({}): memory as argument {}\n", v.id, op_name(v.op), i));
         }
         if v.args[i].ty == T_TUPLE && v.op != OP_SELECT {
-            errs.push_str(&`v${v.id}: a tuple as argument ${i}\n`.to_string());
+            errs.push_str(&format!("v{}: a tuple as argument {}\n", v.id, i));
         }
         i += 1;
     }
@@ -236,10 +234,10 @@ fn check_types(v: Mut<Value>, errs: &mut String) {
             && v.op != OP_FNEG
             && n != 2
         {
-            errs.push_str(&`v${v.id} (${op_name(v.op)}): ${n} arguments\n`.to_string());
+            errs.push_str(&format!("v{} ({}): {} arguments\n", v.id, op_name(v.op), n));
         }
     } else if n as i64 != want {
-        errs.push_str(&`v${v.id} (${op_name(v.op)}): ${n} arguments, want ${want}\n`.to_string());
+        errs.push_str(&format!("v{} ({}): {} arguments, want {}\n", v.id, op_name(v.op), n, want));
     }
     // (A call returning words in registers is a tuple.)
     let mem_result = v.op == OP_STORE
@@ -256,7 +254,7 @@ fn check_types(v: Mut<Value>, errs: &mut String) {
         || v.op == OP_RETURN;
     if mem_result && v.ty != T_MEM {
         errs.push_str(
-            &`v${v.id} (${op_name(v.op)}): type ${ty_name(v.ty)}, want mem\n`.to_string(),
+            &format!("v{} ({}): type {}, want mem\n", v.id, op_name(v.op), ty_name(v.ty)),
         );
     }
     // A call's arguments are its descriptor's slots, then the memory.
@@ -265,12 +263,11 @@ fn check_types(v: Mut<Value>, errs: &mut String) {
             Aux::Call(d) => {
                 if v.args.len() != d.slots.len() + 1 {
                     errs.push_str(
-                        &`v${v.id} (${op_name(v.op)}): ${v.args.len()} arguments, ${d.slots.len()} slots and the memory\n`
-                            .to_string(),
+                        &format!("v{} ({}): {} arguments, {} slots and the memory\n", v.id, op_name(v.op), v.args.len(), d.slots.len()),
                     );
                 }
             }
-            _ => errs.push_str(&`v${v.id} (${op_name(v.op)}): no descriptor\n`.to_string()),
+            _ => errs.push_str(&format!("v{} ({}): no descriptor\n", v.id, op_name(v.op))),
         }
     }
     if (v.op == OP_CCALL
@@ -282,16 +279,16 @@ fn check_types(v: Mut<Value>, errs: &mut String) {
         && v.ty != T_TUPLE
     {
         errs.push_str(
-            &`v${v.id} (${op_name(v.op)}): type ${ty_name(v.ty)}, want tuple\n`.to_string(),
+            &format!("v{} ({}): type {}, want tuple\n", v.id, op_name(v.op), ty_name(v.ty)),
         );
     }
     if v.op == OP_SELECT && (n != 1 || v.args[0].ty != T_TUPLE) {
-        errs.push_str(&`v${v.id}: select of a non-tuple\n`.to_string());
+        errs.push_str(&format!("v{}: select of a non-tuple\n", v.id));
     }
     if v.op == OP_PHI || v.op == OP_COPY {
         for a in v.args.iter() {
             if a.ty != v.ty {
-                errs.push_str(&`v${v.id} (${op_name(v.op)} ${ty_name(v.ty)}): argument v${a.id} is ${ty_name(a.ty)}\n`.to_string());
+                errs.push_str(&format!("v{} ({} {}): argument v{} is {}\n", v.id, op_name(v.op), ty_name(v.ty), a.id, ty_name(a.ty)));
             }
         }
     }

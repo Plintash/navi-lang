@@ -162,7 +162,7 @@ impl Asm {
     fn add_sub_imm(&mut self, x64: bool, sub: bool, setf: bool, rd: R, rn: R, imm0: i64) {
         let mut imm = imm0;
         if imm < 0 || imm >= 1 << 24 || imm >= 4096 && imm & 0xfff != 0 {
-            panic(`arm64: immediate ${imm} out of range`);
+            panic!("arm64: immediate {} out of range", imm);
         }
         let sh = imm >= 4096;
         if sh {
@@ -392,7 +392,7 @@ impl Asm {
             self.emit(e::ldst_imm9(sz, simd, opc, off, e::UNSCALED, rn, rt));
         } else {
             if rn == X17 || (!simd && rt == X17) {
-                panic("arm64: X17 used with a large offset");
+                panic!("arm64: X17 used with a large offset");
             }
             self.addr_of(X17, rn, off);
             self.emit(e::ldst_uimm(sz, simd, opc, 0, X17, rt));
@@ -422,7 +422,7 @@ impl Asm {
             self.sub_imm(rd, rn, -off);
         } else {
             if rd == rn {
-                panic("arm64: AddrOf with rd == rn and a large offset");
+                panic!("arm64: AddrOf with rd == rn and a large offset");
             }
             self.mov_imm(rd, off);
             self.add_ext(rd, rn, rd);
@@ -848,7 +848,7 @@ impl Machine for Arm64 {
             }
         } else {
             if r(x) == X17 {
-                panic("arm64: add_imm of x17 out of range");
+                panic!("arm64: add_imm of x17 out of range");
             }
             self.a.mov_imm(X17, v);
             self.a.add(r(x), r(x), X17);

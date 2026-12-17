@@ -32,11 +32,11 @@ fn many(m: &std::cli::ArgMatches, id: &str) -> Option<Vec<String>> {
 fn run(args: &[&str]) -> String {
     let mut v = Vec::from(["tool"]);
     v.extend_from_slice(args);
-    let mut out = `$ ${args.join(" ")}\n`.to_string();
+    let mut out = format!("$ {}\n", args.join(" "));
     match cmd().try_get_matches_from(v) {
-        Ok(m) => out.push_str(`mode=${m.get_one::<String>("mode"):?} level=${m.get_one::<i64>("level"):?} json=${m.get_flag("json")} user=${m.get_one::<String>("user"):?} pass=${m.get_one::<String>("pass"):?} list=${many(&m, "list"):?} pair=${many(&m, "pair"):?} sub=${m.subcommand_name():?}\n`.to_string().as_str()),
+        Ok(m) => out.push_str(format!("mode={:?} level={:?} json={} user={:?} pass={:?} list={:?} pair={:?} sub={:?}\n", m.get_one::<String>("mode"), m.get_one::<i64>("level"), m.get_flag("json"), m.get_one::<String>("user"), m.get_one::<String>("pass"), many(&m, "list"), many(&m, "pair"), m.subcommand_name()).as_str()),
         Err(e) => {
-            out.push_str(`exit ${e.exit_code()} ---\n`.to_string().as_str());
+            out.push_str(format!("exit {} ---\n", e.exit_code()).as_str());
             out.push_str(e.render().as_str());
             out.push_str("---\n");
         }
@@ -46,78 +46,39 @@ fn run(args: &[&str]) -> String {
 
 #[test]
 fn parsed_matches() {
-    assert_eq(
-        run(&["--mode", "fast", "-l", "3", "--list", "a,b", "--list", "c", "--pair", "k", "v", "run"]).as_str(),
-        "$ --mode fast -l 3 --list a,b --list c --pair k v run\nmode=Some(\"fast\") level=Some(3) json=false user=None pass=None list=Some([\"a\", \"b\", \"c\"]) pair=Some([\"k\", \"v\"]) sub=Some(\"run\")\n",
-    );
+    assert_eq!(run(&["--mode", "fast", "-l", "3", "--list", "a,b", "--list", "c", "--pair", "k", "v", "run"]).as_str(), "$ --mode fast -l 3 --list a,b --list c --pair k v run\nmode=Some(\"fast\") level=Some(3) json=false user=None pass=None list=Some([\"a\", \"b\", \"c\"]) pair=Some([\"k\", \"v\"]) sub=Some(\"run\")\n");
 }
 
 #[test]
 fn invalid_values() {
-    assert_eq(
-        run(&["--mode", "fats", "run"]).as_str(),
-        "$ --mode fats run\nexit 2 ---\nerror: invalid value 'fats' for '--mode <mode>'\n  [possible values: fast, slow]\n\n  tip: a similar value exists: 'fast'\n\nFor more information, try '--help'.\n---\n",
-    );
-    assert_eq(
-        run(&["--level", "0", "run"]).as_str(),
-        "$ --level 0 run\nexit 2 ---\nerror: invalid value '0' for '--level <level>': 0 is not in 1..=9\n\nFor more information, try '--help'.\n---\n",
-    );
-    assert_eq(
-        run(&["--level", "x", "run"]).as_str(),
-        "$ --level x run\nexit 2 ---\nerror: invalid value 'x' for '--level <level>': invalid digit found in string\n\nFor more information, try '--help'.\n---\n",
-    );
+    assert_eq!(run(&["--mode", "fats", "run"]).as_str(), "$ --mode fats run\nexit 2 ---\nerror: invalid value 'fats' for '--mode <mode>'\n  [possible values: fast, slow]\n\n  tip: a similar value exists: 'fast'\n\nFor more information, try '--help'.\n---\n");
+    assert_eq!(run(&["--level", "0", "run"]).as_str(), "$ --level 0 run\nexit 2 ---\nerror: invalid value '0' for '--level <level>': 0 is not in 1..=9\n\nFor more information, try '--help'.\n---\n");
+    assert_eq!(run(&["--level", "x", "run"]).as_str(), "$ --level x run\nexit 2 ---\nerror: invalid value 'x' for '--level <level>': invalid digit found in string\n\nFor more information, try '--help'.\n---\n");
 }
 
 #[test]
 fn conflicts_and_requirements() {
-    assert_eq(
-        run(&["--json", "--yaml", "run"]).as_str(),
-        "$ --json --yaml run\nexit 2 ---\nerror: the argument '--json' cannot be used with '--yaml'\n\nUsage: tool --json <COMMAND>\n\nFor more information, try '--help'.\n---\n",
-    );
-    assert_eq(
-        run(&["--user", "u", "run"]).as_str(),
-        "$ --user u run\nexit 2 ---\nerror: the following required arguments were not provided:\n  --pass <pass>\n\nUsage: tool --pass <pass> --user <user> <COMMAND>\n\nFor more information, try '--help'.\n---\n",
-    );
+    assert_eq!(run(&["--json", "--yaml", "run"]).as_str(), "$ --json --yaml run\nexit 2 ---\nerror: the argument '--json' cannot be used with '--yaml'\n\nUsage: tool --json <COMMAND>\n\nFor more information, try '--help'.\n---\n");
+    assert_eq!(run(&["--user", "u", "run"]).as_str(), "$ --user u run\nexit 2 ---\nerror: the following required arguments were not provided:\n  --pass <pass>\n\nUsage: tool --pass <pass> --user <user> <COMMAND>\n\nFor more information, try '--help'.\n---\n");
 }
 
 #[test]
 fn missing_subcommand() {
-    assert_eq(
-        run(&["--mode", "slow"]).as_str(),
-        "$ --mode slow\nexit 2 ---\nerror: 'tool' requires a subcommand but one was not provided\n  [subcommands: run, stop, help]\n\nUsage: tool [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n---\n",
-    );
+    assert_eq!(run(&["--mode", "slow"]).as_str(), "$ --mode slow\nexit 2 ---\nerror: 'tool' requires a subcommand but one was not provided\n  [subcommands: run, stop, help]\n\nUsage: tool [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n---\n");
 }
 
 #[test]
 fn help() {
-    assert_eq(
-        run(&["--help"]).as_str(),
-        "$ --help\nexit 0 ---\nA tool\n\nUsage: tool [OPTIONS] <COMMAND>\n\nCommands:\n  run   Runs\n  stop  Stops\n  help  Print this message or the help of the given subcommand(s)\n\nOptions:\n      --mode <mode>    Mode [possible values: fast, slow]\n  -l, --level <level>  Level\n      --json           \n      --yaml           \n      --user <user>    \n      --pass <pass>    [env: TOOL_PASS_XYZ=]\n      --list <list>    \n      --pair <K> <V>   \n  -h, --help           Print help\n---\n",
-    );
-    assert_eq(
-        run(&["help", "run"]).as_str(),
-        "$ help run\nexit 0 ---\nRuns\n\nUsage: tool run [OPTIONS]\n\nOptions:\n      --n <n>  \n  -h, --help   Print help\n---\n",
-    );
-    assert_eq(
-        run(&["help"]).as_str(),
-        "$ help\nexit 0 ---\nA tool\n\nUsage: tool [OPTIONS] <COMMAND>\n\nCommands:\n  run   Runs\n  stop  Stops\n  help  Print this message or the help of the given subcommand(s)\n\nOptions:\n      --mode <mode>    Mode [possible values: fast, slow]\n  -l, --level <level>  Level\n      --json           \n      --yaml           \n      --user <user>    \n      --pass <pass>    [env: TOOL_PASS_XYZ=]\n      --list <list>    \n      --pair <K> <V>   \n  -h, --help           Print help\n---\n",
-    );
+    assert_eq!(run(&["--help"]).as_str(), "$ --help\nexit 0 ---\nA tool\n\nUsage: tool [OPTIONS] <COMMAND>\n\nCommands:\n  run   Runs\n  stop  Stops\n  help  Print this message or the help of the given subcommand(s)\n\nOptions:\n      --mode <mode>    Mode [possible values: fast, slow]\n  -l, --level <level>  Level\n      --json           \n      --yaml           \n      --user <user>    \n      --pass <pass>    [env: TOOL_PASS_XYZ=]\n      --list <list>    \n      --pair <K> <V>   \n  -h, --help           Print help\n---\n");
+    assert_eq!(run(&["help", "run"]).as_str(), "$ help run\nexit 0 ---\nRuns\n\nUsage: tool run [OPTIONS]\n\nOptions:\n      --n <n>  \n  -h, --help   Print help\n---\n");
+    assert_eq!(run(&["help"]).as_str(), "$ help\nexit 0 ---\nA tool\n\nUsage: tool [OPTIONS] <COMMAND>\n\nCommands:\n  run   Runs\n  stop  Stops\n  help  Print this message or the help of the given subcommand(s)\n\nOptions:\n      --mode <mode>    Mode [possible values: fast, slow]\n  -l, --level <level>  Level\n      --json           \n      --yaml           \n      --user <user>    \n      --pass <pass>    [env: TOOL_PASS_XYZ=]\n      --list <list>    \n      --pair <K> <V>   \n  -h, --help           Print help\n---\n");
 }
 
 #[test]
 fn unknown_subcommand_and_arguments() {
-    assert_eq(
-        run(&["rnu"]).as_str(),
-        "$ rnu\nexit 2 ---\nerror: unrecognized subcommand 'rnu'\n\nUsage: tool [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n---\n",
-    );
-    assert_eq(
-        run(&["run", "--n", "-5"]).as_str(),
-        "$ run --n -5\nexit 2 ---\nerror: unexpected argument '-5' found\n\nUsage: tool run [OPTIONS]\n\nFor more information, try '--help'.\n---\n",
-    );
-    assert_eq(
-        run(&["--pair", "k"]).as_str(),
-        "$ --pair k\nexit 2 ---\nerror: 2 values required for '--pair <K> <V>' but 1 was provided\n\nUsage: tool [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n---\n",
-    );
+    assert_eq!(run(&["rnu"]).as_str(), "$ rnu\nexit 2 ---\nerror: unrecognized subcommand 'rnu'\n\nUsage: tool [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n---\n");
+    assert_eq!(run(&["run", "--n", "-5"]).as_str(), "$ run --n -5\nexit 2 ---\nerror: unexpected argument '-5' found\n\nUsage: tool run [OPTIONS]\n\nFor more information, try '--help'.\n---\n");
+    assert_eq!(run(&["--pair", "k"]).as_str(), "$ --pair k\nexit 2 ---\nerror: 2 values required for '--pair <K> <V>' but 1 was provided\n\nUsage: tool [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n---\n");
 }
 
 // A type of the program's own, parsed with its FromStr while the command
@@ -150,38 +111,26 @@ fn typed() -> Command {
 #[test]
 fn typed_values() {
     let m = typed().get_matches_from(["paint", "--color", "#ff8000", "-n", "300"]);
-    assert_eq(m.get_one::<Rgb>("color"), Some(Rgb(255, 128, 0)));
-    assert_eq(m.get_one::<u16>("n"), Some(300u16));
-    assert(m.try_get_one::<u8>("n").is_err());
+    assert_eq!(m.get_one::<Rgb>("color"), Some(Rgb(255, 128, 0)));
+    assert_eq!(m.get_one::<u16>("n"), Some(300u16));
+    assert!(m.try_get_one::<u8>("n").is_err());
     let e = typed().try_get_matches_from(["paint", "--color", "red"]).unwrap_err();
-    assert_eq(e.kind(), ErrorKind::InvalidValue);
-    assert_eq(
-        e.render(),
-        "error: invalid value 'red' for '--color <color>': not a #rrggbb color\n\nFor more information, try '--help'.\n",
-    );
+    assert_eq!(e.kind(), ErrorKind::InvalidValue);
+    assert_eq!(e.render(), "error: invalid value 'red' for '--color <color>': not a #rrggbb color\n\nFor more information, try '--help'.\n");
     let e = typed().try_get_matches_from(["paint", "-n", "70000"]).unwrap_err();
-    assert_eq(
-        e.render(),
-        "error: invalid value '70000' for '-n <n>': 70000 is not in 0..=65535\n\nFor more information, try '--help'.\n",
-    );
+    assert_eq!(e.render(), "error: invalid value '70000' for '-n <n>': 70000 is not in 0..=65535\n\nFor more information, try '--help'.\n");
     let e = typed().try_get_matches_from(["paint", "-n=-1"]).unwrap_err();
-    assert_eq(
-        e.render(),
-        "error: invalid value '-1' for '-n <n>': -1 is not in 0..=65535\n\nFor more information, try '--help'.\n",
-    );
+    assert_eq!(e.render(), "error: invalid value '-1' for '-n <n>': -1 is not in 0..=65535\n\nFor more information, try '--help'.\n");
     // (A value from the environment is checked too.)
     unsafe {
         std::env::set_var("PAINT_W_XYZ", "wide");
     }
     let e = typed().try_get_matches_from(["paint"]).unwrap_err();
-    assert_eq(
-        e.render(),
-        "error: invalid value 'wide' for '--w <w>': invalid digit found in string\n\nFor more information, try '--help'.\n",
-    );
+    assert_eq!(e.render(), "error: invalid value 'wide' for '--w <w>': invalid digit found in string\n\nFor more information, try '--help'.\n");
     unsafe {
         std::env::set_var("PAINT_W_XYZ", "12");
     }
-    assert_eq(typed().get_matches_from(["paint"]).get_one::<u8>("w"), Some(12u8));
+    assert_eq!(typed().get_matches_from(["paint"]).get_one::<u8>("w"), Some(12u8));
     unsafe {
         std::env::remove_var("PAINT_W_XYZ");
     }
@@ -194,16 +143,16 @@ fn typed_values() {
 fn consuming_builders_and_copy_types() {
     let act = ArgAction::SetTrue;
     let act2 = act;
-    assert_eq(act, act2);
+    assert_eq!(act, act2);
     let vr = ValueRange::from(1..=3);
     let vr2 = vr;
-    assert_eq(vr, vr2);
+    assert_eq!(vr, vr2);
     let vs = ValueSource::CommandLine;
     let vs2 = vs;
-    assert_eq(vs, vs2);
+    assert_eq!(vs, vs2);
     let ek = ErrorKind::InvalidValue;
     let ek2 = ek;
-    assert_eq(ek, ek2);
+    assert_eq!(ek, ek2);
 
     let base = Arg::new("x").long("x");
     let c = Command::new("p").arg(&base);
@@ -215,9 +164,9 @@ fn consuming_builders_and_copy_types() {
     let c = c.subcommand(&sub).subcommands([Command::new("t")]);
     let _sub2 = sub.about("Changed");
     let h = c.render_help();
-    assert_msg(h.contains("  s     Sub\n") && h.contains("  t") && h.contains("--w <w>"), h.clone());
-    assert(c.try_get_matches_from(["p", "--ex", "1"]).is_err());
+    assert!(h.contains("  s     Sub\n") && h.contains("  t") && h.contains("--w <w>"), "{}", h.clone());
+    assert!(c.try_get_matches_from(["p", "--ex", "1"]).is_err());
     let m = c.get_matches_from(["p", "--x", "1", "--z", "2", "t"]);
-    assert_eq(m.get_one::<String>("z"), Some("2".to_string()));
-    assert_eq(m.subcommand_name(), Some("t"));
+    assert_eq!(m.get_one::<String>("z"), Some("2".to_string()));
+    assert_eq!(m.subcommand_name(), Some("t"));
 }

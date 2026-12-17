@@ -164,7 +164,7 @@ impl<T> Vec<T> {
     pub fn insert(&mut self, index: usize, element: T) {
         if index > self.len {
             crate::panicking::panic_at(
-                &`insertion index (is ${index}) should be <= len (is ${self.len})`,
+                &crate::format_args!("insertion index (is {}) should be <= len (is {})", index, self.len),
                 crate::panic::Location::caller(),
             );
         }
@@ -184,7 +184,7 @@ impl<T> Vec<T> {
     pub fn remove(&mut self, index: usize) -> T {
         if index >= self.len {
             crate::panicking::panic_at(
-                &`removal index (is ${index}) should be < len (is ${self.len})`,
+                &crate::format_args!("removal index (is {}) should be < len (is {})", index, self.len),
                 crate::panic::Location::caller(),
             );
         }
@@ -202,7 +202,7 @@ impl<T> Vec<T> {
     pub fn swap_remove(&mut self, index: usize) -> T {
         if index >= self.len {
             crate::panicking::panic_at(
-                &`swap_remove index (is ${index}) should be < len (is ${self.len})`,
+                &crate::format_args!("swap_remove index (is {}) should be < len (is {})", index, self.len),
                 crate::panic::Location::caller(),
             );
         }
@@ -335,7 +335,7 @@ impl<T> Vec<T> {
     #[track_caller]
     pub fn split_off(&mut self, at: usize) -> Vec<T> {
         if at > self.len {
-            panic(`\`at\` split index (is ${at}) should be <= len (is ${self.len})`);
+            crate::panic!("`at` split index (is {}) should be <= len (is {})", at, self.len);
         }
         let mut other = Vec::with_capacity(self.len - at);
         unsafe { ptr::copy(self.ptr.add(at), other.ptr, self.len - at) };
@@ -535,11 +535,14 @@ pub(crate) fn bounds<R: crate::ops::RangeBounds<usize>>(range: &R, len: usize) -
         crate::ops::Bound::Unbounded => len,
     };
     if start > end {
-        crate::panicking::panic_at(&`slice index starts at ${start} but ends at ${end}`, loc);
+        crate::panicking::panic_at(
+            &crate::format_args!("slice index starts at {} but ends at {}", start, end),
+            loc,
+        );
     }
     if end > len {
         crate::panicking::panic_at(
-            &`range end index ${end} out of range for slice of length ${len}`,
+            &crate::format_args!("range end index {} out of range for slice of length {}", end, len),
             loc,
         );
     }

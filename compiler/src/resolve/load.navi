@@ -80,7 +80,7 @@ impl Resolver {
                 self.errorf(
                     None,
                     0,
-                    `crate ${c.name}: open ${p}: no such file or directory`.to_string(),
+                    format!("crate {}: open {}: no such file or directory", c.name, p),
                 );
                 return;
             }
@@ -131,7 +131,7 @@ impl Resolver {
                         self.errorf(
                             None,
                             0,
-                            `crate ${c.name}: open ${p}: no such file or directory`.to_string(),
+                            format!("crate {}: open {}: no such file or directory", c.name, p),
                         );
                         continue;
                     }
@@ -151,7 +151,7 @@ impl Resolver {
             while i < parsed.len() {
                 let (sf, errs, end) = parsed[i];
                 if end > bases[i] + id_bound(srcs[i].src.len()) {
-                    panic("parse: more nodes than ids reserved for the file");
+                    panic!("parse: more nodes than ids reserved for the file");
                 }
                 for d in errs.diags.iter() {
                     self.errorf(Some(sf.file), d.pos, d.msg.clone());
@@ -445,7 +445,7 @@ impl Resolver {
                             self.errorf(
                                 Some(file),
                                 md.name.pos,
-                                `file not found for module ${md.name.value}: ${p}`.to_string(),
+                                format!("file not found for module {}: {}", md.name.value, p),
                             );
                             return;
                         }
@@ -459,9 +459,9 @@ impl Resolver {
                         let (p, candidates) = mod_file(c, m.dir.as_str(), md.name.value.as_str());
                         if p.len() == 0 {
                             if candidates.len() == 2 && file_exists(c, candidates[0].as_str()) {
-                                self.errorf(Some(file), md.name.pos, `module ${md.name.value} is defined in both ${candidates[0]} and ${candidates[1]}`.to_string());
+                                self.errorf(Some(file), md.name.pos, format!("module {} is defined in both {} and {}", md.name.value, candidates[0], candidates[1]));
                             } else {
-                                self.errorf(Some(file), md.name.pos, `file not found for module ${md.name.value} (looked for ${candidates[0]} and ${candidates[1]})`.to_string());
+                                self.errorf(Some(file), md.name.pos, format!("file not found for module {} (looked for {} and {})", md.name.value, candidates[0], candidates[1]));
                             }
                             return;
                         }
@@ -539,7 +539,7 @@ impl Resolver {
         if m.krate.preloaded {
             let w = crate::derive::what(it, names);
             if w.len() == 0
-                || self.collect_stored(m, `${file.name}[${w}@${it.pos()}]`.to_string().as_str())
+                || self.collect_stored(m, format!("{}[{}@{}]", file.name, w, it.pos()).as_str())
             {
                 return String::new();
             }
@@ -556,7 +556,7 @@ impl Resolver {
             return String::new();
         }
         let src = code.text().to_string();
-        let name = `${file.name}[${what}@${it.pos()}]`.to_string();
+        let name = format!("{}[{}@{}]", file.name, what, it.pos());
         if expand::RECORD {
             expand::EXPANDED.push((m.krate.name.clone(), what.clone(), src.clone()));
         }
@@ -575,7 +575,7 @@ impl Resolver {
             self.errorf(
                 Some(sf.file),
                 d.pos,
-                `internal error in derived code: ${d.msg}`.to_string(),
+                format!("internal error in derived code: {}", d.msg),
             );
         }
         self.keep_generated(m, name.as_str(), sf);
@@ -589,7 +589,7 @@ impl Resolver {
     // The path in its crate of a file named name (as the crate's sources
     // and export data key it).
     fn crate_path(c: Mut<Crate>, name: &str) -> String {
-        let prefix = `${c.dir}/`.to_string();
+        let prefix = format!("{}/", c.dir);
         if name.starts_with(prefix.as_str()) {
             name[prefix.len()..].to_string()
         } else {
@@ -680,7 +680,7 @@ impl Resolver {
                 ),
                 Item::MacroCall(_) => continue,
                 _ => {
-                    self.errorf(Some(file), it.pos(), `only functions, constants and types are allowed in ${def_kind_name(parent.kind)} blocks`.to_string());
+                    self.errorf(Some(file), it.pos(), format!("only functions, constants and types are allowed in {} blocks", def_kind_name(parent.kind)));
                     continue;
                 }
             };
@@ -729,7 +729,7 @@ impl Resolver {
             self.errorf(
                 Some(file),
                 name.pos,
-                `the name ${name.value} is defined multiple times in ${m.path()}`.to_string(),
+                format!("the name {} is defined multiple times in {}", name.value, m.path()),
             );
             return;
         }
@@ -900,7 +900,7 @@ pub fn module_paths(file: &str, src: &str, root: bool, decls: bool) -> Vec<Strin
             let name = toks[i + 1].text;
             out.push(util::path_join(
                 d.as_str(),
-                `${name}.navi`.to_string().as_str(),
+                format!("{}.navi", name).as_str(),
             ));
             out.push(util::path_join(
                 util::path_join(d.as_str(), name).as_str(),
@@ -972,7 +972,7 @@ fn mod_path_attr(
         // crate's export data and symbols do not depend on where.)
         let in_pkg = util::path_join(c.fs_root.as_str(), "build.navi");
         return Some(match crate::buildscript::out_dir(in_pkg.as_str()) {
-            Some(_) => Ok(util::path_clean(`$OUT_DIR/${rest}`.to_string().as_str())),
+            Some(_) => Ok(util::path_clean(format!("$OUT_DIR/{}", rest).as_str())),
             None => Err("#[path = \"$OUT_DIR/...\"]: the package has no build script (build.navi) to make $OUT_DIR".to_string()),
         });
     }
@@ -982,7 +982,7 @@ fn mod_path_attr(
 // mod_file returns the file holding module name declared in a module whose
 // child directory is dir, or "" and the candidates if none or both exist.
 fn mod_file(c: Mut<Crate>, dir: &str, name: &str) -> (String, Vec<String>) {
-    let a = util::path_join(dir, `${name}.navi`.to_string().as_str());
+    let a = util::path_join(dir, format!("{}.navi", name).as_str());
     let b = util::path_join(util::path_join(dir, name).as_str(), "mod.navi");
     let ea = file_exists(c, a.as_str());
     let eb = file_exists(c, b.as_str());
@@ -1133,7 +1133,7 @@ impl Resolver {
                         self.errorf(
                             Some(file),
                             a.hash,
-                            `unknown #[link] option ${t[i].text}`.to_string(),
+                            format!("unknown #[link] option {}", t[i].text),
                         );
                         return String::new();
                     }
@@ -1144,7 +1144,7 @@ impl Resolver {
                 }
             }
             if module.len() > 0 {
-                return `wasm:${module}`.to_string();
+                return format!("wasm:{}", module);
             }
             if name.len() == 0 {
                 self.errorf(Some(file), a.hash, "#[link] needs a name".to_string());
@@ -1163,15 +1163,14 @@ impl Resolver {
                 self.errorf(
                     Some(file),
                     a.hash,
-                    `unknown #[link] kind ${util::quote(kind.as_str())} (dylib or framework)`
-                        .to_string(),
+                    format!("unknown #[link] kind {} (dylib or framework)", util::quote(kind.as_str())),
                 );
                 return String::new();
             }
             if name == "c" && kind == "dylib" {
                 return String::new();
             }
-            return `${kind}:${name}`.to_string();
+            return format!("{}:{}", kind, name);
         }
         String::new()
     }

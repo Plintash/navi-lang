@@ -36,8 +36,8 @@ use crate::{
 ///     fs::create_dir(&dir)?;
 ///     fs::write(dir.join("a.txt"), "hello")?;
 ///     symlink("a.txt", dir.join("b.txt"))?;
-///     assert_eq(fs::read_to_string(dir.join("b.txt"))?, "hello");
-///     assert_eq(fs::read_link(dir.join("b.txt"))?.to_str(), Some("a.txt"));
+///     assert_eq!(fs::read_to_string(dir.join("b.txt"))?, "hello");
+///     assert_eq!(fs::read_link(dir.join("b.txt"))?.to_str(), Some("a.txt"));
 ///     fs::remove_dir_all(&dir)?;
 ///     Ok(())
 /// }
@@ -65,7 +65,7 @@ pub fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> io::Resu
 ///     fs::write(&path, "x")?;
 ///     fs::set_permissions(&path, Permissions::from_mode(0o640))?;
 ///     let permissions = fs::metadata(&path)?.permissions();
-///     assert_eq(permissions.mode(), 0o640);
+///     assert_eq!(permissions.mode(), 0o640);
 ///     fs::remove_file(&path)?;
 ///     Ok(())
 /// }
@@ -93,7 +93,7 @@ pub trait PermissionsExt {
     ///     drop(f);
     ///     let permissions = metadata.permissions();
     ///     // The owner may read and write the file it created.
-    ///     assert_eq(permissions.mode() & 0o600, 0o600);
+    ///     assert_eq!(permissions.mode() & 0o600, 0o600);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -114,9 +114,9 @@ pub trait PermissionsExt {
     ///     fs::write(&path, "x")?;
     ///     let mut permissions = fs::metadata(&path)?.permissions();
     ///     permissions.set_mode(0o644);
-    ///     assert_eq(permissions.mode(), 0o644);
+    ///     assert_eq!(permissions.mode(), 0o644);
     ///     fs::set_permissions(&path, permissions)?;
-    ///     assert_eq(fs::metadata(&path)?.permissions().mode(), 0o644);
+    ///     assert_eq!(fs::metadata(&path)?.permissions().mode(), 0o644);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -132,9 +132,9 @@ pub trait PermissionsExt {
     ///
     /// // Read/write for owner and read for others.
     /// let permissions = Permissions::from_mode(0o644);
-    /// assert_eq(permissions.mode(), 0o644);
-    /// assert(!permissions.readonly());
-    /// assert(Permissions::from_mode(0o444).readonly());
+    /// assert_eq!(permissions.mode(), 0o644);
+    /// assert!(!permissions.readonly());
+    /// assert!(Permissions::from_mode(0o444).readonly());
     /// ```
     fn from_mode(mode: u32) -> Self;
 }
@@ -172,7 +172,7 @@ impl PermissionsExt for Permissions {
 ///         .mode(0o600)
 ///         .open(&path)?;
 ///     drop(file);
-///     assert_eq(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+///     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
 ///     fs::remove_file(&path)?;
 ///     Ok(())
 /// }
@@ -201,7 +201,7 @@ pub trait OpenOptionsExt {
     ///     options.mode(0o600); // only the owner can read and write
     ///     let file = options.write(true).create(true).open(&path)?;
     ///     drop(file);
-    ///     assert_eq(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+    ///     assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -230,7 +230,7 @@ impl OpenOptionsExt for OpenOptions {
 ///     let dir = std::env::temp_dir().join("navi-doc-unix-dir-builder-ext");
 ///     let _ = fs::remove_dir_all(&dir);
 ///     DirBuilder::new().mode(0o700).create(&dir)?;
-///     assert_eq(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+///     assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
 ///     fs::remove_dir(&dir)?;
 ///     Ok(())
 /// }
@@ -256,10 +256,7 @@ pub trait DirBuilderExt {
     ///     let mut builder = DirBuilder::new();
     ///     builder.mode(0o755).recursive(true);
     ///     builder.create(dir.join("a/b"))?;
-    ///     assert_eq(
-    ///         fs::metadata(dir.join("a"))?.permissions().mode() & 0o700,
-    ///         0o700,
-    ///     );
+    ///     assert_eq!(fs::metadata(dir.join("a"))?.permissions().mode() & 0o700, 0o700);
     ///     fs::remove_dir_all(&dir)?;
     ///     Ok(())
     /// }
@@ -288,9 +285,9 @@ impl DirBuilderExt for DirBuilder {
 ///     let path = std::env::temp_dir().join("navi-doc-unix-metadata-ext.txt");
 ///     fs::write(&path, "hello")?;
 ///     let meta = fs::metadata(&path)?;
-///     assert_eq(meta.size(), 5);
-///     assert_eq(meta.nlink(), 1);
-///     assert_eq(meta.mode() & 0o170000, 0o100000); // a regular file
+///     assert_eq!(meta.size(), 5);
+///     assert_eq!(meta.nlink(), 1);
+///     assert_eq!(meta.mode() & 0o170000, 0o100000); // a regular file
 ///     fs::remove_file(&path)?;
 ///     Ok(())
 /// }
@@ -308,7 +305,7 @@ pub trait MetadataExt {
     ///     let path = dir.join("navi-doc-unix-metadata-dev.txt");
     ///     fs::write(&path, "x")?;
     ///     // A file is on the same device as its directory (unless one is mounted there).
-    ///     assert_eq(fs::metadata(&path)?.dev(), fs::metadata(&dir)?.dev());
+    ///     assert_eq!(fs::metadata(&path)?.dev(), fs::metadata(&dir)?.dev());
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -329,14 +326,8 @@ pub trait MetadataExt {
     ///     fs::write(dir.join("b"), "x")?;
     ///     fs::hard_link(dir.join("a"), dir.join("c"))?;
     ///     // Hard links share the inode; other files do not.
-    ///     assert_eq(
-    ///         fs::metadata(dir.join("a"))?.ino(),
-    ///         fs::metadata(dir.join("c"))?.ino(),
-    ///     );
-    ///     assert_ne(
-    ///         fs::metadata(dir.join("a"))?.ino(),
-    ///         fs::metadata(dir.join("b"))?.ino(),
-    ///     );
+    ///     assert_eq!(fs::metadata(dir.join("a"))?.ino(), fs::metadata(dir.join("c"))?.ino());
+    ///     assert_ne!(fs::metadata(dir.join("a"))?.ino(), fs::metadata(dir.join("b"))?.ino());
     ///     fs::remove_dir_all(&dir)?;
     ///     Ok(())
     /// }
@@ -362,12 +353,9 @@ pub trait MetadataExt {
     ///     fs::write(&path, "x")?;
     ///     fs::set_permissions(&path, Permissions::from_mode(0o640))?;
     ///     let mode = fs::metadata(&path)?.mode();
-    ///     assert_eq(mode & 0o777, 0o640);
-    ///     assert_eq(mode & 0o170000, 0o100000);
-    ///     assert_eq(
-    ///         fs::metadata(std::env::temp_dir())?.mode() & 0o170000,
-    ///         0o040000,
-    ///     );
+    ///     assert_eq!(mode & 0o777, 0o640);
+    ///     assert_eq!(mode & 0o170000, 0o100000);
+    ///     assert_eq!(fs::metadata(std::env::temp_dir())?.mode() & 0o170000, 0o040000);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -385,9 +373,9 @@ pub trait MetadataExt {
     ///     let _ = fs::remove_dir_all(&dir);
     ///     fs::create_dir(&dir)?;
     ///     fs::write(dir.join("a"), "x")?;
-    ///     assert_eq(fs::metadata(dir.join("a"))?.nlink(), 1);
+    ///     assert_eq!(fs::metadata(dir.join("a"))?.nlink(), 1);
     ///     fs::hard_link(dir.join("a"), dir.join("b"))?;
-    ///     assert_eq(fs::metadata(dir.join("a"))?.nlink(), 2);
+    ///     assert_eq!(fs::metadata(dir.join("a"))?.nlink(), 2);
     ///     fs::remove_dir_all(&dir)?;
     ///     Ok(())
     /// }
@@ -407,7 +395,7 @@ pub trait MetadataExt {
     ///     fs::write(&a, "")?;
     ///     fs::write(&b, "")?;
     ///     // Files the process creates belong to its user.
-    ///     assert_eq(fs::metadata(&a)?.uid(), fs::metadata(&b)?.uid());
+    ///     assert_eq!(fs::metadata(&a)?.uid(), fs::metadata(&b)?.uid());
     ///     fs::remove_file(&a)?;
     ///     fs::remove_file(&b)?;
     ///     Ok(())
@@ -441,7 +429,7 @@ pub trait MetadataExt {
     /// fn main() -> std::io::Result<()> {
     ///     let path = std::env::temp_dir().join("navi-doc-unix-metadata-rdev.txt");
     ///     fs::write(&path, "x")?;
-    ///     assert_eq(fs::metadata(&path)?.rdev(), 0);
+    ///     assert_eq!(fs::metadata(&path)?.rdev(), 0);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -460,8 +448,8 @@ pub trait MetadataExt {
     ///     let path = std::env::temp_dir().join("navi-doc-unix-metadata-size.txt");
     ///     fs::write(&path, "12345")?;
     ///     let meta = fs::metadata(&path)?;
-    ///     assert_eq(meta.size(), 5);
-    ///     assert_eq(meta.size(), meta.len());
+    ///     assert_eq!(meta.size(), 5);
+    ///     assert_eq!(meta.size(), meta.len());
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -484,7 +472,7 @@ pub trait MetadataExt {
     ///     let f = File::options().write(true).open(&path)?;
     ///     f.set_times(FileTimes::new().set_accessed(UNIX_EPOCH + Duration::from_secs(1000)))?;
     ///     drop(f);
-    ///     assert_eq(fs::metadata(&path)?.atime(), 1000);
+    ///     assert_eq!(fs::metadata(&path)?.atime(), 1000);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -502,7 +490,7 @@ pub trait MetadataExt {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let nanos = fs::metadata(std::env::temp_dir())?.atime_nsec();
-    ///     assert(nanos >= 0 && nanos < 1000000000);
+    ///     assert!(nanos >= 0 && nanos < 1000000000);
     ///     Ok(())
     /// }
     /// ```
@@ -526,8 +514,8 @@ pub trait MetadataExt {
     ///     f.set_modified(UNIX_EPOCH + Duration::from_secs(1500000000))?;
     ///     drop(f);
     ///     let meta = fs::metadata(&path)?;
-    ///     assert_eq(meta.mtime(), 1500000000);
-    ///     assert_eq(meta.mtime_nsec(), 0);
+    ///     assert_eq!(meta.mtime(), 1500000000);
+    ///     assert_eq!(meta.mtime_nsec(), 0);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -545,7 +533,7 @@ pub trait MetadataExt {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let nanos = fs::metadata(std::env::temp_dir())?.mtime_nsec();
-    ///     assert(nanos >= 0 && nanos < 1000000000);
+    ///     assert!(nanos >= 0 && nanos < 1000000000);
     ///     Ok(())
     /// }
     /// ```
@@ -572,7 +560,7 @@ pub trait MetadataExt {
     ///         .duration_since(UNIX_EPOCH)
     ///         .unwrap()
     ///         .as_secs() as i64;
-    ///     assert((fs::metadata(&path)?.ctime() - now).abs() < 60);
+    ///     assert!((fs::metadata(&path)?.ctime() - now).abs() < 60);
     ///     fs::remove_file(&path)?;
     ///     Ok(())
     /// }
@@ -590,7 +578,7 @@ pub trait MetadataExt {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let nanos = fs::metadata(std::env::temp_dir())?.ctime_nsec();
-    ///     assert(nanos >= 0 && nanos < 1000000000);
+    ///     assert!(nanos >= 0 && nanos < 1000000000);
     ///     Ok(())
     /// }
     /// ```
@@ -604,7 +592,7 @@ pub trait MetadataExt {
     ///
     /// fn main() -> std::io::Result<()> {
     ///     let blocksize = fs::metadata(std::env::temp_dir())?.blksize();
-    ///     assert(blocksize > 0);
+    ///     assert!(blocksize > 0);
     ///     Ok(())
     /// }
     /// ```
@@ -719,8 +707,8 @@ impl MetadataExt for Metadata {
 ///
 /// fn main() -> std::io::Result<()> {
 ///     let file_type = fs::metadata("/dev/null")?.file_type();
-///     assert(file_type.is_char_device());
-///     assert(!file_type.is_file());
+///     assert!(file_type.is_char_device());
+///     assert!(!file_type.is_file());
 ///     Ok(())
 /// }
 /// ```
@@ -733,7 +721,7 @@ pub trait FileTypeExt {
     /// use std::{fs, os::unix::fs::FileTypeExt};
     ///
     /// fn main() -> std::io::Result<()> {
-    ///     assert(!fs::metadata("/dev/null")?.file_type().is_block_device());
+    ///     assert!(!fs::metadata("/dev/null")?.file_type().is_block_device());
     ///     Ok(())
     /// }
     /// ```
@@ -746,8 +734,8 @@ pub trait FileTypeExt {
     /// use std::{fs, os::unix::fs::FileTypeExt};
     ///
     /// fn main() -> std::io::Result<()> {
-    ///     assert(fs::metadata("/dev/null")?.file_type().is_char_device());
-    ///     assert(!fs::metadata("/")?.file_type().is_char_device());
+    ///     assert!(fs::metadata("/dev/null")?.file_type().is_char_device());
+    ///     assert!(!fs::metadata("/")?.file_type().is_char_device());
     ///     Ok(())
     /// }
     /// ```
@@ -760,7 +748,7 @@ pub trait FileTypeExt {
     /// use std::{fs, os::unix::fs::FileTypeExt};
     ///
     /// fn main() -> std::io::Result<()> {
-    ///     assert(!fs::metadata("/dev/null")?.file_type().is_fifo());
+    ///     assert!(!fs::metadata("/dev/null")?.file_type().is_fifo());
     ///     Ok(())
     /// }
     /// ```
@@ -774,7 +762,7 @@ pub trait FileTypeExt {
     /// use std::{fs, os::unix::fs::FileTypeExt};
     ///
     /// fn main() -> std::io::Result<()> {
-    ///     assert(!fs::metadata("/dev/null")?.file_type().is_socket());
+    ///     assert!(!fs::metadata("/dev/null")?.file_type().is_socket());
     ///     Ok(())
     /// }
     /// ```

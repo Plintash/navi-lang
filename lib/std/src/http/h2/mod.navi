@@ -1006,7 +1006,7 @@ impl Core {
                 }
                 Err(H2Error::Conn(code, msg)) => {
                     self.goaway(code, msg.as_str());
-                    let why = `${code_name(code)}: ${msg}`.to_string();
+                    let why = crate::format!("{}: {}", code_name(code), msg);
                     let mut wakers: Vec<Waker> = Vec::new();
                     {
                         let mut state = self.mu.lock().unwrap();
@@ -1459,13 +1459,13 @@ pub(crate) fn stream_error(state: &ConnState, sg: &StreamState) -> Option<io::Er
     if let Some(d) = &state.dead {
         return Some(io::Error::new(
             io::ErrorKind::ConnectionAborted,
-            `http2: ${d}`.to_string(),
+            crate::format!("http2: {}", d),
         ));
     }
     match sg.reset {
         Some(c) => Some(io::Error::new(
             io::ErrorKind::ConnectionReset,
-            `http2: stream reset (${code_name(c)})`.to_string(),
+            crate::format!("http2: stream reset ({})", code_name(c)),
         )),
         None => None,
     }

@@ -154,7 +154,7 @@ pub fn instance(
                 col.errorf(
                     d.file,
                     d.pos,
-                    `instantiating ${d.name} recursively: more than ${MAX_DEPTH} levels deep (each instance needs another with larger types)`.to_string(),
+                    format!("instantiating {} recursively: more than {} levels deep (each instance needs another with larger types)", d.name, MAX_DEPTH),
                 );
             }
         }
@@ -162,7 +162,7 @@ pub fn instance(
     }
     let tmpl = p.func(d)?;
     if p.optimized {
-        p.late_built.push(`${d.name} (an instance)`.to_string());
+        p.late_built.push(format!("{} (an instance)", d.name));
     }
     let mut m: ParamMap = HashMap::new();
     let all = p.info.m().generics_of(d).all();
@@ -764,7 +764,7 @@ impl Mono {
                         Some(x) => x.name.clone(),
                         None => String::new(),
                     };
-                    let key = `${fname}:${at}:${n}`.to_string();
+                    let key = format!("{}:{}:{}", fname, at, n);
                     if self.p.auto_errs.contains_key(&key) {
                         continue;
                     }
@@ -776,10 +776,10 @@ impl Mono {
                             ("closure".to_string(), "captures")
                         }
                     } else {
-                        (`${st}`.to_string(), "holds")
+                        (format!("{}", st), "holds")
                     };
                     let why = match auto_culprit(info, st, td) {
-                        Some(c) => `: it ${verb} a ${c}, which is not ${n}`.to_string(),
+                        Some(c) => format!(": it {} a {}, which is not {}", verb, c, n),
                         None => String::new(),
                     };
                     let what = if n == "Send" {
@@ -788,7 +788,7 @@ impl Mono {
                         "cannot be shared between threads safely"
                     };
                     if let Some(mut col) = info.c {
-                        col.errorf(file, at, `${subject} ${what}${why}`.to_string());
+                        col.errorf(file, at, format!("{} {}{}", subject, what, why));
                     }
                 }
                 gg = gen.parent;
@@ -823,7 +823,7 @@ impl Mono {
                         continue;
                     }
                 };
-                let key = `drop.${t.id}`.to_string();
+                let key = format!("drop.{}", t.id);
                 let fresh = !self.p.shims.contains_key(&key);
                 let g = self.p.drop_glue(t);
                 if fresh {
@@ -973,7 +973,7 @@ impl Mono {
             let mut ctx = self.p.info.ctx;
             let str_ty = ctx.str_;
             let mut c = cnst(C_STR, Some(ctx.reference(false, str_ty)));
-            c.bytes = `${r.args[0]}`.to_string().as_bytes().to_vec();
+            c.bytes = format!("{}", r.args[0]).as_bytes().to_vec();
             stmts.push(Stmt::Assign {
                 place: dest.clone(),
                 rv: Rvalue::Use(const_op(c.as_ref())),
@@ -1184,7 +1184,7 @@ impl Mono {
                 return self.call_of(c, dd, args, None, depth);
             }
             if d.name == "drop_in_place" && args.len() == 1 {
-                let key = `drop.${args[0].id}`.to_string();
+                let key = format!("drop.{}", args[0].id);
                 let fresh = !self.p.shims.contains_key(&key);
                 let g = self.p.drop_glue(args[0]);
                 if fresh {
@@ -1282,7 +1282,7 @@ impl Mono {
         } else {
             ctx.adt(d, args.clone())
         };
-        let key = `ctor.${d.id}.${adt.id}`.to_string();
+        let key = format!("ctor.{}.{}", d.id, adt.id);
         let fresh = !self.p.shims.contains_key(&key);
         let g = self.p.ctor_thunk(d, adt);
         if fresh {
@@ -1349,7 +1349,7 @@ impl Mono {
                     col.errorf(
                         d.file,
                         d.pos,
-                        `instantiating ${d.name} recursively: more than ${MAX_DEPTH} levels deep (each instance needs another with larger types)`.to_string(),
+                        format!("instantiating {} recursively: more than {} levels deep (each instance needs another with larger types)", d.name, MAX_DEPTH),
                     );
                 }
             }
@@ -1357,9 +1357,7 @@ impl Mono {
         }
         let tmpl = self.p.func(d)?;
         if self.p.optimized {
-            self.p
-                .late_built
-                .push(`${d.name} (an instance)`.to_string());
+            self.p.late_built.push(format!("{} (an instance)", d.name));
         }
         let mut m: ParamMap = HashMap::new();
         let all = self.p.info.m().generics_of(d).all();
@@ -1482,7 +1480,7 @@ impl Mono {
         self.seen_vtables.insert(vkey, true);
         let info = self.p.info;
         // The vtable's drop glue.
-        let key = `drop.${t.id}`.to_string();
+        let key = format!("drop.{}", t.id);
         let fresh = !self.p.shims.contains_key(&key);
         let g = self.p.drop_glue(t);
         if fresh {
@@ -1542,7 +1540,7 @@ fn native_def_path(p: Mut<Program>, path: &str) -> Option<Mut<Def>> {
 }
 
 fn native_def(p: Mut<Program>, name: &str) -> Option<Mut<Def>> {
-    let path = `rt::native::${name}`.to_string();
+    let path = format!("rt::native::{}", name);
     resolve::std_item(&p.info.res.crates, path.as_str(), resolve::VALUE_NS)
 }
 

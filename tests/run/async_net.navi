@@ -32,7 +32,7 @@ async fn client(addr: std::net::SocketAddr, i: usize) -> String {
     let s = TcpStream::connect(addr).await.unwrap();
     s.set_nodelay(true).unwrap();
     let (r, mut w) = s.into_split();
-    let msg = `hello ${i}\nsecond line ${i}\n`.to_string();
+    let msg = format!("hello {}\nsecond line {}\n", i, i);
     w.write_all(msg.as_bytes()).await.unwrap();
     drop(w);
     let mut lines = BufReader::new(r).lines();
@@ -61,7 +61,7 @@ fn main() {
         srv.await.unwrap();
         all
     });
-    println(`${r.len()} ${r[0]} ${r[19]}`);
+    println!("{} {} {}", r.len(), r[0], r[19]);
     // A big transfer.
     let total = block_on(async {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -78,7 +78,7 @@ fn main() {
         let ok = got == vec_of(4 * 1024 * 1024);
         (got.len(), ok)
     });
-    println(`big: ${total:?}`);
+    println!("big: {:?}", total);
     // UDP.
     let u = block_on(async {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -91,7 +91,7 @@ fn main() {
         let (m, _) = a.recv_from(&mut buf).await.unwrap();
         String::from_utf8(buf[..m].to_vec()).unwrap()
     });
-    println(`udp: ${u}`);
+    println!("udp: {}", u);
     // A timeout on a connection that says nothing; a refused connect.
     let t = block_on(async {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -103,14 +103,14 @@ fn main() {
             .await
             .is_err()
     });
-    println(`timeout: ${t}`);
+    println!("timeout: {}", t);
     let e = block_on(TcpStream::connect("127.0.0.1:1"));
-    println(`refused: ${e.unwrap_err().kind():?}`);
+    println!("refused: {:?}", e.unwrap_err().kind());
     let names = block_on(std::net::lookup_host("localhost:80"))
         .unwrap()
         .count()
         > 0;
-    println(`lookup: ${names}`);
+    println!("lookup: {}", names);
 }
 
 fn vec_of(n: usize) -> Vec<u8> {

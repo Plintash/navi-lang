@@ -644,10 +644,10 @@ pub(crate) fn slice_error_fail(s: &str, begin: usize, end: usize) -> ! {
     let ellipsis = if trunc < n { "[...]" } else { "" };
     if begin > n || end > n {
         let oob = if begin > n { begin } else { end };
-        panic(`byte index ${oob} is out of bounds of \`${shown}\`${ellipsis}`);
+        crate::panic!("byte index {} is out of bounds of `{}`{}", oob, shown, ellipsis);
     }
     if begin > end {
-        panic(`begin <= end (${begin} <= ${end}) when slicing \`${shown}\`${ellipsis}`);
+        crate::panic!("begin <= end ({} <= {}) when slicing `{}`{}", begin, end, shown, ellipsis);
     }
     let index = if !s.is_char_boundary(begin) {
         begin
@@ -657,9 +657,7 @@ pub(crate) fn slice_error_fail(s: &str, begin: usize, end: usize) -> ! {
     let start = s.floor_char_boundary(index);
     let c = s.sub(start, n).chars().next().unwrap();
     let to = start + c.len_utf8();
-    panic(
-        `byte index ${index} is not a char boundary; it is inside ${c:?} (bytes ${start}..${to}) of \`${shown}\`${ellipsis}`,
-    );
+    crate::panic!("byte index {} is not a char boundary; it is inside {:?} (bytes {}..{}) of `{}`{}", index, c, start, to, shown, ellipsis);
 }
 
 /// What str's searching methods search for (Rust's Pattern, simplified):
@@ -1498,9 +1496,9 @@ impl crate::fmt::Display for Utf8Error {
     fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
         match self.error_len {
             Some(n) => {
-                f.write_fmt(`invalid utf-8 sequence of ${n} bytes from index ${self.valid_up_to}`)
+                f.write_fmt(crate::format_args!("invalid utf-8 sequence of {} bytes from index {}", n, self.valid_up_to))
             }
-            None => f.write_fmt(`incomplete utf-8 byte sequence from index ${self.valid_up_to}`),
+            None => f.write_fmt(crate::format_args!("incomplete utf-8 byte sequence from index {}", self.valid_up_to)),
         }
     }
 }
@@ -1677,7 +1675,7 @@ fn str_range_in<B: Bounds>(r: &B, s: &str) -> Option<(usize, usize)> {
 fn str_index<B: Bounds>(r: &B, s: &str) -> (usize, usize) {
     let (a, b) = match r.bounds(s.len()) {
         Some(ab) => ab,
-        None => panic("attempted to index str up to maximum usize"),
+        None => crate::panic!("attempted to index str up to maximum usize"),
     };
     if a > b || !s.is_char_boundary(a) || !s.is_char_boundary(b) {
         slice_error_fail(s, a, b);

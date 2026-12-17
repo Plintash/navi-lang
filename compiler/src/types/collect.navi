@@ -417,7 +417,7 @@ impl Collector {
     /// constants evaluated, the one table filled then, have their own lock.)
     pub(crate) fn sealed(&self, what: &str) {
         if self.info.ctx.shared() {
-            panic(`internal error: the ${what} table written while threads share it`);
+            panic!("internal error: the {} table written while threads share it", what);
         }
     }
 
@@ -543,7 +543,7 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
                         &crate_mods,
                     )
                 {
-                    panic(`navih_types: failed to hydrate types for ${cr.name}`);
+                    panic!("navih_types: failed to hydrate types for {}", cr.name);
                 }
             }
         }
@@ -763,19 +763,19 @@ pub fn has_attr(attrs: &Vec<Ref<ast::Attr>>, name: &str) -> bool {
 pub fn fn_decl(d: Mut<Def>) -> Mut<ast::FnDecl> {
     match d.node {
         Node::Item(Item::Fn(f)) => f,
-        _ => panic("not a function"),
+        _ => panic!("not a function"),
     }
 }
 
 pub fn impl_decl(d: Mut<Def>) -> Mut<ast::ImplDecl> {
     match d.node {
         Node::Item(Item::Impl(x)) => x,
-        _ => panic("not an impl"),
+        _ => panic!("not an impl"),
     }
 }
 
 pub fn itoa(i: usize) -> String {
-    `${i}`.to_string()
+    format!("{}", i)
 }
 
 impl Collector {
@@ -1231,8 +1231,7 @@ impl Collector {
                         self.errorf(
                             d.file,
                             v.name.pos,
-                            `discriminant value ${next} is already used by variant ${other}`
-                                .to_string(),
+                            format!("discriminant value {} is already used by variant {}", next, other),
                         );
                     }
                     seen.insert(next, v.name.value.clone());
@@ -1260,8 +1259,7 @@ impl Collector {
                             self.errorf(
                                 d.file,
                                 v.def.pos,
-                                `discriminant value ${v.discr} does not fit in #[repr(${int_name(ik)})]`
-                                    .to_string(),
+                                format!("discriminant value {} does not fit in #[repr({})]", v.discr, int_name(ik)),
                             );
                         }
                     }
@@ -1313,7 +1311,7 @@ impl Collector {
                     self.errorf(
                         d.file,
                         t.pos,
-                        `unrecognized representation hint '${t.text}'`.to_string(),
+                        format!("unrecognized representation hint '{}'", t.text),
                     );
                     i += 1;
                     continue;
@@ -1412,7 +1410,7 @@ impl Collector {
                         }
                     }
                     "i128" | "u128" => {
-                        self.errorf(d.file, pos, `#[repr(${name})] is not supported`.to_string());
+                        self.errorf(d.file, pos, format!("#[repr({})] is not supported", name));
                     }
                     "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
                     | "usize" => {
@@ -1420,7 +1418,7 @@ impl Collector {
                             self.errorf(
                                 d.file,
                                 pos,
-                                `#[repr(${name})] takes no arguments`.to_string(),
+                                format!("#[repr({})] takes no arguments", name),
                             );
                         }
                         let ik: IntKind = match name {
@@ -1439,7 +1437,7 @@ impl Collector {
                             self.errorf(
                                 d.file,
                                 pos,
-                                `#[repr(${name})] is only allowed on enums`.to_string(),
+                                format!("#[repr({})] is only allowed on enums", name),
                             );
                         } else if r.int >= 0 && r.int != ik as i8 {
                             self.errorf(
@@ -1455,7 +1453,7 @@ impl Collector {
                         self.errorf(
                             d.file,
                             pos,
-                            `unrecognized representation hint '${name}'`.to_string(),
+                            format!("unrecognized representation hint '{}'", name),
                         );
                     }
                 }
@@ -1564,7 +1562,7 @@ impl Collector {
                     self.errorf(
                         d.file,
                         s.pos(),
-                        `trait ${d.name} cannot be its own supertrait`.to_string(),
+                        format!("trait {} cannot be its own supertrait", d.name),
                     );
                     continue;
                 }
@@ -1577,7 +1575,7 @@ impl Collector {
                 self.errorf(
                     ch.file,
                     ch.pos,
-                    `${ch.name} is defined multiple times in trait ${d.name}`.to_string(),
+                    format!("{} is defined multiple times in trait {}", ch.name, d.name),
                 );
                 continue;
             }
@@ -1685,7 +1683,7 @@ impl Collector {
                 self.errorf(
                     ch.file,
                     ch.pos,
-                    `${ch.name} is defined multiple times in this impl`.to_string(),
+                    format!("{} is defined multiple times in this impl", ch.name),
                 );
                 continue;
             }
@@ -1702,7 +1700,7 @@ impl Collector {
             self.errorf(
                 d.file,
                 d.pos,
-                `type alias ${d.name} refers to itself`.to_string(),
+                format!("type alias {} refers to itself", d.name),
             );
             return None;
         }
@@ -1710,18 +1708,14 @@ impl Collector {
         self.busy.insert(d.id, true);
         let n = match d.node {
             Node::Item(Item::TypeAlias(n)) => n,
-            _ => panic("not a type alias"),
+            _ => panic!("not a type alias"),
         };
         let g = self.generics_of(d);
         let mut e = self.env_for(d);
         e.impl_note = "type aliases";
         let (ty, rty) = match n.ty {
             None => {
-                self.errorf(
-                    d.file,
-                    d.pos,
-                    `type alias ${d.name} needs a type`.to_string(),
-                );
+                self.errorf(d.file, d.pos, format!("type alias {} needs a type", d.name));
                 (self.ctx().err, None)
             }
             Some(t) => self.lower_decl(e, t, RM_ERROR),
@@ -1843,8 +1837,7 @@ impl Collector {
                 self.errorf(
                     d.file,
                     d.pos,
-                    `impl Trait in trait method ${d.name} must be its whole return type`
-                        .to_string(),
+                    format!("impl Trait in trait method {} must be its whole return type", d.name),
                 );
             }
         }
@@ -1865,7 +1858,7 @@ impl Collector {
         if !fs.has_body && d.kind != resolve::DEF_EXTERN_FN && !in_trait {
             let attrs = &n.r().base.attrs;
             if !has_attr(attrs, "intrinsic") && !has_attr(attrs, "asm") {
-                self.errorf(d.file, d.pos, `function ${d.name} has no body`.to_string());
+                self.errorf(d.file, d.pos, format!("function {} has no body", d.name));
             } else if has_attr(attrs, "intrinsic") && !d.krate.is_std {
                 self.errorf(
                     d.file,
@@ -1890,7 +1883,7 @@ impl Collector {
         }
         let n = match d.node {
             Node::Item(Item::TypeAlias(n)) => n,
-            _ => panic("not an associated type"),
+            _ => panic!("not an associated type"),
         };
         let mut g = self.generics_of(d);
         let mut ai = alloc_mut(AssocTypeInfo {
@@ -1976,7 +1969,7 @@ impl Collector {
             self.errorf(
                 d.file,
                 d.pos,
-                `associated type ${d.name} in an impl needs a type`.to_string(),
+                format!("associated type {} in an impl needs a type", d.name),
             );
         }
         ai
@@ -2015,11 +2008,7 @@ impl Collector {
                     && !(d.kind == resolve::DEF_ASSOC_CONST
                         && d.parent.unwrap().kind == resolve::DEF_TRAIT)
                 {
-                    self.errorf(
-                        d.file,
-                        d.pos,
-                        `constant ${d.name} needs a value`.to_string(),
-                    );
+                    self.errorf(d.file, d.pos, format!("constant {} needs a value", d.name));
                 }
             }
             Node::Item(Item::Static(n)) => {

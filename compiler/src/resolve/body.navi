@@ -87,14 +87,14 @@ fn is_type_like(res: &Res) -> bool {
 
 pub fn describe(res: &Res) -> String {
     match res.kind {
-        RES_LOCAL => `local variable ${res.local.unwrap().name}`.to_string(),
-        RES_PRIM => `primitive type ${res.prim}`.to_string(),
+        RES_LOCAL => format!("local variable {}", res.local.unwrap().name),
+        RES_PRIM => format!("primitive type {}", res.prim),
         RES_SELF_TY => "Self".to_string(),
         RES_QUALIFIED => "qualified path".to_string(),
-        RES_CRATE => `crate ${res.def.unwrap().name}`.to_string(),
+        RES_CRATE => format!("crate {}", res.def.unwrap().name),
         RES_DEF => {
             let d = res.def.unwrap();
-            `${def_kind_name(d.kind)} ${d.name}`.to_string()
+            format!("{} {}", def_kind_name(d.kind), d.name)
         }
         _ => "unresolved name".to_string(),
     }
@@ -432,7 +432,7 @@ impl Resolver {
                 self.errorf(
                     s.file,
                     gp.name.pos,
-                    `the name ${gp.name.value} is already used for a generic parameter`.to_string(),
+                    format!("the name {} is already used for a generic parameter", gp.name.value),
                 );
                 continue;
             }
@@ -502,7 +502,7 @@ impl Resolver {
                 self.errorf(
                     s.file,
                     n.pos,
-                    `invalid lifetime parameter name: '${v}`.to_string(),
+                    format!("invalid lifetime parameter name: '{}", v),
                 );
                 continue;
             }
@@ -511,7 +511,7 @@ impl Resolver {
                 self.errorf(
                     s.file,
                     n.pos,
-                    `the name '${v} is already used for a generic parameter`.to_string(),
+                    format!("the name '{} is already used for a generic parameter", v),
                 );
                 continue;
             }
@@ -519,8 +519,7 @@ impl Resolver {
                 self.errorf(
                     s.file,
                     n.pos,
-                    `lifetime name '${v} shadows a lifetime name that is already in scope`
-                        .to_string(),
+                    format!("lifetime name '{} shadows a lifetime name that is already in scope", v),
                 );
             }
             top.lifetimes.push(n.value.clone());
@@ -547,7 +546,7 @@ impl Resolver {
         self.errorf(
             s.file,
             n.pos,
-            `use of undeclared lifetime name '${v}`.to_string(),
+            format!("use of undeclared lifetime name '{}", v),
         );
     }
 
@@ -783,7 +782,7 @@ impl Resolver {
                         res = res_def(m.def.unwrap());
                     }
                     None => {
-                        self.errorf(s.file, cn.pos, `cannot find crate ${cn.value}`.to_string());
+                        self.errorf(s.file, cn.pos, format!("cannot find crate {}", cn.value));
                         return res_err();
                     }
                 }
@@ -848,15 +847,14 @@ impl Resolver {
                         self.errorf(
                             s.file,
                             seg.pos,
-                            `${seg.value} is private in ${m.path()}`.to_string(),
+                            format!("{} is private in {}", seg.value, m.path()),
                         );
                     }
                     AMBIGUOUS => {
                         self.errorf(
                             s.file,
                             seg.pos,
-                            `${seg.value} is ambiguous (imported by more than one glob)`
-                                .to_string(),
+                            format!("{} is ambiguous (imported by more than one glob)", seg.value),
                         );
                     }
                     _ => {
@@ -870,14 +868,13 @@ impl Resolver {
                             self.errorf(
                                 s.file,
                                 seg.pos,
-                                `expected ${ns_word(ns_here)}, found ${describe(&ob.unwrap().res)}`
-                                    .to_string(),
+                                format!("expected {}, found {}", ns_word(ns_here), describe(&ob.unwrap().res)),
                             );
                         } else {
                             self.errorf(
                                 s.file,
                                 seg.pos,
-                                `cannot find ${seg.value} in ${m.path()}`.to_string(),
+                                format!("cannot find {} in {}", seg.value, m.path()),
                             );
                         }
                     }
@@ -897,8 +894,7 @@ impl Resolver {
             self.errorf(
                 s.file,
                 seg.pos,
-                `${describe(&res)} is not a module or type, so it has no item ${seg.value}`
-                    .to_string(),
+                format!("{} is not a module or type, so it has no item {}", describe(&res), seg.value),
             );
             return res_err();
         }
@@ -910,7 +906,7 @@ impl Resolver {
             self.errorf(
                 s.file,
                 name.pos,
-                `cannot find module or type ${name.value} in this scope`.to_string(),
+                format!("cannot find module or type {} in this scope", name.value),
             );
             return;
         }
@@ -919,7 +915,7 @@ impl Resolver {
             self.errorf(
                 s.file,
                 name.pos,
-                `expected ${ns_word(ns)}, found ${describe(&res)}`.to_string(),
+                format!("expected {}, found {}", ns_word(ns), describe(&res)),
             );
             return;
         }
@@ -936,15 +932,14 @@ impl Resolver {
             self.errorf(
                 s.file,
                 name.pos,
-                `${name.value} is ambiguous: glob imports bring in different items of that name (import the one meant by name)`
-                    .to_string(),
+                format!("{} is ambiguous: glob imports bring in different items of that name (import the one meant by name)", name.value),
             );
             return;
         }
         self.errorf(
             s.file,
             name.pos,
-            `cannot find ${ns_word(ns)} ${name.value} in this scope`.to_string(),
+            format!("cannot find {} {} in this scope", ns_word(ns), name.value),
         );
     }
 
@@ -992,14 +987,14 @@ impl Resolver {
                     self.errorf(
                         s.file,
                         t.pos(),
-                        `expected type, found ${describe(&res)}`.to_string(),
+                        format!("expected type, found {}", describe(&res)),
                     );
                 } else if res.kind == RES_DEF && res.def.unwrap().kind == DEF_TRAIT {
                     let n = res.def.unwrap().name.clone();
                     self.errorf(
                         s.file,
                         t.pos(),
-                        `trait ${n} used as a type; write dyn ${n} or impl ${n}`.to_string(),
+                        format!("trait {} used as a type; write dyn {} or impl {}", n, n, n),
                     );
                 }
             }
@@ -1072,7 +1067,7 @@ impl Resolver {
             self.errorf(
                 s.file,
                 p.pos(),
-                `expected trait, found ${describe(&res)}`.to_string(),
+                format!("expected trait, found {}", describe(&res)),
             );
         }
     }
@@ -1174,13 +1169,6 @@ impl Resolver {
     fn expr(&mut self, s: &mut Scope, x: Ref<Expr>) {
         match &x.r().kind {
             ExprKind::Lit { .. } | ExprKind::Bad(_) => {}
-            ExprKind::Template { parts, .. } => {
-                for p in parts.iter() {
-                    if let Some(e) = p.x {
-                        self.expr(s, e);
-                    }
-                }
-            }
             ExprKind::FormatArgs { args, .. } => {
                 for a in args.iter() {
                     self.expr(s, *a);
@@ -1413,7 +1401,7 @@ impl Resolver {
                     self.errorf(
                         s.file,
                         l.pos,
-                        `label '${l.value} shadows a label with the same name`.to_string(),
+                        format!("label '{} shadows a label with the same name", l.value),
                     );
                 }
             }
@@ -1448,12 +1436,12 @@ impl Resolver {
             self.errorf(
                 s.file,
                 l.pos,
-                `use of undeclared label '${l.value}`.to_string(),
+                format!("use of undeclared label '{}", l.value),
             );
             return;
         }
         if s.loops == 0 {
-            self.errorf(s.file, pos, `${kw} outside of a loop`.to_string());
+            self.errorf(s.file, pos, format!("{} outside of a loop", kw));
         }
     }
 
@@ -1489,7 +1477,7 @@ impl Resolver {
         self.errorf(
             s.file,
             p.pos(),
-            `expected value, found ${describe(res)}`.to_string(),
+            format!("expected value, found {}", describe(res)),
         );
     }
 
@@ -1506,7 +1494,7 @@ impl Resolver {
         self.errorf(
             s.file,
             p.pos(),
-            `expected struct or variant, found ${describe(res)}`.to_string(),
+            format!("expected struct or variant, found {}", describe(res)),
         );
     }
 
@@ -1549,8 +1537,7 @@ impl Resolver {
                     self.errorf(
                         s.file,
                         name.pos,
-                        `identifier ${name.value} is bound more than once in the same pattern`
-                            .to_string(),
+                        format!("identifier {} is bound more than once in the same pattern", name.value),
                     );
                 } else {
                     let l = match shared.get(&name.value) {
@@ -1588,7 +1575,7 @@ impl Resolver {
                         self.errorf(
                             s.file,
                             path.pos(),
-                            `expected tuple struct or variant, found ${describe(&res)}`.to_string(),
+                            format!("expected tuple struct or variant, found {}", describe(&res)),
                         );
                     }
                 }
@@ -1627,8 +1614,7 @@ impl Resolver {
                         self.errorf(
                             s.file,
                             alt.pos(),
-                            `variable ${missing} is not bound in all alternatives of this pattern`
-                                .to_string(),
+                            format!("variable {} is not bound in all alternatives of this pattern", missing),
                         );
                     }
                     let extra = diff_keys(&other, &first);
@@ -1636,8 +1622,7 @@ impl Resolver {
                         self.errorf(
                             s.file,
                             alt.pos(),
-                            `variable ${extra} is not bound in all alternatives of this pattern`
-                                .to_string(),
+                            format!("variable {} is not bound in all alternatives of this pattern", extra),
                         );
                     }
                     i += 1;
@@ -1650,8 +1635,7 @@ impl Resolver {
                         self.errorf(
                             s.file,
                             l.pos,
-                            `identifier ${n} is bound more than once in the same pattern`
-                                .to_string(),
+                            format!("identifier {} is bound more than once in the same pattern", n),
                         );
                         continue;
                     }

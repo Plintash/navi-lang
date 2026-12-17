@@ -24,7 +24,7 @@ pub fn check_all(funcs: &Vec<Mut<Func>>, pass: &str) -> Vec<String> {
     let mut blocks: HashMap<usize, u32> = HashMap::new();
     for f in funcs.iter() {
         for e in check(*f).iter() {
-            out.push(`${pass}: ${f.name}: ${e}`.to_string());
+            out.push(format!("{}: {}: {}", pass, f.name, e));
         }
         for b in f.blocks.iter() {
             let a = b.raw_addr();
@@ -32,7 +32,7 @@ pub fn check_all(funcs: &Vec<Mut<Func>>, pass: &str) -> Vec<String> {
                 Some(o) => {
                     if *o != f.id {
                         out.push(
-                            `${pass}: ${f.name}: a block is another function's too`.to_string(),
+                            format!("{}: {}: a block is another function's too", pass, f.name),
                         );
                     }
                 }
@@ -58,13 +58,13 @@ impl visit::Visitor for Uses {
         let at = self.at.as_str();
         if p.local >= nl {
             self.out
-                .push(`${at}: local _${p.local} does not exist`.to_string());
+                .push(format!("{}: local _{} does not exist", at, p.local));
         }
         for pr in p.proj.iter() {
             if pr.kind == P_INDEX {
                 if pr.index >= nl {
                     self.out
-                        .push(`${at}: index local _${pr.index} does not exist`.to_string());
+                        .push(format!("{}: index local _{} does not exist", at, pr.index));
                 }
             }
         }
@@ -83,14 +83,14 @@ pub fn check(f: Mut<Func>) -> Vec<String> {
     let nl = f.locals.len();
     let nb = f.blocks.len();
     if f.nargs >= nl && nl > 0 {
-        out.push(`${f.nargs} arguments but ${nl} locals`.to_string());
+        out.push(format!("{} arguments but {} locals", f.nargs, nl));
     }
     let reach = crate::mir::cfg::reachable(f);
     let cyclic = crate::mir::cfg::loop_blocks(f);
     let mut bi = 0;
     while bi < nb {
         let b = f.blocks[bi];
-        let at = `bb${bi}`.to_string();
+        let at = format!("bb{}", bi);
         let mut u = Uses {
             f,
             at: at.clone(),
@@ -101,7 +101,7 @@ pub fn check(f: Mut<Func>) -> Vec<String> {
             if let Stmt::StorageLive(local) = s {
                 let l = *local;
                 if l >= nl {
-                    out.push(`${at}: local _${l} does not exist`.to_string());
+                    out.push(format!("{}: local _{} does not exist", at, l));
                 } else {
                     // Escape analysis's loop rule (Local::depth): a
                     // local is at least as deep as where it is declared
@@ -110,12 +110,11 @@ pub fn check(f: Mut<Func>) -> Vec<String> {
                     let d = f.locals[l].depth;
                     if d < b.depth {
                         out.push(
-                            `${at}: local _${l} of depth ${d} declared in a block of depth ${b.depth}`
-                                .to_string(),
+                            format!("{}: local _{} of depth {} declared in a block of depth {}", at, l, d, b.depth),
                         );
                     }
                     if cyclic[bi] && d == 0 {
-                        out.push(`${at}: local _${l} declared in a cycle at depth 0`.to_string());
+                        out.push(format!("{}: local _{} declared in a cycle at depth 0", at, l));
                     }
                 }
             }
@@ -126,12 +125,12 @@ pub fn check(f: Mut<Func>) -> Vec<String> {
         }
         if let Term::None = &b.term {
             if reach[bi] {
-                out.push(`${at}: reachable, without a terminator`.to_string());
+                out.push(format!("{}: reachable, without a terminator", at));
             }
         }
         for t in crate::mir::cfg::successors(&b.term).iter() {
             if *t >= nb {
-                out.push(`${at}: goes to bb${*t}, which does not exist`.to_string());
+                out.push(format!("{}: goes to bb{}, which does not exist", at, *t));
             }
         }
         bi += 1;

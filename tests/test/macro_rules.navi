@@ -206,7 +206,7 @@ pub macro_rules! my_json {
 // Template string inside macro_rules!.
 macro_rules! greet {
     ($who:expr) => {
-        `hello, ${$who}!`.to_string()
+        format!("hello, {}!", $who)
     };
 }
 
@@ -218,58 +218,58 @@ fn module_scoped_visibility_and_reexports() {
     };
 
     // Operator precedence preserved for $x:expr!
-    assert_eq(math::double!(1 + 2), 6);
-    assert_eq(twice!(3 + 4), 14);
-    assert_eq(sum!(), 0);
-    assert_eq(sum!(1, 2, 3, 4,), 10);
-    assert_eq(math::use_secret(6, 7), 42);
-    assert_eq(math::use_super_macro(5), 15);
+    assert_eq!(math::double!(1 + 2), 6);
+    assert_eq!(twice!(3 + 4), 14);
+    assert_eq!(sum!(), 0);
+    assert_eq!(sum!(1, 2, 3, 4,), 10);
+    assert_eq!(math::use_secret(6, 7), 42);
+    assert_eq!(math::use_super_macro(5), 15);
 
     let pair: make_pair_type!(i32) = (11, 22);
-    assert_eq(pair.0 + pair.1, 33);
+    assert_eq!(pair.0 + pair.1, 33);
 }
 
 #[test]
 fn item_and_assoc_item_macros() {
     let mut c = Counter::new();
-    assert_eq(c.get(), 10);
+    assert_eq!(c.get(), 10);
     c.add(5);
-    assert_eq(c.get(), 15);
+    assert_eq!(c.get(), 15);
 
     let p = Point { x: 3, y: 4 };
-    assert_eq(p.get_x(), 3);
-    assert_eq(p.get_y(), 4);
+    assert_eq!(p.get_x(), 3);
+    assert_eq!(p.get_y(), 4);
 }
 
 #[test]
 fn stmt_pat_nested_rep_and_local_macros() {
     init_vars!(a = 1; b = 2; c = 3;);
     a += b + c;
-    assert_eq(a, 6);
+    assert_eq!(a, 6);
 
     let opt = Some((10, 20));
     let res = match opt {
         some_pair!(x, y) => x + y,
         None => 0,
     };
-    assert_eq(res, 30);
+    assert_eq!(res, 30);
 
-    assert_eq(matrix_sum!([1, 2], [3, 4, 5], [6]), 21);
+    assert_eq!(matrix_sum!([1, 2], [3, 4, 5], [6]), 21);
 
     // Block-local macro_rules! shadowing outer macro.
     macro_rules! local_add {
         ($x:expr) => { $x + 100 };
     }
-    assert_eq(local_add!(5), 105);
+    assert_eq!(local_add!(5), 105);
     {
         macro_rules! local_add {
             ($x:expr) => { $x + 200 };
         }
-        assert_eq(local_add!(5), 205);
+        assert_eq!(local_add!(5), 205);
     }
-    assert_eq(local_add!(5), 105);
+    assert_eq!(local_add!(5), 105);
 
-    assert_eq(greet!("navi"), "hello, navi!".to_string());
+    assert_eq!(greet!("navi"), "hello, navi!".to_string());
 }
 
 #[test]
@@ -284,10 +284,7 @@ fn recursive_json_tt_muncher() {
         "nested": { "flag": false, "arr": [] },
     });
     let s = std::json::to_string(&v).unwrap();
-    assert_eq(
-        s.as_str(),
-        "{\"age\":42,\"empty\":null,\"name\":\"navi\",\"nested\":{\"arr\":[],\"flag\":false},\"nums\":[1,2,3],\"ok\":true}",
-    );
+    assert_eq!(s.as_str(), "{\"age\":42,\"empty\":null,\"name\":\"navi\",\"nested\":{\"arr\":[],\"flag\":false},\"nums\":[1,2,3],\"ok\":true}");
 }
 
 macro_rules! define_tagged_types {
@@ -312,8 +309,8 @@ fn generated_derives_and_multi_impl_methods() {
     let a = TagA(1);
     let b = TagB(2);
     let c = TagC(3);
-    assert_eq(a.clone(), TagA(1));
-    assert_eq(a.tag(), 11);
-    assert_eq(b.tag(), 22);
-    assert_eq(c.tag(), 33);
+    assert_eq!(a.clone(), TagA(1));
+    assert_eq!(a.tag(), 11);
+    assert_eq!(b.tag(), 22);
+    assert_eq!(c.tag(), 33);
 }

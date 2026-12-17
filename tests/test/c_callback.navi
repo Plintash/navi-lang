@@ -19,7 +19,7 @@ extern "C" fn cmp_i32(a: *const u8, b: *const u8) -> i32 {
     let x = unsafe { *(a as *const i32) };
     let y = unsafe { *(b as *const i32) };
     let mut v: Vec<String> = Vec::new();
-    v.push(`${x} ${y}`.to_string());
+    v.push(format!("{} {}", x, y));
     CALLS.fetch_add(1, Ordering::Relaxed);
     if v[0].is_empty() {
         return 0;
@@ -104,8 +104,8 @@ fn callback_allocates() {
     unsafe {
         qsort(v.as_mut_ptr() as *mut u8, v.len(), 4, cmp_i32);
     }
-    assert_eq(v, Vec::from([1i32, 2, 3, 5, 8, 9]));
-    assert(CALLS.load(Ordering::Relaxed) > before);
+    assert_eq!(v, Vec::from([1i32, 2, 3, 5, 8, 9]));
+    assert!(CALLS.load(Ordering::Relaxed) > before);
 }
 
 #[test]
@@ -114,8 +114,8 @@ fn callback_uses_a_deep_stack() {
     unsafe {
         qsort(w.as_mut_ptr() as *mut u8, w.len(), 4, cmp_deep);
     }
-    assert_eq(w, Vec::from([1i32, 2, 4, 7]));
-    assert_eq(deep(3000), 3000);
+    assert_eq!(w, Vec::from([1i32, 2, 4, 7]));
+    assert_eq!(deep(3000), 3000);
 }
 
 #[test]
@@ -124,13 +124,13 @@ fn callback_calls_c_again() {
     unsafe {
         qsort(rows.as_mut_ptr() as *mut u8, 2, 8, cmp_rows);
     }
-    assert_eq(rows, Vec::from([[1i32, 2], [3, 4]]));
+    assert_eq!(rows, Vec::from([[1i32, 2], [3, 4]]));
 }
 
 #[test]
 fn extern_c_fn_value() {
     let f: extern "C" fn(f64, i32) -> f64 = scale;
-    assert_eq(`${f(2.5, 3)}`.to_string(), "7.5");
+    assert_eq!(format!("{}", f(2.5, 3)), "7.5");
 }
 
 #[test]
@@ -139,8 +139,8 @@ fn callback_waits_for_another_thread() {
     unsafe {
         qsort(z.as_mut_ptr() as *mut u8, z.len(), 4, cmp_wait);
     }
-    assert_eq(z, Vec::from([1i32, 2, 3]));
-    assert_eq(WAITED.load(Ordering::SeqCst), 42);
+    assert_eq!(z, Vec::from([1i32, 2, 3]));
+    assert_eq!(WAITED.load(Ordering::SeqCst), 42);
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn callbacks_on_several_threads() {
             t += 1;
         }
     });
-    assert_eq(total.load(Ordering::Relaxed), 8000);
+    assert_eq!(total.load(Ordering::Relaxed), 8000);
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn callbacks_allocate_on_several_threads() {
         t += 1;
     }
     for h in hs {
-        assert(h.join().unwrap());
+        assert!(h.join().unwrap());
     }
 }
 
@@ -272,5 +272,5 @@ fn callback_with_many_parameters() {
     let r = cb(
         1, 0.5, 2, 0.25, 3, 0.125, 4, 1.0, 5, 2.0, 6, 4.0, 7, 8.0, 8, 16.0, 9, 32.0, -10, 64.0,
     );
-    assert_eq(`${r}`.to_string(), `${35000.0 + 127.875}`.to_string());
+    assert_eq!(format!("{}", r), format!("{}", 35000.0 + 127.875));
 }

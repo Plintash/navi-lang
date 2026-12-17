@@ -152,7 +152,7 @@ fn default_of(a: &Attrs) -> Code {
     match &a.default {
         Some(d) => {
             if d.path.len() > 0 {
-                c(`${d.path}()`.to_string().as_str())
+                c(crate::format!("{}()", d.path).as_str())
             } else {
                 c("::std::default::Default::default()")
             }
@@ -248,7 +248,7 @@ fn data_name(name: &str, own: &Attrs, rule: &str, variant: bool) -> String {
 
 // A number as written (no suffix: its type is inferred).
 fn num(n: usize) -> Code {
-    c(`${n}`.to_string().as_str())
+    c(crate::format!("{}", n).as_str())
 }
 
 // &["a", "b"] of the names.
@@ -260,10 +260,10 @@ fn name_list(names: &[String]) -> Code {
         if i > 0 {
             parts.push(c(","));
         }
-        parts.push(quote`${n}`);
+        parts.push(quote! { #n });
         i += 1;
     }
-    quote`&[${parts}]`
+    quote! { &[#parts] }
 }
 
 // --- Generics helpers (lifetimes, type params, const params, where) ----------
@@ -326,7 +326,7 @@ fn type_args(t: &TypeInfo, extra_lt: Option<&str>) -> Code {
         return Code::new();
     }
     let inner = comma_join(ps.as_slice());
-    quote`<${inner}>`
+    quote! { <#inner> }
 }
 
 // Generic parameters for a helper struct declaration (preserving original
@@ -379,14 +379,14 @@ fn decl_params(t: &TypeInfo, extra_lt: Option<&str>) -> Code {
         return Code::new();
     }
     let inner = comma_join(ps.as_slice());
-    quote`<${inner}>`
+    quote! { <#inner> }
 }
 
 fn where_clause(t: &TypeInfo) -> Code {
     let wc = t.generics().where_clause.as_str();
     if wc.len() > 0 {
         let w = c(wc);
-        quote`where ${w}`
+        quote! { where #w }
     } else {
         Code::new()
     }
@@ -396,7 +396,7 @@ fn where_clause(t: &TypeInfo) -> Code {
 // SelfTy where ...`
 fn impl_ser_for(t: &TypeInfo, extra_lt: Option<&str>, self_ty: Code, items: Code) -> Code {
     let g = t.generics();
-    let ser_bound = c(`${SER}::Serialize`.to_string().as_str());
+    let ser_bound = c(crate::format!("{}::Serialize", SER).as_str());
     let mut ps: Vec<Code> = Vec::new();
     if let Some(lt) = extra_lt {
         ps.push(c(lt));
@@ -443,20 +443,20 @@ fn impl_ser_for(t: &TypeInfo, extra_lt: Option<&str>, self_ty: Code, items: Code
     }
     let hdr = if ps.len() > 0 {
         let inner = comma_join(ps.as_slice());
-        quote`impl<${inner}>`
+        quote! { impl<#inner> }
     } else {
         c("impl")
     };
     let wc = where_clause(t);
-    let ser_trait = c(`${SER}::Serialize`.to_string().as_str());
-    quote`${hdr} ${ser_trait} for ${self_ty} ${wc} { ${items} }`
+    let ser_trait = c(crate::format!("{}::Serialize", SER).as_str());
+    quote! { #hdr #ser_trait for #self_ty #wc { #items } }
 }
 
 // `impl<'de: 'a + 'b, 'a: ..., T: ... + Deserialize<'de>, const N: usize>
 // Trait<'de> for SelfTy where ...`
 fn impl_de_for(t: &TypeInfo, de_lt: &str, trait_path: &str, self_ty: Code, items: Code) -> Code {
     let g = t.generics();
-    let de_bound = c(`${DE}::Deserialize<${de_lt}>`.to_string().as_str());
+    let de_bound = c(crate::format!("{}::Deserialize<{}>", DE, de_lt).as_str());
     let mut ps: Vec<Code> = Vec::new();
 
     // 'de: 'a + 'b + ... (outlives every lifetime parameter of the type).
@@ -503,7 +503,7 @@ fn impl_de_for(t: &TypeInfo, de_lt: &str, trait_path: &str, self_ty: Code, items
     let inner = comma_join(ps.as_slice());
     let tr = c(trait_path);
     let wc = where_clause(t);
-    quote`impl<${inner}> ${tr} for ${self_ty} ${wc} { ${items} }`
+    quote! { impl<#inner> #tr for #self_ty #wc { #items } }
 }
 
 // --- Serialize ---------------------------------------------------------------
@@ -554,25 +554,29 @@ fn each_variant_ref<F: FnMut(&Variant) -> Result<Code, Error>>(
 ) -> Result<Code, Error> {
     if !t.is_enum() {
         let body = f(&t.variants()[0])?;
-        return Ok(quote`{ ${body} }`);
+        return Ok(quote! { { #body } });
     }
     if t.variants().len() == 0 {
-        return Ok(quote`match *self {}`);
+        return Ok(quote! { match *self {} });
     }
     let mut arms = Code::new();
     for v in t.variants().iter() {
         let pat = v.pattern();
         let body = f(v)?;
-        arms.push(&quote`${pat} => { ${body} }`);
+        arms.push(&quote! { #pat => { #body } });
     }
-    Ok(quote`match self { ${arms} }`)
+    Ok(quote! { match self { #arms } })
 }
 
 // A reference expression (&FieldTy) to a binding: for an enum variant matched
 // via `match self`, the binding is already `&FieldTy`; for a struct, the
 // binding is `self.field` so we take `&self.field`.
 fn field_ref(is_enum: bool, b: &Binding) -> Code {
-    if is_enum { quote`${b}` } else { quote`&${b}` }
+    if is_enum {
+        quote! { #b }
+    } else {
+        quote! { &#b }
+    }
 }
 
 /// Derives [`Serialize`](crate::serde::Serialize) for a struct or enum,
@@ -587,7 +591,7 @@ pub fn serialize(t: &TypeInfo) -> Result<Code, Error> {
         _ => each_variant_ref(t, |v| ser_tagged(t, v, &ia, &r, &mut helpers))?,
     };
     let ser = c(SER);
-    let items = quote`fn serialize<__S: ${ser}::Serializer>(&self, __serializer: __S) -> ::std::result::Result<__S::Ok, __S::Error> { ${body} }`;
+    let items = quote! { fn serialize<__S: #ser::Serializer>(&self, __serializer: __S) -> ::std::result::Result<__S::Ok, __S::Error> { #body } };
     helpers.push(&impl_ser_for(t, None, t.self_type(), items));
     Ok(helpers)
 }
@@ -619,15 +623,15 @@ fn struct_fields(
             ia.rule().as_str(),
             false,
         );
-        let field = quote`${ser}::${tr}::serialize_field(&mut __st, ${key}, ${br})?;`;
+        let field = quote! { #ser::#tr::serialize_field(&mut __st, #key, #br)?; };
         match &fa.skip_serializing_if {
             Some(p) => {
                 let skip = c(p.as_str());
-                let flag = c(`__skip_${sk_idx}`.to_string().as_str());
+                let flag = c(crate::format!("__skip_{}", sk_idx).as_str());
                 sk_idx += 1;
-                pre.push(&quote`let ${flag}: bool = ${skip}(${br});`);
-                dyn_terms.push(quote`if ${flag} { 0usize } else { 1usize }`);
-                fields.push(quote`if ${flag} { ${ser}::${tr}::skip_field(&mut __st, ${key})?; } else { ${field} }`);
+                pre.push(&quote! { let #flag: bool = #skip(#br); });
+                dyn_terms.push(quote! { if #flag { 0usize } else { 1usize } });
+                fields.push(quote! { if #flag { #ser::#tr::skip_field(&mut __st, #key)?; } else { #field } });
             }
             None => {
                 fixed += 1;
@@ -637,7 +641,7 @@ fn struct_fields(
     }
     let mut len_expr = num(fixed);
     for term in dyn_terms.iter() {
-        len_expr = quote`${len_expr} + (${term})`;
+        len_expr = quote! { #len_expr + (#term) };
     }
     Ok((pre, len_expr, fields))
 }
@@ -661,7 +665,7 @@ fn ser_tagged(
     match r {
         Repr::Internal(tag) => Ok(match v.kind() {
             Kind::Unit => {
-                quote`let mut __st = __serializer.serialize_struct(${tname}, 1)?; ${ser}::SerializeStruct::serialize_field(&mut __st, ${tag}, ${vname})?; ${ser}::SerializeStruct::end(__st)`
+                quote! { let mut __st = __serializer.serialize_struct(#tname, 1)?; #ser::SerializeStruct::serialize_field(&mut __st, #tag, #vname)?; #ser::SerializeStruct::end(__st) }
             }
             Kind::Tuple => {
                 if bs.len() != 1 {
@@ -671,24 +675,24 @@ fn ser_tagged(
                     ));
                 }
                 let xr = field_ref(true, &bs[0]);
-                quote`${ser}::Serialize::serialize(${xr}, ::std::serde::private::TaggedSerializer { tag: ${tag}, variant: ${vname}, delegate: __serializer })`
+                quote! { #ser::Serialize::serialize(#xr, ::std::serde::private::TaggedSerializer { tag: #tag, variant: #vname, delegate: __serializer }) }
             }
             Kind::Named => {
                 let (pre, len_expr, fields) = struct_fields(true, bs.as_slice(), ia, &st, 1)?;
-                quote`${pre} let mut __st = __serializer.serialize_struct(${tname}, ${len_expr})?; ${ser}::SerializeStruct::serialize_field(&mut __st, ${tag}, ${vname})?; ${fields} ${ser}::SerializeStruct::end(__st)`
+                quote! { #pre let mut __st = __serializer.serialize_struct(#tname, #len_expr)?; #ser::SerializeStruct::serialize_field(&mut __st, #tag, #vname)?; #fields #ser::SerializeStruct::end(__st) }
             }
         }),
         Repr::Adjacent(tag, content) => {
             if v.kind() == Kind::Unit {
                 return Ok(
-                    quote`let mut __st = __serializer.serialize_struct(${tname}, 1)?; ${ser}::SerializeStruct::serialize_field(&mut __st, ${tag}, ${vname})?; ${ser}::SerializeStruct::end(__st)`,
+                    quote! { let mut __st = __serializer.serialize_struct(#tname, 1)?; #ser::SerializeStruct::serialize_field(&mut __st, #tag, #vname)?; #ser::SerializeStruct::end(__st) },
                 );
             }
             let value = if v.kind() == Kind::Tuple && bs.len() == 1 {
                 field_ref(true, &bs[0])
             } else {
                 helpers.push(&adjacent_content(t, v, ia, vname.as_str())?);
-                let h = c(`__${t.name()}_${v.name()}_Content`.to_string().as_str());
+                let h = c(crate::format!("__{}_{}_Content", t.name(), v.name()).as_str());
                 let mut inits: Vec<Code> = Vec::new();
                 let mut i = 0;
                 for b in bs.iter() {
@@ -699,35 +703,35 @@ fn ser_tagged(
                             continue;
                         }
                     }
-                    let f = c(`f${i}`.to_string().as_str());
+                    let f = c(crate::format!("f{}", i).as_str());
                     let br = field_ref(true, b);
-                    inits.push(quote`${f}: ${br},`);
+                    inits.push(quote! { #f: #br, });
                     i += 1;
                 }
-                quote`&${h} { ${inits} __m: ::std::marker::PhantomData }`
+                quote! { &#h { #inits __m: ::std::marker::PhantomData } }
             };
             Ok(
-                quote`let mut __st = __serializer.serialize_struct(${tname}, 2)?; ${ser}::SerializeStruct::serialize_field(&mut __st, ${tag}, ${vname})?; ${ser}::SerializeStruct::serialize_field(&mut __st, ${content}, ${value})?; ${ser}::SerializeStruct::end(__st)`,
+                quote! { let mut __st = __serializer.serialize_struct(#tname, 2)?; #ser::SerializeStruct::serialize_field(&mut __st, #tag, #vname)?; #ser::SerializeStruct::serialize_field(&mut __st, #content, #value)?; #ser::SerializeStruct::end(__st) },
             )
         }
         _ => Ok(match v.kind() {
-            Kind::Unit => quote`__serializer.serialize_unit()`,
+            Kind::Unit => quote! { __serializer.serialize_unit() },
             Kind::Tuple => {
                 if bs.len() == 1 {
                     let xr = field_ref(true, &bs[0]);
-                    return Ok(quote`${ser}::Serialize::serialize(${xr}, __serializer)`);
+                    return Ok(quote! { #ser::Serialize::serialize(#xr, __serializer) });
                 }
                 let n = num(bs.len());
                 let mut elems: Vec<Code> = Vec::new();
                 for b in bs.iter() {
                     let br = field_ref(true, b);
-                    elems.push(quote`${ser}::${tu}::serialize_element(&mut __st, ${br})?;`);
+                    elems.push(quote! { #ser::#tu::serialize_element(&mut __st, #br)?; });
                 }
-                quote`let mut __st = __serializer.serialize_tuple(${n})?; ${elems} ${ser}::${tu}::end(__st)`
+                quote! { let mut __st = __serializer.serialize_tuple(#n)?; #elems #ser::#tu::end(__st) }
             }
             Kind::Named => {
                 let (pre, len_expr, fields) = struct_fields(true, bs.as_slice(), ia, &st, 0)?;
-                quote`${pre} let mut __st = __serializer.serialize_struct(${vname}, ${len_expr})?; ${fields} ${ser}::SerializeStruct::end(__st)`
+                quote! { #pre let mut __st = __serializer.serialize_struct(#vname, #len_expr)?; #fields #ser::SerializeStruct::end(__st) }
             }
         }),
     }
@@ -740,7 +744,7 @@ fn adjacent_content(t: &TypeInfo, v: &Variant, ia: &Attrs, vname: &str) -> Resul
     let ser = c(SER);
     let slt = ser_lifetime(t);
     let slt_code = c(slt);
-    let h = c(`__${t.name()}_${v.name()}_Content`.to_string().as_str());
+    let h = c(crate::format!("__{}_{}_Content", t.name(), v.name()).as_str());
     let dparams = decl_params(t, Some(slt));
     let targs = type_args(t, Some(slt));
     let wc = where_clause(t);
@@ -754,12 +758,12 @@ fn adjacent_content(t: &TypeInfo, v: &Variant, ia: &Attrs, vname: &str) -> Resul
     let mut sk_idx = 0usize;
     let mut i = 0;
     for f in v.fields().iter() {
-        let fname = c(`f${i}`.to_string().as_str());
+        let fname = c(crate::format!("f{}", i).as_str());
         i += 1;
         let ty = f.ty();
         if v.kind() == Kind::Tuple {
-            decls.push(quote`${fname}: &${slt_code} ${ty},`);
-            body.push(quote`${ser}::SerializeTuple::serialize_element(&mut __st, self.${fname})?;`);
+            decls.push(quote! { #fname: &#slt_code #ty, });
+            body.push(quote! { #ser::SerializeTuple::serialize_element(&mut __st, self.#fname)?; });
             fixed += 1;
             continue;
         }
@@ -767,7 +771,7 @@ fn adjacent_content(t: &TypeInfo, v: &Variant, ia: &Attrs, vname: &str) -> Resul
         if fa.skip_ser() {
             continue;
         }
-        decls.push(quote`${fname}: &${slt_code} ${ty},`);
+        decls.push(quote! { #fname: &#slt_code #ty, });
         let key = data_name(
             f.ident().to_string().as_str(),
             &fa,
@@ -775,15 +779,15 @@ fn adjacent_content(t: &TypeInfo, v: &Variant, ia: &Attrs, vname: &str) -> Resul
             false,
         );
         let field =
-            quote`${ser}::SerializeStruct::serialize_field(&mut __st, ${key}, self.${fname})?;`;
+            quote! { #ser::SerializeStruct::serialize_field(&mut __st, #key, self.#fname)?; };
         match &fa.skip_serializing_if {
             Some(p) => {
                 let skip = c(p.as_str());
-                let flag = c(`__skip_${sk_idx}`.to_string().as_str());
+                let flag = c(crate::format!("__skip_{}", sk_idx).as_str());
                 sk_idx += 1;
-                pre.push(&quote`let ${flag}: bool = ${skip}(self.${fname});`);
-                dyn_terms.push(quote`if ${flag} { 0usize } else { 1usize }`);
-                body.push(quote`if ${flag} { ${ser}::SerializeStruct::skip_field(&mut __st, ${key})?; } else { ${field} }`);
+                pre.push(&quote! { let #flag: bool = #skip(self.#fname); });
+                dyn_terms.push(quote! { if #flag { 0usize } else { 1usize } });
+                body.push(quote! { if #flag { #ser::SerializeStruct::skip_field(&mut __st, #key)?; } else { #field } });
             }
             None => {
                 fixed += 1;
@@ -793,16 +797,16 @@ fn adjacent_content(t: &TypeInfo, v: &Variant, ia: &Attrs, vname: &str) -> Resul
     }
     let mut len_expr = num(fixed);
     for term in dyn_terms.iter() {
-        len_expr = quote`${len_expr} + (${term})`;
+        len_expr = quote! { #len_expr + (#term) };
     }
     let write = if v.kind() == Kind::Tuple {
-        quote`let mut __st = __serializer.serialize_tuple(${len_expr})?; ${body} ${ser}::SerializeTuple::end(__st)`
+        quote! { let mut __st = __serializer.serialize_tuple(#len_expr)?; #body #ser::SerializeTuple::end(__st) }
     } else {
-        quote`${pre} let mut __st = __serializer.serialize_struct(${vname}, ${len_expr})?; ${body} ${ser}::SerializeStruct::end(__st)`
+        quote! { #pre let mut __st = __serializer.serialize_struct(#vname, #len_expr)?; #body #ser::SerializeStruct::end(__st) }
     };
-    let items = quote`fn serialize<__S: ${ser}::Serializer>(&self, __serializer: __S) -> ::std::result::Result<__S::Ok, __S::Error> { ${write} }`;
-    let self_ty = quote`${h}${targs}`;
-    let mut out = quote`#[allow(non_camel_case_types)] struct ${h}${dparams} ${wc} { ${decls} __m: ::std::marker::PhantomData<&${slt_code} ${me}> }`;
+    let items = quote! { fn serialize<__S: #ser::Serializer>(&self, __serializer: __S) -> ::std::result::Result<__S::Ok, __S::Error> { #write } };
+    let self_ty = quote! { #h#targs };
+    let mut out = quote! { #[allow(non_camel_case_types)] struct #h#dparams #wc { #decls __m: ::std::marker::PhantomData<&#slt_code #me> } };
     out.push(&impl_ser_for(t, Some(slt), self_ty, items));
     Ok(out)
 }
@@ -819,38 +823,38 @@ fn ser_fields(t: &TypeInfo, v: &Variant, ia: &Attrs) -> Result<Code, Error> {
     Ok(match v.kind() {
         Kind::Unit => {
             if variant {
-                quote`__serializer.serialize_unit_variant(${tname}, ${vi}, ${vname})`
+                quote! { __serializer.serialize_unit_variant(#tname, #vi, #vname) }
             } else {
-                quote`__serializer.serialize_unit_struct(${tname})`
+                quote! { __serializer.serialize_unit_struct(#tname) }
             }
         }
         Kind::Tuple => {
             if bs.len() == 1 {
                 let xr = field_ref(variant, &bs[0]);
                 return Ok(if variant {
-                    quote`__serializer.serialize_newtype_variant(${tname}, ${vi}, ${vname}, ${xr})`
+                    quote! { __serializer.serialize_newtype_variant(#tname, #vi, #vname, #xr) }
                 } else {
-                    quote`__serializer.serialize_newtype_struct(${tname}, ${xr})`
+                    quote! { __serializer.serialize_newtype_struct(#tname, #xr) }
                 });
             }
             let n = num(bs.len());
             let (open, tr) = if variant {
                 (
-                    quote`__serializer.serialize_tuple_variant(${tname}, ${vi}, ${vname}, ${n})`,
+                    quote! { __serializer.serialize_tuple_variant(#tname, #vi, #vname, #n) },
                     c("SerializeTupleVariant"),
                 )
             } else {
                 (
-                    quote`__serializer.serialize_tuple_struct(${tname}, ${n})`,
+                    quote! { __serializer.serialize_tuple_struct(#tname, #n) },
                     c("SerializeTupleStruct"),
                 )
             };
             let mut fields: Vec<Code> = Vec::new();
             for b in bs.iter() {
                 let br = field_ref(variant, b);
-                fields.push(quote`${ser}::${tr}::serialize_field(&mut __st, ${br})?;`);
+                fields.push(quote! { #ser::#tr::serialize_field(&mut __st, #br)?; });
             }
-            quote`let mut __st = ${open}?; ${fields} ${ser}::${tr}::end(__st)`
+            quote! { let mut __st = #open?; #fields #ser::#tr::end(__st) }
         }
         Kind::Named => {
             let tr = if variant {
@@ -860,11 +864,11 @@ fn ser_fields(t: &TypeInfo, v: &Variant, ia: &Attrs) -> Result<Code, Error> {
             };
             let (pre, len_expr, fields) = struct_fields(variant, bs.as_slice(), ia, &tr, 0)?;
             let open = if variant {
-                quote`__serializer.serialize_struct_variant(${tname}, ${vi}, ${vname}, ${len_expr})`
+                quote! { __serializer.serialize_struct_variant(#tname, #vi, #vname, #len_expr) }
             } else {
-                quote`__serializer.serialize_struct(${tname}, ${len_expr})`
+                quote! { __serializer.serialize_struct(#tname, #len_expr) }
             };
-            quote`${pre} let mut __st = ${open}?; ${fields} ${ser}::${tr}::end(__st)`
+            quote! { #pre let mut __st = #open?; #fields #ser::#tr::end(__st) }
         }
     })
 }
@@ -885,7 +889,7 @@ pub fn deserialize(t: &TypeInfo) -> Result<Code, Error> {
         _ => return de_tagged(t, de_lt, &ia, &r),
     }
     let mut out = Code::new();
-    let vis = c(`__${t.name()}_Visitor`.to_string().as_str());
+    let vis = c(crate::format!("__{}_Visitor", t.name()).as_str());
     out.push(&visitor_struct(t, &vis));
     let tname = t.name().to_string();
     let mk = marker();
@@ -893,30 +897,30 @@ pub fn deserialize(t: &TypeInfo) -> Result<Code, Error> {
         let v = &t.variants()[0];
         out.push(&struct_visitor(t, de_lt, v, &ia, &vis, "")?);
         match v.kind() {
-            Kind::Unit => quote`__deserializer.deserialize_unit_struct(${tname}, ${vis}${mk})`,
+            Kind::Unit => quote! { __deserializer.deserialize_unit_struct(#tname, #vis#mk) },
             Kind::Tuple => {
                 if v.fields().len() == 1 {
-                    quote`__deserializer.deserialize_newtype_struct(${tname}, ${vis}${mk})`
+                    quote! { __deserializer.deserialize_newtype_struct(#tname, #vis#mk) }
                 } else {
                     let n = num(v.fields().len());
-                    quote`__deserializer.deserialize_tuple_struct(${tname}, ${n}, ${vis}${mk})`
+                    quote! { __deserializer.deserialize_tuple_struct(#tname, #n, #vis#mk) }
                 }
             }
             Kind::Named => {
                 let list = name_list(&field_names(v, &ia)?);
-                quote`__deserializer.deserialize_struct(${tname}, ${list}, ${vis}${mk})`
+                quote! { __deserializer.deserialize_struct(#tname, #list, #vis#mk) }
             }
         }
     } else {
         out.push(&enum_visitor(t, de_lt, &ia, &vis)?);
         let list = name_list(&variant_names(t, &ia)?);
-        quote`__deserializer.deserialize_enum(${tname}, ${list}, ${vis}${mk})`
+        quote! { __deserializer.deserialize_enum(#tname, #list, #vis#mk) }
     };
-    let items = quote`fn deserialize<__D: ${de}::Deserializer<${de_lt_code}>>(__deserializer: __D) -> ::std::result::Result<Self, __D::Error> { ${call} }`;
+    let items = quote! { fn deserialize<__D: #de::Deserializer<#de_lt_code>>(__deserializer: __D) -> ::std::result::Result<Self, __D::Error> { #call } };
     out.push(&impl_de_for(
         t,
         de_lt,
-        `${DE}::Deserialize<${de_lt}>`.to_string().as_str(),
+        crate::format!("{}::Deserialize<{}>", DE, de_lt).as_str(),
         t.self_type(),
         items,
     ));
@@ -928,22 +932,22 @@ fn visitor_struct(t: &TypeInfo, name: &Code) -> Code {
     let dparams = decl_params(t, None);
     let wc = where_clause(t);
     let st = t.self_type();
-    quote`#[allow(non_camel_case_types)] struct ${name}${dparams} ${wc} { marker: ::std::marker::PhantomData<${st}> }`
+    quote! { #[allow(non_camel_case_types)] struct #name#dparams #wc { marker: ::std::marker::PhantomData<#st> } }
 }
 
 // The construction of a visitor.
 fn marker() -> Code {
-    quote` { marker: ::std::marker::PhantomData }`
+    quote! {  { marker: ::std::marker::PhantomData } }
 }
 
 // The visitor's impl of Visitor<'de>, its Value the type.
 fn visitor_impl(t: &TypeInfo, de_lt: &str, vis: &Code, items: Code) -> Code {
     let targs = type_args(t, None);
-    let self_ty = quote`${vis}${targs}`;
+    let self_ty = quote! { #vis#targs };
     impl_de_for(
         t,
         de_lt,
-        `${DE}::Visitor<${de_lt}>`.to_string().as_str(),
+        crate::format!("{}::Visitor<{}>", DE, de_lt).as_str(),
         self_ty,
         items,
     )
@@ -981,7 +985,7 @@ fn variant_names(t: &TypeInfo, ia: &Attrs) -> Result<Vec<String>, Error> {
 
 // The local each field is read into.
 fn local(i: usize) -> Code {
-    c(`__${i}`.to_string().as_str())
+    c(crate::format!("__{}", i).as_str())
 }
 
 // The struct or variant v built from the locals.
@@ -1031,11 +1035,11 @@ fn struct_visitor(
     let mut out = Code::new();
     let value = t.self_type();
     let what = if prefix.len() > 0 {
-        `struct variant ${t.name()}::${v.name()}`.to_string()
+        crate::format!("struct variant {}::{}", t.name(), v.name())
     } else {
-        `${if v.kind() == Kind::Unit { "unit struct" } else if v.kind() == Kind::Tuple { "tuple struct" } else { "struct" }} ${t.name()}`.to_string()
+        crate::format!("{} {}", if v.kind() == Kind::Unit { "unit struct" } else if v.kind() == Kind::Tuple { "tuple struct" } else { "struct" }, t.name())
     };
-    let mut methods = quote`fn expecting(&self, __f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { __f.write_str(${what}) }`;
+    let mut methods = quote! { fn expecting(&self, __f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { __f.write_str(#what) } };
     // From a sequence: the fields in order (skipped ones from their defaults).
     let mut seq: Vec<Code> = Vec::new();
     let mut k = 0;
@@ -1046,15 +1050,15 @@ fn struct_visitor(
         let x = local(i);
         if fa.skip_de() {
             let d = default_of(&fa);
-            seq.push(quote`let ${x}: ${ty} = ${d};`);
+            seq.push(quote! { let #x: #ty = #d; });
         } else {
             let kn = num(k);
             match borrow_cow_seed(&fa, ty) {
                 Some(seed) => {
-                    seq.push(quote`let ${x}: ${ty} = match ${de}::SeqAccess::next_element_seed(&mut __seq, ${seed})? { ::std::option::Option::Some(::std::borrow::Cow::Borrowed(__v)) => ::std::borrow::Cow::Borrowed(__v), ::std::option::Option::Some(::std::borrow::Cow::Owned(__v)) => ::std::borrow::Cow::Owned(__v), ::std::option::Option::None => return ::std::result::Result::Err(<__A::Error as ${de}::Error>::invalid_length(${kn}, &self)), };`);
+                    seq.push(quote! { let #x: #ty = match #de::SeqAccess::next_element_seed(&mut __seq, #seed)? { ::std::option::Option::Some(::std::borrow::Cow::Borrowed(__v)) => ::std::borrow::Cow::Borrowed(__v), ::std::option::Option::Some(::std::borrow::Cow::Owned(__v)) => ::std::borrow::Cow::Owned(__v), ::std::option::Option::None => return ::std::result::Result::Err(<__A::Error as #de::Error>::invalid_length(#kn, &self)), }; });
                 }
                 None => {
-                    seq.push(quote`let ${x}: ${ty} = match ${de}::SeqAccess::next_element::<${ty}>(&mut __seq)? { ::std::option::Option::Some(__v) => __v, ::std::option::Option::None => return ::std::result::Result::Err(<__A::Error as ${de}::Error>::invalid_length(${kn}, &self)), };`);
+                    seq.push(quote! { let #x: #ty = match #de::SeqAccess::next_element::<#ty>(&mut __seq)? { ::std::option::Option::Some(__v) => __v, ::std::option::Option::None => return ::std::result::Result::Err(<__A::Error as #de::Error>::invalid_length(#kn, &self)), }; });
                 }
             }
             k += 1;
@@ -1064,7 +1068,7 @@ fn struct_visitor(
     let mv = made(v);
     match v.kind() {
         Kind::Unit => {
-            methods.push(&quote`fn visit_unit<__E: ${de}::Error>(self) -> ::std::result::Result<${value}, __E> { ::std::result::Result::Ok(${mv}) }`);
+            methods.push(&quote! { fn visit_unit<__E: #de::Error>(self) -> ::std::result::Result<#value, __E> { ::std::result::Result::Ok(#mv) } });
         }
         Kind::Tuple => {
             if v.fields().len() == 1 && prefix.len() == 0 {
@@ -1074,17 +1078,17 @@ fn struct_visitor(
                 let x = local(0);
                 let read0 = match borrow_cow_seed(&fa0, ty) {
                     Some(seed) => {
-                        quote`match ${de}::DeserializeSeed::deserialize(${seed}, __e)? { ::std::borrow::Cow::Borrowed(__v) => ::std::borrow::Cow::Borrowed(__v), ::std::borrow::Cow::Owned(__v) => ::std::borrow::Cow::Owned(__v) }`
+                        quote! { match #de::DeserializeSeed::deserialize(#seed, __e)? { ::std::borrow::Cow::Borrowed(__v) => ::std::borrow::Cow::Borrowed(__v), ::std::borrow::Cow::Owned(__v) => ::std::borrow::Cow::Owned(__v) } }
                     }
-                    None => quote`<${ty} as ${de}::Deserialize<${de_lt_code}>>::deserialize(__e)?`,
+                    None => quote! { <#ty as #de::Deserialize<#de_lt_code>>::deserialize(__e)? },
                 };
-                methods.push(&quote`fn visit_newtype_struct<__E2: ${de}::Deserializer<${de_lt_code}>>(self, __e: __E2) -> ::std::result::Result<${value}, __E2::Error> { let ${x}: ${ty} = ${read0}; ::std::result::Result::Ok(${mv}) }`);
+                methods.push(&quote! { fn visit_newtype_struct<__E2: #de::Deserializer<#de_lt_code>>(self, __e: __E2) -> ::std::result::Result<#value, __E2::Error> { let #x: #ty = #read0; ::std::result::Result::Ok(#mv) } });
             }
-            methods.push(&quote`fn visit_seq<__A: ${de}::SeqAccess<${de_lt_code}>>(self, __s: __A) -> ::std::result::Result<${value}, __A::Error> { let mut __seq = __s; ${seq} ::std::result::Result::Ok(${mv}) }`);
+            methods.push(&quote! { fn visit_seq<__A: #de::SeqAccess<#de_lt_code>>(self, __s: __A) -> ::std::result::Result<#value, __A::Error> { let mut __seq = __s; #seq ::std::result::Result::Ok(#mv) } });
         }
         Kind::Named => {
-            methods.push(&quote`fn visit_seq<__A: ${de}::SeqAccess<${de_lt_code}>>(self, __s: __A) -> ::std::result::Result<${value}, __A::Error> { let mut __seq = __s; ${seq} ::std::result::Result::Ok(${mv}) }`);
-            let fid = c(`__${t.name()}_${prefix}Field`.to_string().as_str());
+            methods.push(&quote! { fn visit_seq<__A: #de::SeqAccess<#de_lt_code>>(self, __s: __A) -> ::std::result::Result<#value, __A::Error> { let mut __seq = __s; #seq ::std::result::Result::Ok(#mv) } });
+            let fid = c(crate::format!("__{}_{}Field", t.name(), prefix).as_str());
             out.push(&identifier(
                 &fid,
                 &field_names(v, ia)?,
@@ -1098,7 +1102,7 @@ fn struct_visitor(
         t,
         de_lt,
         vis,
-        quote`type Value = ${value}; ${methods}`,
+        quote! { type Value = #value; #methods },
     ));
     Ok(out)
 }
@@ -1133,47 +1137,49 @@ fn visit_map(
         );
         if !fa.skip_de() {
             lets.push(
-                quote`let mut ${x}: ::std::option::Option<${ty}> = ::std::option::Option::None;`,
+                quote! { let mut #x: ::std::option::Option<#ty> = ::std::option::Option::None; },
             );
-            let fk = c(`__f${k}`.to_string().as_str());
+            let fk = c(crate::format!("__f{}", k).as_str());
             let read_val = match borrow_cow_seed(&fa, ty) {
                 Some(seed) => {
-                    quote`match ${de}::MapAccess::next_value_seed(&mut __map, ${seed})? { ::std::borrow::Cow::Borrowed(__v) => ::std::borrow::Cow::Borrowed(__v), ::std::borrow::Cow::Owned(__v) => ::std::borrow::Cow::Owned(__v) }`
+                    quote! { match #de::MapAccess::next_value_seed(&mut __map, #seed)? { ::std::borrow::Cow::Borrowed(__v) => ::std::borrow::Cow::Borrowed(__v), ::std::borrow::Cow::Owned(__v) => ::std::borrow::Cow::Owned(__v) } }
                 }
-                None => quote`${de}::MapAccess::next_value::<${ty}>(&mut __map)?`,
+                None => quote! { #de::MapAccess::next_value::<#ty>(&mut __map)? },
             };
-            arms.push(quote`${fid}::${fk} => { if ${x}.is_some() { return ::std::result::Result::Err(<__A::Error as ${de}::Error>::duplicate_field(${dn})); } ${x} = ::std::option::Option::Some(${read_val}); }`);
+            arms.push(quote! { #fid::#fk => { if #x.is_some() { return ::std::result::Result::Err(<__A::Error as #de::Error>::duplicate_field(#dn)); } #x = ::std::option::Option::Some(#read_val); } });
             k += 1;
         }
         let missing = if fa.default.is_some() || fa.skip_de() {
             default_of(&fa)
         } else if ia.default.is_some() {
             let fi = f.ident();
-            quote`__default.${fi}`
+            quote! { __default.#fi }
         } else {
-            quote`::std::serde::private::missing_field::<${ty}, __A::Error>(${dn})?`
+            quote! { ::std::serde::private::missing_field::<#ty, __A::Error>(#dn)? }
         };
         if fa.skip_de() {
-            finals.push(quote`let ${x}: ${ty} = ${missing};`);
+            finals.push(quote! { let #x: #ty = #missing; });
         } else {
-            finals.push(quote`let ${x}: ${ty} = match ${x} { ::std::option::Option::Some(__v) => __v, ::std::option::Option::None => ${missing}, };`);
+            finals.push(quote! { let #x: #ty = match #x { ::std::option::Option::Some(__v) => __v, ::std::option::Option::None => #missing, }; });
         }
         i += 1;
     }
     let mut dflt = Code::new();
     if ia.default.is_some() {
         let d = default_of(ia);
-        dflt = quote`let __default: ${value} = ${d};`;
+        dflt = quote! { let __default: #value = #d; };
     }
-    Ok(quote`fn visit_map<__A: ${de}::MapAccess<${de_lt_code}>>(self, __m: __A) -> ::std::result::Result<${value}, __A::Error> {
+    Ok(
+        quote! { fn visit_map<__A: #de::MapAccess<#de_lt_code>>(self, __m: __A) -> ::std::result::Result<#value, __A::Error> {
         let mut __map = __m;
-        ${lets}
-        while let ::std::option::Option::Some(__key) = ${de}::MapAccess::next_key::<${fid}>(&mut __map)? {
-            match __key { ${arms} _ => { let _ = ${de}::MapAccess::next_value::<${de}::IgnoredAny>(&mut __map)?; } }
+        #lets
+        while let ::std::option::Option::Some(__key) = #de::MapAccess::next_key::<#fid>(&mut __map)? {
+            match __key { #arms _ => { let _ = #de::MapAccess::next_value::<#de::IgnoredAny>(&mut __map)?; } }
         }
-        ${dflt} ${finals}
-        ::std::result::Result::Ok(${mv})
-    }`)
+        #dflt #finals
+        ::std::result::Result::Ok(#mv)
+    } },
+    )
 }
 
 // An identifier enum (fields or variants) and its Deserialize<'de>: from a
@@ -1186,47 +1192,47 @@ fn identifier(name: &Code, names: &[String], deny: bool, variants: bool) -> Code
     let mut by_index: Vec<Code> = Vec::new();
     let mut i = 0;
     while i < names.len() {
-        let f = c(`__f${i}`.to_string().as_str());
+        let f = c(crate::format!("__f{}", i).as_str());
         let n = names[i].clone();
         let ix = num(i);
-        cases.push(quote`${f},`);
-        by_str.push(quote`${n} => ::std::result::Result::Ok(${name}::${f}),`);
-        by_index.push(quote`${ix} => ::std::result::Result::Ok(${name}::${f}),`);
+        cases.push(quote! { #f, });
+        by_str.push(quote! { #n => ::std::result::Result::Ok(#name::#f), });
+        by_index.push(quote! { #ix => ::std::result::Result::Ok(#name::#f), });
         i += 1;
     }
-    let vis = c(`${name.text()}Visitor`.to_string().as_str());
+    let vis = c(crate::format!("{}Visitor", name.text()).as_str());
     let list = name_list(names);
     let unknown_str = if variants {
-        quote`return ::std::result::Result::Err(__E::unknown_variant(__v, ${list}))`
+        quote! { return ::std::result::Result::Err(__E::unknown_variant(__v, #list)) }
     } else if deny {
-        quote`return ::std::result::Result::Err(__E::unknown_field(__v, ${list}))`
+        quote! { return ::std::result::Result::Err(__E::unknown_field(__v, #list)) }
     } else {
-        quote`::std::result::Result::Ok(${name}::__ignore)`
+        quote! { ::std::result::Result::Ok(#name::__ignore) }
     };
-    let below = `an index below ${names.len()}`.to_string();
+    let below = crate::format!("an index below {}", names.len());
     let bad_index = if variants || deny {
-        quote`::std::result::Result::Err(__E::invalid_value(${de}::Unexpected::Unsigned(__v), &${below}))`
+        quote! { ::std::result::Result::Err(__E::invalid_value(#de::Unexpected::Unsigned(__v), &#below)) }
     } else {
-        quote`::std::result::Result::Ok(${name}::__ignore)`
+        quote! { ::std::result::Result::Ok(#name::__ignore) }
     };
     let what = if variants {
         "variant identifier"
     } else {
         "field identifier"
     };
-    quote`#[allow(non_camel_case_types)] enum ${name} { ${cases} __ignore }
-    #[allow(non_camel_case_types)] struct ${vis};
-    impl<'de> ${de}::Visitor<'de> for ${vis} {
-        type Value = ${name};
-        fn expecting(&self, __f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { __f.write_str(${what}) }
-        fn visit_u64<__E: ${de}::Error>(self, __v: u64) -> ::std::result::Result<${name}, __E> { match __v { ${by_index} _ => ${bad_index}, } }
-        fn visit_str<__E: ${de}::Error>(self, __v: &str) -> ::std::result::Result<${name}, __E> { match __v { ${by_str} _ => { ${unknown_str} } } }
-        fn visit_bytes<__E: ${de}::Error>(self, __v: &[u8]) -> ::std::result::Result<${name}, __E> { match ::std::str::from_utf8(__v) { ::std::result::Result::Ok(__s) => ${de}::Visitor::visit_str(self, __s), ::std::result::Result::Err(_) => ::std::result::Result::Err(__E::invalid_value(${de}::Unexpected::Bytes(__v), &self)), } }
+    quote! { #[allow(non_camel_case_types)] enum #name { #cases __ignore }
+    #[allow(non_camel_case_types)] struct #vis;
+    impl<'de> #de::Visitor<'de> for #vis {
+        type Value = #name;
+        fn expecting(&self, __f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { __f.write_str(#what) }
+        fn visit_u64<__E: #de::Error>(self, __v: u64) -> ::std::result::Result<#name, __E> { match __v { #by_index _ => #bad_index, } }
+        fn visit_str<__E: #de::Error>(self, __v: &str) -> ::std::result::Result<#name, __E> { match __v { #by_str _ => { #unknown_str } } }
+        fn visit_bytes<__E: #de::Error>(self, __v: &[u8]) -> ::std::result::Result<#name, __E> { match ::std::str::from_utf8(__v) { ::std::result::Result::Ok(__s) => #de::Visitor::visit_str(self, __s), ::std::result::Result::Err(_) => ::std::result::Result::Err(__E::invalid_value(#de::Unexpected::Bytes(__v), &self)), } }
     }
 
-    impl<'de> ${de}::Deserialize<'de> for ${name} {
-        fn deserialize<__D: ${de}::Deserializer<'de>>(__d: __D) -> ::std::result::Result<${name}, __D::Error> { __d.deserialize_identifier(${vis}) }
-    }`
+    impl<'de> #de::Deserialize<'de> for #name {
+        fn deserialize<__D: #de::Deserializer<'de>>(__d: __D) -> ::std::result::Result<#name, __D::Error> { __d.deserialize_identifier(#vis) }
+    } }
 }
 
 // An enum's visitor (externally tagged): the variant identifier, then the
@@ -1235,17 +1241,17 @@ fn enum_visitor(t: &TypeInfo, de_lt: &str, ia: &Attrs, vis: &Code) -> Result<Cod
     let de = c(DE);
     let de_lt_code = c(de_lt);
     let mut out = Code::new();
-    let vid = c(`__${t.name()}_Variant`.to_string().as_str());
+    let vid = c(crate::format!("__{}_Variant", t.name()).as_str());
     out.push(&identifier(&vid, &variant_names(t, ia)?, true, true));
     let value = t.self_type();
     let mk = marker();
     let mut arms: Vec<Code> = Vec::new();
     for v in t.variants().iter() {
         let path = v.path();
-        let f = c(`__f${v.index()}`.to_string().as_str());
+        let f = c(crate::format!("__f{}", v.index()).as_str());
         let arm = match v.kind() {
             Kind::Unit => {
-                quote`{ ${de}::VariantAccess::unit_variant(__va)?; ::std::result::Result::Ok(${path}) }`
+                quote! { { #de::VariantAccess::unit_variant(__va)?; ::std::result::Result::Ok(#path) } }
             }
             Kind::Tuple => {
                 if v.fields().len() == 1 {
@@ -1254,14 +1260,14 @@ fn enum_visitor(t: &TypeInfo, de_lt: &str, ia: &Attrs, vis: &Code) -> Result<Cod
                     let ty = f0.ty();
                     match borrow_cow_seed(&fa0, ty) {
                         Some(seed) => {
-                            quote`match ${de}::VariantAccess::newtype_variant_seed(__va, ${seed})? { ::std::borrow::Cow::Borrowed(__v) => ::std::result::Result::Ok(${path}(::std::borrow::Cow::Borrowed(__v))), ::std::borrow::Cow::Owned(__v) => ::std::result::Result::Ok(${path}(::std::borrow::Cow::Owned(__v))) }`
+                            quote! { match #de::VariantAccess::newtype_variant_seed(__va, #seed)? { ::std::borrow::Cow::Borrowed(__v) => ::std::result::Result::Ok(#path(::std::borrow::Cow::Borrowed(__v))), ::std::borrow::Cow::Owned(__v) => ::std::result::Result::Ok(#path(::std::borrow::Cow::Owned(__v))) } }
                         }
                         None => {
-                            quote`::std::result::Result::Ok(${path}(${de}::VariantAccess::newtype_variant::<${ty}>(__va)?))`
+                            quote! { ::std::result::Result::Ok(#path(#de::VariantAccess::newtype_variant::<#ty>(__va)?)) }
                         }
                     }
                 } else {
-                    let vv = c(`__${t.name()}_${v.name()}_Visitor`.to_string().as_str());
+                    let vv = c(crate::format!("__{}_{}_Visitor", t.name(), v.name()).as_str());
                     out.push(&visitor_struct(t, &vv));
                     out.push(&struct_visitor(
                         t,
@@ -1269,14 +1275,14 @@ fn enum_visitor(t: &TypeInfo, de_lt: &str, ia: &Attrs, vis: &Code) -> Result<Cod
                         v,
                         ia,
                         &vv,
-                        `${v.name()}_`.to_string().as_str(),
+                        crate::format!("{}_", v.name()).as_str(),
                     )?);
                     let n = num(v.fields().len());
-                    quote`${de}::VariantAccess::tuple_variant(__va, ${n}, ${vv}${mk})`
+                    quote! { #de::VariantAccess::tuple_variant(__va, #n, #vv#mk) }
                 }
             }
             Kind::Named => {
-                let vv = c(`__${t.name()}_${v.name()}_Visitor`.to_string().as_str());
+                let vv = c(crate::format!("__{}_{}_Visitor", t.name(), v.name()).as_str());
                 out.push(&visitor_struct(t, &vv));
                 out.push(&struct_visitor(
                     t,
@@ -1284,21 +1290,21 @@ fn enum_visitor(t: &TypeInfo, de_lt: &str, ia: &Attrs, vis: &Code) -> Result<Cod
                     v,
                     ia,
                     &vv,
-                    `${v.name()}_`.to_string().as_str(),
+                    crate::format!("{}_", v.name()).as_str(),
                 )?);
                 let list = name_list(&field_names(v, ia)?);
-                quote`${de}::VariantAccess::struct_variant(__va, ${list}, ${vv}${mk})`
+                quote! { #de::VariantAccess::struct_variant(__va, #list, #vv#mk) }
             }
         };
-        arms.push(quote`${vid}::${f} => ${arm},`);
+        arms.push(quote! { #vid::#f => #arm, });
     }
-    let what = `enum ${t.name()}`.to_string();
-    let items = quote`type Value = ${value};
-        fn expecting(&self, __f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { __f.write_str(${what}) }
-        fn visit_enum<__A: ${de}::EnumAccess<${de_lt_code}>>(self, __data: __A) -> ::std::result::Result<${value}, __A::Error> {
-            let (__tag, __va) = ${de}::EnumAccess::variant::<${vid}>(__data)?;
-            match __tag { ${arms} ${vid}::__ignore => ::std::result::Result::Err(<__A::Error as ${de}::Error>::custom("unknown variant")), }
-        }`;
+    let what = crate::format!("enum {}", t.name());
+    let items = quote! { type Value = #value;
+        fn expecting(&self, __f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { __f.write_str(#what) }
+        fn visit_enum<__A: #de::EnumAccess<#de_lt_code>>(self, __data: __A) -> ::std::result::Result<#value, __A::Error> {
+            let (__tag, __va) = #de::EnumAccess::variant::<#vid>(__data)?;
+            match __tag { #arms #vid::__ignore => ::std::result::Result::Err(<__A::Error as #de::Error>::custom("unknown variant")), }
+        } };
     out.push(&visitor_impl(t, de_lt, vis, items));
     Ok(out)
 }
@@ -1322,7 +1328,7 @@ fn de_tagged(t: &TypeInfo, de_lt: &str, ia: &Attrs, r: &Repr) -> Result<Code, Er
         let va: Attrs = v.parse_attrs("serde")?;
         let vname = data_name(v.name().to_string().as_str(), &va, ia.rule().as_str(), true);
         let newtype = v.kind() == Kind::Tuple && v.fields().len() == 1;
-        let vv = c(`__${t.name()}_${v.name()}_Visitor`.to_string().as_str());
+        let vv = c(crate::format!("__{}_{}_Visitor", t.name(), v.name()).as_str());
         if v.kind() == Kind::Named || (v.kind() == Kind::Tuple && !newtype) {
             if let Repr::Internal(_) = r {
                 if v.kind() == Kind::Tuple {
@@ -1339,7 +1345,7 @@ fn de_tagged(t: &TypeInfo, de_lt: &str, ia: &Attrs, r: &Repr) -> Result<Code, Er
                 v,
                 ia,
                 &vv,
-                `${v.name()}_`.to_string().as_str(),
+                crate::format!("{}_", v.name()).as_str(),
             )?);
         }
         let read = if v.kind() == Kind::Named {
@@ -1349,59 +1355,57 @@ fn de_tagged(t: &TypeInfo, de_lt: &str, ia: &Attrs, r: &Repr) -> Result<Code, Er
         };
         let arm = match r {
             Repr::Internal(_) => match v.kind() {
-                Kind::Unit => quote`${vname} => ::std::result::Result::Ok(${path}),`,
+                Kind::Unit => quote! { #vname => ::std::result::Result::Ok(#path), },
                 Kind::Tuple => {
                     let ty = v.fields()[0].ty();
-                    quote`${vname} => ::std::result::Result::Ok(${path}(<${ty} as ${de}::Deserialize<${de_lt_code}>>::deserialize(${p}::ContentDeserializer::<__D::Error>::new(__rest))?)),`
+                    quote! { #vname => ::std::result::Result::Ok(#path(<#ty as #de::Deserialize<#de_lt_code>>::deserialize(#p::ContentDeserializer::<__D::Error>::new(__rest))?)), }
                 }
                 Kind::Named => {
-                    quote`${vname} => ${de}::Deserializer::deserialize_map(${p}::ContentDeserializer::<__D::Error>::new(__rest), ${vv}${mk}),`
+                    quote! { #vname => #de::Deserializer::deserialize_map(#p::ContentDeserializer::<__D::Error>::new(__rest), #vv#mk), }
                 }
             },
             Repr::Adjacent(_, content) => {
-                let missing = quote`::std::option::Option::None => ::std::result::Result::Err(<__D::Error as ${de}::Error>::missing_field(${content})),`;
+                let missing = quote! { ::std::option::Option::None => ::std::result::Result::Err(<__D::Error as #de::Error>::missing_field(#content)), };
                 if v.kind() == Kind::Unit {
-                    quote`${vname} => ::std::result::Result::Ok(${path}),`
+                    quote! { #vname => ::std::result::Result::Ok(#path), }
                 } else if newtype {
                     let ty = v.fields()[0].ty();
-                    quote`${vname} => match __val { ::std::option::Option::Some(__v) => ::std::result::Result::Ok(${path}(<${ty} as ${de}::Deserialize<${de_lt_code}>>::deserialize(${p}::ContentDeserializer::<__D::Error>::new(__v))?)), ${missing} },`
+                    quote! { #vname => match __val { ::std::option::Option::Some(__v) => ::std::result::Result::Ok(#path(<#ty as #de::Deserialize<#de_lt_code>>::deserialize(#p::ContentDeserializer::<__D::Error>::new(__v))?)), #missing }, }
                 } else {
-                    quote`${vname} => match __val { ::std::option::Option::Some(__v) => ${de}::Deserializer::${read}(${p}::ContentDeserializer::<__D::Error>::new(__v), ${vv}${mk}), ${missing} },`
+                    quote! { #vname => match __val { ::std::option::Option::Some(__v) => #de::Deserializer::#read(#p::ContentDeserializer::<__D::Error>::new(__v), #vv#mk), #missing }, }
                 }
             }
             _ => {
                 if v.kind() == Kind::Unit {
-                    quote`if let ${p}::Content::Unit = &__c { return ::std::result::Result::Ok(${path}); }`
+                    quote! { if let #p::Content::Unit = &__c { return ::std::result::Result::Ok(#path); } }
                 } else if newtype {
                     let ty = v.fields()[0].ty();
-                    quote`if let ::std::result::Result::Ok(__x) = <${ty} as ${de}::Deserialize<${de_lt_code}>>::deserialize(${p}::ContentRefDeserializer::<__D::Error>::new(&__c)) { return ::std::result::Result::Ok(${path}(__x)); }`
+                    quote! { if let ::std::result::Result::Ok(__x) = <#ty as #de::Deserialize<#de_lt_code>>::deserialize(#p::ContentRefDeserializer::<__D::Error>::new(&__c)) { return ::std::result::Result::Ok(#path(__x)); } }
                 } else {
-                    quote`if let ::std::result::Result::Ok(__x) = ${de}::Deserializer::${read}(${p}::ContentRefDeserializer::<__D::Error>::new(&__c), ${vv}${mk}) { return ::std::result::Result::Ok(__x); }`
+                    quote! { if let ::std::result::Result::Ok(__x) = #de::Deserializer::#read(#p::ContentRefDeserializer::<__D::Error>::new(&__c), #vv#mk) { return ::std::result::Result::Ok(__x); } }
                 }
             }
         };
         arms.push(arm);
     }
-    let unknown = quote`_ => ::std::result::Result::Err(<__D::Error as ${de}::Error>::unknown_variant(__name.as_str(), ${list})),`;
+    let unknown = quote! { _ => ::std::result::Result::Err(<__D::Error as #de::Error>::unknown_variant(__name.as_str(), #list)), };
     let body = match r {
         Repr::Internal(tag) => {
-            quote`let (__name, __rest) = ${p}::take_tag::<__D::Error>(__c, ${tag})?; match __name.as_str() { ${arms} ${unknown} }`
+            quote! { let (__name, __rest) = #p::take_tag::<__D::Error>(__c, #tag)?; match __name.as_str() { #arms #unknown } }
         }
         Repr::Adjacent(tag, content) => {
-            quote`let (__name, __val) = ${p}::take_adjacent::<__D::Error>(__c, ${tag}, ${content})?; match __name.as_str() { ${arms} ${unknown} }`
+            quote! { let (__name, __val) = #p::take_adjacent::<__D::Error>(__c, #tag, #content)?; match __name.as_str() { #arms #unknown } }
         }
-        _ => {
-            quote`${arms} ::std::result::Result::Err(${p}::untagged_error::<__D::Error>(${tname}))`
-        }
+        _ => quote! { #arms ::std::result::Result::Err(#p::untagged_error::<__D::Error>(#tname)) },
     };
-    let items = quote`fn deserialize<__D: ${de}::Deserializer<${de_lt_code}>>(__deserializer: __D) -> ::std::result::Result<Self, __D::Error> {
-        let __c = <${p}::Content<${de_lt_code}> as ${de}::Deserialize<${de_lt_code}>>::deserialize(__deserializer)?;
-        ${body}
-    }`;
+    let items = quote! { fn deserialize<__D: #de::Deserializer<#de_lt_code>>(__deserializer: __D) -> ::std::result::Result<Self, __D::Error> {
+        let __c = <#p::Content<#de_lt_code> as #de::Deserialize<#de_lt_code>>::deserialize(__deserializer)?;
+        #body
+    } };
     out.push(&impl_de_for(
         t,
         de_lt,
-        `${DE}::Deserialize<${de_lt}>`.to_string().as_str(),
+        crate::format!("{}::Deserialize<{}>", DE, de_lt).as_str(),
         t.self_type(),
         items,
     ));

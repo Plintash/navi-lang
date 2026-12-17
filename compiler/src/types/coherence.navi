@@ -58,7 +58,7 @@ impl Collector {
             let ds = self.fn_sig(decl);
             if is.generics.params.len() != ds.generics.params.len() {
                 let n = is.generics.params.len();
-                self.errorf(item.file, item.pos, `method ${name} has ${n} type parameter${plural(n)} but its declaration in trait ${ti.def.name} has ${ds.generics.params.len()}`.to_string());
+                self.errorf(item.file, item.pos, format!("method {} has {} type parameter{} but its declaration in trait {} has {}", name, n, plural(n), ti.def.name, ds.generics.params.len()));
                 continue;
             }
             if is.self_ty.is_none() != ds.self_ty.is_none() || is.params.len() != ds.params.len() {
@@ -105,7 +105,7 @@ impl Collector {
             let gr = fc.norm_sig(is.ret);
             let got = self.ctx().func(gp, gr, "");
             if !same(want, got) && !has_infer(want) && !has_infer(got) {
-                self.errorf(item.file, item.pos, `method ${name} has an incompatible signature for trait ${ti.def.name}: expected ${want}, found ${got}`.to_string());
+                self.errorf(item.file, item.pos, format!("method {} has an incompatible signature for trait {}: expected {}, found {}", name, ti.def.name, want, got));
             }
         }
     }
@@ -129,8 +129,7 @@ impl Collector {
             self.errorf(
                 item.file,
                 item.pos,
-                `associated type ${item.name} has ${n} lifetime parameter${plural(n)} but its declaration in trait ${tname} has ${da.generics.lifetimes.len()}`
-                    .to_string(),
+                format!("associated type {} has {} lifetime parameter{} but its declaration in trait {} has {}", item.name, n, plural(n), tname, da.generics.lifetimes.len()),
             );
             return;
         }
@@ -139,8 +138,7 @@ impl Collector {
             self.errorf(
                 item.file,
                 item.pos,
-                `associated type ${item.name} has ${n} generic parameter${plural(n)} but its declaration in trait ${tname} has ${da.generics.params.len()}`
-                    .to_string(),
+                format!("associated type {} has {} generic parameter{} but its declaration in trait {} has {}", item.name, n, plural(n), tname, da.generics.params.len()),
             );
             return;
         }
@@ -218,12 +216,12 @@ impl Collector {
                     self.errorf(
                         d.file,
                         d.pos,
-                        `the trait Copy cannot be implemented for ${st}`.to_string(),
+                        format!("the trait Copy cannot be implemented for {}", st),
                     );
                     return;
                 }
                 if self.has_drop(st.d()) {
-                    self.errorf(d.file, d.pos, `the trait Copy cannot be implemented for ${st}: it has a destructor (impl Drop)`.to_string());
+                    self.errorf(d.file, d.pos, format!("the trait Copy cannot be implemented for {}: it has a destructor (impl Drop)", st));
                     return;
                 }
                 let ai = self.adt(st.d());
@@ -242,7 +240,7 @@ impl Collector {
                     let ft = subst(self.ctx(), f.ty, &m, None);
                     let tr = trait_ref(itr.trait_def(), Some(ft), Vec::new());
                     if fc.holds(tr) == SEL_NO {
-                        self.errorf(d.file, d.pos, `the trait Copy cannot be implemented for ${st}: field ${f.name} of type ${ft} is not Copy`.to_string());
+                        self.errorf(d.file, d.pos, format!("the trait Copy cannot be implemented for {}: field {} of type {} is not Copy", st, f.name, ft));
                     } else {
                         fc.require(tr, d.pos);
                     }
@@ -269,7 +267,7 @@ impl Collector {
                     seen.insert(a.id, true);
                 }
                 if !ok {
-                    self.errorf(d.file, d.pos, `Drop impls cannot be specialized: implement Drop for ${st.d().name} over all its parameters, as declared`.to_string());
+                    self.errorf(d.file, d.pos, format!("Drop impls cannot be specialized: implement Drop for {} over all its parameters, as declared", st.d().name));
                     return;
                 }
                 // Its bounds are the type's (none added).
@@ -293,7 +291,7 @@ impl Collector {
                         }
                     }
                     if !found {
-                        self.errorf(d.file, d.pos, `Drop impls cannot add bounds: ${mine.self_ty.unwrap()}: ${trait_ref_string(mine)} is not a bound of ${st.d().name}`.to_string());
+                        self.errorf(d.file, d.pos, format!("Drop impls cannot add bounds: {}: {} is not a bound of {}", mine.self_ty.unwrap(), trait_ref_string(mine), st.d().name));
                     }
                 }
             }
@@ -340,7 +338,7 @@ impl Collector {
                     }
                     if a.trait_ref.is_some() && b.trait_ref.is_some() && self.impls_overlap(a, b) {
                         let tname = a.trait_ref.unwrap().trait_def().name.clone();
-                        self.errorf(b.def.file, b.def.pos, `conflicting implementations of trait ${tname}: this impl for ${b.self_ty} overlaps with the impl for ${a.self_ty}`.to_string());
+                        self.errorf(b.def.file, b.def.pos, format!("conflicting implementations of trait {}: this impl for {} overlaps with the impl for {}", tname, b.self_ty, a.self_ty));
                     }
                     j += 1;
                 }
@@ -442,12 +440,11 @@ impl Collector {
                             self.errorf(
                                 file,
                                 pos,
-                                `trait ${bn} cannot be made into an object: associated type ${ch.name} has generic parameters`
-                                    .to_string(),
+                                format!("trait {} cannot be made into an object: associated type {} has generic parameters", bn, ch.name),
                             );
                         } else if !given.contains_key(&ch.name) {
                             let bn = b.trait_def().name.clone();
-                            self.errorf(file, pos, `the associated type ${ch.name} of trait ${t.trait_def().name} must be specified in dyn ${bn} (write dyn ${bn}<${ch.name} = ...>)`.to_string());
+                            self.errorf(file, pos, format!("the associated type {} of trait {} must be specified in dyn {} (write dyn {}<{} = ...>)", ch.name, t.trait_def().name, bn, bn, ch.name));
                         }
                     }
                 }

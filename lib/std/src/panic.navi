@@ -12,14 +12,19 @@ use crate::{
     string::{String, ToString},
 };
 
-/// Panics with msg: the current thread unwinds (or the process ends).
-/// msg is what Rust's panic! takes, a format string: a &'static str, a
-/// template string (`` panic(`bad ${x}`) ``) or a String; the payload a
-/// catch_unwind gets is a &'static str (a str, a template without holes)
-/// or a String.
+/// Internal helper used by [`panic!`] and formatting panic macros.
+#[doc(hidden)]
 #[track_caller]
-pub fn panic<M: PanicMessage>(msg: M) -> ! {
-    crate::panicking::panic_message(msg, Location::caller())
+pub fn _panic_fmt(args: Arguments) -> ! {
+    crate::panicking::panic_message(args, Location::caller())
+}
+
+/// Internal helper used by [`panic!`] / [`todo!`] / [`unreachable!`] /
+/// [`unimplemented!`] without arguments.
+#[doc(hidden)]
+#[track_caller]
+pub fn _panic_str(msg: &'static str) -> ! {
+    crate::panicking::panic_str(msg, Location::caller())
 }
 
 /// A panic's message (panic): what it says and the payload it makes.
@@ -68,60 +73,18 @@ pub fn panic_any<M: crate::any::Any + crate::marker::Send + 'static>(msg: M) -> 
     crate::panicking::panic_payload(crate::boxed::Box::new(msg), Location::caller())
 }
 
-/// Panics unless cond holds: "assertion failed: " and the condition as
-/// written (Rust's assert!; #[caller_args]).
+/// Internal helper used by 1-argument [`assert!`].
+#[doc(hidden)]
 #[track_caller]
-#[caller_args]
-pub fn assert(cond: bool) {
-    if !cond {
-        let loc = Location::caller();
-        crate::panicking::panic_message(`assertion failed: ${loc.args()}`, loc);
-    }
+pub fn _assert_cond(cond: &'static str) -> ! {
+    let loc = Location::caller();
+    crate::panicking::panic_message(crate::format_args!("assertion failed: {}", cond), loc)
 }
 
-/// Panics with msg unless cond holds (Rust's assert!(cond, "...")).
+/// Internal helper used by [`assert_eq!`] and [`assert_ne!`].
+#[doc(hidden)]
 #[track_caller]
-pub fn assert_msg<M: PanicMessage>(cond: bool, msg: M) {
-    if !cond {
-        crate::panicking::panic_message(msg, Location::caller());
-    }
-}
-
-/// Panics unless left == right, showing both (Rust's assert_eq!: the
-/// sides may be of different types, A: PartialEq<B>).
-#[track_caller]
-pub fn assert_eq<A: PartialEq<B> + Debug, B: Debug>(left: A, right: B) {
-    if !(left == right) {
-        assert_failed("==", &left, &right, None);
-    }
-}
-
-/// Panics unless left != right, showing both (Rust's assert_ne!).
-#[track_caller]
-pub fn assert_ne<A: PartialEq<B> + Debug, B: Debug>(left: A, right: B) {
-    if left == right {
-        assert_failed("!=", &left, &right, None);
-    }
-}
-
-/// assert_eq with a message (Rust's assert_eq!(left, right, "...")).
-#[track_caller]
-pub fn assert_eq_msg<A: PartialEq<B> + Debug, B: Debug>(left: A, right: B, msg: Arguments) {
-    if !(left == right) {
-        assert_failed("==", &left, &right, Some(msg));
-    }
-}
-
-/// assert_ne with a message (Rust's assert_ne!(left, right, "...")).
-#[track_caller]
-pub fn assert_ne_msg<A: PartialEq<B> + Debug, B: Debug>(left: A, right: B, msg: Arguments) {
-    if left == right {
-        assert_failed("!=", &left, &right, Some(msg));
-    }
-}
-
-#[track_caller]
-fn assert_failed<A: Debug + ?Sized, B: Debug + ?Sized>(
+pub fn _assert_failed<A: Debug + ?Sized, B: Debug + ?Sized>(
     op: &'static str,
     left: &A,
     right: &B,
@@ -138,64 +101,50 @@ fn assert_failed<A: Debug + ?Sized, B: Debug + ?Sized>(
     )
 }
 
-/// Panics: code that should not be reached was.
-#[track_caller]
-pub fn unreachable() -> ! {
-    crate::panicking::panic_str(
-        "internal error: entered unreachable code",
-        Location::caller(),
-    )
-}
-
-/// Panics: not implemented yet (Rust's todo!).
-#[track_caller]
-pub fn todo() -> ! {
-    crate::panicking::panic_str("not yet implemented", Location::caller())
-}
-
-/// Panics: not implemented (Rust's unimplemented!).
-#[track_caller]
-pub fn unimplemented() -> ! {
-    crate::panicking::panic_str("not implemented", Location::caller())
-}
-
-#[doc(hidden)]
-#[track_caller]
-pub fn assert_failed_msg<A: Debug + ?Sized, B: Debug + ?Sized>(
-    op: &'static str,
-    left: &A,
-    right: &B,
-    msg: Arguments,
-) -> ! {
-    assert_failed(op, left, right, Some(msg))
-}
-
 /// Asserts that a boolean expression is `true` at runtime (Rust's `assert!`).
 ///
-/// The optional message argument is evaluated only when the assertion fails.
+/// The optional message arguments are evaluated only when the assertion fails.
 pub macro_rules! assert {
     ($cond:expr $(,)?) => {
-        $crate::panic::assert($cond)
-    };
-    ($cond:expr, $msg:expr $(,)?) => {
         if !($cond) {
-            $crate::panic::panic($msg);
+            $crate::panic::_assert_cond($crate::stringify!($cond));
+        }
+    };
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            $crate::panic::_panic_fmt($crate::format_args!($($arg)+));
         }
     };
 }
 
 /// Asserts that two expressions are equal to each other (Rust's `assert_eq!`).
 ///
-/// The optional message argument is evaluated only when the assertion fails.
+/// The optional message arguments are evaluated only when the assertion fails.
 pub macro_rules! assert_eq {
     ($left:expr, $right:expr $(,)?) => {
-        $crate::panic::assert_eq($left, $right)
-    };
-    ($left:expr, $right:expr, $msg:expr $(,)?) => {
         match (&($left), &($right)) {
             (__left, __right) => {
                 if !(*__left == *__right) {
-                    $crate::panic::assert_failed_msg("==", __left, __right, `${$msg}`);
+                    $crate::panic::_assert_failed(
+                        "==",
+                        __left,
+                        __right,
+                        $crate::option::Option::None,
+                    );
+                }
+            }
+        }
+    };
+    ($left:expr, $right:expr, $($arg:tt)+) => {
+        match (&($left), &($right)) {
+            (__left, __right) => {
+                if !(*__left == *__right) {
+                    $crate::panic::_assert_failed(
+                        "==",
+                        __left,
+                        __right,
+                        $crate::option::Option::Some($crate::format_args!($($arg)+)),
+                    );
                 }
             }
         }
@@ -205,16 +154,32 @@ pub macro_rules! assert_eq {
 /// Asserts that two expressions are not equal to each other (Rust's
 /// `assert_ne!`).
 ///
-/// The optional message argument is evaluated only when the assertion fails.
+/// The optional message arguments are evaluated only when the assertion fails.
 pub macro_rules! assert_ne {
     ($left:expr, $right:expr $(,)?) => {
-        $crate::panic::assert_ne($left, $right)
-    };
-    ($left:expr, $right:expr, $msg:expr $(,)?) => {
         match (&($left), &($right)) {
             (__left, __right) => {
                 if *__left == *__right {
-                    $crate::panic::assert_failed_msg("!=", __left, __right, `${$msg}`);
+                    $crate::panic::_assert_failed(
+                        "!=",
+                        __left,
+                        __right,
+                        $crate::option::Option::None,
+                    );
+                }
+            }
+        }
+    };
+    ($left:expr, $right:expr, $($arg:tt)+) => {
+        match (&($left), &($right)) {
+            (__left, __right) => {
+                if *__left == *__right {
+                    $crate::panic::_assert_failed(
+                        "!=",
+                        __left,
+                        __right,
+                        $crate::option::Option::Some($crate::format_args!($($arg)+)),
+                    );
                 }
             }
         }
@@ -245,40 +210,49 @@ pub macro_rules! debug_assert_ne {
 /// Panics the current thread (Rust's `panic!`).
 pub macro_rules! panic {
     () => {
-        $crate::panic::panic("explicit panic")
+        $crate::panic::_panic_str("explicit panic")
     };
-    ($msg:expr $(,)?) => {
-        $crate::panic::panic($msg)
+    ($($arg:tt)+) => {
+        $crate::panic::_panic_fmt($crate::format_args!($($arg)+))
     };
 }
 
 /// Indicates unreachable code (Rust's `unreachable!`).
 pub macro_rules! unreachable {
     () => {
-        $crate::panic::unreachable()
+        $crate::panic::_panic_str("internal error: entered unreachable code")
     };
-    ($msg:expr $(,)?) => {
-        $crate::panic::panic(`internal error: entered unreachable code: ${$msg}`)
+    ($($arg:tt)+) => {
+        $crate::panic::_panic_fmt($crate::format_args!(
+            "internal error: entered unreachable code: {}",
+            $crate::format_args!($($arg)+),
+        ))
     };
 }
 
 /// Indicates unfinished code (Rust's `todo!`).
 pub macro_rules! todo {
     () => {
-        $crate::panic::todo()
+        $crate::panic::_panic_str("not yet implemented")
     };
-    ($msg:expr $(,)?) => {
-        $crate::panic::panic(`not yet implemented: ${$msg}`)
+    ($($arg:tt)+) => {
+        $crate::panic::_panic_fmt($crate::format_args!(
+            "not yet implemented: {}",
+            $crate::format_args!($($arg)+),
+        ))
     };
 }
 
 /// Indicates unimplemented code (Rust's `unimplemented!`).
 pub macro_rules! unimplemented {
     () => {
-        $crate::panic::unimplemented()
+        $crate::panic::_panic_str("not implemented")
     };
-    ($msg:expr $(,)?) => {
-        $crate::panic::panic(`not implemented: ${$msg}`)
+    ($($arg:tt)+) => {
+        $crate::panic::_panic_fmt($crate::format_args!(
+            "not implemented: {}",
+            $crate::format_args!($($arg)+),
+        ))
     };
 }
 
@@ -476,7 +450,7 @@ static HOOK_SET: crate::sync::atomic::AtomicBool = crate::sync::atomic::AtomicBo
 /// default, which prints the message. Panics if the thread is panicking.
 pub fn set_hook(hook: Hook) {
     if crate::thread::panicking() {
-        panic("cannot modify the panic hook from a panicking thread");
+        crate::panic!("cannot modify the panic hook from a panicking thread");
     }
     let old = {
         let mut g = match HOOK.write() {
@@ -492,7 +466,7 @@ pub fn set_hook(hook: Hook) {
 /// Puts the default hook back: the one there was.
 pub fn take_hook() -> Hook {
     if crate::thread::panicking() {
-        panic("cannot modify the panic hook from a panicking thread");
+        crate::panic!("cannot modify the panic hook from a panicking thread");
     }
     let old = {
         let mut g = match HOOK.write() {

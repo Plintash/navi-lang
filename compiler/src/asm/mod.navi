@@ -109,7 +109,7 @@ fn split(src: &str) -> Result<Vec<Stmt>, Error> {
             while k < rb.len() && rb[k] != b' ' && rb[k] != b'\t' {
                 k += 1;
             }
-            op = `lock_${rest[..k].to_lowercase()}`.to_string();
+            op = format!("lock_{}", rest[..k].to_lowercase());
             rest = rest[k..].trim();
         }
         let mut args: Vec<String> = Vec::new();
@@ -203,7 +203,7 @@ pub fn data(op: &str, args: &Vec<String>) -> Option<Result<Vec<u8>, String>> {
     for a in args.iter() {
         let v = match int(a.as_str()) {
             Some(v) => v,
-            None => return Some(Err(`bad number ${a}`.to_string())),
+            None => return Some(Err(format!("bad number {}", a))),
         };
         let mut k = 0;
         while k < size {
@@ -272,7 +272,7 @@ mod tests {
     fn assemble_golden() {
         let root = repo_root();
         for arch in ["arm64", "amd64"].iter() {
-            let txt_path = root.join(`tests/asm/${*arch}.txt`.to_string().as_str());
+            let txt_path = root.join(format!("tests/asm/{}.txt", *arch).as_str());
             let txt = read_text(txt_path.as_path());
             let mut src = String::new();
             let mut idx = 0;
@@ -281,26 +281,26 @@ mod tests {
                 if t.len() == 0 || t.starts_with('#') {
                     continue;
                 }
-                src.push_str(`f${idx}:\n    ${t}\n`.to_string().as_str());
+                src.push_str(format!("f{}:\n    {}\n", idx, t).as_str());
                 idx += 1;
             }
             let funcs = match asm::assemble(*arch, src.as_str()) {
                 Ok(fs) => fs,
                 Err(errs) => {
-                    let mut msg = `asm ${*arch} failed:\n`.to_string();
+                    let mut msg = format!("asm {} failed:\n", *arch);
                     for e in errs.iter() {
-                        msg.push_str(`line ${e.line}: ${e.msg}\n`.to_string().as_str());
+                        msg.push_str(format!("line {}: {}\n", e.line, e.msg).as_str());
                     }
-                    panic(msg);
+                    panic!("{}", msg);
                 }
             };
             let mut got = String::new();
             for f in funcs.iter() {
-                got.push_str(`${f.name} ${hex(f.code.as_slice())}\n`.to_string().as_str());
+                got.push_str(format!("{} {}\n", f.name, hex(f.code.as_slice())).as_str());
             }
-            let want_path = root.join(`tests/asm/${*arch}.out`.to_string().as_str());
+            let want_path = root.join(format!("tests/asm/{}.out", *arch).as_str());
             let want = read_text(want_path.as_path());
-            assert_eq(got, want);
+            assert_eq!(got, want);
         }
     }
 }

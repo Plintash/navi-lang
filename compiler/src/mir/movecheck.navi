@@ -153,7 +153,7 @@ impl Checker {
         if l < self.paths.len() && self.paths[l].parent < 0 && self.paths[l].place.local == l {
             return l;
         }
-        let key = `${l}`.to_string();
+        let key = format!("{}", l);
         if let Some(i) = self.by_key.get(&key) {
             return *i;
         }
@@ -168,12 +168,12 @@ impl Checker {
     }
 
     fn child_path(&mut self, parent: usize, local: usize, projs: &Vec<Proj>) -> usize {
-        let mut key = `${local}`.to_string();
+        let mut key = format!("{}", local);
         for pr in projs.iter() {
             if pr.kind == P_FIELD {
-                key.push_str(&`.${pr.field}`.to_string());
+                key.push_str(&format!(".{}", pr.field));
             } else {
-                key.push_str(&`@${pr.variant}`.to_string());
+                key.push_str(&format!("@{}", pr.variant));
             }
         }
         if let Some(i) = self.by_key.get(&key) {
@@ -631,7 +631,7 @@ impl Checker {
                         if *mp == pos {
                             here = true;
                         } else {
-                            notes.push((*mp, `value moved here${ty}`.to_string()));
+                            notes.push((*mp, format!("value moved here{}", ty)));
                         }
                     }
                 }
@@ -640,14 +640,14 @@ impl Checker {
             if notes.len() == 0 && here {
                 notes.push((
                     pos,
-                    `value moved here, in the previous round of the loop${ty}`.to_string(),
+                    format!("value moved here, in the previous round of the loop{}", ty),
                 ));
             }
             let verb = if what == "borrow" { "borrow" } else { "use" };
             let msg = if part {
-                `${verb} of partially moved value: ${name}`.to_string()
+                format!("{} of partially moved value: {}", verb, name)
             } else {
-                `${verb} of moved value: ${name}`.to_string()
+                format!("{} of moved value: {}", verb, name)
             };
             self.errs.errorf_notes(self.f.file, pos, msg, notes);
             return;
@@ -663,13 +663,13 @@ impl Checker {
             self.errs.errorf(
                 self.f.file,
                 pos,
-                `used binding ${root} is possibly-uninitialized`.to_string(),
+                format!("used binding {} is possibly-uninitialized", root),
             );
         } else {
             self.errs.errorf(
                 self.f.file,
                 pos,
-                `used binding ${root} isn't initialized`.to_string(),
+                format!("used binding {} isn't initialized", root),
             );
         }
     }
@@ -678,7 +678,7 @@ impl Checker {
     fn type_note(&mut self, path: usize) -> String {
         let pl = self.paths[path].place.clone();
         match place_type(self.info, self.f, &pl) {
-            Some(t) => `, because it has type ${t}, which is not Copy`.to_string(),
+            Some(t) => format!(", because it has type {}, which is not Copy", t),
             None => String::new(),
         }
     }
@@ -698,7 +698,7 @@ impl Checker {
                 self.errs.errorf(
                     self.f.file,
                     pos,
-                    `cannot move out of ${name}, which is behind ${what}`.to_string(),
+                    format!("cannot move out of {}, which is behind {}", name, what),
                 );
                 return;
             }
@@ -710,7 +710,7 @@ impl Checker {
                 self.errs.errorf(
                     self.f.file,
                     pos,
-                    `cannot move out of an index of ${t}`.to_string(),
+                    format!("cannot move out of an index of {}", t),
                 );
                 return;
             }
@@ -720,8 +720,7 @@ impl Checker {
                         self.errs.errorf(
                             self.f.file,
                             pos,
-                            `cannot move out of type ${t}, which implements the Drop trait`
-                                .to_string(),
+                            format!("cannot move out of type {}, which implements the Drop trait", t),
                         );
                         return;
                     }
@@ -755,7 +754,7 @@ impl Checker {
                 self.errs.errorf_notes(
                     self.f.file,
                     pos,
-                    `cannot assign twice to immutable variable ${name}`.to_string(),
+                    format!("cannot assign twice to immutable variable {}", name),
                     notes,
                 );
             }
@@ -776,7 +775,7 @@ impl Checker {
             self.errs.errorf(
                 self.f.file,
                 pos,
-                `cannot assign to ${name}, as ${lname} is not declared as mutable`.to_string(),
+                format!("cannot assign to {}, as {} is not declared as mutable", name, lname),
             );
             return;
         }
@@ -795,7 +794,7 @@ impl Checker {
                 self.errs.errorf(
                     self.f.file,
                     pos,
-                    `partially assigned binding ${name} isn't fully initialized`.to_string(),
+                    format!("partially assigned binding {} isn't fully initialized", name),
                 );
             }
         }
@@ -822,7 +821,7 @@ impl Checker {
         for pr in p.proj.iter() {
             match pr.kind {
                 P_DEREF => {
-                    s = `*${s}`.to_string();
+                    s = format!("*{}", s);
                     variant = -1;
                 }
                 P_FIELD => {
@@ -837,24 +836,24 @@ impl Checker {
                                 if pr.field < fs.len() {
                                     fs[pr.field].name.clone()
                                 } else {
-                                    `${pr.field}`.to_string()
+                                    format!("{}", pr.field)
                                 }
                             }
-                            None => `${pr.field}`.to_string(),
+                            None => format!("{}", pr.field),
                         },
-                        _ => `${pr.field}`.to_string(),
+                        _ => format!("{}", pr.field),
                     };
                     if s.starts_with("*") {
-                        s = `(${s})`.to_string();
+                        s = format!("({})", s);
                     }
-                    s = `${s}.${fname}`.to_string();
+                    s = format!("{}.{}", s, fname);
                     variant = -1;
                 }
                 P_DOWNCAST => {
                     variant = pr.variant as i64;
                 }
                 _ => {
-                    s = `${s}[..]`.to_string();
+                    s = format!("{}[..]", s);
                     variant = -1;
                 }
             }
@@ -1168,12 +1167,12 @@ impl Checker {
     }
 
     fn find_path(&self, local: usize, projs: &Vec<Proj>) -> Option<usize> {
-        let mut key = `${local}`.to_string();
+        let mut key = format!("{}", local);
         for pr in projs.iter() {
             if pr.kind == P_FIELD {
-                key.push_str(&`.${pr.field}`.to_string());
+                key.push_str(&format!(".{}", pr.field));
             } else if pr.kind == P_DOWNCAST {
-                key.push_str(&`@${pr.variant}`.to_string());
+                key.push_str(&format!("@{}", pr.variant));
             } else {
                 return None;
             }

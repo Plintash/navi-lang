@@ -118,7 +118,7 @@ pub fn report(m: Ref<Model>, krate: &str, missing: bool) -> String {
             },
         );
         for (f, l, w) in cov.missing.iter() {
-            out.push_str(`${f}:${l}: no documentation: ${w}\n`.to_string().as_str());
+            out.push_str(format!("{}:{}: no documentation: {}\n", f, l, w).as_str());
         }
     }
     out
@@ -127,18 +127,18 @@ pub fn report(m: Ref<Model>, krate: &str, missing: bool) -> String {
 fn row(name: &str, documented: usize, total: usize, examples: usize) -> String {
     let mut n = name.to_string();
     if n.chars().count() > 47 {
-        n = `...${&n[n.len() - 44..]}`.to_string();
+        n = format!("...{}", &n[n.len() - 44..]);
     }
     let pd = pct(documented, total);
     let pe = pct(examples, total);
-    `| ${n:<47} | ${documented:>10} | ${pd:>10} | ${examples:>10} | ${pe:>10} |\n`.to_string()
+    format!("| {:<47} | {:>10} | {:>10} | {:>10} | {:>10} |\n", n, documented, pd, examples, pe)
 }
 
 fn pct(n: usize, total: usize) -> String {
     if total == 0 {
         "0.0%".to_string()
     } else {
-        `${(n as f64) * 100.0 / (total as f64):.1}%`.to_string()
+        format!("{:.1}%", (n as f64) * 100.0 / (total as f64))
     }
 }
 
@@ -161,7 +161,7 @@ fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
                     cov.note(
                         Some(r.file),
                         x.pos(),
-                        `${p.name}::${n}`.to_string(),
+                        format!("{}::{}", p.name, n),
                         docs_at(Some(r.file), x.pos()).as_str(),
                     );
                 }
@@ -184,7 +184,7 @@ fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
         cov.note(
             file,
             pos,
-            `mod ${p.path}`.to_string(),
+            format!("mod {}", p.path),
             module_docs(p).as_str(),
         );
         return;
@@ -201,7 +201,7 @@ fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
     cov.note(
         file,
         it.pos(),
-        `${p.kind} ${p.path}`.to_string(),
+        format!("{} {}", p.kind, p.path),
         docs_at(file, it.pos()).as_str(),
     );
     match it {
@@ -217,7 +217,7 @@ fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
                 cov.note(
                     file,
                     n.pos,
-                    `field ${p.path}::${n.value}`.to_string(),
+                    format!("field {}::{}", p.path, n.value),
                     docs_at(file, n.pos).as_str(),
                 );
             }
@@ -230,7 +230,7 @@ fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
                 cov.note(
                     file,
                     v.name.pos,
-                    `variant ${p.path}::${v.name.value}`.to_string(),
+                    format!("variant {}::{}", p.path, v.name.value),
                     docs_at(file, v.name.pos).as_str(),
                 );
             }
@@ -247,7 +247,7 @@ fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
                 cov.note(
                     file,
                     x.pos(),
-                    `${p.path}::${n}`.to_string(),
+                    format!("{}::{}", p.path, n),
                     docs_at(file, x.pos()).as_str(),
                 );
             }
@@ -271,7 +271,7 @@ fn page(m: Ref<Model>, cov: &mut Cov, p: Mut<Page>) {
                 cov.note(
                     Some(r.file),
                     x.pos(),
-                    `${p.path}::${n}`.to_string(),
+                    format!("{}::{}", p.path, n),
                     docs_at(Some(r.file), x.pos()).as_str(),
                 );
             }

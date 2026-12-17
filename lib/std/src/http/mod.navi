@@ -25,7 +25,7 @@
 //!         .await?
 //!         .text()
 //!         .await?;
-//!     println(`body = ${body}`);
+//!     println!("body = {}", body);
 //!     Ok(())
 //! }
 //! ```
@@ -80,13 +80,13 @@ use crate::{
 /// ```
 /// use std::http::Method;
 ///
-/// assert_eq(Method::GET.as_str(), "GET");
-/// assert(Method::GET.is_safe());
-/// assert(!Method::POST.is_idempotent());
+/// assert_eq!(Method::GET.as_str(), "GET");
+/// assert!(Method::GET.is_safe());
+/// assert!(!Method::POST.is_idempotent());
 ///
 /// let m: Method = "PURGE".parse().unwrap();
-/// assert_eq(m.to_string(), "PURGE");
-/// assert_ne(m, Method::GET);
+/// assert_eq!(m.to_string(), "PURGE");
+/// assert_ne!(m, Method::GET);
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Method {
@@ -489,15 +489,15 @@ impl StatusCode {
 impl Display for StatusCode {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self.canonical_reason() {
-            Some(r) => f.write_fmt(`${self.0} ${r}`),
-            None => f.write_fmt(`${self.0} <unknown status code>`),
+            Some(r) => f.write_fmt(crate::format_args!("{} {}", self.0, r)),
+            None => f.write_fmt(crate::format_args!("{} <unknown status code>", self.0)),
         }
     }
 }
 
 impl Debug for StatusCode {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`${self.0}`)
+        f.write_fmt(crate::format_args!("{}", self.0))
     }
 }
 
@@ -1259,7 +1259,7 @@ impl Response {
     ///
     /// The response also has `X-Content-Type-Options: nosniff`.
     pub fn error(status: StatusCode, msg: &str) -> Response {
-        Response::from_string(`${msg}\n`.to_string())
+        Response::from_string(crate::format!("{}\n", msg))
             .with_status(status)
             .with_header("X-Content-Type-Options", "nosniff")
     }
@@ -1422,7 +1422,10 @@ impl Response {
     /// ([`Error::status`]) and the response's URL ([`Error::url`]).
     pub fn error_for_status(self) -> Result<Response, Error> {
         if self.status.is_client_error() || self.status.is_server_error() {
-            let mut e = Error::new(ErrorKind::Status, `HTTP status ${self.status}`.to_string());
+            let mut e = Error::new(
+                ErrorKind::Status,
+                crate::format!("HTTP status {}", self.status),
+            );
             e.status = Some(self.status);
             e.url = self.url;
             return Err(e);
@@ -1434,7 +1437,10 @@ impl Response {
     /// or 5xx) without consuming the response.
     pub fn error_for_status_ref(&self) -> Result<&Response, Error> {
         if self.status.is_client_error() || self.status.is_server_error() {
-            let mut e = Error::new(ErrorKind::Status, `HTTP status ${self.status}`.to_string());
+            let mut e = Error::new(
+                ErrorKind::Status,
+                crate::format!("HTTP status {}", self.status),
+            );
             e.status = Some(self.status);
             e.url = self.url.clone();
             return Err(e);
@@ -1604,7 +1610,7 @@ impl Error {
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match &self.url {
-            Some(u) => f.write_fmt(`${self.msg} (${u})`),
+            Some(u) => f.write_fmt(crate::format_args!("{} ({})", self.msg, u)),
             None => f.write_str(self.msg.as_str()),
         }
     }
@@ -1612,7 +1618,9 @@ impl Display for Error {
 
 impl Debug for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`http::Error { kind: ${self.kind:?}, msg: ${self.msg:?} }`)
+        f.write_fmt(
+            crate::format_args!("http::Error {{ kind: {:?}, msg: {:?} }}", self.kind, self.msg),
+        )
     }
 }
 
@@ -1653,7 +1661,7 @@ impl From<crate::tls::Error> for Error {
 
 impl From<crate::url::ParseError> for Error {
     fn from(e: crate::url::ParseError) -> Error {
-        let mut x = Error::new(ErrorKind::Builder, `invalid URL: ${e}`.to_string());
+        let mut x = Error::new(ErrorKind::Builder, crate::format!("invalid URL: {}", e));
         x.cause = Some(Cause::Url(e));
         x
     }

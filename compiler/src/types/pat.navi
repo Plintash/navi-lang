@@ -138,8 +138,7 @@ impl FnCtx {
                         let re = self.inf.resolve(e);
                         self.errorf(
                             *amp,
-                            `mismatched types: expected ${re}, found a reference pattern`
-                                .to_string(),
+                            format!("mismatched types: expected {}, found a reference pattern", re),
                         );
                     }
                     let err = self.ctx().err;
@@ -191,7 +190,7 @@ impl FnCtx {
                     let re = self.inf.resolve(e);
                     self.errorf(
                         p.pos(),
-                        `range patterns can only match numbers and chars, not ${re}`.to_string(),
+                        format!("range patterns can only match numbers and chars, not {}", re),
                     );
                 }
             }
@@ -210,7 +209,7 @@ impl FnCtx {
                         let d = print::path(*path);
                         self.errorf(
                             p.pos(),
-                            `${d} is a tuple struct or variant; write ${d}(..)`.to_string(),
+                            format!("{} is a tuple struct or variant; write {}(..)", d, d),
                         );
                         return;
                     }
@@ -232,7 +231,7 @@ impl FnCtx {
                 if ft.kind != K_FN {
                     self.errorf(
                         p.pos(),
-                        `${print::path(*path)} is not a tuple struct or tuple variant`.to_string(),
+                        format!("{} is not a tuple struct or tuple variant", print::path(*path)),
                     );
                     return;
                 }
@@ -276,8 +275,7 @@ impl FnCtx {
                         None => {
                             self.errorf(
                                 fp.name.pos,
-                                `${print::path(*path)} has no field named ${fp.name.value}`
-                                    .to_string(),
+                                format!("{} has no field named {}", print::path(*path), fp.name.value),
                             );
                             let err = self.ctx().err;
                             self.pat(fp.pat, err, mode);
@@ -291,7 +289,7 @@ impl FnCtx {
                         None => true,
                     };
                     if !accessible {
-                        self.errorf(fp.name.pos, `field ${fd.name} is private`.to_string());
+                        self.errorf(fp.name.pos, format!("field {} is private", fd.name));
                     }
                     let ft = subst(self.ctx(), fd.ty, &m, None);
                     let nft = self.normalize(ft);
@@ -305,7 +303,7 @@ impl FnCtx {
                         }
                     }
                     if missing.len() > 0 {
-                        self.errorf(p.pos(), `pattern does not mention field${plural(missing.len())} ${missing.join(", ")}; add them or use ..`.to_string());
+                        self.errorf(p.pos(), format!("pattern does not mention field{} {}; add them or use ..", plural(missing.len()), missing.join(", ")));
                     }
                 }
             }
@@ -334,7 +332,7 @@ impl FnCtx {
                         let re = self.inf.resolve(e);
                         self.errorf(
                             p.pos(),
-                            `mismatched types: expected ${re}, found a tuple pattern`.to_string(),
+                            format!("mismatched types: expected {}, found a tuple pattern", re),
                         );
                     }
                     let err = self.ctx().err;
@@ -354,7 +352,7 @@ impl FnCtx {
                     let re = self.inf.resolve(e);
                     self.errorf(
                         p.pos(),
-                        `mismatched types: expected ${re}, found a slice pattern`.to_string(),
+                        format!("mismatched types: expected {}, found a slice pattern", re),
                     );
                     self.ctx().err
                 };
@@ -380,7 +378,7 @@ impl FnCtx {
                 if e.kind == K_ARRAY && !has_rest_pat(elems) && fixed as i64 != e.len {
                     self.errorf(
                         p.pos(),
-                        `pattern has ${fixed} elements but the array has ${e.len}`.to_string(),
+                        format!("pattern has {} elements but the array has {}", fixed, e.len),
                     );
                 }
             }
@@ -413,7 +411,7 @@ impl FnCtx {
         }
         if rest < 0 {
             if elems.len() != types.len() {
-                self.errorf(pos, `this pattern has ${elems.len()} field${plural(elems.len())}, but the type has ${types.len()}`.to_string());
+                self.errorf(pos, format!("this pattern has {} field{}, but the type has {}", elems.len(), plural(elems.len()), types.len()));
             }
             i = 0;
             while i < elems.len() {
@@ -432,7 +430,7 @@ impl FnCtx {
         if r + after > types.len() {
             self.errorf(
                 pos,
-                `this pattern has ${r + after} fields, but the type has ${types.len()}`.to_string(),
+                format!("this pattern has {} fields, but the type has {}", r + after, types.len()),
             );
             return;
         }

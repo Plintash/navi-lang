@@ -11,9 +11,10 @@ fn def_pos(d: Option<Mut<Def>>) -> String {
     match d {
         None => "<nil>".to_string(),
         Some(def) => match def.file {
-            None => `${resolve::def_kind_name(def.kind)} ${def.name}`.to_string(),
-            Some(f) => `${resolve::def_kind_name(def.kind)} ${def.name} @${f.position(def.pos)}`
-                .to_string(),
+            None => format!("{} {}", resolve::def_kind_name(def.kind), def.name),
+            Some(f) => {
+                format!("{} {} @{}", resolve::def_kind_name(def.kind), def.name, f.position(def.pos))
+            }
         },
     }
 }
@@ -21,45 +22,45 @@ fn def_pos(d: Option<Mut<Def>>) -> String {
 fn desc(r: &Res) -> String {
     let mut s = match r.kind {
         resolve::RES_ERR => "err".to_string(),
-        resolve::RES_DEF => `def ${def_pos(r.def)}`.to_string(),
+        resolve::RES_DEF => format!("def {}", def_pos(r.def)),
         resolve::RES_LOCAL => {
             let l = r.local.unwrap();
-            `local ${l.name}@${l.pos}`.to_string()
+            format!("local {}@{}", l.name, l.pos)
         }
-        resolve::RES_PRIM => `prim ${r.prim}`.to_string(),
-        resolve::RES_SELF_TY => `Self ${def_pos(r.def)}`.to_string(),
-        resolve::RES_CRATE => `crate ${r.def.unwrap().name}`.to_string(),
+        resolve::RES_PRIM => format!("prim {}", r.prim),
+        resolve::RES_SELF_TY => format!("Self {}", def_pos(r.def)),
+        resolve::RES_CRATE => format!("crate {}", r.def.unwrap().name),
         _ => "qualified".to_string(),
     };
     if r.rest.len() > 0 {
-        s.push_str(&` rest=${r.rest.len()}`.to_string());
+        s.push_str(&format!(" rest={}", r.rest.len()));
     }
     s
 }
 
 pub fn resolve_dump(args: &Vec<String>) -> i32 {
     if args.len() != 1 {
-        eprintln("usage: navi resolve-dump <crate or file>");
+        eprintln!("usage: navi resolve-dump <crate or file>");
         return 2;
     }
     let specs = match crate::deps::load_graph(args[0].as_str(), false, false) {
         Ok(s) => s,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
     let (info, errs) = resolve::resolve(driver::host_config(), &specs);
     for e in errs.iter() {
-        println(`error ${e}`);
+        println!("error {}", e);
     }
     let mut lines: Vec<String> = Vec::new();
     resolve_lines(info, &mut lines);
     lines.sort();
     let mut out = lines.join("\n");
     out.push('\n');
-    print(out);
-    println(`defs ${info.defs.len()}`);
+    print!("{}", out);
+    println!("defs {}", info.defs.len());
     0
 }
 
@@ -90,7 +91,7 @@ impl<'a> Walker<'a> {
     fn path(&mut self, p: Ref<Path>) {
         if let Some(r) = self.info.paths.get(&p.id) {
             let pos = self.file.position(p.pos());
-            self.lines.push(`${pos}: path ${desc(r)}`.to_string());
+            self.lines.push(format!("{}: path {}", pos, desc(r)));
         }
         if let Some(q) = p.qself {
             self.ty(q.ty);
@@ -169,11 +170,6 @@ impl<'a> Walker<'a> {
 
     fn expr(&mut self, x: Ref<Expr>) {
         match &x.r().kind {
-            ExprKind::Template { parts, .. } => {
-                for p in parts.iter() {
-                    self.opt(p.x);
-                }
-            }
             ExprKind::FormatArgs { args, .. } => {
                 for a in args.iter() {
                     self.expr(*a);
@@ -336,10 +332,10 @@ impl<'a> Walker<'a> {
                 let pos = self.file.position(p.pos());
                 if let Some(l) = self.info.bindings.get(&p.id) {
                     self.lines
-                        .push(`${pos}: bind ${l.name}@${l.pos} mut=${l.is_mut}`.to_string());
+                        .push(format!("{}: bind {}@{} mut={}", pos, l.name, l.pos, l.is_mut));
                 }
                 if let Some(r) = self.info.pat_consts.get(&p.id) {
-                    self.lines.push(`${pos}: patconst ${desc(r)}`.to_string());
+                    self.lines.push(format!("{}: patconst {}", pos, desc(r)));
                 }
                 if let Some(s) = sub {
                     self.pat(*s);
@@ -463,25 +459,25 @@ impl<'a> Walker<'a> {
 /// Prints the signatures and body types of a crate and std.
 pub fn types_dump(args: &Vec<String>) -> i32 {
     if args.len() != 1 {
-        eprintln("usage: navi types-dump <crate or file>");
+        eprintln!("usage: navi types-dump <crate or file>");
         return 2;
     }
     let specs = match crate::deps::load_graph(args[0].as_str(), false, false) {
         Ok(s) => s,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
     let (info, errs) = driver::check_specs(driver::host_config(), &specs);
     let mut out = String::new();
     for e in errs.iter() {
-        out.push_str(&`error ${e}\n`.to_string());
+        out.push_str(&format!("error {}\n", e));
     }
     for d in info.res.defs.iter() {
         let s = info.sig_string(*d);
         if s.len() > 0 {
-            out.push_str(&`sig ${d.id} ${s}\n`.to_string());
+            out.push_str(&format!("sig {} {}\n", d.id, s));
         }
     }
     for d in info.res.defs.iter() {
@@ -489,13 +485,13 @@ pub fn types_dump(args: &Vec<String>) -> i32 {
             Some(b) => *b,
             None => continue,
         };
-        out.push_str(&`body ${d.id} ${d.name}\n`.to_string());
+        out.push_str(&format!("body {} {}\n", d.id, d.name));
         for l in b.dump_lines(d.file.unwrap()).iter() {
             out.push_str(l.as_str());
             out.push('\n');
         }
     }
-    print(out);
+    print!("{}", out);
     0
 }
 
@@ -503,13 +499,13 @@ pub fn types_dump(args: &Vec<String>) -> i32 {
 /// creation order.
 pub fn mir_dump(args: &Vec<String>) -> i32 {
     if args.len() != 1 {
-        eprintln("usage: navi mir-dump <crate or file>");
+        eprintln!("usage: navi mir-dump <crate or file>");
         return 2;
     }
     let specs = match crate::deps::load_graph(args[0].as_str(), false, false) {
         Ok(s) => s,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
@@ -517,9 +513,9 @@ pub fn mir_dump(args: &Vec<String>) -> i32 {
     if errs.iter().any(|e| !e.warning) {
         let mut out = String::new();
         for e in errs.iter() {
-            out.push_str(&`error ${e}\n`.to_string());
+            out.push_str(&format!("error {}\n", e));
         }
-        print(out);
+        print!("{}", out);
         return 1;
     }
     let (funcs, _) = crate::mir::own::check_program(info);
@@ -527,7 +523,7 @@ pub fn mir_dump(args: &Vec<String>) -> i32 {
     for f in funcs.iter() {
         out.push_str(f.to_string().as_str());
     }
-    print(out);
+    print!("{}", out);
     0
 }
 
@@ -543,7 +539,7 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
     let back = match crate::navih::decode(all.clone(), c.dir.as_str()) {
         Some(b) => b,
         None => {
-            eprintln("navih: does not decode");
+            eprintln!("navih: does not decode");
             return 1;
         }
     };
@@ -555,7 +551,7 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
             None => String::new(),
         };
         if want != got {
-            eprintln(`navih: ${p} differs`);
+            eprintln!("navih: {} differs", p);
             bad += 1;
         }
     }
@@ -566,7 +562,7 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
     let pre = match crate::navih::decode_crate(some.clone(), c.dir.as_str()) {
         Some(p) => p,
         None => {
-            eprintln("navih: v2 crate data does not decode");
+            eprintln!("navih: v2 crate data does not decode");
             return 1;
         }
     };
@@ -580,7 +576,7 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
     for d in info.res.defs.iter() {
         let s = info.sig_string(*d);
         if s.len() > 0 {
-            want_sigs.push(`${d.id} ${s}`.to_string());
+            want_sigs.push(format!("{} {}", d.id, s));
         }
     }
     crate::navih::clear();
@@ -596,19 +592,17 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
     for d in info2.res.defs.iter() {
         let s = info2.sig_string(*d);
         if s.len() > 0 {
-            got_sigs.push(`${d.id} ${s}`.to_string());
+            got_sigs.push(format!("{} {}", d.id, s));
         }
     }
     if want_sigs.len() != got_sigs.len() {
-        eprintln(`navih: sig count differs: want ${want_sigs.len()}, got ${got_sigs.len()}`);
+        eprintln!("navih: sig count differs: want {}, got {}", want_sigs.len(), got_sigs.len());
         bad += 1;
     } else {
         let mut i = 0;
         while i < want_sigs.len() {
             if want_sigs[i] != got_sigs[i] {
-                eprintln(
-                    `navih: sig ${i} differs:\n  want: ${want_sigs[i]}\n  got:  ${got_sigs[i]}`,
-                );
+                eprintln!("navih: sig {} differs:\n  want: {}\n  got:  {}", i, want_sigs[i], got_sigs[i]);
                 bad += 1;
                 if bad > 10 {
                     break;
@@ -617,9 +611,7 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
             i += 1;
         }
     }
-    println(
-        `${c.sources.len()} files, ${bad} differ; every body: ${all.len()} bytes; export data: ${some.len()} bytes (res ${res_sz}, types ${types_sz}; ${n} files, ${want_sigs.len()} sigs), encoded in ${t1} us, decoded in ${t3} us`,
-    );
+    println!("{} files, {} differ; every body: {} bytes; export data: {} bytes (res {}, types {}; {} files, {} sigs), encoded in {} us, decoded in {} us", c.sources.len(), bad, all.len(), some.len(), res_sz, types_sz, n, want_sigs.len(), t1, t3);
     if bad > 0 { 1 } else { 0 }
 }
 
@@ -627,26 +619,26 @@ pub fn navih_check(_args: &Vec<String>) -> i32 {
 /// checking crate::asm against another assembler).
 pub fn asm_dump(args: &Vec<String>) -> i32 {
     if args.len() != 2 {
-        eprintln("usage: navi asm-dump arm64|amd64 <file.s>");
+        eprintln!("usage: navi asm-dump arm64|amd64 <file.s>");
         return 2;
     }
     let src = match std::fs::read_to_string(args[1].as_str()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln(`${args[1]}: ${e}`);
+            eprintln!("{}: {}", args[1], e);
             return 1;
         }
     };
     match crate::asm::assemble(args[0].as_str(), src.as_str()) {
         Ok(fs) => {
             for f in fs.iter() {
-                println(`${f.name} ${crate::cache::hex(f.code.as_slice())}`);
+                println!("{} {}", f.name, crate::cache::hex(f.code.as_slice()));
             }
             0
         }
         Err(errs) => {
             for e in errs.iter() {
-                eprintln(`${args[1]}:${e.line}: ${e.msg}`);
+                eprintln!("{}:{}: {}", args[1], e.line, e.msg);
             }
             1
         }
@@ -689,7 +681,7 @@ mod tests {
     fn format_errs(errs: &Vec<crate::diag::Error>, check_notes: bool) -> String {
         let mut out = String::new();
         for e in errs.iter() {
-            let text = `error ${e}`.to_string();
+            let text = format!("error {}", e);
             for line in text.lines() {
                 if line.starts_with("error ") {
                     out.push_str(line);
@@ -724,13 +716,13 @@ mod tests {
                 let want = parse_annotations(src.as_str());
                 let got = parse_diags(format_errs(&errs, check_notes).as_str());
                 if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
-                    failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
+                    failures.push(format!("FAIL {}:\n{}", to_slash(f.as_path()), diff));
                 }
             });
         }
         check(
             failures.len() == 0,
-            `${failures.len()} resolve failures:\n${failures.join("\n")}`.to_string(),
+            format!("{} resolve failures:\n{}", failures.len(), failures.join("\n")),
         );
     }
 
@@ -760,7 +752,7 @@ mod tests {
                 let want = parse_annotations(src.as_str());
                 let got = parse_diags(format_errs(&errs, check_notes).as_str());
                 if let Err(diff) = match_diags(want.as_slice(), got.as_slice()) {
-                    failures.push(`FAIL ${to_slash(f.as_path())}:\n${diff}`.to_string());
+                    failures.push(format!("FAIL {}:\n{}", to_slash(f.as_path()), diff));
                     return;
                 }
                 let mut sig_want: Vec<String> = Vec::new();
@@ -780,19 +772,19 @@ mod tests {
                     let mut missing = String::new();
                     for w in sig_want.iter() {
                         if !sig_got.iter().any(|g| g == w) {
-                            missing.push_str(`missing sig: ${w}\n`.to_string().as_str());
+                            missing.push_str(format!("missing sig: {}\n", w).as_str());
                         }
                     }
                     if missing.len() > 0 {
                         failures
-                            .push(`FAIL ${to_slash(f.as_path())} (sigs):\n${missing}`.to_string());
+                            .push(format!("FAIL {} (sigs):\n{}", to_slash(f.as_path()), missing));
                     }
                 }
             });
         }
         check(
             failures.len() == 0,
-            `${failures.len()} types/borrowck failures:\n${failures.join("\n")}`.to_string(),
+            format!("{} types/borrowck failures:\n{}", failures.len(), failures.join("\n")),
         );
     }
 
@@ -813,7 +805,7 @@ mod tests {
                 let specs = specs_for_file(f.as_path());
                 let (info, errs) = driver::check_specs(driver::host_config(), &specs);
                 if errs.iter().any(|e| !e.warning) {
-                    failures.push(`FAIL ${to_slash(f.as_path())}: check errors`.to_string());
+                    failures.push(format!("FAIL {}: check errors", to_slash(f.as_path())));
                     return;
                 }
                 let (funcs, _) = crate::mir::own::check_program(info);
@@ -821,19 +813,18 @@ mod tests {
                 for func in funcs.iter() {
                     got.push_str(func.to_string().as_str());
                 }
-                let want_path = root.join(`tests/mir/${stem}.out`.to_string().as_str());
+                let want_path = root.join(format!("tests/mir/{}.out", stem).as_str());
                 let want = read_text(want_path.as_path());
                 if got != want {
                     failures.push(
-                        `FAIL ${to_slash(f.as_path())}:\n--- want ---\n${want}\n--- got ---\n${got}`
-                            .to_string(),
+                        format!("FAIL {}:\n--- want ---\n{}\n--- got ---\n{}", to_slash(f.as_path()), want, got),
                     );
                 }
             });
         }
         check(
             failures.len() == 0,
-            `${failures.len()} mir_dump failures:\n${failures.join("\n")}`.to_string(),
+            format!("{} mir_dump failures:\n{}", failures.len(), failures.join("\n")),
         );
     }
 }

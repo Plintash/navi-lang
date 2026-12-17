@@ -33,18 +33,18 @@ struct Row {
 
 fn row(i: u64) -> Row {
     let mut attrs = BTreeMap::new();
-    attrs.insert(`k${i % 3}`.to_string(), -(i as i64));
+    attrs.insert(format!("k{}", i % 3), -(i as i64));
     let mut ids = BTreeMap::new();
     ids.insert(i as u32, i % 2 == 0);
     Row {
         id: i,
-        name: `row "${i}"\t\u{1}é`.to_string(),
+        name: format!("row \"{}\"\t\u{1}é", i),
         score: (i as f64) * 0.5 - 3.25,
         small: 0.1,
-        tags: Vec::from(["a".to_string(), `t${i}`.to_string()]),
+        tags: Vec::from(["a".to_string(), format!("t{}", i)]),
         kind: match i % 4 {
             0 => Kind::Plain,
-            1 => Kind::Tagged(`x${i}`.to_string()),
+            1 => Kind::Tagged(format!("x{}", i)),
             2 => Kind::Pair(i as i32, -1),
             _ => Kind::Boxed { w: 1, h: i as u32 },
         },
@@ -107,8 +107,8 @@ fn into_vec_and_file_as_to_string() {
     let s = json::to_string(&v).unwrap();
     let mut out: Vec<u8> = Vec::new();
     json::to_writer(&mut out, &v).unwrap();
-    assert_eq(&String::from_utf8(out).unwrap(), &s);
-    assert_eq(json::to_vec(&v).unwrap(), s.as_bytes().to_vec());
+    assert_eq!(&String::from_utf8(out).unwrap(), &s);
+    assert_eq!(json::to_vec(&v).unwrap(), s.as_bytes().to_vec());
 }
 
 #[test]
@@ -116,38 +116,29 @@ fn into_vec_and_file_as_to_string() {
 fn into_file_as_to_string() {
     let v = rows(40);
     let s = json::to_string(&v).unwrap();
-    let p = std::env::temp_dir().join(`navi_json_writer_${std::process::id()}.json`.to_string());
+    let p = std::env::temp_dir().join(format!("navi_json_writer_{}.json", std::process::id()));
     json::to_writer(File::create(&p).unwrap(), &v).unwrap();
-    assert_eq(fs::read_to_string(&p).unwrap(), s);
+    assert_eq!(fs::read_to_string(&p).unwrap(), s);
     let back: Vec<Row> = json::from_reader(File::open(&p).unwrap()).unwrap();
-    assert_eq(&back, &v);
+    assert_eq!(&back, &v);
 
     let pretty = json::to_string_pretty(&v).unwrap();
     json::to_writer_pretty(File::create(&p).unwrap(), &v).unwrap();
-    assert_eq(&fs::read_to_string(&p).unwrap(), &pretty);
-    assert_eq(json::to_vec_pretty(&v).unwrap(), pretty.as_bytes().to_vec());
+    assert_eq!(&fs::read_to_string(&p).unwrap(), &pretty);
+    assert_eq!(json::to_vec_pretty(&v).unwrap(), pretty.as_bytes().to_vec());
     let back: Vec<Row> = json::from_str(pretty.as_str()).unwrap();
-    assert_eq(&back, &v);
+    assert_eq!(&back, &v);
     fs::remove_file(&p).unwrap();
 }
 
 #[test]
 fn text_of_each_kind() {
-    assert_eq(
-        json::to_string(&row(3)).unwrap(),
-        "{\"id\":3,\"name\":\"row \\\"3\\\"\\t\\u0001é\",\"score\":-1.75,\"small\":0.1,\"tags\":[\"a\",\"t3\"],\"kind\":{\"Boxed\":{\"w\":1,\"h\":3}},\"parent\":2,\"attrs\":{\"k0\":-3},\"ids\":{\"3\":false},\"empty\":[]}",
-    );
-    assert_eq(
-        json::to_string_pretty(&(Kind::Pair(1, 2), Kind::Tagged("t".to_string()), Kind::Plain, Vec::<i32>::new())).unwrap(),
-        "[\n  {\n    \"Pair\": [\n      1,\n      2\n    ]\n  },\n  {\n    \"Tagged\": \"t\"\n  },\n  \"Plain\",\n  []\n]",
-    );
+    assert_eq!(json::to_string(&row(3)).unwrap(), "{\"id\":3,\"name\":\"row \\\"3\\\"\\t\\u0001é\",\"score\":-1.75,\"small\":0.1,\"tags\":[\"a\",\"t3\"],\"kind\":{\"Boxed\":{\"w\":1,\"h\":3}},\"parent\":2,\"attrs\":{\"k0\":-3},\"ids\":{\"3\":false},\"empty\":[]}");
+    assert_eq!(json::to_string_pretty(&(Kind::Pair(1, 2), Kind::Tagged("t".to_string()), Kind::Plain, Vec::<i32>::new())).unwrap(), "[\n  {\n    \"Pair\": [\n      1,\n      2\n    ]\n  },\n  {\n    \"Tagged\": \"t\"\n  },\n  \"Plain\",\n  []\n]");
     // Floats as Display writes them; NaN and the infinities as null; an
     // f32 by its own shortest digits.
-    assert_eq(
-        json::to_string(&(1e300, -2.5e-8, f64::NAN, f64::INFINITY, 0.1f32, 1e21, 0.0)).unwrap(),
-        `[${1e300},${-2.5e-8},null,null,0.1,${1e21},0]`.to_string(),
-    );
-    assert_eq(json::to_string(&(i128::MIN, u128::MAX, i64::MIN, u64::MAX)).unwrap(), `[${i128::MIN},${u128::MAX},${i64::MIN},${u64::MAX}]`.to_string());
+    assert_eq!(json::to_string(&(1e300, -2.5e-8, f64::NAN, f64::INFINITY, 0.1f32, 1e21, 0.0)).unwrap(), format!("[{},{},null,null,0.1,{},0]", 1e300, -2.5e-8, 1e21));
+    assert_eq!(json::to_string(&(i128::MIN, u128::MAX, i64::MIN, u64::MAX)).unwrap(), format!("[{},{},{},{}]", i128::MIN, u128::MAX, i64::MIN, u64::MAX));
 }
 
 // Several values through one Serializer, each handed over whole when done;
@@ -159,38 +150,38 @@ fn serializer_api() {
     "x".serialize(&mut ser).unwrap();
     5.serialize(&mut ser).unwrap();
     let s = String::from_utf8(ser.into_inner()).unwrap();
-    assert_eq(s, `${json::to_string(&row(1)).unwrap()}"x"5`.to_string());
+    assert_eq!(s, format!("{}\"x\"5", json::to_string(&row(1)).unwrap()));
 
     let mut p = pieces(usize::MAX);
     {
         let mut ser = Serializer::new(&mut p);
         Kind::Plain.serialize(&mut ser).unwrap();
-        assert_eq(ser.get_ref().writes, 1);
+        assert_eq!(ser.get_ref().writes, 1);
         Kind::Pair(1, 2).serialize(&mut ser).unwrap();
     }
-    assert_eq(p.writes, 2);
-    assert_eq(String::from_utf8(p.out.clone()).unwrap(), "\"Plain\"{\"Pair\":[1,2]}");
+    assert_eq!(p.writes, 2);
+    assert_eq!(String::from_utf8(p.out.clone()).unwrap(), "\"Plain\"{\"Pair\":[1,2]}");
 
     let mut ser = Serializer::pretty(Vec::<u8>::new());
     row(2).serialize(&mut ser).unwrap();
-    assert_eq(String::from_utf8(ser.into_inner()).unwrap(), json::to_string_pretty(&row(2)).unwrap());
+    assert_eq!(String::from_utf8(ser.into_inner()).unwrap(), json::to_string_pretty(&row(2)).unwrap());
 
     let mut ser = Serializer::with_formatter(Vec::<u8>::new(), PrettyFormatter::with_indent("\t".as_bytes()));
     let mut m: BTreeMap<String, Vec<i32>> = BTreeMap::new();
     m.insert("a".to_string(), Vec::from([1]));
     m.insert("b".to_string(), Vec::new());
     m.serialize(&mut ser).unwrap();
-    assert_eq(String::from_utf8(ser.into_inner()).unwrap(), "{\n\t\"a\": [\n\t\t1\n\t],\n\t\"b\": []\n}");
+    assert_eq!(String::from_utf8(ser.into_inner()).unwrap(), "{\n\t\"a\": [\n\t\t1\n\t],\n\t\"b\": []\n}");
 
     let mut ser = Serializer::with_formatter(Vec::<u8>::new(), CompactFormatter);
     m.serialize(&mut ser).unwrap();
-    assert_eq(String::from_utf8(ser.into_inner()).unwrap(), "{\"a\":[1],\"b\":[]}");
+    assert_eq!(String::from_utf8(ser.into_inner()).unwrap(), "{\"a\":[1],\"b\":[]}");
 
     // Writing a Value.
     let v: Value = json::from_str("{\"z\": [1, {\"y\": null}], \"a\": \"s\"}").unwrap();
     let mut out: Vec<u8> = Vec::new();
     json::to_writer(&mut out, &v).unwrap();
-    assert_eq(String::from_utf8(out).unwrap(), "{\"a\":\"s\",\"z\":[1,{\"y\":null}]}");
+    assert_eq!(String::from_utf8(out).unwrap(), "{\"a\":\"s\",\"z\":[1,{\"y\":null}]}");
 }
 
 // A large value goes to the writer in pieces of about 32 KB, not as one
@@ -199,17 +190,17 @@ fn serializer_api() {
 fn large_value_streamed() {
     let v = rows(20000);
     let s = json::to_string(&v).unwrap();
-    assert(s.len() > 3000000);
+    assert!(s.len() > 3000000);
     let mut p = pieces(usize::MAX);
     json::to_writer(&mut p, &v).unwrap();
-    assert(p.out == s.as_bytes().to_vec());
-    assert(p.writes > 100);
-    assert(p.largest < 40000);
+    assert!(p.out == s.as_bytes().to_vec());
+    assert!(p.writes > 100);
+    assert!(p.largest < 40000);
 
     let mut q = pieces(usize::MAX);
     json::to_writer_pretty(&mut q, &v).unwrap();
-    assert(q.out == json::to_string_pretty(&v).unwrap().as_bytes().to_vec());
-    assert(q.largest < 40000);
+    assert!(q.out == json::to_string_pretty(&v).unwrap().as_bytes().to_vec());
+    assert!(q.largest < 40000);
 }
 
 #[test]
@@ -218,17 +209,17 @@ fn errors() {
     let v = rows(2000);
     let mut p = pieces(100000);
     let e = json::to_writer(&mut p, &v).unwrap_err();
-    assert(e.is_io());
-    assert_eq(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
-    assert(p.out.len() <= 100000);
+    assert!(e.is_io());
+    assert_eq!(e.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+    assert!(p.out.len() <= 100000);
     let mut p = pieces(3);
     let e = json::to_writer(&mut p, &"long string").unwrap_err();
-    assert(e.is_io());
+    assert!(e.is_io());
 
     // A key that cannot be one: an error, not an I/O one.
     let mut m: BTreeMap<Vec<i32>, i32> = BTreeMap::new();
     m.insert(Vec::from([1]), 1);
     let e = json::to_writer(Vec::<u8>::new(), &m).unwrap_err();
-    assert(e.is_data());
-    assert_eq(e.to_string(), "json: a map key must be a string, a number, a bool or a char");
+    assert!(e.is_data());
+    assert_eq!(e.to_string(), "json: a map key must be a string, a number, a bool or a char");
 }

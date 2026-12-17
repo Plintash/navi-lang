@@ -38,14 +38,14 @@ fn run(args: &[&str]) -> String {
                 Some(x) => Some(x.collect()),
                 None => None,
             };
-            let mut out = `file=${m.get_one::<String>("file"):?} rest=${rest:?} name=${m.get_one::<String>("name"):?} verbose=${m.get_count("verbose")} quiet=${m.get_flag("quiet")} port=${m.get_one::<String>("port"):?} tags=${tags:?}\n`.to_string();
+            let mut out = format!("file={:?} rest={:?} name={:?} verbose={} quiet={} port={:?} tags={:?}\n", m.get_one::<String>("file"), rest, m.get_one::<String>("name"), m.get_count("verbose"), m.get_flag("quiet"), m.get_one::<String>("port"), tags);
             match m.subcommand() {
-                Some((n, s)) => out.push_str(`sub ${n} item=${s.try_get_one::<String>("item").ok().flatten():?} force=${s.try_get_one::<bool>("force").ok().flatten():?}\n`.to_string().as_str()),
+                Some((n, s)) => out.push_str(format!("sub {} item={:?} force={:?}\n", n, s.try_get_one::<String>("item").ok().flatten(), s.try_get_one::<bool>("force").ok().flatten()).as_str()),
                 None => out.push_str("no sub\n"),
             }
             out
         }
-        Err(e) => `exit ${e.exit_code()}\n${e.render()}`.to_string(),
+        Err(e) => format!("exit {}\n{}", e.exit_code(), e.render()),
     }
 }
 
@@ -61,76 +61,55 @@ fn lines(ls: &[&str]) -> String {
 
 #[test]
 fn positional_with_defaults() {
-    assert_eq(
-        run(&["a.txt"]),
-        lines(&[
+    assert_eq!(run(&["a.txt"]), lines(&[
             "file=Some(\"a.txt\") rest=None name=Some(\"world\") verbose=0 quiet=false port=None tags=None",
             "no sub",
-        ]),
-    );
+        ]));
 }
 
 #[test]
 fn options_flags_counters_and_appends() {
-    assert_eq(
-        run(&["a.txt", "b", "c", "-vvv", "-q", "--name=bob", "-p", "80", "-t", "x", "--tag", "y"]),
-        lines(&[
+    assert_eq!(run(&["a.txt", "b", "c", "-vvv", "-q", "--name=bob", "-p", "80", "-t", "x", "--tag", "y"]), lines(&[
             "file=Some(\"a.txt\") rest=Some([\"b\", \"c\"]) name=Some(\"bob\") verbose=3 quiet=true port=Some(\"80\") tags=Some([\"x\", \"y\"])",
             "no sub",
-        ]),
-    );
-    assert_eq(
-        run(&["a.txt", "-pp80"]),
-        lines(&[
+        ]));
+    assert_eq!(run(&["a.txt", "-pp80"]), lines(&[
             "file=Some(\"a.txt\") rest=None name=Some(\"world\") verbose=0 quiet=false port=Some(\"p80\") tags=None",
             "no sub",
-        ]),
-    );
+        ]));
 }
 
 #[test]
 fn double_dash_ends_options() {
-    assert_eq(
-        run(&["-n", "al", "--", "-file", "--x"]),
-        lines(&[
+    assert_eq!(run(&["-n", "al", "--", "-file", "--x"]), lines(&[
             "file=Some(\"-file\") rest=Some([\"--x\"]) name=Some(\"al\") verbose=0 quiet=false port=None tags=None",
             "no sub",
-        ]),
-    );
+        ]));
 }
 
 #[test]
 fn subcommands() {
-    assert_eq(
-        run(&["a.txt", "add", "thing", "-f"]),
-        lines(&[
+    assert_eq!(run(&["a.txt", "add", "thing", "-f"]), lines(&[
             "file=Some(\"a.txt\") rest=None name=Some(\"world\") verbose=0 quiet=false port=None tags=None",
             "sub add item=Some(\"thing\") force=Some(true)",
-        ]),
-    );
-    assert_eq(
-        run(&["a.txt", "list"]),
-        lines(&[
+        ]));
+    assert_eq!(run(&["a.txt", "list"]), lines(&[
             "file=Some(\"a.txt\") rest=None name=Some(\"world\") verbose=0 quiet=false port=None tags=None",
             "sub list item=None force=None",
-        ]),
-    );
+        ]));
 }
 
 #[test]
 fn unknown_subcommand_is_a_positional() {
-    assert_eq(
-        run(&["a.txt", "lst"]),
-        lines(&[
+    assert_eq!(run(&["a.txt", "lst"]), lines(&[
             "file=Some(\"a.txt\") rest=Some([\"lst\"]) name=Some(\"world\") verbose=0 quiet=false port=None tags=None",
             "no sub",
-        ]),
-    );
+        ]));
 }
 
 #[test]
 fn missing_required_argument() {
-    assert_eq(run(&[]), lines(&[
+    assert_eq!(run(&[]), lines(&[
         "exit 2",
         "error: the following required arguments were not provided:",
         "  <file>",
@@ -139,7 +118,7 @@ fn missing_required_argument() {
         "",
         "For more information, try '--help'.",
     ]));
-    assert_eq(run(&["a.txt", "add"]), lines(&[
+    assert_eq!(run(&["a.txt", "add"]), lines(&[
         "exit 2",
         "error: the following required arguments were not provided:",
         "  <item>",
@@ -152,7 +131,7 @@ fn missing_required_argument() {
 
 #[test]
 fn unexpected_arguments_with_tips() {
-    assert_eq(run(&["a.txt", "--nme", "x"]), lines(&[
+    assert_eq!(run(&["a.txt", "--nme", "x"]), lines(&[
         "exit 2",
         "error: unexpected argument '--nme' found",
         "",
@@ -162,7 +141,7 @@ fn unexpected_arguments_with_tips() {
         "",
         "For more information, try '--help'.",
     ]));
-    assert_eq(run(&["a.txt", "--bogus"]), lines(&[
+    assert_eq!(run(&["a.txt", "--bogus"]), lines(&[
         "exit 2",
         "error: unexpected argument '--bogus' found",
         "",
@@ -172,7 +151,7 @@ fn unexpected_arguments_with_tips() {
         "",
         "For more information, try '--help'.",
     ]));
-    assert_eq(run(&["a.txt", "-x"]), lines(&[
+    assert_eq!(run(&["a.txt", "-x"]), lines(&[
         "exit 2",
         "error: unexpected argument '-x' found",
         "",
@@ -186,13 +165,13 @@ fn unexpected_arguments_with_tips() {
 
 #[test]
 fn value_errors() {
-    assert_eq(run(&["a.txt", "--name"]), lines(&[
+    assert_eq!(run(&["a.txt", "--name"]), lines(&[
         "exit 2",
         "error: a value is required for '--name <name>' but none was supplied",
         "",
         "For more information, try '--help'.",
     ]));
-    assert_eq(run(&["a.txt", "--quiet=yes"]), lines(&[
+    assert_eq!(run(&["a.txt", "--quiet=yes"]), lines(&[
         "exit 2",
         "error: unexpected value 'yes' for '--quiet' found; no more were expected",
         "",
@@ -200,7 +179,7 @@ fn value_errors() {
         "",
         "For more information, try '--help'.",
     ]));
-    assert_eq(run(&["a.txt", "-q", "-q"]), lines(&[
+    assert_eq!(run(&["a.txt", "-q", "-q"]), lines(&[
         "exit 2",
         "error: the argument '--quiet' cannot be used multiple times",
         "",
@@ -212,7 +191,7 @@ fn value_errors() {
 
 #[test]
 fn help() {
-    assert_eq(run(&["--help"]), lines(&[
+    assert_eq!(run(&["--help"]), lines(&[
         "exit 0",
         "Does awesome things",
         "",
@@ -236,7 +215,7 @@ fn help() {
         "  -h, --help         Print help",
         "  -V, --version      Print version",
     ]));
-    assert_eq(run(&["-h"]), lines(&[
+    assert_eq!(run(&["-h"]), lines(&[
         "exit 0",
         "Does awesome things",
         "",
@@ -260,7 +239,7 @@ fn help() {
         "  -h, --help         Print help",
         "  -V, --version      Print version",
     ]));
-    assert_eq(run(&["a.txt", "add", "--help"]), lines(&[
+    assert_eq!(run(&["a.txt", "add", "--help"]), lines(&[
         "exit 0",
         "Adds things",
         "",
@@ -277,7 +256,7 @@ fn help() {
 
 #[test]
 fn version() {
-    assert_eq(run(&["--version"]), lines(&[
+    assert_eq!(run(&["--version"]), lines(&[
         "exit 0",
         "prog 1.2.3",
     ]));

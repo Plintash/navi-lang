@@ -20,7 +20,7 @@ pub fn doc_command(a: &crate::cli::DocArgs) -> i32 {
     let units = match driver::units(path.as_str(), package.as_str()) {
         Ok(u) => u,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
@@ -54,7 +54,7 @@ pub fn doc_command(a: &crate::cli::DocArgs) -> i32 {
         }
         let m = model::Model::new(res, &names);
         if a.show_coverage || a.show_missing {
-            print(coverage::report(m, u.target.as_str(), a.show_missing));
+            print!("{}", coverage::report(m, u.target.as_str(), a.show_missing));
             continue;
         }
         let dir = if out.len() > 0 {
@@ -67,17 +67,17 @@ pub fn doc_command(a: &crate::cli::DocArgs) -> i32 {
         let n = match page::write_all(m, dir.as_str()) {
             Ok(n) => n,
             Err(e) => {
-                eprintln(`navi doc: ${e}`.to_string());
+                eprintln!("navi doc: {}", e);
                 code = 1;
                 continue;
             }
         };
         for (f, line, text) in page::BROKEN.iter() {
-            eprintln(`warning: unresolved link to \`${text}\`\n  --> ${f}:${line}`.to_string());
+            eprintln!("warning: unresolved link to `{}`\n  --> {}:{}", text, f, line);
         }
-        let index = util::path_join(dir.as_str(), `${u.target}/index.html`.to_string().as_str());
+        let index = util::path_join(dir.as_str(), format!("{}/index.html", u.target).as_str());
         let ms = (driver::now_nanos() - t0) / 1000000;
-        eprintln(`Documented ${names.len()} crate${if names.len() == 1 { "" } else { "s" }} (${n} pages) in ${ms}ms: ${index}`.to_string());
+        eprintln!("Documented {} crate{} ({} pages) in {}ms: {}", names.len(), if names.len() == 1 { "" } else { "s" }, n, ms, index);
         if open {
             open_page(index.as_str());
         }

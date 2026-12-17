@@ -53,13 +53,15 @@ pub fn kind_class(d: Mut<Def>) -> &'static str {
 impl R {
     /// A URL from the root, relative to this page.
     pub fn rel(&self, url: &str) -> String {
-        `${up(self.dir.as_str())}/${url}`.to_string()
+        format!("{}/{}", up(self.dir.as_str()), url)
     }
 
     /// A link to d's page (its name as text), or the name.
     pub fn def_link(&self, d: Mut<Def>, text: &str) -> String {
         match self.m.url_of(d) {
-            Some(u) => `<a class="${kind_class(d)}" href="${self.rel(u.as_str())}" title="${kind_class(d)} ${escape(full_name(d).as_str())}">${escape(text)}</a>`.to_string(),
+            Some(u) => {
+                format!("<a class=\"{}\" href=\"{}\" title=\"{} {}\">{}</a>", kind_class(d), self.rel(u.as_str()), kind_class(d), escape(full_name(d).as_str()), escape(text))
+            }
             None => escape(text),
         }
     }
@@ -74,17 +76,17 @@ impl R {
                 ..
             } => {
                 let l = match lifetime {
-                    Some(l) => `${lt(*l)} `.to_string(),
+                    Some(l) => format!("{} ", lt(*l)),
                     None => String::new(),
                 };
-                `&amp;${l}${if *is_mut { "mut " } else { "" }}${self.ty(*elem)}`.to_string()
+                format!("&amp;{}{}{}", l, if *is_mut { "mut " } else { "" }, self.ty(*elem))
             }
             TypeKind::Ptr { is_mut, elem, .. } => {
-                `*${if *is_mut { "mut" } else { "const" }} ${self.ty(*elem)}`.to_string()
+                format!("*{} {}", if *is_mut { "mut" } else { "const" }, self.ty(*elem))
             }
-            TypeKind::Slice { elem, .. } => `[${self.ty(*elem)}]`.to_string(),
+            TypeKind::Slice { elem, .. } => format!("[{}]", self.ty(*elem)),
             TypeKind::Array { elem, len, .. } => {
-                `[${self.ty(*elem)}; ${self.expr(*len)}]`.to_string()
+                format!("[{}; {}]", self.ty(*elem), self.expr(*len))
             }
             TypeKind::Tuple { elems, .. } => {
                 let v: Vec<String> = elems
@@ -92,9 +94,9 @@ impl R {
                     .map(|e: &Ref<Type>| -> String { self.ty(*e) })
                     .collect();
                 if v.len() == 1 {
-                    `(${v[0]},)`.to_string()
+                    format!("({},)", v[0])
                 } else {
-                    `(${v.join(", ")})`.to_string()
+                    format!("({})", v.join(", "))
                 }
             }
             TypeKind::Fn {
@@ -109,27 +111,26 @@ impl R {
                     .map(|e: &Ref<Type>| -> String { self.ty(*e) })
                     .collect();
                 let ext = if abi.len() > 0 {
-                    `<span class="kw">extern</span> "${escape(abi.as_str())}" `.to_string()
+                    format!("<span class=\"kw\">extern</span> \"{}\" ", escape(abi.as_str()))
                 } else {
                     String::new()
                 };
                 let r = match result {
-                    Some(r) => ` -&gt; ${self.ty(*r)}`.to_string(),
+                    Some(r) => format!(" -&gt; {}", self.ty(*r)),
                     None => String::new(),
                 };
-                `${for_lts(binder)}${ext}<span class="kw">fn</span>(${v.join(", ")})${r}`
-                    .to_string()
+                format!("{}{}<span class=\"kw\">fn</span>({}){}", for_lts(binder), ext, v.join(", "), r)
             }
             TypeKind::Dyn { bounds, .. } => {
-                `<span class="kw">dyn</span> ${self.bounds(bounds)}`.to_string()
+                format!("<span class=\"kw\">dyn</span> {}", self.bounds(bounds))
             }
             TypeKind::Impl { bounds, .. } => {
-                `<span class="kw">impl</span> ${self.bounds(bounds)}`.to_string()
+                format!("<span class=\"kw\">impl</span> {}", self.bounds(bounds))
             }
             TypeKind::Never(_) => "!".to_string(),
             TypeKind::Infer(_) => "_".to_string(),
             TypeKind::Const(e) => self.expr(*e),
-            TypeKind::MacroCall(mc) => `${crate::syntax::print::path(mc.path)}!(...)`.to_string(),
+            TypeKind::MacroCall(mc) => format!("{}!(...)", crate::syntax::print::path(mc.path)),
         }
     }
 
@@ -142,8 +143,7 @@ impl R {
                         binder,
                         maybe,
                         path,
-                    } => `${for_lts(binder)}${if *maybe { "?" } else { "" }}${self.path(*path)}`
-                        .to_string(),
+                    } => format!("{}{}{}", for_lts(binder), if *maybe { "?" } else { "" }, self.path(*path)),
                     Bound::Lifetime(l) => lt(*l),
                 }
             })
@@ -201,7 +201,7 @@ impl R {
                     .enumerate()
                     .map(|(i, s): (usize, &Ref<PathSegment>)| -> String {
                         if prim && i + 1 == n {
-                            `<span class="primitive">${self.segment(*s, None)}</span>`.to_string()
+                            format!("<span class=\"primitive\">{}</span>", self.segment(*s, None))
                         } else {
                             self.segment(*s, None)
                         }
@@ -218,7 +218,7 @@ impl R {
             Some(d) => self.def_link(d, name),
             None => {
                 if name == "Self" || name == "self" || name == "crate" || name == "super" {
-                    `<span class="kw">${name}</span>`.to_string()
+                    format!("<span class=\"kw\">{}</span>", name)
                 } else {
                     escape(name)
                 }
@@ -230,9 +230,9 @@ impl R {
                 v.push(self.ty(*t));
             }
             for b in a.bindings.iter() {
-                v.push(`${escape(b.name.value.as_str())} = ${self.ty(b.ty)}`.to_string());
+                v.push(format!("{} = {}", escape(b.name.value.as_str()), self.ty(b.ty)));
             }
-            out.push_str(`&lt;${v.join(", ")}&gt;`.to_string().as_str());
+            out.push_str(format!("&lt;{}&gt;", v.join(", ")).as_str());
         }
         out
     }
@@ -247,18 +247,18 @@ impl R {
                     || *kind == LitKind::Char
                     || *kind == LitKind::Byte
                 {
-                    `<span class="string">${escape(value.as_str())}</span>`.to_string()
+                    format!("<span class=\"string\">{}</span>", escape(value.as_str()))
                 } else {
                     escape(value.as_str())
                 }
             }
             ExprKind::Path(p) => self.path(*p),
-            ExprKind::Unary { x, .. } => `-${self.expr(*x)}`.to_string(),
-            ExprKind::Paren { x, .. } => `(${self.expr(*x)})`.to_string(),
+            ExprKind::Unary { x, .. } => format!("-{}", self.expr(*x)),
+            ExprKind::Paren { x, .. } => format!("({})", self.expr(*x)),
             ExprKind::Block(b) => {
                 if b.stmts.len() == 0 {
                     match b.tail {
-                        Some(t) => `{ ${self.expr(t)} }`.to_string(),
+                        Some(t) => format!("{{ {} }}", self.expr(t)),
                         None => "{ }".to_string(),
                     }
                 } else {
@@ -281,25 +281,24 @@ impl R {
                 if p.bounds.len() == 0 {
                     lt(p.name)
                 } else {
-                    `${lt(p.name)}: ${escape(crate::syntax::print::lifetimes(&p.bounds).as_str())}`
-                        .to_string()
+                    format!("{}: {}", lt(p.name), escape(crate::syntax::print::lifetimes(&p.bounds).as_str()))
                 }
             })
             .collect();
         let ps: Vec<String> = g.params.iter().map(|p: &Ref<GenericParam>| -> String {
             let mut s = String::new();
             match p.ty {
-                Some(t) => s.push_str(`<span class="kw">const</span> ${escape(p.name.value.as_str())}: ${self.ty(t)}`.to_string().as_str()),
+                Some(t) => s.push_str(format!("<span class=\"kw\">const</span> {}: {}", escape(p.name.value.as_str()), self.ty(t)).as_str()),
                 None => {
                     s.push_str(escape(p.name.value.as_str()).as_str());
-                    if p.bounds.len() > 0 { s.push_str(`: ${self.bounds(&p.bounds)}`.to_string().as_str()); }
+                    if p.bounds.len() > 0 { s.push_str(format!(": {}", self.bounds(&p.bounds)).as_str()); }
                 }
             }
-            if let Some(d) = p.default { s.push_str(` = ${self.ty(d)}`.to_string().as_str()); }
+            if let Some(d) = p.default { s.push_str(format!(" = {}", self.ty(d)).as_str()); }
             s
         }).collect();
         v.extend(ps);
-        `&lt;${v.join(", ")}&gt;`.to_string()
+        format!("&lt;{}&gt;", v.join(", "))
     }
 
     /// " where T: A" (on a line of its own when long).
@@ -313,16 +312,15 @@ impl R {
             .map(|w: &Ref<WherePredicate>| -> String {
                 match w.r() {
                     WherePredicate::Type { binder, ty, bounds } => {
-                        `${for_lts(binder)}${self.ty(*ty)}: ${self.bounds(bounds)}`.to_string()
+                        format!("{}{}: {}", for_lts(binder), self.ty(*ty), self.bounds(bounds))
                     }
                     WherePredicate::Lifetime { name, bounds } => {
-                        `${lt(*name)}: ${escape(crate::syntax::print::lifetimes(bounds).as_str())}`
-                            .to_string()
+                        format!("{}: {}", lt(*name), escape(crate::syntax::print::lifetimes(bounds).as_str()))
                     }
                 }
             })
             .collect();
-        `\n${indent}<span class="where">where\n${indent}    ${v.join(`,\n${indent}    `.to_string().as_str())}</span>`.to_string()
+        format!("\n{}<span class=\"where\">where\n{}    {}</span>", indent, indent, v.join(format!(",\n{}    ", indent).as_str()))
     }
 
     /// pub fn name<T>(&self, x: T) -> R where ... (the name a link to href
@@ -341,16 +339,15 @@ impl R {
         }
         if f.abi.len() > 0 {
             s.push_str(
-                `<span class="kw">extern</span> "${escape(f.abi.as_str())}" `
-                    .to_string()
+                format!("<span class=\"kw\">extern</span> \"{}\" ", escape(f.abi.as_str()))
                     .as_str(),
             );
         }
         s.push_str("<span class=\"kw\">fn</span> ");
         let name = escape(f.name.value.as_str());
         match href {
-            Some(a) => s.push_str(`<a class="fn" href="${a}">${name}</a>`.to_string().as_str()),
-            None => s.push_str(`<span class="fn">${name}</span>`.to_string().as_str()),
+            Some(a) => s.push_str(format!("<a class=\"fn\" href=\"{}\">{}</a>", a, name).as_str()),
+            None => s.push_str(format!("<span class=\"fn\">{}</span>", name).as_str()),
         }
         s.push_str(self.generics(f.generics).as_str());
         let mut ps: Vec<String> = Vec::new();
@@ -359,7 +356,7 @@ impl R {
             if sp.is_ref {
                 p.push_str("&amp;");
                 if let Some(l) = sp.lifetime {
-                    p.push_str(`${lt(l)} `.to_string().as_str());
+                    p.push_str(format!("{} ", lt(l)).as_str());
                 }
             }
             if sp.is_mut {
@@ -367,7 +364,7 @@ impl R {
             }
             p.push_str("<span class=\"kw\">self</span>");
             if let Some(t) = sp.ty {
-                p.push_str(`: ${self.ty(t)}`.to_string().as_str());
+                p.push_str(format!(": {}", self.ty(t)).as_str());
             }
             ps.push(p);
         }
@@ -376,7 +373,7 @@ impl R {
                 Some(t) => self.ty(t),
                 None => "_".to_string(),
             };
-            ps.push(`${pat(p.pat)}: ${t}`.to_string());
+            ps.push(format!("{}: {}", pat(p.pat), t));
         }
         if f.variadic {
             ps.push("...".to_string());
@@ -386,14 +383,14 @@ impl R {
         if strip_tags(one.as_str()).len() + strip_tags(s.as_str()).len() > 90 && ps.len() > 1 {
             s.push_str("(\n");
             for p in ps.iter() {
-                s.push_str(`${indent}    ${p},\n`.to_string().as_str());
+                s.push_str(format!("{}    {},\n", indent, p).as_str());
             }
-            s.push_str(`${indent})`.to_string().as_str());
+            s.push_str(format!("{})", indent).as_str());
         } else {
-            s.push_str(`(${one})`.to_string().as_str());
+            s.push_str(format!("({})", one).as_str());
         }
         if let Some(r) = f.result {
-            s.push_str(` -&gt; ${self.ty(r)}`.to_string().as_str());
+            s.push_str(format!(" -&gt; {}", self.ty(r)).as_str());
         }
         s.push_str(self.wheres(f.generics, indent).as_str());
         s
@@ -405,15 +402,25 @@ impl R {
         match it {
             Item::Fn(f) => self.fn_sig(*f, vis, None, ""),
             Item::Struct(s) => {
-                let mut out = `${vis}<span class="kw">${if s.is_union { "union" } else { "struct" }}</span> <span class="struct">${escape(name)}</span>${self.generics(s.generics)}`.to_string();
+                let mut out = format!("{}<span class=\"kw\">{}</span> <span class=\"struct\">{}</span>{}", vis, if s.is_union { "union" } else { "struct" }, escape(name), self.generics(s.generics));
                 match s.kind {
                     StructKind::Unit => {
                         out.push_str(self.wheres(s.generics, "").as_str());
                         out.push(';');
                     }
                     StructKind::Tuple => {
-                        let v: Vec<String> = s.fields.iter().map(|f: &Ref<Field>| -> String { if f.vis == Vis::Pub { `<span class="kw">pub</span> ${self.ty(f.ty)}`.to_string() } else { "<span class=\"comment\">/* private field */</span>".to_string() } }).collect();
-                        out.push_str(`(${v.join(", ")})`.to_string().as_str());
+                        let v: Vec<String> = s
+                            .fields
+                            .iter()
+                            .map(|f: &Ref<Field>| -> String {
+                                if f.vis == Vis::Pub {
+                                    format!("<span class=\"kw\">pub</span> {}", self.ty(f.ty))
+                                } else {
+                                    "<span class=\"comment\">/* private field */</span>".to_string()
+                                }
+                            })
+                            .collect();
+                        out.push_str(format!("({})", v.join(", ")).as_str());
                         out.push_str(self.wheres(s.generics, "").as_str());
                         out.push(';');
                     }
@@ -426,83 +433,139 @@ impl R {
                                 private = true;
                                 continue;
                             }
-                            let n = match f.name { Some(n) => n.value.clone(), None => String::new() };
-                            body.push_str(`    <span class="kw">pub</span> <a class="structfield" href="#structfield.${n}">${escape(n.as_str())}</a>: ${self.ty(f.ty)},\n`.to_string().as_str());
+                            let n = match f.name {
+                                Some(n) => n.value.clone(),
+                                None => String::new(),
+                            };
+                            body.push_str(format!("    <span class=\"kw\">pub</span> <a class=\"structfield\" href=\"#structfield.{}\">{}</a>: {},\n", n, escape(n.as_str()), self.ty(f.ty)).as_str());
                         }
-                        if private { body.push_str("    <span class=\"comment\">/* private fields */</span>\n"); }
-                        if body.len() == 0 { out.push_str(" {}"); } else { out.push_str(` {\n${body}}`.to_string().as_str()); }
+                        if private {
+                            body.push_str(
+                                "    <span class=\"comment\">/* private fields */</span>\n",
+                            );
+                        }
+                        if body.len() == 0 {
+                            out.push_str(" {}");
+                        } else {
+                            out.push_str(format!(" {{\n{}}}", body).as_str());
+                        }
                     }
                 }
                 out
             }
             Item::Enum(e) => {
-                let mut out = `${vis}<span class="kw">enum</span> <span class="enum">${escape(name)}</span>${self.generics(e.generics)}${self.wheres(e.generics, "")}`.to_string();
-                if e.variants.len() == 0 { out.push_str(" {}"); return out; }
+                let mut out = format!("{}<span class=\"kw\">enum</span> <span class=\"enum\">{}</span>{}{}", vis, escape(name), self.generics(e.generics), self.wheres(e.generics, ""));
+                if e.variants.len() == 0 {
+                    out.push_str(" {}");
+                    return out;
+                }
                 out.push_str(" {\n");
                 for v in e.variants.iter() {
-                    if crate::doc::model::hidden(&v.attrs) { continue; }
-                    out.push_str(`    ${self.variant(*v)},\n`.to_string().as_str());
+                    if crate::doc::model::hidden(&v.attrs) {
+                        continue;
+                    }
+                    out.push_str(format!("    {},\n", self.variant(*v)).as_str());
                 }
                 out.push('}');
                 out
             }
             Item::Trait(t) => {
-                let mut out = `${vis}${if t.is_unsafe { "<span class=\"kw\">unsafe</span> " } else { "" }}<span class="kw">trait</span> <span class="trait">${escape(name)}</span>${self.generics(t.generics)}`.to_string();
-                if t.supers.len() > 0 { out.push_str(`: ${self.bounds(&t.supers)}`.to_string().as_str()); }
+                let mut out = format!("{}{}<span class=\"kw\">trait</span> <span class=\"trait\">{}</span>{}", vis, if t.is_unsafe { "<span class=\"kw\">unsafe</span> " } else { "" }, escape(name), self.generics(t.generics));
+                if t.supers.len() > 0 {
+                    out.push_str(format!(": {}", self.bounds(&t.supers)).as_str());
+                }
                 out.push_str(self.wheres(t.generics, "").as_str());
-                if t.items.len() == 0 { out.push_str(" {}"); return out; }
+                if t.items.len() == 0 {
+                    out.push_str(" {}");
+                    return out;
+                }
                 out.push_str(" {\n");
                 let mut kinds = 0;
                 for pass in 0..3 {
                     let mut any = false;
                     for x in t.items.iter() {
-                        if crate::doc::model::hidden(&x.base().attrs) { continue; }
+                        if crate::doc::model::hidden(&x.base().attrs) {
+                            continue;
+                        }
                         let line = match (pass, *x) {
                             (0, Item::TypeAlias(a)) => {
-                                let b = if a.bounds.len() > 0 { `: ${self.bounds(&a.bounds)}`.to_string() } else { String::new() };
-                                let d = match a.ty { Some(t) => ` = ${self.ty(t)}`.to_string(), None => String::new() };
-                                `    <span class="kw">type</span> <a class="associatedtype" href="#associatedtype.${a.name.value}">${escape(a.name.value.as_str())}</a>${b}${d};\n`.to_string()
+                                let b = if a.bounds.len() > 0 {
+                                    format!(": {}", self.bounds(&a.bounds))
+                                } else {
+                                    String::new()
+                                };
+                                let d = match a.ty {
+                                    Some(t) => format!(" = {}", self.ty(t)),
+                                    None => String::new(),
+                                };
+                                format!("    <span class=\"kw\">type</span> <a class=\"associatedtype\" href=\"#associatedtype.{}\">{}</a>{}{};\n", a.name.value, escape(a.name.value.as_str()), b, d)
                             }
                             (1, Item::Const(c)) => {
-                                let d = match c.value { Some(v) => ` = ${self.expr(v)}`.to_string(), None => String::new() };
-                                `    <span class="kw">const</span> <a class="constant" href="#associatedconstant.${c.name.value}">${escape(c.name.value.as_str())}</a>: ${self.ty(c.ty)}${d};\n`.to_string()
+                                let d = match c.value {
+                                    Some(v) => format!(" = {}", self.expr(v)),
+                                    None => String::new(),
+                                };
+                                format!("    <span class=\"kw\">const</span> <a class=\"constant\" href=\"#associatedconstant.{}\">{}</a>: {}{};\n", c.name.value, escape(c.name.value.as_str()), self.ty(c.ty), d)
                             }
                             (2, Item::Fn(f)) => {
                                 let body = if f.body.is_some() { " { ... }" } else { ";" };
-                                let a = if f.body.is_some() { "method" } else { "tymethod" };
-                                `    ${self.fn_sig(f, "", Some(`#${a}.${f.name.value}`.to_string()), "    ")}${body}\n`.to_string()
+                                let a = if f.body.is_some() {
+                                    "method"
+                                } else {
+                                    "tymethod"
+                                };
+                                format!("    {}{}\n", self.fn_sig(f, "", Some(format!("#{}.{}", a, f.name.value)), "    "), body)
                             }
                             _ => String::new(),
                         };
                         if line.len() > 0 {
-                            if !any && kinds > 0 { out.push('\n'); }
+                            if !any && kinds > 0 {
+                                out.push('\n');
+                            }
                             any = true;
                             out.push_str(line.as_str());
                         }
                     }
-                    if any { kinds += 1; }
+                    if any {
+                        kinds += 1;
+                    }
                 }
                 out.push('}');
                 out
             }
             Item::TypeAlias(a) => {
-                let t = match a.ty { Some(t) => ` = ${self.ty(t)}`.to_string(), None => String::new() };
-                `${vis}<span class="kw">type</span> <span class="type">${escape(name)}</span>${self.generics(a.generics)}${self.wheres(a.generics, "")}${t};`.to_string()
+                let t = match a.ty {
+                    Some(t) => format!(" = {}", self.ty(t)),
+                    None => String::new(),
+                };
+                format!("{}<span class=\"kw\">type</span> <span class=\"type\">{}</span>{}{}{};", vis, escape(name), self.generics(a.generics), self.wheres(a.generics, ""), t)
             }
             Item::Const(c) => {
-                let v = match c.value { Some(e) => { let x = self.expr(e); if x == "_" { String::new() } else { ` = ${x}`.to_string() } } None => String::new() };
-                `${vis}<span class="kw">const</span> <span class="constant">${escape(name)}</span>: ${self.ty(c.ty)}${v};`.to_string()
+                let v = match c.value {
+                    Some(e) => {
+                        let x = self.expr(e);
+                        if x == "_" {
+                            String::new()
+                        } else {
+                            format!(" = {}", x)
+                        }
+                    }
+                    None => String::new(),
+                };
+                format!("{}<span class=\"kw\">const</span> <span class=\"constant\">{}</span>: {}{};", vis, escape(name), self.ty(c.ty), v)
             }
-            Item::Static(s) => `${vis}<span class="kw">static</span> ${if s.is_mut { "<span class=\"kw\">mut</span> " } else { "" }}<span class="static">${escape(name)}</span>: ${self.ty(s.ty)};`.to_string(),
+            Item::Static(s) => {
+                format!("{}<span class=\"kw\">static</span> {}<span class=\"static\">{}</span>: {};", vis, if s.is_mut { "<span class=\"kw\">mut</span> " } else { "" }, escape(name), self.ty(s.ty))
+            }
             _ => String::new(),
         }
     }
 
     pub fn variant(&self, v: Ref<Variant>) -> String {
-        let name = `<a class="variant" href="#variant.${v.name.value}">${escape(v.name.value.as_str())}</a>`.to_string();
+        let name = format!("<a class=\"variant\" href=\"#variant.{}\">{}</a>", v.name.value, escape(v.name.value.as_str()));
         match v.kind {
             StructKind::Unit => match v.discriminant {
-                Some(d) => `${name} = ${self.expr(d)}`.to_string(),
+                Some(d) => format!("{} = {}", name, self.expr(d)),
                 None => name,
             },
             StructKind::Tuple => {
@@ -511,17 +574,17 @@ impl R {
                     .iter()
                     .map(|f: &Ref<Field>| -> String { self.ty(f.ty) })
                     .collect();
-                `${name}(${fs.join(", ")})`.to_string()
+                format!("{}({})", name, fs.join(", "))
             }
             StructKind::Named => {
                 let fs: Vec<String> = v
                     .fields
                     .iter()
                     .map(|f: &Ref<Field>| -> String {
-                        `${escape(f.name.unwrap().value.as_str())}: ${self.ty(f.ty)}`.to_string()
+                        format!("{}: {}", escape(f.name.unwrap().value.as_str()), self.ty(f.ty))
                     })
                     .collect();
-                `${name} { ${fs.join(", ")} }`.to_string()
+                format!("{} {{ {} }}", name, fs.join(", "))
             }
         }
     }
@@ -551,7 +614,7 @@ impl R {
 
 // 'a.
 fn lt(l: Ref<Name>) -> String {
-    `'${escape(l.value.as_str())}`.to_string()
+    format!("'{}", escape(l.value.as_str()))
 }
 
 // for<'a, 'b> (and a space), if any.
@@ -560,7 +623,7 @@ fn for_lts(ls: &Vec<Ref<Name>>) -> String {
         return String::new();
     }
     let v: Vec<String> = ls.iter().map(|l| lt(*l)).collect();
-    `<span class="kw">for</span>&lt;${v.join(", ")}&gt; `.to_string()
+    format!("<span class=\"kw\">for</span>&lt;{}&gt; ", v.join(", "))
 }
 
 // A parameter's pattern (a name, mut name, or _ / a tuple of those).
@@ -571,15 +634,17 @@ pub fn pat(p: Ref<Pat>) -> String {
             is_mut,
             name,
             ..
-        } => `${if *by_ref { "<span class=\"kw\">ref</span> " } else { "" }}${if *is_mut { "<span class=\"kw\">mut</span> " } else { "" }}${escape(name.value.as_str())}`.to_string(),
+        } => {
+            format!("{}{}{}", if *by_ref { "<span class=\"kw\">ref</span> " } else { "" }, if *is_mut { "<span class=\"kw\">mut</span> " } else { "" }, escape(name.value.as_str()))
+        }
         PatKind::Tuple { elems, .. } => {
             let v: Vec<String> = elems
                 .iter()
                 .map(|e: &Ref<Pat>| -> String { pat(*e) })
                 .collect();
-            `(${v.join(", ")})`.to_string()
+            format!("({})", v.join(", "))
         }
-        PatKind::Ref { pat: q, .. } => `&amp;${pat(*q)}`.to_string(),
+        PatKind::Ref { pat: q, .. } => format!("&amp;{}", pat(*q)),
         _ => "_".to_string(),
     }
 }

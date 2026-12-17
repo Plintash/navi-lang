@@ -30,69 +30,29 @@ fn page(args: &Vec<String>, env: &Vec<(String, String)>) -> String {
         if e.len() > 0 {
             e.push_str(", ");
         }
-        e.push_str(
-            `${js_string(k.as_str())}: ${js_string(v.as_str())}`
-                .to_string()
-                .as_str(),
-        );
+        e.push_str(format!("{}: {}", js_string(k.as_str()), js_string(v.as_str())).as_str());
     }
-    `<!doctype html>
-<html><head><meta charset="utf-8"><script src="/navi_wasm.js"></script></head>
-<body><script>
-function send(path, body) {
-  const x = new XMLHttpRequest();
-  x.open("POST", path, false);
-  x.send(body);
-}
-(async () => {
-  let code = 2;
-  try {
-    const navi = new Navi({ args: [${a}], env: {${e}},
-      output: (fd, t) => send("/out/" + fd, t) });
-    const { instance } = await WebAssembly.instantiateStreaming(fetch("/app.wasm"), navi.importObject());
-    code = await navi.run(instance);
-  } catch (err) {
-    send("/out/2", "navi: " + (err && err.stack ? err.stack : err) + "\\n");
-  }
-  send("/exit/" + code, "");
-})();
-</script></body></html>
-`.to_string()
+    format!("<!doctype html>\n<html><head><meta charset=\"utf-8\"><script src=\"/navi_wasm.js\"></script></head>\n<body><script>\nfunction send(path, body) {{\n  const x = new XMLHttpRequest();\n  x.open(\"POST\", path, false);\n  x.send(body);\n}}\n(async () => {{\n  let code = 2;\n  try {{\n    const navi = new Navi({{ args: [{}], env: {{{}}},\n      output: (fd, t) => send(\"/out/\" + fd, t) }});\n    const {{ instance }} = await WebAssembly.instantiateStreaming(fetch(\"/app.wasm\"), navi.importObject());\n    code = await navi.run(instance);\n  }} catch (err) {{\n    send(\"/out/2\", \"navi: \" + (err && err.stack ? err.stack : err) + \"\\n\");\n  }}\n  send(\"/exit/\" + code, \"\");\n}})();\n</script></body></html>\n", a, e)
 }
 
 // The page of a module script (run_page): __out(fd, text) and
 // __exit(code) report as a program's page does.
 fn module_page(script: &str) -> String {
-    `<!doctype html>
-<html><head><meta charset="utf-8"></head>
-<body><script>
-function __send(path, body) {
-  const x = new XMLHttpRequest();
-  x.open("POST", path, false);
-  x.send(body);
-}
-globalThis.__out = (fd, t) => __send("/out/" + fd, t);
-globalThis.__exit = (code) => __send("/exit/" + code, "");
-window.addEventListener("error", (e) => { __out(2, "uncaught: " + e.message + "\\n"); __exit(2); });
-window.addEventListener("unhandledrejection", (e) => { __out(2, "unhandled: " + (e.reason && e.reason.stack ? e.reason.stack : e.reason) + "\\n"); __exit(2); });
-</script>
-<script type="module" src="/${script}"></script>
-</body></html>
-`.to_string()
+    format!("<!doctype html>\n<html><head><meta charset=\"utf-8\"></head>\n<body><script>\nfunction __send(path, body) {{\n  const x = new XMLHttpRequest();\n  x.open(\"POST\", path, false);\n  x.send(body);\n}}\nglobalThis.__out = (fd, t) => __send(\"/out/\" + fd, t);\nglobalThis.__exit = (code) => __send(\"/exit/\" + code, \"\");\nwindow.addEventListener(\"error\", (e) => {{ __out(2, \"uncaught: \" + e.message + \"\\n\"); __exit(2); }});\nwindow.addEventListener(\"unhandledrejection\", (e) => {{ __out(2, \"unhandled: \" + (e.reason && e.reason.stack ? e.reason.stack : e.reason) + \"\\n\"); __exit(2); }});\n</script>\n<script type=\"module\" src=\"/{}\"></script>\n</body></html>\n", script)
 }
 
 /// navi wasm-page dir script: serves the files of dir and runs the module
 /// script there in a headless browser; its exit status (__exit's).
 pub fn page_command(args: &Vec<String>) -> i32 {
     if args.len() != 2 {
-        eprintln("usage: navi wasm-page <dir> <script.js>");
+        eprintln!("usage: navi wasm-page <dir> <script.js>");
         return 2;
     }
     let mut files: Vec<(String, Vec<u8>, String)> = Vec::new();
     let rd = match std::fs::read_dir(args[0].as_str()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln(`navi: ${args[0]}: ${e}`);
+            eprintln!("navi: {}: {}", args[0], e);
             return 1;
         }
     };
@@ -112,7 +72,7 @@ pub fn page_command(args: &Vec<String>) -> i32 {
             "application/octet-stream"
         };
         match std::fs::read(e.path()) {
-            Ok(b) => files.push((`/${name}`.to_string(), b, ty.to_string())),
+            Ok(b) => files.push((format!("/{}", name), b, ty.to_string())),
             Err(_) => continue,
         }
     }
@@ -131,7 +91,7 @@ fn js_string(s: &str) -> String {
             '<' => out.push_str("\\u003c"),
             _ => {
                 if (c as u32) < 0x20 {
-                    out.push_str(`\\u${c as u32:04x}`.to_string().as_str());
+                    out.push_str(format!("\\u{:04x}", c as u32).as_str());
                 } else {
                     out.push(c);
                 }
@@ -216,9 +176,9 @@ fn browser() -> Option<(String, bool)> {
 async fn test_endpoint(req: &mut Request, path: &str) -> Response {
     let q = req.uri().to_string();
     if path == "/__navi/echo" {
-        let mut out = `${req.method().as_str()} ${q}\n`.to_string();
+        let mut out = format!("{} {}\n", req.method().as_str(), q);
         for (k, v) in req.headers().iter() {
-            out.push_str(`${k}: ${v}\n`.to_string().as_str());
+            out.push_str(format!("{}: {}\n", k, v).as_str());
         }
         out.push('\n');
         let body = req.bytes().await.unwrap_or(Vec::new());
@@ -246,7 +206,7 @@ async fn test_endpoint(req: &mut Request, path: &str) -> Response {
 
 // The number name= in the request target q (0 if none).
 fn query_arg(q: &str, name: &str) -> u64 {
-    let key = `${name}=`.to_string();
+    let key = format!("{}=", name);
     match q.find(key.as_str()) {
         Some(i) => {
             let rest = &q[i + key.len()..];
@@ -263,7 +223,7 @@ pub fn run(wasm: &str, args: &Vec<String>, env: &Vec<(String, String)>, timeout_
     let module = match std::fs::read(wasm) {
         Ok(b) => b,
         Err(e) => {
-            eprintln(`navi: ${wasm}: ${e}`);
+            eprintln!("navi: {}: {}", wasm, e);
             return 1;
         }
     };
@@ -272,7 +232,7 @@ pub fn run(wasm: &str, args: &Vec<String>, env: &Vec<(String, String)>, timeout_
     let glue = match std::fs::read(glue_path.as_str()) {
         Ok(b) => b,
         Err(e) => {
-            eprintln(`navi: ${glue_path}: ${e}`);
+            eprintln!("navi: {}: {}", glue_path, e);
             return 1;
         }
     };
@@ -297,16 +257,14 @@ fn serve(html: String, files: Vec<(String, Vec<u8>, String)>, timeout_ns: u64) -
     let (b, firefox) = match browser() {
         Some(x) => x,
         None => {
-            eprintln(
-                "navi: js-wasm32 programs run in a headless browser: none found (install Chrome, Chromium or Firefox, or set NAVI_BROWSER)",
-            );
+            eprintln!("navi: js-wasm32 programs run in a headless browser: none found (install Chrome, Chromium or Firefox, or set NAVI_BROWSER)");
             return 1;
         }
     };
     let server = match std::task::block_on(async { Server::bind("127.0.0.1:0").await }) {
         Ok(s) => s,
         Err(e) => {
-            eprintln(`navi: ${e}`);
+            eprintln!("navi: {}", e);
             return 1;
         }
     };
@@ -323,7 +281,7 @@ fn serve(html: String, files: Vec<(String, Vec<u8>, String)>, timeout_ns: u64) -
                 async move {
                     let path = req.path().to_string();
                     if std::env::var("NAVI_WASMRUN_DEBUG").is_ok() {
-                        eprintln(`wasmrun: ${req.method().as_str()} ${path}`);
+                        eprintln!("wasmrun: {} {}", req.method().as_str(), path);
                     }
                     // For the tests of http::Client over fetch (tests/wasm).
                     if path.starts_with("/__navi/") {
@@ -364,10 +322,10 @@ fn serve(html: String, files: Vec<(String, Vec<u8>, String)>, timeout_ns: u64) -
             })
             .await;
     });
-    let url = `http://${server.local_addr()}/`.to_string();
+    let url = format!("http://{}/", server.local_addr());
     let profile = util::path_join(
         std::env::temp_dir().to_str().unwrap_or("/tmp"),
-        `navi-browser-${std::process::id()}`.to_string().as_str(),
+        format!("navi-browser-{}", std::process::id()).as_str(),
     );
     let _ = std::fs::create_dir_all(profile.as_str());
     if firefox {
@@ -399,7 +357,7 @@ user_pref(\"toolkit.telemetry.reportingpolicy.firstRun\", false);
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
-            .arg(`--user-data-dir=${profile}`.to_string().as_str());
+            .arg(format!("--user-data-dir={}", profile).as_str());
     }
     cmd.arg(url.as_str());
     cmd.stdout(std::process::Stdio::null())
@@ -407,7 +365,7 @@ user_pref(\"toolkit.telemetry.reportingpolicy.firstRun\", false);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln(`navi: ${b}: ${e}`);
+            eprintln!("navi: {}: {}", b, e);
             server.close();
             let _ = std::task::block_on(async { server_task.await });
             return 1;
@@ -417,7 +375,7 @@ user_pref(\"toolkit.telemetry.reportingpolicy.firstRun\", false);
         match rx.recv_timeout(Duration::from_nanos(timeout_ns)) {
             Ok(c) => c,
             Err(_) => {
-                eprintln("navi: the program timed out in the browser");
+                eprintln!("navi: the program timed out in the browser");
                 1
             }
         }

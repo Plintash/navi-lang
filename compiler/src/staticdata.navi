@@ -314,9 +314,7 @@ pub fn evaluate(p: Mut<Plan>) {
         match r {
             Ok(sd) => {
                 if shown {
-                    eprintln(
-                        `staticdata ${d.name}: data, ${sd.bytes.len()} bytes, ${sd.relocs.len()} addresses, ${sd.objs.len()} objects${if sd.read_only { ", read-only" } else { "" }}`,
-                    );
+                    eprintln!("staticdata {}: data, {} bytes, {} addresses, {} objects{}", d.name, sd.bytes.len(), sd.relocs.len(), sd.objs.len(), if sd.read_only { ", read-only" } else { "" });
                 }
                 it.allocs[a].writable = false;
                 it.allocs[a].readable = frozen(it.p, st);
@@ -324,7 +322,7 @@ pub fn evaluate(p: Mut<Plan>) {
             }
             Err(e) => {
                 if shown {
-                    eprintln(`staticdata ${d.name}: code: ${e}`);
+                    eprintln!("staticdata {}: code: {}", d.name, e);
                 }
                 it.allocs[a].writable = false;
                 it.allocs[a].readable = false;
@@ -626,7 +624,7 @@ impl Interp {
             let ft = self.p.lay.field_types(t, -1)[field];
             return Ok((l.fields[field], self.reveal(inst, ft)));
         }
-        Err(`a field of ${t}`.to_string())
+        Err(format!("a field of {}", t))
     }
 
     // --- Memory
@@ -636,7 +634,7 @@ impl Interp {
         let al = self.allocs[a.alloc];
         if !al.readable {
             return Err(if al.name.len() > 0 {
-                `reads ${al.name}, which may change or is not data`.to_string()
+                format!("reads {}, which may change or is not data", al.name)
             } else {
                 "reads memory it may not".to_string()
             });
@@ -671,7 +669,7 @@ impl Interp {
         let mut al = self.allocs[a.alloc];
         if !al.writable {
             return Err(if al.name.len() > 0 {
-                `writes ${al.name}`.to_string()
+                format!("writes {}", al.name)
             } else {
                 "writes memory it may not".to_string()
             });
@@ -844,7 +842,7 @@ impl Interp {
                 // is not resolved.)
                 if c.fn_ref.is_some() && !fr.inst.static_sites.contains_key(&codegen::const_site(c))
                 {
-                    return Err(`reads ${name} in another crate's function`.to_string());
+                    return Err(format!("reads {} in another crate's function", name));
                 }
                 let k = self.p.static_key(fr.inst, c);
                 let a = self.static_alloc(k.as_str(), name.as_str());
@@ -863,7 +861,7 @@ impl Interp {
     fn fn_id(&mut self, t: Mut<Target>) -> Result<usize, String> {
         if t.kind == codegen::T_VIRTUAL || t.kind == codegen::T_INTRINSIC && t.intrinsic != "extern"
         {
-            return Err(`the value of ${t.def.name}`.to_string());
+            return Err(format!("the value of {}", t.def.name));
         }
         let c = crate::backend::lower::c_entry(Some(t.def));
         let mut i = 0;
@@ -895,10 +893,10 @@ impl Interp {
     fn call(&mut self, inst: Mut<Inst>, args: Vec<Val>) -> Result<Val, String> {
         let f = inst.func;
         if inst.track_caller {
-            return Err(`calls ${f.name} (#[track_caller])`.to_string());
+            return Err(format!("calls {} (#[track_caller])", f.name));
         }
         if f.closure {
-            return Err(`calls the closure ${f.name}`.to_string());
+            return Err(format!("calls the closure {}", f.name));
         }
         // (A function compiled with another crate: its body if that crate's
         // export data has it (a template), run in an instance of its own.)
@@ -909,10 +907,10 @@ impl Interp {
                     return self.call(ti, args);
                 }
             }
-            return Err(`calls ${f.name}, whose body is not here`.to_string());
+            return Err(format!("calls {}, whose body is not here", f.name));
         }
         if args.len() != f.nargs {
-            return Err(`calls ${f.name} with other arguments`.to_string());
+            return Err(format!("calls {} with other arguments", f.name));
         }
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -944,7 +942,7 @@ impl Interp {
                 if e.contains(" (in ") {
                     Err(e)
                 } else {
-                    Err(`${e} (in ${f.name})`.to_string())
+                    Err(format!("{} (in {})", e, f.name))
                 }
             }
         }
@@ -958,7 +956,7 @@ impl Interp {
         if let Some(t) = fr.inst.targets.get(&k) {
             return Ok(*t);
         }
-        let ek = `${fr.inst.key}/${k}`.to_string();
+        let ek = format!("{}/{}", fr.inst.key, k);
         if let Some(t) = self.eval_targets.get(&ek) {
             return Ok(*t);
         }
@@ -980,17 +978,17 @@ impl Interp {
             return Err("calls a function with no definition".to_string());
         };
         if r.closure.is_some() || r.ctor {
-            return Err(`calls ${d0.name} as a value`.to_string());
+            return Err(format!("calls {} as a value", d0.name));
         }
         if let Some(g) = r.inst {
             if g.shim {
-                return Err(`calls the shim ${g.name}`.to_string());
+                return Err(format!("calls the shim {}", g.name));
             }
             return Ok(eval_target_of(self.eval_inst(d0, g), d0));
         }
         if codegen::fn_has_attr(d0, "intrinsic") {
             if !codegen::is_inline(d0.name.as_str()) {
-                return Err(`calls the intrinsic ${d0.name}`.to_string());
+                return Err(format!("calls the intrinsic {}", d0.name));
             }
             return Ok(alloc_mut(Target {
                 kind: codegen::T_INTRINSIC,
@@ -1005,13 +1003,13 @@ impl Interp {
         if let Some(p) = d0.parent {
             if p.kind == resolve::DEF_TRAIT {
                 let Some(s) = r.self_ty else {
-                    return Err(`calls ${d0.name} with no self type`.to_string());
+                    return Err(format!("calls {} with no self type", d0.name));
                 };
                 let Some(res) = self.p.info.resolve_method(d0, s, &r.args) else {
-                    return Err(`calls ${d0.name}, not implemented`.to_string());
+                    return Err(format!("calls {}, not implemented", d0.name));
                 };
                 if res.is_virtual || res.builtin.len() > 0 || res.args.len() > 0 {
-                    return Err(`calls ${d0.name} through its trait`.to_string());
+                    return Err(format!("calls {} through its trait", d0.name));
                 }
                 d = res.def;
             }
@@ -1022,7 +1020,7 @@ impl Interp {
             if let Some(g) = crate::mir::mono::find(self.p.mir, d, &r.args, r.self_ty) {
                 return Ok(eval_target_of(self.eval_inst(d, g), d));
             }
-            return Err(`calls ${d.name}, generic, with no instance for these types`.to_string());
+            return Err(format!("calls {}, generic, with no instance for these types", d.name));
         }
         if let Some(t) = self.p.mir.eval_template(d) {
             return Ok(eval_target_of(self.eval_inst(d, t), d));
@@ -1030,7 +1028,7 @@ impl Interp {
         if let Some(f) = self.p.mir.funcs.get(&d.id).map(|f| *f) {
             return Ok(eval_target_of(self.eval_inst(d, f), d));
         }
-        Err(`calls ${d.name}, whose body is not here`.to_string())
+        Err(format!("calls {}, whose body is not here", d.name))
     }
 
     // The interpreter's instance of f (d's body): no type arguments, its
@@ -1040,7 +1038,7 @@ impl Interp {
             return *i;
         }
         let i = alloc_mut(Inst {
-            key: `eval${f.id}`.to_string(),
+            key: format!("eval{}", f.id),
             func: f,
             def: Some(d),
             args: Vec::new(),
@@ -1114,7 +1112,7 @@ impl Interp {
                 } => {
                     let (v, _) = self.operand(fr, cond)?;
                     if bits(&v, 0, 1)? == 0 {
-                        return Err(`panics: ${msg}`.to_string());
+                        return Err(format!("panics: {}", msg));
                     }
                     bi = *target;
                 }
@@ -1164,7 +1162,7 @@ impl Interp {
         if t.kind == codegen::T_INTRINSIC {
             return self.intrinsic(t, &vals, &tys);
         }
-        Err(`calls ${t.def.name} through a vtable`.to_string())
+        Err(format!("calls {} through a vtable", t.def.name))
     }
 
     fn intrinsic(
@@ -1217,7 +1215,7 @@ impl Interp {
                 let es = self.size(t.type_args[0]);
                 self.offset(&vals[0], n * es)
             }
-            _ => Err(`calls the intrinsic ${name}`.to_string()),
+            _ => Err(format!("calls the intrinsic {}", name)),
         }
     }
 

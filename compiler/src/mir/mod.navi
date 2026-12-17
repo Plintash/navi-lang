@@ -492,7 +492,7 @@ impl Operand {
     pub fn place(&self) -> &Place {
         match self {
             Operand::Copy(p) | Operand::Move(p) => p,
-            Operand::Const(_) => panic("mir: the place of a constant operand"),
+            Operand::Const(_) => panic!("mir: the place of a constant operand"),
         }
     }
 
@@ -500,7 +500,7 @@ impl Operand {
     pub fn constant(&self) -> Ref<Const> {
         match self {
             Operand::Const(c) => *c,
-            _ => panic("mir: the constant of a copy"),
+            _ => panic!("mir: the constant of a copy"),
         }
     }
 
@@ -739,25 +739,25 @@ pub enum Term {
 impl Func {
     /// The function for debugging.
     pub fn to_string(&self) -> String {
-        let mut b = `fn ${self.name}(`.to_string();
+        let mut b = format!("fn {}(", self.name);
         let mut i = 1;
         while i <= self.nargs && i < self.locals.len() {
             if i > 1 {
                 b.push_str(", ");
             }
-            b.push_str(&`_${i}: ${self.locals[i].ty}`.to_string());
+            b.push_str(&format!("_{}: {}", i, self.locals[i].ty));
             i += 1;
         }
-        b.push_str(&`) -> ${self.locals[0].ty} {\n`.to_string());
+        b.push_str(&format!(") -> {} {{\n", self.locals[0].ty));
         i = self.nargs + 1;
         while i < self.locals.len() {
             let l = self.locals[i];
-            b.push_str(&`    let _${i}: ${l.ty}`.to_string());
+            b.push_str(&format!("    let _{}: {}", i, l.ty));
             if l.name.len() > 0 {
-                b.push_str(&` // ${l.name}`.to_string());
+                b.push_str(&format!(" // {}", l.name));
             }
             if l.depth > 0 {
-                b.push_str(&` (depth ${l.depth})`.to_string());
+                b.push_str(&format!(" (depth {})", l.depth));
             }
             b.push('\n');
             i += 1;
@@ -766,9 +766,9 @@ impl Func {
         while i < self.blocks.len() {
             let blk = self.blocks[i];
             if blk.depth > 0 {
-                b.push_str(&`  bb${i} (depth ${blk.depth}):\n`.to_string());
+                b.push_str(&format!("  bb{} (depth {}):\n", i, blk.depth));
             } else {
-                b.push_str(&`  bb${i}:\n`.to_string());
+                b.push_str(&format!("  bb{}:\n", i));
             }
             for s in blk.stmts.iter() {
                 b.push_str("    ");
@@ -786,20 +786,20 @@ impl Func {
 }
 
 pub fn place_string(p: &Place) -> String {
-    let mut s = `_${p.local}`.to_string();
+    let mut s = format!("_{}", p.local);
     for pr in p.proj.iter() {
         match pr.kind {
             P_DEREF => {
-                s = `(*${s})`.to_string();
+                s = format!("(*{})", s);
             }
             P_FIELD => {
-                s = `${s}.${pr.field}`.to_string();
+                s = format!("{}.{}", s, pr.field);
             }
             P_INDEX => {
-                s = `${s}[_${pr.index}]`.to_string();
+                s = format!("{}[_{}]", s, pr.index);
             }
             _ => {
-                s = `(${s} as v${pr.variant})`.to_string();
+                s = format!("({} as v{})", s, pr.variant);
             }
         }
     }
@@ -808,7 +808,7 @@ pub fn place_string(p: &Place) -> String {
 
 pub fn operand_string(o: &Operand) -> String {
     if o.is_move() {
-        return `move ${place_string(o.place())}`.to_string();
+        return format!("move {}", place_string(o.place()));
     }
     if o.is_place() {
         return place_string(o.place());
@@ -816,7 +816,7 @@ pub fn operand_string(o: &Operand) -> String {
     let c = o.constant();
     let k = c.kind;
     match k {
-        C_INT | C_CHAR => `${c.int}`.to_string(),
+        C_INT | C_CHAR => format!("{}", c.int),
         C_BOOL => {
             if c.int != 0 {
                 "true".to_string()
@@ -826,20 +826,20 @@ pub fn operand_string(o: &Operand) -> String {
         }
         C_FLOAT => util::format_g(c.float),
         C_STR => util::quote_go_bytes(c.bytes.as_slice()),
-        C_BYTES => `b${util::quote_go_bytes(c.bytes.as_slice())}`.to_string(),
+        C_BYTES => format!("b{}", util::quote_go_bytes(c.bytes.as_slice())),
         C_UNIT => "()".to_string(),
         C_FN => fn_ref_string(c.fn_ref.unwrap()),
         C_STATIC => match c.static_def {
-            Some(d) => `&${d.name}`.to_string(),
+            Some(d) => format!("&{}", d.name),
             None => match c.fn_ref {
                 Some(r) => match r.inst {
-                    Some(f) => `&${f.name}`.to_string(),
+                    Some(f) => format!("&{}", f.name),
                     None => "&?".to_string(),
                 },
                 None => "&?".to_string(),
             },
         },
-        C_PARAM => `const ${c.param.unwrap()}`.to_string(),
+        C_PARAM => format!("const {}", c.param.unwrap()),
         _ => "zero".to_string(),
     }
 }
@@ -851,14 +851,14 @@ pub fn fn_ref_string(r: Ref<FnRef>) -> String {
     let d = r.def.unwrap();
     let mut s = build::qual_name(Some(d));
     if let Some(st) = r.self_ty {
-        s = `<${st}>::${d.name}`.to_string();
+        s = format!("<{}>::{}", st, d.name);
     }
     if r.args.len() > 0 {
         let mut parts: Vec<String> = Vec::new();
         for a in r.args.iter() {
             parts.push(type_string(*a));
         }
-        s.push_str(&`::<${parts.join(", ")}>`.to_string());
+        s.push_str(&format!("::<{}>", parts.join(", ")));
     }
     s
 }
@@ -885,22 +885,22 @@ pub fn rv_string(rv: &Rvalue) -> String {
                 _ => "",
             };
             if *is_mut {
-                `&${k}mut ${place_string(place)}`.to_string()
+                format!("&{}mut {}", k, place_string(place))
             } else {
-                `&${k}${place_string(place)}`.to_string()
+                format!("&{}{}", k, place_string(place))
             }
         }
         Rvalue::Bin { op, x, y, .. } => {
-            `${bin_name(*op)}(${operand_string(x)}, ${operand_string(y)})`.to_string()
+            format!("{}({}, {})", bin_name(*op), operand_string(x), operand_string(y))
         }
         Rvalue::Un { op, x, .. } => {
             if *op == NEG {
-                `neg ${operand_string(x)}`.to_string()
+                format!("neg {}", operand_string(x))
             } else {
-                `not ${operand_string(x)}`.to_string()
+                format!("not {}", operand_string(x))
             }
         }
-        Rvalue::Cast { x, to, .. } => `${operand_string(x)} as ${to}`.to_string(),
+        Rvalue::Cast { x, to, .. } => format!("{} as {}", operand_string(x), to),
         Rvalue::Aggregate {
             kind,
             ty,
@@ -909,34 +909,32 @@ pub fn rv_string(rv: &Rvalue) -> String {
             closure,
         } => {
             if *kind == AGG_CLOSURE {
-                return `closure ${(*closure).unwrap().name} [${ops_string(ops)}]`.to_string();
+                return format!("closure {} [{}]", (*closure).unwrap().name, ops_string(ops));
             }
             if *kind == AGG_ADT {
-                return `${ty}#${variant} {${ops_string(ops)}}`.to_string();
+                return format!("{}#{} {{{}}}", ty, variant, ops_string(ops));
             }
-            `(${ops_string(ops)})`.to_string()
+            format!("({})", ops_string(ops))
         }
-        Rvalue::Discr(p) => `discr ${place_string(p)}`.to_string(),
-        Rvalue::Len(p) => `len ${place_string(p)}`.to_string(),
-        Rvalue::Unsize { x, len, .. } => `unsize ${operand_string(x)} len ${len}`.to_string(),
-        Rvalue::MakeDyn { x, to, .. } => `dyn ${operand_string(x)} as ${to}`.to_string(),
+        Rvalue::Discr(p) => format!("discr {}", place_string(p)),
+        Rvalue::Len(p) => format!("len {}", place_string(p)),
+        Rvalue::Unsize { x, len, .. } => format!("unsize {} len {}", operand_string(x), len),
+        Rvalue::MakeDyn { x, to, .. } => format!("dyn {} as {}", operand_string(x), to),
     }
 }
 
 pub fn stmt_string(s: &Stmt) -> String {
     match s {
-        Stmt::Assign { place, rv } => `${place_string(place)} = ${rv_string(rv)}`.to_string(),
-        Stmt::SetDiscr { place, variant } => {
-            `discr ${place_string(place)} = ${variant}`.to_string()
-        }
-        Stmt::StorageLive(l) => `live _${l}`.to_string(),
-        Stmt::StorageDead(l) => `dead _${l}`.to_string(),
+        Stmt::Assign { place, rv } => format!("{} = {}", place_string(place), rv_string(rv)),
+        Stmt::SetDiscr { place, variant } => format!("discr {} = {}", place_string(place), variant),
+        Stmt::StorageLive(l) => format!("live _{}", l),
+        Stmt::StorageDead(l) => format!("dead _{}", l),
     }
 }
 
 pub fn term_string(t: &Term) -> String {
     match t {
-        Term::Goto(target) => `goto bb${target}`.to_string(),
+        Term::Goto(target) => format!("goto bb{}", target),
         Term::Switch {
             x,
             vals,
@@ -947,10 +945,10 @@ pub fn term_string(t: &Term) -> String {
             let mut parts: Vec<String> = Vec::new();
             let mut i = 0;
             while i < vals.len() {
-                parts.push(`${vals[i]}: bb${targets[i]}`.to_string());
+                parts.push(format!("{}: bb{}", vals[i], targets[i]));
                 i += 1;
             }
-            `switch ${operand_string(x)} [${parts.join(", ")}, else: bb${els}]`.to_string()
+            format!("switch {} [{}, else: bb{}]", operand_string(x), parts.join(", "), els)
         }
         Term::Return => "return".to_string(),
         Term::Unreachable => "unreachable".to_string(),
@@ -962,23 +960,22 @@ pub fn term_string(t: &Term) -> String {
             ..
         } => {
             if *target < 0 {
-                return `${place_string(dest)} = ${operand_string(fn_op)}(${ops_string(args)}) -> !`.to_string();
+                return format!("{} = {}({}) -> !", place_string(dest), operand_string(fn_op), ops_string(args));
             }
-            `${place_string(dest)} = ${operand_string(fn_op)}(${ops_string(args)}) -> bb${target}`
-                .to_string()
+            format!("{} = {}({}) -> bb{}", place_string(dest), operand_string(fn_op), ops_string(args), target)
         }
         Term::Assert {
             cond, msg, target, ..
         } => {
-            `assert ${operand_string(cond)} ${util::quote(msg.as_str())} -> bb${target}`.to_string()
+            format!("assert {} {} -> bb{}", operand_string(cond), util::quote(msg.as_str()), target)
         }
         Term::Drop {
             place,
             target,
             unwind,
         } => match unwind {
-            Some(u) => `drop(${place_string(place)}) -> [bb${target}, unwind bb${u}]`.to_string(),
-            None => `drop(${place_string(place)}) -> bb${target}`.to_string(),
+            Some(u) => format!("drop({}) -> [bb{}, unwind bb{}]", place_string(place), target, u),
+            None => format!("drop({}) -> bb{}", place_string(place), target),
         },
         Term::None => "<no terminator>".to_string(),
     }

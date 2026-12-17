@@ -102,7 +102,7 @@ pub fn what(it: &Item, only: &Vec<String>) -> String {
     if done.len() == 0 {
         return String::new();
     }
-    `derive ${done.join(", ")} for ${name}`.to_string()
+    format!("derive {} for {}", done.join(", "), name)
 }
 
 /// The code of the item's built-in derives in only (empty if none), a name
@@ -153,7 +153,7 @@ pub fn expand(it: &Item, only: &Vec<String>) -> (Code, String, Vec<Error>) {
     }
     (
         code,
-        `derive ${done.join(", ")} for ${t.name()}`.to_string(),
+        format!("derive {} for {}", done.join(", "), t.name()),
         errs,
     )
 }
@@ -165,10 +165,10 @@ pub fn c(text: &str) -> Code {
 
 // #[derive(Clone)]: each field cloned (through references: the binding is one).
 fn clone(t: &TypeInfo) -> Code {
-    let body = t.each_construct(|b| quote`::std::clone::Clone::clone(${b})`);
+    let body = t.each_construct(|b| quote! { ::std::clone::Clone::clone(#b) });
     t.impl_for(
         "::std::clone::Clone",
-        quote`fn clone(&self) -> Self { ${body} }`,
+        quote! { fn clone(&self) -> Self { #body } },
     )
 }
 
@@ -182,7 +182,7 @@ fn default(t: &TypeInfo) -> Code {
     let made = v.construct(vals.as_slice());
     t.impl_for(
         "::std::default::Default",
-        quote`fn default() -> Self { ${made} }`,
+        quote! { fn default() -> Self { #made } },
     )
 }
 
@@ -210,32 +210,32 @@ fn partial_eq(t: &TypeInfo, moves: bool) -> Code {
             }
         }
         if units && moves {
-            let me = quote`self`;
-            let them = quote`other`;
+            let me = quote! { self };
+            let them = quote! { other };
             let da = t.variant_index(me);
             let db = t.variant_index(them);
             return t.impl_for(
                 "::std::cmp::PartialEq",
-                quote`#[inline] fn eq(&self, other: &Self) -> bool { (${da}) == (${db}) }`,
+                quote! { #[inline] fn eq(&self, other: &Self) -> bool { (#da) == (#db) } },
             );
         }
         if units {
             return t.impl_for(
                 "::std::cmp::PartialEq",
-                quote`#[inline] fn eq(&self, other: &Self) -> bool { *self as isize == *other as isize }`,
+                quote! { #[inline] fn eq(&self, other: &Self) -> bool { *self as isize == *other as isize } },
             );
         }
     }
-    let other = quote`other`;
-    let differ = quote`return false;`;
+    let other = quote! { other };
+    let differ = quote! { return false; };
     let body = t.each_pair(
         other,
-        |a, b| quote`if !::std::cmp::PartialEq::eq(&${a}, &${b}) { return false; }`,
+        |a, b| quote! { if !::std::cmp::PartialEq::eq(&#a, &#b) { return false; } },
         differ,
     );
     t.impl_for(
         "::std::cmp::PartialEq",
-        quote`fn eq(&self, other: &Self) -> bool { ${body} true }`,
+        quote! { fn eq(&self, other: &Self) -> bool { #body true } },
     )
 }
 
@@ -258,24 +258,24 @@ fn ord(t: &TypeInfo, partial: bool) -> Code {
         )
     };
     let (trc, mc, retc, eqc) = (c(tr), c(m), c(ret), c(eq));
-    let other = quote`other`;
-    let same = quote`{}`;
+    let other = quote! { other };
+    let same = quote! { {} };
     let fields = t.each_pair(
         other,
-        |a, b| quote`match ${trc}::${mc}(&${a}, &${b}) { ${eqc} => {} r => return r, }`,
+        |a, b| quote! { match #trc::#mc(&#a, &#b) { #eqc => {} r => return r, } },
         same,
     );
     let mut body = Code::new();
     if t.is_enum() {
-        let me = quote`self`;
-        let them = quote`other`;
+        let me = quote! { self };
+        let them = quote! { other };
         let da = t.variant_index(me);
         let db = t.variant_index(them);
-        body = quote`let __da = ${da}; let __db = ${db}; if __da != __db { return ${trc}::${mc}(&__da, &__db); }`;
+        body = quote! { let __da = #da; let __db = #db; if __da != __db { return #trc::#mc(&__da, &__db); } };
     }
     t.impl_for(
         tr,
-        quote`fn ${mc}(&self, other: &Self) -> ${retc} { ${body} ${fields} ${eqc} }`,
+        quote! { fn #mc(&self, other: &Self) -> #retc { #body #fields #eqc } },
     )
 }
 
@@ -283,14 +283,14 @@ fn ord(t: &TypeInfo, partial: bool) -> Code {
 fn hash(t: &TypeInfo) -> Code {
     let mut pre = Code::new();
     if t.is_enum() {
-        let me = quote`self`;
+        let me = quote! { self };
         let d = t.variant_index(me);
-        pre = quote`let __d: isize = ${d}; ::std::hash::Hash::hash(&__d, state);`;
+        pre = quote! { let __d: isize = #d; ::std::hash::Hash::hash(&__d, state); };
     }
-    let body = t.each(|b| quote`::std::hash::Hash::hash(&${b}, state);`);
+    let body = t.each(|b| quote! { ::std::hash::Hash::hash(&#b, state); });
     t.impl_for(
         "::std::hash::Hash",
-        quote`fn hash<__H: ::std::hash::Hasher>(&self, state: &mut __H) { ${pre} ${body} }`,
+        quote! { fn hash<__H: ::std::hash::Hasher>(&self, state: &mut __H) { #pre #body } },
     )
 }
 
@@ -303,19 +303,19 @@ fn debug(t: &TypeInfo) -> Result<Code, Error> {
         for b in v.bindings().iter() {
             if v.kind() == Kind::Named {
                 let key = b.field().ident().to_string();
-                calls.push(quote`__w.field(${key}, &${b});`);
+                calls.push(quote! { __w.field(#key, &#b); });
             } else {
-                calls.push(quote`__w.field(&${b});`);
+                calls.push(quote! { __w.field(&#b); });
             }
         }
         Ok(match v.kind() {
-            Kind::Unit => quote`f.write_str(${name})`,
-            Kind::Tuple => quote`let mut __w = f.debug_tuple(${name}); ${calls} __w.finish()`,
-            Kind::Named => quote`let mut __w = f.debug_struct(${name}); ${calls} __w.finish()`,
+            Kind::Unit => quote! { f.write_str(#name) },
+            Kind::Tuple => quote! { let mut __w = f.debug_tuple(#name); #calls __w.finish() },
+            Kind::Named => quote! { let mut __w = f.debug_struct(#name); #calls __w.finish() },
         })
     })?;
     Ok(t.impl_for(
         "::std::fmt::Debug",
-        quote`fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { ${body} }`,
+        quote! { fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result { #body } },
     ))
 }

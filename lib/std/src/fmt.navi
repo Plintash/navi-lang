@@ -82,9 +82,7 @@ pub struct Arguments<'a> {
 pub fn format(args: Arguments) -> crate::string::String {
     let mut s = crate::string::String::new();
     if let crate::result::Result::Err(e) = write(&mut s, args) {
-        panic(
-            `a formatting trait implementation returned an error when the underlying stream did not: ${e:?}`,
-        );
+        crate::panic!("a formatting trait implementation returned an error when the underlying stream did not: {:?}", e);
     }
     s
 }
@@ -104,18 +102,18 @@ pub macro_rules! format_args_nl {
     ($fmt:expr, $($args:tt)*) => {};
 }
 
-/// Formats template arguments into a [`String`](crate::string::String) (Rust's
+/// Formats arguments into a [`String`](crate::string::String) (Rust's
 /// `format!`).
 pub macro_rules! format {
-    ($args:expr $(,)?) => {
-        $crate::fmt::format($args)
+    ($($arg:tt)*) => {
+        $crate::fmt::format($crate::format_args!($($arg)*))
     };
 }
 
 /// Writes formatted data into a buffer (Rust's `write!`).
 pub macro_rules! write {
-    ($dst:expr, $args:expr $(,)?) => {
-        $dst.write_fmt($args)
+    ($dst:expr, $($arg:tt)*) => {
+        $dst.write_fmt($crate::format_args!($($arg)*))
     };
 }
 
@@ -123,10 +121,10 @@ pub macro_rules! write {
 /// `writeln!`).
 pub macro_rules! writeln {
     ($dst:expr $(,)?) => {
-        $dst.write_fmt(`\n`)
+        $dst.write_fmt($crate::format_args!("\n"))
     };
-    ($dst:expr, $args:expr $(,)?) => {
-        $dst.write_fmt(`${$args}\n`)
+    ($dst:expr, $($arg:tt)*) => {
+        $dst.write_fmt($crate::format_args_nl!($($arg)*))
     };
 }
 
@@ -524,7 +522,7 @@ impl<'b, 'a> DebugStruct<'b, 'a> {
             if !self.has_fields {
                 self.fmt.write_str(" {\n")?;
             }
-            pretty_entry(self.fmt, None, `${name}: `.to_string().as_str(), value)
+            pretty_entry(self.fmt, None, crate::format!("{}: ", name).as_str(), value)
         } else {
             self.fmt
                 .write_str(if self.has_fields { ", " } else { " { " })?;
@@ -792,7 +790,7 @@ pub trait Octal {
     fn fmt(&self, f: &mut Formatter) -> Result;
 }
 
-/// `${x:b}`.
+/// `{:b}`.
 pub trait Binary {
     fn fmt(&self, f: &mut Formatter) -> Result;
 }

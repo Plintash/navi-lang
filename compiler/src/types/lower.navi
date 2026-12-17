@@ -1047,8 +1047,7 @@ impl Collector {
         self.errorf(
             e.file,
             t.pos(),
-            `impl Trait is only allowed in function parameter and return types, not in ${place}`
-                .to_string(),
+            format!("impl Trait is only allowed in function parameter and return types, not in {}", place),
         );
         self.ctx().err
     }
@@ -1074,7 +1073,7 @@ impl Collector {
                     self.errorf(
                         e.file,
                         a.lt,
-                        `primitive type ${res.prim} takes no generic arguments`.to_string(),
+                        format!("primitive type {} takes no generic arguments", res.prim),
                     );
                 }
                 b
@@ -1120,8 +1119,7 @@ impl Collector {
                         self.errorf(
                             e.file,
                             p.pos(),
-                            `expected type, found ${resolve::def_kind_name(d.kind)} ${d.name}`
-                                .to_string(),
+                            format!("expected type, found {} {}", resolve::def_kind_name(d.kind), d.name),
                         );
                         return self.ctx().err;
                     }
@@ -1164,7 +1162,7 @@ impl Collector {
                 self.errorf(
                     e.file,
                     p.pos(),
-                    `ambiguous associated type; write <${self_ty} as Trait>::${name}`.to_string(),
+                    format!("ambiguous associated type; write <{} as Trait>::{}", self_ty, name),
                 );
                 return self.ctx().err;
             }
@@ -1180,7 +1178,7 @@ impl Collector {
                 self.errorf(
                     e.file,
                     p.segments[0].name.pos,
-                    `trait ${tr.trait_def().name} has no associated type ${name}`.to_string(),
+                    format!("trait {} has no associated type {}", tr.trait_def().name, name),
                 );
                 return self.ctx().err;
             }
@@ -1223,8 +1221,7 @@ impl Collector {
             self.errorf(
                 e.file,
                 seg.name.pos,
-                `ambiguous associated type ${base}::${name}; write <${base} as Trait>::${name}`
-                    .to_string(),
+                format!("ambiguous associated type {}::{}; write <{} as Trait>::{}", base, name, base, name),
             );
             return self.ctx().err;
         }
@@ -1245,7 +1242,7 @@ impl Collector {
             self.errorf(
                 e.file,
                 seg.name.pos,
-                `associated type ${name} not found for ${base}`.to_string(),
+                format!("associated type {} not found for {}", name, base),
             );
             return self.ctx().err;
         }
@@ -1259,8 +1256,7 @@ impl Collector {
         self.errorf(
             e.file,
             seg.name.pos,
-            `ambiguous associated type ${name} for ${base}: it is defined in more than one bound`
-                .to_string(),
+            format!("ambiguous associated type {} for {}: it is defined in more than one bound", name, base),
         );
         self.ctx().err
     }
@@ -1403,8 +1399,7 @@ impl Collector {
                         self.errorf(
                             e.file,
                             b.name.pos,
-                            `trait ${trait_def.name} has no associated type ${b.name.value}`
-                                .to_string(),
+                            format!("trait {} has no associated type {}", trait_def.name, b.name.value),
                         );
                         continue;
                     }
@@ -1466,7 +1461,7 @@ impl Collector {
         }
         let kind = resolve::def_kind_name(d.kind);
         if given.len() > params.len() {
-            self.errorf(e.file, pos, `${kind} ${d.name} takes ${params.len()} generic argument${plural(params.len())} but ${given.len()} were supplied`.to_string());
+            self.errorf(e.file, pos, format!("{} {} takes {} generic argument{} but {} were supplied", kind, d.name, params.len(), plural(params.len()), given.len()));
             return pad_err(self.ctx(), params.len());
         }
         let mut out: Vec<Ref<Type>> = regions;
@@ -1482,13 +1477,13 @@ impl Collector {
             }
             let dflt = match p.default {
                 None => {
-                    self.errorf(e.file, pos, `missing generic argument${plural(params.len() - given.len())} for ${kind} ${d.name} (expected ${params.len()}, found ${given.len()})`.to_string());
+                    self.errorf(e.file, pos, format!("missing generic argument{} for {} {} (expected {}, found {})", plural(params.len() - given.len()), kind, d.name, params.len(), given.len()));
                     return pad_err(self.ctx(), params.len());
                 }
                 Some(x) => x,
             };
             if self_ty.is_none() && mentions_self(dflt) {
-                self.errorf(e.file, pos, `the type parameter ${p.def.name} of ${d.name} must be specified explicitly here (its default refers to Self)`.to_string());
+                self.errorf(e.file, pos, format!("the type parameter {} of {} must be specified explicitly here (its default refers to Self)", p.def.name, d.name));
                 out.push(self.ctx().err);
                 i += 1;
                 continue;
@@ -1519,7 +1514,7 @@ impl Collector {
         };
         if written.len() > 0 && written.len() != nl {
             let kind = resolve::def_kind_name(d.kind);
-            self.errorf(e.file, written[0].pos, `${kind} ${d.name} takes ${nl} lifetime argument${plural(nl)} but ${written.len()} were supplied`.to_string());
+            self.errorf(e.file, written[0].pos, format!("{} {} takes {} lifetime argument{} but {} were supplied", kind, d.name, nl, plural(nl), written.len()));
             return out;
         }
         if e.regions == RM_NONE {

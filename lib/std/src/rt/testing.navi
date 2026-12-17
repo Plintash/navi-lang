@@ -75,7 +75,7 @@ fn parse_duration(s: &str) -> Option<u64> {
 }
 
 fn usage_error(msg: String) -> ! {
-    eprintln(msg);
+    crate::eprintln!("{}", msg);
     crate::process::exit(2)
 }
 
@@ -91,9 +91,7 @@ fn options() -> Options {
         if let Some(v) = a.strip_prefix("--test-threads=") {
             match v.parse::<usize>() {
                 Ok(n) if n > 0 => o.threads = n,
-                _ => usage_error(crate::fmt::format(
-                    `--test-threads: not a positive number: ${v}`,
-                )),
+                _ => usage_error(crate::format!("--test-threads: not a positive number: {}", v)),
             }
         } else if a == "--nocapture" || a == "--no-capture" {
             o.capture = false;
@@ -104,9 +102,9 @@ fn options() -> Options {
         } else if let Some(v) = a.strip_prefix("--timeout=") {
             match parse_duration(v) {
                 Some(ns) => o.timeout = ns,
-                None => usage_error(crate::fmt::format(
-                    `--timeout: not a duration (as 90s, 10m or 1h30m): ${v}`,
-                )),
+                None => usage_error(
+                    crate::format!("--timeout: not a duration (as 90s, 10m or 1h30m): {}", v),
+                ),
             }
         } else if o.filter.is_none() {
             o.filter = Some(a);
@@ -157,9 +155,9 @@ fn judge(r: crate::thread::Result<()>, spec: &str) -> Option<String> {
             if msg.contains(want) {
                 None
             } else {
-                Some(crate::fmt::format(
-                    `panic did not contain expected string\n      panic message: ${msg:?}\n expected substring: ${want:?}`,
-                ))
+                Some(
+                    crate::format!("panic did not contain expected string\n      panic message: {:?}\n expected substring: {:?}", msg, want),
+                )
             }
         }
     }
@@ -199,7 +197,7 @@ fn start(
             let _ = done.send((k, why, out));
         });
     if let Err(e) = r {
-        panic(`failed to start the thread of test ${name}: ${e}`);
+        crate::panic!("failed to start the thread of test {}: {}", name, e);
     }
 }
 
@@ -295,9 +293,9 @@ pub fn test_main(names: &[&str], tests: &[fn()], specs: &[&str]) -> i32 {
             let name = names[sel[shown]];
             if let Some(r) = &skip[shown] {
                 if r.len() > 0 {
-                    println(`ignored ${name}, ${r}`);
+                    crate::println!("ignored {}, {}", name, r);
                 } else {
-                    println(`ignored ${name}`);
+                    crate::println!("ignored {}", name);
                 }
                 ignored += 1;
                 shown += 1;
@@ -309,18 +307,18 @@ pub fn test_main(names: &[&str], tests: &[fn()], specs: &[&str]) -> i32 {
             };
             match why {
                 None => {
-                    println(`ok   ${name}`);
+                    crate::println!("ok   {}", name);
                     passed += 1;
                 }
                 Some(w) => {
                     // (Its output indented, as go test prints a failed
                     // test's log.)
-                    println(`--- FAIL: ${name}`);
+                    crate::println!("--- FAIL: {}", name);
                     for line in String::from_utf8_lossy(&out).lines() {
-                        println(`    ${line}`);
+                        crate::println!("    {}", line);
                     }
                     if w.len() > 0 {
-                        println(`    note: ${w}`);
+                        crate::println!("    note: {}", w);
                     }
                     failed += 1;
                 }
@@ -340,9 +338,9 @@ pub fn test_main(names: &[&str], tests: &[fn()], specs: &[&str]) -> i32 {
         active -= 1;
     }
     if ignored > 0 {
-        println(`${passed} passed, ${failed} failed, ${ignored} ignored`);
+        crate::println!("{} passed, {} failed, {} ignored", passed, failed, ignored);
     } else {
-        println(`${passed} passed, ${failed} failed`);
+        crate::println!("{} passed, {} failed", passed, failed);
     }
     crate::io::flush_stdout();
     if failed > 0 { 1 } else { 0 }
@@ -376,22 +374,22 @@ fn watchdog(
         crate::thread::sleep(crate::time::Duration::from_nanos(ns));
         let run = running.lock().unwrap().clone();
         let mut text =
-            crate::fmt::format(`panic: test timed out after ${ns / 1000000000}s\nrunning tests:\n`);
+            crate::format!("panic: test timed out after {}s\nrunning tests:\n", ns / 1000000000);
         for k in 0..all.len() {
             if run[k] {
-                text.push_str(&crate::fmt::format(`\t${all[k].0}\n`));
+                text.push_str(&crate::format!("\t{}\n", all[k].0));
             }
         }
         for k in 0..all.len() {
             if run[k] && all[k].1.is_some() {
-                text.push_str(&crate::fmt::format(`--- output of ${all[k].0}:\n`));
+                text.push_str(&crate::format!("--- output of {}:\n", all[k].0));
                 let out = taken(&all[k].1);
                 for line in String::from_utf8_lossy(&out).lines() {
-                    text.push_str(&crate::fmt::format(`    ${line}\n`));
+                    text.push_str(&crate::format!("    {}\n", line));
                 }
             }
         }
-        eprint(text);
+        crate::eprint!("{}", text);
         crate::process::exit(2);
     });
 }

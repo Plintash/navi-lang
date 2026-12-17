@@ -506,7 +506,7 @@ impl Builder {
                 body,
                 ..
             } => (*is_async, params.clone(), *body),
-            _ => panic("not a closure"),
+            _ => panic!("not a closure"),
         };
         if is_async {
             self.own_async_closure(x, params, body, dest);
@@ -530,8 +530,7 @@ impl Builder {
         let env_ty = self.ctx().tuple(env_tys.clone());
         let par = self.ctx().shared();
         self.info.closure_envs.m().insert(x.id, env_ty, par);
-        let name = `${self.fn_.name}::{closure#${self.p.closure_base + self.p.closures.len()}}`
-            .to_string();
+        let name = format!("{}::{{closure#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
         let mut f = new_func(name, None, self.fn_.owner, self.fn_.file);
         f.closure = true;
         f.closure_id = x.id;
@@ -578,7 +577,7 @@ impl Builder {
         let mut plocals: Vec<usize> = Vec::new();
         let mut i = 0;
         while i < params.len() {
-            plocals.push(child.new_local(ft.elems[i], `arg${i}`.to_string().as_str()));
+            plocals.push(child.new_local(ft.elems[i], format!("arg{}", i).as_str()));
             i += 1;
         }
         f.nargs = 1 + plocals.len();
@@ -697,9 +696,7 @@ impl Builder {
         let value_ty = self.ctx().tuple(parts.clone());
         let par = self.ctx().shared();
         self.info.closure_envs.m().insert(fut_key, value_ty, par);
-        let cname =
-            `${self.fn_.name}::{async_closure#${self.p.closure_base + self.p.closures.len()}}`
-                .to_string();
+        let cname = format!("{}::{{async_closure#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
         let mut coro = new_func(cname, None, self.fn_.owner, self.fn_.file);
         coro.closure = true;
         coro.coroutine = Some((fut_ty, x.pos(), false));
@@ -757,8 +754,7 @@ impl Builder {
             Some(e) => e.elems[0],
             None => u32_,
         };
-        let wname = `${self.fn_.name}::{closure#${self.p.closure_base + self.p.closures.len()}}`
-            .to_string();
+        let wname = format!("{}::{{closure#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
         let mut wf = new_func(wname, None, self.fn_.owner, self.fn_.file);
         wf.closure = true;
         wf.closure_id = if !by_ref && vt.int == 4 {
@@ -796,7 +792,7 @@ impl Builder {
         let mut alocs: Vec<usize> = Vec::new();
         i = 0;
         while i < ft.elems.len() {
-            alocs.push(wb.new_local(ft.elems[i], `arg${i}`.to_string().as_str()));
+            alocs.push(wb.new_local(ft.elems[i], format!("arg{}", i).as_str()));
             i += 1;
         }
         wf.nargs = 1 + alocs.len();

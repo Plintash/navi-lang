@@ -8,7 +8,7 @@ use common::{
 
 fn run_slice(half: usize) {
     let root = repo_root();
-    let tag = `run-${half}`.to_string();
+    let tag = format!("run-{}", half);
     let tmp = TempDir::new(tag.as_str());
     let files = sorted_navi_files(root.join("tests/run").as_path());
     check(
@@ -24,7 +24,7 @@ fn run_slice(half: usize) {
     let mut failures: Vec<String> = Vec::new();
     for f in slice.iter() {
         let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
-        let rel = `tests/run/${stem}.navi`.to_string();
+        let rel = format!("tests/run/{}.navi", stem);
         let src = read_text(f.as_path());
         let mut want_exit: i32 = 0;
         for line in src.lines() {
@@ -32,14 +32,14 @@ fn run_slice(half: usize) {
                 want_exit = rest.trim().parse::<i32>().unwrap();
             }
         }
-        let exe_name = `${stem}${exe_ext()}`.to_string();
+        let exe_name = format!("{}{}", stem, exe_ext());
         let exe = tmp.join_str(exe_name.as_str());
         let build = navi(&["build", "-o", exe.as_str(), rel.as_str()]);
         if !build.success() {
-            failures.push(`FAIL ${rel} (build):\n${build.combined()}`.to_string());
+            failures.push(format!("FAIL {} (build):\n{}", rel, build.combined()));
             continue;
         }
-        let in_rel = `tests/run/${stem}.in`.to_string();
+        let in_rel = format!("tests/run/{}.in", stem);
         let in_path = root.join(in_rel.as_str());
         let stdin_bytes = if in_path.exists() {
             Some(fs::read(&in_path).unwrap())
@@ -53,21 +53,21 @@ fn run_slice(half: usize) {
             &[],
             stdin_bytes.as_deref(),
         );
-        let out_rel = `tests/run/${stem}.out`.to_string();
+        let out_rel = format!("tests/run/{}.out", stem);
         let want = read_text(root.join(out_rel.as_str()).as_path());
         if run.code != want_exit {
             failures.push(
-                `FAIL ${rel} (exit ${run.code}, want ${want_exit}):\n${run.combined()}`.to_string(),
+                format!("FAIL {} (exit {}, want {}):\n{}", rel, run.code, want_exit, run.combined()),
             );
         } else if run.combined() != want {
             failures.push(
-                `FAIL ${rel}:\n--- want ---\n${want}\n--- got ---\n${run.combined()}`.to_string(),
+                format!("FAIL {}:\n--- want ---\n{}\n--- got ---\n{}", rel, want, run.combined()),
             );
         }
     }
     check(
         failures.len() == 0,
-        `${failures.len()} run failures:\n${failures.join("\n")}`.to_string(),
+        format!("{} run failures:\n{}", failures.len(), failures.join("\n")),
     );
 }
 

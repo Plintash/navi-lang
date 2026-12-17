@@ -165,7 +165,7 @@ impl FnCtx {
             None => return,
         };
         if ga.args.len() > params.len() {
-            self.errorf(ga.lt, `${what} takes ${params.len()} generic argument${plural(params.len())} but ${ga.args.len()} were supplied`.to_string());
+            self.errorf(ga.lt, format!("{} takes {} generic argument{} but {} were supplied", what, params.len(), plural(params.len()), ga.args.len()));
             return;
         }
         let mut i = 0;
@@ -219,12 +219,12 @@ impl FnCtx {
                     &fs.generics.params,
                     last.args,
                     &m,
-                    `function ${d.name}`.to_string(),
+                    format!("function {}", d.name),
                 );
                 self.require_preds(fs.generics, &m, None, x.pos());
                 self.set_callee(x, callee(d, vars, None));
                 if fs.is_unsafe || k == resolve::DEF_EXTERN_FN {
-                    self.unsafe_path(x, `call to unsafe function ${d.name}`.to_string());
+                    self.unsafe_path(x, format!("call to unsafe function {}", d.name));
                 }
                 return self.fn_type(fs, &m, None);
             }
@@ -235,7 +235,7 @@ impl FnCtx {
             resolve::DEF_CONST | resolve::DEF_STATIC | resolve::DEF_EXTERN_STATIC => {
                 let ci = self.c.const_info(d);
                 if k == resolve::DEF_EXTERN_STATIC {
-                    self.require_unsafe(x.pos(), `use of extern static ${d.name}`.to_string());
+                    self.require_unsafe(x.pos(), format!("use of extern static {}", d.name));
                 }
                 self.set_callee(x, callee(d, Vec::new(), None));
                 return self.normalize(ci.ty);
@@ -247,7 +247,7 @@ impl FnCtx {
                     &ai.generics.params,
                     last.args,
                     &m,
-                    `struct ${d.name}`.to_string(),
+                    format!("struct {}", d.name),
                 );
                 let t = self.ctx().adt(d, vars);
                 return self.ctor_type(d, t, x);
@@ -262,14 +262,14 @@ impl FnCtx {
                         &ai.generics.params,
                         segs[segs.len() - 2].args,
                         &m,
-                        `enum ${en.name}`.to_string(),
+                        format!("enum {}", en.name),
                     );
                 }
                 self.explicit_args(
                     &ai.generics.params,
                     last.args,
                     &m,
-                    `enum ${en.name}`.to_string(),
+                    format!("enum {}", en.name),
                 );
                 let t = self.ctx().adt(en, vars);
                 return self.ctor_type(d, t, x);
@@ -278,7 +278,7 @@ impl FnCtx {
         }
         self.errorf(
             x.pos(),
-            `expected value, found ${resolve::def_kind_name(k)} ${d.name}`.to_string(),
+            format!("expected value, found {} {}", resolve::def_kind_name(k), d.name),
         );
         self.ctx().err
     }
@@ -310,7 +310,7 @@ impl FnCtx {
                 self.ctx().func(params, adt, "")
             }
             StructKind::Named => {
-                self.errorf(x.pos(), `${resolve::def_kind_name(d.kind)} ${d.name} has named fields; use ${d.name} { ... }`.to_string());
+                self.errorf(x.pos(), format!("{} {} has named fields; use {} {{ ... }}", resolve::def_kind_name(d.kind), d.name, d.name));
                 self.ctx().err
             }
         }
@@ -350,7 +350,7 @@ impl FnCtx {
                         &ai.generics.params,
                         seg.args,
                         &m,
-                        `${resolve::def_kind_name(k)} ${d.name}`.to_string(),
+                        format!("{} {}", resolve::def_kind_name(k), d.name),
                     );
                     return (self.ctx().adt(d, vars), None);
                 }
@@ -364,7 +364,7 @@ impl FnCtx {
                         &ai.generics.params,
                         seg.args,
                         &m,
-                        `type alias ${d.name}`.to_string(),
+                        format!("type alias {}", d.name),
                     );
                     let t = subst(self.ctx(), ai.ty, &m, None);
                     return (self.normalize(t), None);
@@ -380,7 +380,7 @@ impl FnCtx {
                         &ti.generics.params,
                         seg.args,
                         &m,
-                        `trait ${d.name}`.to_string(),
+                        format!("trait {}", d.name),
                     );
                     let tr = alloc(TraitRef {
                         tdef: Some(d),
@@ -433,7 +433,7 @@ impl FnCtx {
                 let rb = self.inf.resolve(base);
                 self.errorf(
                     seg.name.pos,
-                    `no associated item named ${name} found for ${rb}`.to_string(),
+                    format!("no associated item named {} found for {}", name, rb),
                 );
                 return self.ctx().err;
             }
@@ -445,7 +445,7 @@ impl FnCtx {
         if !accessible {
             self.errorf(
                 seg.name.pos,
-                `${resolve::def_kind_name(item.kind)} ${name} is private`.to_string(),
+                format!("{} {} is private", resolve::def_kind_name(item.kind), name),
             );
         }
         let mut m: ParamMap = HashMap::new();
@@ -491,12 +491,12 @@ impl FnCtx {
                 &fs.generics.params,
                 seg.args,
                 &m,
-                `function ${name}`.to_string(),
+                format!("function {}", name),
             );
             self.require_preds(preds_only(fs.generics.preds.clone()), &m, self_ty, x.pos());
             self.set_callee(x, callee(item, args, self_ty));
             if fs.is_unsafe {
-                self.unsafe_path(x, `call to unsafe function ${name}`.to_string());
+                self.unsafe_path(x, format!("call to unsafe function {}", name));
             }
             self.no_destructor_call(item, x.pos());
             return self.fn_type(fs, &m, self_ty);
@@ -509,7 +509,7 @@ impl FnCtx {
         }
         self.errorf(
             seg.name.pos,
-            `${name} is an associated type, not a value`.to_string(),
+            format!("{} is an associated type, not a value", name),
         );
         self.ctx().err
     }
@@ -584,7 +584,7 @@ impl FnCtx {
         }
         if hits.len() > 1 {
             let rb = self.inf.resolve(base);
-            self.errorf(pos, `multiple applicable items named ${name} for ${rb} (from traits ${hits[0].trait_def().name} and ${hits[1].trait_def().name})`.to_string());
+            self.errorf(pos, format!("multiple applicable items named {} for {} (from traits {} and {})", name, rb, hits[0].trait_def().name, hits[1].trait_def().name));
         }
         if hits.len() > 0 {
             return (Some(items[0]), None, Some(base), Some(hits[0]));
@@ -634,7 +634,7 @@ impl FnCtx {
         if self.unsafe_depth == 0 {
             self.errorf(
                 pos,
-                `${what} requires an unsafe block or function`.to_string(),
+                format!("{} requires an unsafe block or function", what),
             );
         }
     }

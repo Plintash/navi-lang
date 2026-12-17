@@ -307,9 +307,9 @@ async fn wait_head(
                 } else {
                     let msg = match r {
                         Some(code) => {
-                            `http2: stream reset by the server (${h2::code_name(code)})`.to_string()
+                            crate::format!("http2: stream reset by the server ({})", h2::code_name(code))
                         }
-                        None => `http2: ${why}`.to_string(),
+                        None => crate::format!("http2: {}", why),
                     };
                     Some(Err(TripError::Io(io::Error::new(
                         io::ErrorKind::ConnectionReset,
@@ -367,13 +367,13 @@ fn push_field(fields: &mut Vec<HeaderField>, k: &str, v: &str) {
 
 fn authority_of(url: &Url) -> String {
     let host = match url.host() {
-        Some(crate::url::Host::Ipv6(a)) => `[${a}]`.to_string(),
+        Some(crate::url::Host::Ipv6(a)) => crate::format!("[{}]", a),
         Some(crate::url::Host::Ipv4(a)) => a.to_string(),
         Some(crate::url::Host::Domain(d)) => d.to_string(),
         None => String::new(),
     };
     match url.port() {
-        Some(p) => `${host}:${p}`.to_string(),
+        Some(p) => crate::format!("{}:{}", host, p),
         None => host,
     }
 }

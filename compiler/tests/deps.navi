@@ -44,23 +44,23 @@ fn git_and_path_dependencies() {
         "util/src/lib.navi",
         "pub fn twice(x: i32) -> i32 { x * 2 }\n",
     );
-    let foo_toml = `[package]\nname = "foo"\n\n[dependencies]\nutil = { path = "../util" }\nbar = { git = "${gu}/bar", tag = "v1.1.0" }\n`.to_string();
+    let foo_toml = format!("[package]\nname = \"foo\"\n\n[dependencies]\nutil = {{ path = \"../util\" }}\nbar = {{ git = \"{}/bar\", tag = \"v1.1.0\" }}\n", gu);
     tmp.write("foo/navi.toml", foo_toml.as_str());
     tmp.write(
         "foo/src/lib.navi",
         "pub fn value() -> i32 { util::twice(21) }\npub fn bar_n() -> i32 { bar::version().n }\npub fn get() -> bar::Version { bar::version() }\n",
     );
-    let app_toml = `[package]\nname = "app"\n\n[dependencies]\nf = { path = "../foo" }\nbar = { git = "${gu}/bar", tag = "v1.0.0" }\n`.to_string();
+    let app_toml = format!("[package]\nname = \"app\"\n\n[dependencies]\nf = {{ path = \"../foo\" }}\nbar = {{ git = \"{}/bar\", tag = \"v1.0.0\" }}\n", gu);
     tmp.write("app/navi.toml", app_toml.as_str());
     tmp.write(
         "app/src/main.navi",
-        "fn main() { println(`${f::value()} ${f::bar_n()} ${bar::version().n}`); }\n",
+        "fn main() { println!(\"{} {} {}\", f::value(), f::bar_n(), bar::version().n); }\n",
     );
 
     let app_dir = tmp.join("app");
     let pkg = tmp.join_str("pkg");
-    let app_exe = `app${exe_ext()}`.to_string();
-    let app_exe_rel = `app/${app_exe}`.to_string();
+    let app_exe = format!("app{}", exe_ext());
+    let app_exe_rel = format!("app/{}", app_exe);
     let app_exe_path = tmp.join_str(app_exe_rel.as_str());
 
     let b1 = navi_in(
@@ -71,7 +71,7 @@ fn git_and_path_dependencies() {
     );
     check(
         b1.success(),
-        `deps build 1 failed:\n${b1.combined()}`.to_string(),
+        format!("deps build 1 failed:\n{}", b1.combined()),
     );
     let r1 = run_cmd(
         app_exe_path.as_str(),
@@ -82,10 +82,10 @@ fn git_and_path_dependencies() {
     );
     check(
         r1.success(),
-        `deps run 1 failed:\n${r1.combined()}`.to_string(),
+        format!("deps run 1 failed:\n{}", r1.combined()),
     );
-    assert_eq(r1.stdout.trim(), "42 110 100");
-    assert_eq(count_commit_lines(app_dir.join("navi.lock").as_path()), 2);
+    assert_eq!(r1.stdout.trim(), "42 110 100");
+    assert_eq!(count_commit_lines(app_dir.join("navi.lock").as_path()), 2);
 
     tmp.write(
         "bar/src/lib.navi",
@@ -102,7 +102,7 @@ fn git_and_path_dependencies() {
     );
     check(
         b2.success(),
-        `deps build 2 failed:\n${b2.combined()}`.to_string(),
+        format!("deps build 2 failed:\n{}", b2.combined()),
     );
     let r2 = run_cmd(
         app_exe_path.as_str(),
@@ -111,7 +111,7 @@ fn git_and_path_dependencies() {
         &[],
         None,
     );
-    assert_eq(r2.stdout.trim(), "42 110 100");
+    assert_eq!(r2.stdout.trim(), "42 110 100");
 
     let upd = navi_in(
         &["update"],
@@ -121,7 +121,7 @@ fn git_and_path_dependencies() {
     );
     check(
         upd.success(),
-        `deps update failed:\n${upd.combined()}`.to_string(),
+        format!("deps update failed:\n{}", upd.combined()),
     );
     let b3 = navi_in(
         &["build", "-o", app_exe.as_str(), "."],
@@ -131,7 +131,7 @@ fn git_and_path_dependencies() {
     );
     check(
         b3.success(),
-        `deps build 3 failed:\n${b3.combined()}`.to_string(),
+        format!("deps build 3 failed:\n{}", b3.combined()),
     );
     let r3 = run_cmd(
         app_exe_path.as_str(),
@@ -140,11 +140,11 @@ fn git_and_path_dependencies() {
         &[],
         None,
     );
-    assert_eq(r3.stdout.trim(), "42 110 101");
+    assert_eq!(r3.stdout.trim(), "42 110 101");
 
     tmp.write(
         "app/src/main.navi",
-        "fn take(v: bar::Version) -> i32 { v.n }\nfn main() { println(`${take(f::get())}`); }\n",
+        "fn take(v: bar::Version) -> i32 { v.n }\nfn main() { println!(\"{}\", take(f::get())); }\n",
     );
     let b4 = navi_in(
         &["build", "-o", app_exe.as_str(), "."],
@@ -159,7 +159,7 @@ fn git_and_path_dependencies() {
     check(
         b4.combined()
             .contains("mismatched types: expected bar@v1.0.0::Version, found bar::Version"),
-        `unexpected error:\n${b4.combined()}`.to_string(),
+        format!("unexpected error:\n{}", b4.combined()),
     );
 }
 
@@ -178,11 +178,11 @@ fn dev_dependencies_and_lock() {
     git(bar.as_path(), &["tag", "-a", "v1.1.0", "-m", "one"]);
 
     let gu = to_file_url(tmp.path());
-    let dev_toml = `[package]\nname = "devapp"\n\n[dev-dependencies]\nbar = { git = "${gu}/bar", tag = "v1.1.0" }\n`.to_string();
+    let dev_toml = format!("[package]\nname = \"devapp\"\n\n[dev-dependencies]\nbar = {{ git = \"{}/bar\", tag = \"v1.1.0\" }}\n", gu);
     tmp.write("devapp/navi.toml", dev_toml.as_str());
     tmp.write(
         "devapp/src/main.navi",
-        "fn main() {\n    println(\"devapp\");\n}\n\n#[test]\nfn uses_bar() {\n    assert_eq(bar::version().n, 110);\n}\n",
+        "fn main() {\n    println!(\"devapp\");\n}\n\n#[test]\nfn uses_bar() {\n    assert_eq!(bar::version().n, 110);\n}\n",
     );
     let devapp = tmp.join("devapp");
     let devpkg = tmp.join("devpkg");
@@ -197,10 +197,10 @@ fn dev_dependencies_and_lock() {
     );
     check(
         v1.success(),
-        `devapp build 1 failed:\n${v1.combined()}`.to_string(),
+        format!("devapp build 1 failed:\n{}", v1.combined()),
     );
-    assert_eq(v1.combined(), "");
-    assert_eq(count_commit_lines(lock.as_path()), 0);
+    assert_eq!(v1.combined(), "");
+    assert_eq!(count_commit_lines(lock.as_path()), 0);
     check(
         !devpkg.exists() || fs::read_dir(&devpkg).unwrap().count() == 0,
         "dev-dep fetched during build".to_string(),
@@ -214,13 +214,10 @@ fn dev_dependencies_and_lock() {
     );
     check(
         v2.success(),
-        `devapp test failed:\n${v2.combined()}`.to_string(),
+        format!("devapp test failed:\n{}", v2.combined()),
     );
-    assert_eq(
-        last_non_empty_line(v2.stdout.as_str()),
-        "1 passed, 0 failed",
-    );
-    assert_eq(count_commit_lines(lock.as_path()), 1);
+    assert_eq!(last_non_empty_line(v2.stdout.as_str()), "1 passed, 0 failed");
+    assert_eq!(count_commit_lines(lock.as_path()), 1);
 
     let v3 = navi_in(
         &["build"],
@@ -230,10 +227,10 @@ fn dev_dependencies_and_lock() {
     );
     check(
         v3.success(),
-        `devapp build 2 failed:\n${v3.combined()}`.to_string(),
+        format!("devapp build 2 failed:\n{}", v3.combined()),
     );
-    assert_eq(v3.combined(), "");
-    assert_eq(count_commit_lines(lock.as_path()), 1);
+    assert_eq!(v3.combined(), "");
+    assert_eq!(count_commit_lines(lock.as_path()), 1);
 }
 
 #[test]
@@ -256,25 +253,24 @@ fn build_graph_parallel_crates() {
     );
     tmp.write(
         "app/src/main.navi",
-        "fn main() { println(`${c::c()} ${a::a()} ${std::build::var(\"x\").unwrap_or(\"-\")}`); }\n",
+        "fn main() { println!(\"{} {} {}\", c::c(), a::a(), std::build::var(\"x\").unwrap_or(\"-\")); }\n",
     );
 
     let app_dir = tmp.join("app");
-    let o1 = tmp.join_str(`o1/app${exe_ext()}`.to_string().as_str());
-    let o2 = tmp.join_str(`o2/app${exe_ext()}`.to_string().as_str());
+    let o1 = tmp.join_str(format!("o1/app{}", exe_ext()).as_str());
+    let o2 = tmp.join_str(format!("o2/app{}", exe_ext()).as_str());
     let pid = std::process::id();
 
     let write_sources = |nonce: &str, b_body: &str| {
-        let a_s = `pub fn a() -> i32 { std::build::package_version().len() as i32 }\n// ${nonce}\n`
-            .to_string();
-        let b_s = `pub fn b() -> i32 { ${b_body} }\n// ${nonce}\n`.to_string();
-        let c_s = `pub fn c() -> i32 { a::a() + b::b() }\n// ${nonce}\n`.to_string();
+        let a_s = format!("pub fn a() -> i32 {{ std::build::package_version().len() as i32 }}\n// {}\n", nonce);
+        let b_s = format!("pub fn b() -> i32 {{ {} }}\n// {}\n", b_body, nonce);
+        let c_s = format!("pub fn c() -> i32 {{ a::a() + b::b() }}\n// {}\n", nonce);
         tmp.write("a/src/lib.navi", a_s.as_str());
         tmp.write("b/src/lib.navi", b_s.as_str());
         tmp.write("c/src/lib.navi", c_s.as_str());
     };
 
-    let n1 = `${pid}-1`.to_string();
+    let n1 = format!("{}-1", pid);
     write_sources(n1.as_str(), "2");
     let b1 = navi_in(
         &["build", "--var", "x=7", "-j", "1", "-o", o1.as_str()],
@@ -284,12 +280,12 @@ fn build_graph_parallel_crates() {
     );
     check(
         b1.success(),
-        `graph -j 1 failed:\n${b1.combined()}`.to_string(),
+        format!("graph -j 1 failed:\n{}", b1.combined()),
     );
     let r1 = run_cmd(o1.as_str(), &[], Some(app_dir.as_path()), &[], None);
-    assert_eq(r1.stdout.trim(), "7 5 7");
+    assert_eq!(r1.stdout.trim(), "7 5 7");
 
-    let n2 = `${pid}-2`.to_string();
+    let n2 = format!("{}-2", pid);
     write_sources(n2.as_str(), "2");
     let b2 = navi_in(
         &["build", "--var", "x=7", "-j", "3", "-o", o2.as_str()],
@@ -299,16 +295,16 @@ fn build_graph_parallel_crates() {
     );
     check(
         b2.success(),
-        `graph -j 3 failed:\n${b2.combined()}`.to_string(),
+        format!("graph -j 3 failed:\n{}", b2.combined()),
     );
     let r2 = run_cmd(o2.as_str(), &[], Some(app_dir.as_path()), &[], None);
-    assert_eq(r2.stdout.trim(), "7 5 7");
+    assert_eq!(r2.stdout.trim(), "7 5 7");
     check(
         fs::read(&o1).unwrap() == fs::read(&o2).unwrap(),
         "graph -j 1 and -j 3 outputs differ".to_string(),
     );
 
-    let n3 = `${pid}-3`.to_string();
+    let n3 = format!("{}-3", pid);
     write_sources(n3.as_str(), "\"2\"");
     let e1 = navi_in(
         &["build", "--var", "x=7", "-j", "3", "-o", o1.as_str()],
@@ -319,10 +315,10 @@ fn build_graph_parallel_crates() {
     check(!e1.success(), "expected type error in b".to_string());
     let comb = e1.combined();
     let ls: Vec<&str> = comb.lines().collect();
-    assert_eq(ls.len(), 1);
+    assert_eq!(ls.len(), 1);
     check(
         ls[0].contains("b/src/lib.navi:1:") && ls[0].contains("mismatched types"),
-        `unexpected error line: ${ls[0]}`.to_string(),
+        format!("unexpected error line: {}", ls[0]),
     );
 }
 
@@ -331,18 +327,16 @@ fn test_shared_crate_compiled_once() {
     let tmp = TempDir::new("graph2");
     let pid = std::process::id();
     tmp.write("shared/navi.toml", "[package]\nname = \"shared\"\n");
-    let shared_src = `pub fn s(x: i32) -> i32 {\n    match x {\n        _ => 1,\n        0 => 2,\n    }\n}\n// ${pid}\n`.to_string();
+    let shared_src = format!("pub fn s(x: i32) -> i32 {{\n    match x {{\n        _ => 1,\n        0 => 2,\n    }}\n}}\n// {}\n", pid);
     tmp.write("shared/src/lib.navi", shared_src.as_str());
     for p in ["p1", "p2"].iter() {
-        let toml_rel = `${*p}/navi.toml`.to_string();
-        let toml_s =
-            `[package]\nname = "${*p}"\n\n[dependencies]\nshared = { path = "../shared" }\n`
-                .to_string();
+        let toml_rel = format!("{}/navi.toml", *p);
+        let toml_s = format!("[package]\nname = \"{}\"\n\n[dependencies]\nshared = {{ path = \"../shared\" }}\n", *p);
         tmp.write(toml_rel.as_str(), toml_s.as_str());
-        let lib_rel = `${*p}/src/lib.navi`.to_string();
+        let lib_rel = format!("{}/src/lib.navi", *p);
         tmp.write(
             lib_rel.as_str(),
-            "pub fn f() -> i32 { shared::s(0) }\n#[test]\nfn t() { assert_eq(f(), 1); }\n",
+            "pub fn f() -> i32 { shared::s(0) }\n#[test]\nfn t() { assert_eq!(f(), 1); }\n",
         );
     }
     let p1 = tmp.join_str("p1");
@@ -355,7 +349,7 @@ fn test_shared_crate_compiled_once() {
     );
     check(
         res.success(),
-        `navi test -j 2 failed:\n${res.combined()}`.to_string(),
+        format!("navi test -j 2 failed:\n{}", res.combined()),
     );
     let out = res.combined();
     let warns = out
@@ -363,8 +357,8 @@ fn test_shared_crate_compiled_once() {
         .filter(|l| l.contains("unreachable pattern"))
         .count();
     let oks = out.lines().filter(|l| l.starts_with("ok")).count();
-    assert_eq(warns, 1);
-    assert_eq(oks, 2);
+    assert_eq!(warns, 1);
+    assert_eq!(oks, 2);
 }
 
 #[test]
@@ -392,7 +386,7 @@ fn generic_code_in_two_crates() {
         "    v.push(1);",
         "    v.push(2);",
         "    v.push(3);",
-        "    println(`${s.join(\",\")} ${lib::texts(&v)}`);",
+        "    println!(\"{} {}\", s.join(\",\"), lib::texts(&v));",
         "}",
     ]);
     tmp.write("app/src/main.navi", main_src.as_str());
@@ -400,9 +394,9 @@ fn generic_code_in_two_crates() {
     let res = navi_in(&["run"], Some(app.as_path()), &[], None);
     check(
         res.success(),
-        `split run failed:\n${res.combined()}`.to_string(),
+        format!("split run failed:\n{}", res.combined()),
     );
-    assert_eq(last_non_empty_line(res.stdout.as_str()), "7,8 1,2,3");
+    assert_eq!(last_non_empty_line(res.stdout.as_str()), "7,8 1,2,3");
 }
 
 #[test]
@@ -431,7 +425,7 @@ fn std_build_info_and_vars() {
         "struct Cli {}",
         "fn main() {",
         "    if std::env::args().count() > 1 { Cli::parse(); }",
-        "    println(`${std::build::package_name()} ${std::build::package_version()} ${std::build::package_description()} ${lib::v()} ${std::build::var(\"commit\").unwrap_or(\"-\")} ${std::build::package_authors()} ${std::build::package_license()} ${lib::c()}`);",
+        "    println!(\"{} {} {} {} {} {} {} {}\", std::build::package_name(), std::build::package_version(), std::build::package_description(), lib::v(), std::build::var(\"commit\").unwrap_or(\"-\"), std::build::package_authors(), std::build::package_license(), lib::c());",
         "}",
     ]);
     tmp.write("app/src/main.navi", main_src.as_str());
@@ -440,12 +434,9 @@ fn std_build_info_and_vars() {
     let b1 = navi_in(&["run"], Some(app.as_path()), &[], None);
     check(
         b1.success(),
-        `buildinfo 1 failed:\n${b1.combined()}`.to_string(),
+        format!("buildinfo 1 failed:\n{}", b1.combined()),
     );
-    assert_eq(
-        last_non_empty_line(b1.stdout.as_str()),
-        "app 1.2.0 Demo 0.3.0 - A, B MIT -",
-    );
+    assert_eq!(last_non_empty_line(b1.stdout.as_str()), "app 1.2.0 Demo 0.3.0 - A, B MIT -");
 
     let b2 = navi_in(
         &["run", "--var", "commit=abc"],
@@ -455,12 +446,9 @@ fn std_build_info_and_vars() {
     );
     check(
         b2.success(),
-        `buildinfo 2 failed:\n${b2.combined()}`.to_string(),
+        format!("buildinfo 2 failed:\n{}", b2.combined()),
     );
-    assert_eq(
-        last_non_empty_line(b2.stdout.as_str()),
-        "app 1.2.0 Demo 0.3.0 abc A, B MIT abc",
-    );
+    assert_eq!(last_non_empty_line(b2.stdout.as_str()), "app 1.2.0 Demo 0.3.0 abc A, B MIT abc");
 
     tmp.write(
         "lib/navi.toml",
@@ -469,17 +457,14 @@ fn std_build_info_and_vars() {
     let b3 = navi_in(&["run"], Some(app.as_path()), &[], None);
     check(
         b3.success(),
-        `buildinfo 3 failed:\n${b3.combined()}`.to_string(),
+        format!("buildinfo 3 failed:\n{}", b3.combined()),
     );
-    assert_eq(
-        last_non_empty_line(b3.stdout.as_str()),
-        "app 1.2.0 Demo 0.4.0 - A, B MIT -",
-    );
+    assert_eq!(last_non_empty_line(b3.stdout.as_str()), "app 1.2.0 Demo 0.4.0 - A, B MIT -");
 
     let b4 = navi_in(&["run", "--", "--version"], Some(app.as_path()), &[], None);
     check(
         b4.success(),
-        `buildinfo 4 failed:\n${b4.combined()}`.to_string(),
+        format!("buildinfo 4 failed:\n{}", b4.combined()),
     );
-    assert_eq(last_non_empty_line(b4.stdout.as_str()), "app 1.2.0");
+    assert_eq!(last_non_empty_line(b4.stdout.as_str()), "app 1.2.0");
 }

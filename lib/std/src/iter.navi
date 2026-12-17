@@ -64,7 +64,7 @@ pub trait Iterator {
         Self: Sized,
     {
         if step == 0 {
-            crate::panic::panic("assertion failed: step != 0");
+            crate::panic::panic!("assertion failed: step != 0");
         }
         StepBy {
             iter: self,
@@ -827,7 +827,7 @@ pub trait ExactSizeIterator: Iterator {
     /// How many values are left (size_hint's bounds must be equal).
     fn len(&self) -> usize {
         let (lo, hi) = self.size_hint();
-        crate::panic::assert_eq(hi, Some(lo));
+        crate::panic::assert_eq!(hi, Some(lo));
         lo
     }
 
@@ -1525,7 +1525,7 @@ impl<A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactS
         match (self.a.next_back(), self.b.next_back()) {
             (Some(x), Some(y)) => Some((x, y)),
             (None, None) => None,
-            _ => crate::panic::unreachable(),
+            _ => crate::panic::unreachable!(),
         }
     }
 }
@@ -2514,14 +2514,14 @@ impl Step for char {
         let s = start as u32;
         let mut r = match (n as u64).checked_add(s as u64) {
             Some(r) if r <= 0x10FFFF => r as u32,
-            _ => panic("overflow in `Step::forward`"),
+            _ => crate::panic!("overflow in `Step::forward`"),
         };
         if s < 0xD800 && r >= 0xD800 {
             r += 0x800;
         }
         match char::from_u32(r) {
             Some(c) => c,
-            None => panic("overflow in `Step::forward`"),
+            None => crate::panic!("overflow in `Step::forward`"),
         }
     }
 
@@ -2529,17 +2529,17 @@ impl Step for char {
         let s = start as u32;
         let mut r = match (s as u64).checked_sub(n as u64) {
             Some(r) => r as u32,
-            None => panic("overflow in `Step::backward`"),
+            None => crate::panic!("overflow in `Step::backward`"),
         };
         if s >= 0xE000 && r < 0xE000 {
             match r.checked_sub(0x800) {
                 Some(x) => r = x,
-                None => panic("overflow in `Step::backward`"),
+                None => crate::panic!("overflow in `Step::backward`"),
             }
         }
         match char::from_u32(r) {
             Some(c) => c,
-            None => panic("overflow in `Step::backward`"),
+            None => crate::panic!("overflow in `Step::backward`"),
         }
     }
 

@@ -21,7 +21,7 @@ fn main() {
         let h = task::spawn(add(1, 2));
         h.await.unwrap()
     });
-    println(`spawned: ${v}`);
+    println!("spawned: {}", v);
     // Many tasks.
     let n = Arc::new(AtomicUsize::new(0));
     let total = block_on(async {
@@ -40,16 +40,16 @@ fn main() {
         }
         s
     });
-    println(`many: ${total} ${n.load(Ordering::Relaxed)}`);
+    println!("many: {} {}", total, n.load(Ordering::Relaxed));
     // A panic.
     let r = block_on(task::spawn(async {
         if true {
-            panic("boom");
+            panic!("boom");
         }
         1
     }));
     let e = r.unwrap_err();
-    println(`panic: ${e.is_panic()}`);
+    println!("panic: {}", e.is_panic());
     // abort.
     let h = task::spawn(async {
         time::sleep(Duration::from_secs(60)).await;
@@ -57,7 +57,7 @@ fn main() {
     });
     h.abort();
     let r = block_on(h);
-    println(`aborted: ${r.unwrap_err().is_cancelled()}`);
+    println!("aborted: {}", r.unwrap_err().is_cancelled());
     // Sleeps in order.
     let start = Instant::now();
     let order = block_on(async {
@@ -70,20 +70,18 @@ fn main() {
             "b"
         });
         let (x, y) = std::future::join(a, b).await;
-        `${x.unwrap()}${y.unwrap()}`.to_string()
+        format!("{}{}", x.unwrap(), y.unwrap())
     });
     let el = start.elapsed();
-    println(
-        `join of sleeps: ${order} ${el >= Duration::from_millis(60) && el < Duration::from_secs(5)}`,
-    );
+    println!("join of sleeps: {} {}", order, el >= Duration::from_millis(60) && el < Duration::from_secs(5));
     // timeout.
     let r = block_on(time::timeout(
         Duration::from_millis(20),
         time::sleep(Duration::from_secs(5)),
     ));
-    println(`timeout: ${r.is_err()}`);
+    println!("timeout: {}", r.is_err());
     let r = block_on(time::timeout(Duration::from_secs(5), add(2, 3)));
-    println(`in time: ${r:?}`);
+    println!("in time: {:?}", r);
     // interval.
     let ticks = block_on(async {
         let mut iv = time::interval(Duration::from_millis(10));
@@ -92,11 +90,11 @@ fn main() {
         let t2 = iv.tick().await;
         (t1 - t0, t2 - t1)
     });
-    println(`interval: ${ticks:?}`);
+    println!("interval: {:?}", ticks);
     // spawn_blocking.
     let r = block_on(task::spawn_blocking(|| {
         std::thread::sleep(Duration::from_millis(5));
         42
     }));
-    println(`blocking: ${r.unwrap()}`);
+    println!("blocking: {}", r.unwrap());
 }

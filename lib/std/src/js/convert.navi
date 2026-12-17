@@ -51,7 +51,7 @@ impl JsError {
     /// Returns its message.
     pub fn message(&self) -> String {
         if self.type_error {
-            `TypeError: ${self.msg}`.to_string()
+            crate::format!("TypeError: {}", self.msg)
         } else {
             self.msg.clone()
         }
@@ -112,9 +112,7 @@ pub trait FromJs: Sized {
     fn vec_from_js(v: Value) -> Result<Vec<Self>, JsError> {
         if !is_array(&v) {
             return Err(JsError::type_error(
-                `expected an array, got ${describe(&v)}`
-                    .to_string()
-                    .as_str(),
+                crate::format!("expected an array, got {}", describe(&v)).as_str(),
             ));
         }
         let n = v.length();
@@ -155,7 +153,7 @@ fn describe(v: &Value) -> String {
 fn number(v: &Value) -> Result<f64, JsError> {
     if v.type_of() != Type::Number {
         return Err(JsError::type_error(
-            `expected a number, got ${describe(v)}`.to_string().as_str(),
+            crate::format!("expected a number, got {}", describe(v)).as_str(),
         ));
     }
     Ok(v.float())
@@ -166,12 +164,12 @@ fn integer(v: &Value, lo: f64, hi: f64) -> Result<f64, JsError> {
     let f = number(v)?;
     if f != f.trunc() {
         return Err(JsError::type_error(
-            `expected an integer, got ${f}`.to_string().as_str(),
+            crate::format!("expected an integer, got {}", f).as_str(),
         ));
     }
     if f < lo || f > hi {
         return Err(JsError::type_error(
-            `${f} is out of range`.to_string().as_str(),
+            crate::format!("{} is out of range", f).as_str(),
         ));
     }
     Ok(f)
@@ -256,9 +254,7 @@ impl FromJs for u8 {
         }
         if !is_array(&v) {
             return Err(JsError::type_error(
-                `expected a Uint8Array, got ${describe(&v)}`
-                    .to_string()
-                    .as_str(),
+                crate::format!("expected a Uint8Array, got {}", describe(&v)).as_str(),
             ));
         }
         let n = v.length();
@@ -341,9 +337,7 @@ impl FromJs for bool {
     fn from_js(v: Value) -> Result<bool, JsError> {
         if v.type_of() != Type::Boolean {
             return Err(JsError::type_error(
-                `expected a boolean, got ${describe(&v)}`
-                    .to_string()
-                    .as_str(),
+                crate::format!("expected a boolean, got {}", describe(&v)).as_str(),
             ));
         }
         Ok(v.bool())
@@ -362,7 +356,7 @@ impl FromJs for char {
         match (cs.next(), cs.next()) {
             (Some(c), None) => Ok(c),
             _ => Err(JsError::type_error(
-                `expected one character, got ${s:?}`.to_string().as_str(),
+                crate::format!("expected one character, got {:?}", s).as_str(),
             )),
         }
     }
@@ -382,9 +376,7 @@ impl FromJs for String {
     fn from_js(v: Value) -> Result<String, JsError> {
         if v.type_of() != Type::String {
             return Err(JsError::type_error(
-                `expected a string, got ${describe(&v)}`
-                    .to_string()
-                    .as_str(),
+                crate::format!("expected a string, got {}", describe(&v)).as_str(),
             ));
         }
         Ok(v.string())
@@ -466,9 +458,7 @@ impl<T: FromJs> FromJs for HashMap<String, T> {
     fn from_js(v: Value) -> Result<HashMap<String, T>, JsError> {
         if v.type_of() != Type::Object || is_array(&v) {
             return Err(JsError::type_error(
-                `expected an object, got ${describe(&v)}`
-                    .to_string()
-                    .as_str(),
+                crate::format!("expected an object, got {}", describe(&v)).as_str(),
             ));
         }
         let keys = global().get("Object").call("keys", &[v.clone()]);
@@ -491,7 +481,7 @@ impl<T: FromJs> FromJs for HashMap<String, T> {
 pub fn to_value<T: Serialize>(x: &T) -> Result<Value, JsError> {
     match json::to_value(x) {
         Ok(v) => Ok(from_json(&v)),
-        Err(e) => Err(JsError::new(`${e}`.to_string().as_str())),
+        Err(e) => Err(JsError::new(crate::format!("{}", e).as_str())),
     }
 }
 
@@ -501,7 +491,7 @@ pub fn from_value<T: DeserializeOwned>(v: Value) -> Result<T, JsError> {
     let j = to_json(&v)?;
     match json::from_value(j) {
         Ok(x) => Ok(x),
-        Err(e) => Err(JsError::type_error(`${e}`.to_string().as_str())),
+        Err(e) => Err(JsError::type_error(crate::format!("{}", e).as_str())),
     }
 }
 
@@ -544,7 +534,7 @@ fn to_json(v: &Value) -> Result<json::Value, JsError> {
                 match json::Number::from_f64(f) {
                     Some(n) => Ok(json::Value::Number(n)),
                     None => Err(JsError::type_error(
-                        `${f} is not a finite number`.to_string().as_str(),
+                        crate::format!("{} is not a finite number", f).as_str(),
                     )),
                 }
             }
@@ -573,7 +563,7 @@ fn to_json(v: &Value) -> Result<json::Value, JsError> {
             Ok(json::Value::Object(m))
         }
         _ => Err(JsError::type_error(
-            `expected data, got ${describe(v)}`.to_string().as_str(),
+            crate::format!("expected data, got {}", describe(v)).as_str(),
         )),
     }
 }
@@ -706,18 +696,20 @@ pub fn class_from_js<T: Class>(v: &Value) -> Result<&'static mut T, JsError> {
         || v.get("__navi_class").string() != name
     {
         return Err(JsError::type_error(
-            `expected a ${name}, got ${describe(v)}`
-                .to_string()
-                .as_str(),
+            crate::format!("expected a {}, got {}", name, describe(v)).as_str(),
         ));
     }
     let h = v.get("__navi_handle");
     if h.type_of() != Type::Number {
-        return Err(JsError::new(`the ${name} was freed`.to_string().as_str()));
+        return Err(JsError::new(
+            crate::format!("the {} was freed", name).as_str(),
+        ));
     }
     match T::handles().get(h.float() as u32) {
         Some(x) => Ok(x),
-        None => Err(JsError::new(`the ${name} was freed`.to_string().as_str())),
+        None => Err(JsError::new(
+            crate::format!("the {} was freed", name).as_str(),
+        )),
     }
 }
 
@@ -758,7 +750,7 @@ pub fn arg_ref<T: FromJs>(
     match T::ref_from_js(v) {
         Ok(x) => Ok(x),
         Err(e) => Err(JsError {
-            msg: `${name}: ${e.msg}`.to_string(),
+            msg: crate::format!("{}: {}", name, e.msg),
             type_error: e.type_error,
         }),
     }
@@ -948,7 +940,7 @@ pub(crate) fn js_message(e: &Value) -> String {
         let n = e.get("name");
         let m = e.get("message");
         if m.type_of() == Type::String {
-            return `${n.string()}: ${m.string()}`.to_string();
+            return crate::format!("{}: {}", n.string(), m.string());
         }
     }
     e.string()
@@ -960,7 +952,7 @@ pub(crate) fn js_message(e: &Value) -> String {
 pub fn import_result<T: FromJs>(v: Value, name: &str) -> T {
     match T::from_js(v) {
         Ok(x) => x,
-        Err(e) => crate::panic::panic(`${name}: ${e}`),
+        Err(e) => crate::panic::panic!("{}: {}", name, e),
     }
 }
 
@@ -992,7 +984,7 @@ pub fn arg<T: FromJs>(args: &Vec<Value>, i: usize, name: &str) -> Result<T, JsEr
     match T::from_js(v) {
         Ok(x) => Ok(x),
         Err(e) => Err(JsError {
-            msg: `${name}: ${e.msg}`.to_string(),
+            msg: crate::format!("{}: {}", name, e.msg),
             type_error: e.type_error,
         }),
     }
@@ -1019,7 +1011,7 @@ pub(crate) fn call_export(name: &str, args: Vec<Value>) -> Result<Value, JsError
             return (e.call)(args);
         }
     }
-    Err(JsError::new(`no export ${name}`.to_string().as_str()))
+    Err(JsError::new(crate::format!("no export {}", name).as_str()))
 }
 
 /// The main of a library module (the compiler makes it the entry point of
@@ -1030,7 +1022,7 @@ pub fn lib_main() {
     for e in EXPORTS.items().iter() {
         if e.start {
             if let Err(err) = (e.call)(Vec::new()) {
-                crate::panic::panic(`${e.name}: ${err}`);
+                crate::panic::panic!("{}: {}", e.name, err);
             }
         }
     }

@@ -11,13 +11,13 @@ use crate::{
 /// The symbol of the initializer of crate name's statics (a crate compiled
 /// alone, docs/crates.md).
 pub fn crate_init_sym(name: &str) -> String {
-    `_navi_init_${name}`.to_string()
+    format!("_navi_init_{}", name)
 }
 
 /// The function that initializes a crate's runtime statics (std::rt's),
 /// which the entry point calls before the scheduler starts.
 pub fn crate_init_rt_sym(name: &str) -> String {
-    `_navi_initrt_${name}`.to_string()
+    format!("_navi_initrt_{}", name)
 }
 
 /// Whether static d is the runtime's (in std::rt): initialized before the
@@ -28,7 +28,7 @@ fn early_static(d: Mut<Def>) -> bool {
 
 /// The function that initializes static sym (a crate compiled alone).
 pub fn static_init_sym(sym: &str) -> String {
-    `${sym}.i`.to_string()
+    format!("{}.i", sym)
 }
 
 /// What a crate's initializer calls instead of the initialization of a
@@ -142,7 +142,7 @@ impl Gen {
         let name = if self.ti.wasm {
             "_navi_entry".to_string()
         } else {
-            `${self.tgt.c_prefix}main`.to_string()
+            format!("{}main", self.tgt.c_prefix)
         };
         self.emit_func(name.as_str(), true);
         // The global allocator's functions std calls by symbol: jumps to
@@ -159,7 +159,7 @@ impl Gen {
     fn own_allocator_syms(&mut self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         for name in crate::mir::build::ALLOCATOR_FNS.iter() {
-            let path = `intrinsics::${name}`.to_string();
+            let path = format!("intrinsics::{}", name);
             let d = match crate::resolve::std_item(
                 &self.p.info.res.crates,
                 path.as_str(),

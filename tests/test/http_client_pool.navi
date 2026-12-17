@@ -119,25 +119,16 @@ fn get_and_post_share_a_client() {
     block_on(async {
         let c = counts();
         let (port, h) = server(c.clone()).await;
-        let base = `http://127.0.0.1:${port}`.to_string();
-        assert_eq(
-            http::get(base.as_str()).await.unwrap().text().await.unwrap(),
-            "ok",
-        );
-        assert_eq(
-            http::get(base.as_str()).await.unwrap().text().await.unwrap(),
-            "ok",
-        );
-        assert_eq(
-            http::post(base.as_str(), "x")
+        let base = format!("http://127.0.0.1:{}", port);
+        assert_eq!(http::get(base.as_str()).await.unwrap().text().await.unwrap(), "ok");
+        assert_eq!(http::get(base.as_str()).await.unwrap().text().await.unwrap(), "ok");
+        assert_eq!(http::post(base.as_str(), "x")
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
-        assert_eq(c.conns.load(Ordering::SeqCst), 1);
+                .unwrap(), "ok");
+        assert_eq!(c.conns.load(Ordering::SeqCst), 1);
         h.abort();
     });
 }
@@ -147,39 +138,33 @@ fn idle_connections_are_closed() {
     block_on(async {
         let c = counts();
         let (port, h) = server(c.clone()).await;
-        let base = `http://127.0.0.1:${port}`.to_string();
+        let base = format!("http://127.0.0.1:{}", port);
         let client = Client::builder()
             .pool_idle_timeout(Some(Duration::from_millis(50)))
             .build()
             .unwrap();
-        assert_eq(
-            client
+        assert_eq!(client
                 .get(base.as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
+                .unwrap(), "ok");
         time::sleep(Duration::from_millis(120)).await;
         // Past the timeout: a new connection, the old one closed.
-        assert_eq(
-            client
+        assert_eq!(client
                 .get(base.as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
-        assert_eq(c.conns.load(Ordering::SeqCst), 2);
-        assert(wait_for(&c.closed, 1).await);
+                .unwrap(), "ok");
+        assert_eq!(c.conns.load(Ordering::SeqCst), 2);
+        assert!(wait_for(&c.closed, 1).await);
         client.close_idle_connections();
-        assert(wait_for(&c.closed, 2).await);
+        assert!(wait_for(&c.closed, 2).await);
         h.abort();
     });
 }
@@ -189,56 +174,45 @@ fn only_replayable_requests_are_sent_again() {
     block_on(async {
         let c = counts();
         let (port, h) = server(c.clone()).await;
-        let base = `http://127.0.0.1:${port}`.to_string();
+        let base = format!("http://127.0.0.1:{}", port);
         let client = Client::new();
-        assert_eq(
-            client
+        assert_eq!(client
                 .get(base.as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
+                .unwrap(), "ok");
         // The server reads the POST on the pooled connection and closes it:
         // it may have acted on it, so the client does not send it again.
         c.drop_at.store(2, Ordering::SeqCst);
-        assert(
-            client
+        assert!(client
                 .post(base.as_str())
                 .body("data")
                 .send()
                 .await
-                .is_err(),
-        );
-        assert_eq(c.posts.load(Ordering::SeqCst), 1);
+                .is_err());
+        assert_eq!(c.posts.load(Ordering::SeqCst), 1);
         // A GET in the same case is sent again on a new connection.
-        assert_eq(
-            client
+        assert_eq!(client
                 .get(base.as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
+                .unwrap(), "ok");
         c.drop_at.store(4, Ordering::SeqCst);
-        assert_eq(
-            client
+        assert_eq!(client
                 .get(base.as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "ok",
-        );
-        assert_eq(c.requests.load(Ordering::SeqCst), 5);
+                .unwrap(), "ok");
+        assert_eq!(c.requests.load(Ordering::SeqCst), 5);
         h.abort();
     });
 }

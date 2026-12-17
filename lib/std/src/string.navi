@@ -70,7 +70,7 @@ impl String {
     pub fn truncate(&mut self, new_len: usize) {
         if new_len < self.len() {
             if !self.as_str().is_char_boundary(new_len) {
-                crate::panic::panic("assertion failed: self.is_char_boundary(new_len)");
+                crate::panic::panic!("assertion failed: self.is_char_boundary(new_len)");
             }
             self.vec.truncate(new_len);
         }
@@ -98,7 +98,7 @@ impl String {
     #[track_caller]
     fn insert_bytes(&mut self, idx: usize, b: &[u8]) {
         if !self.as_str().is_char_boundary(idx) {
-            crate::panic::panic("assertion failed: self.is_char_boundary(idx)");
+            crate::panic::panic!("assertion failed: self.is_char_boundary(idx)");
         }
         let mut i = 0;
         while i < b.len() {
@@ -113,9 +113,9 @@ impl String {
         let c = match self.as_str().get(idx..) {
             Some(s) => match s.chars().next() {
                 Some(c) => c,
-                None => crate::panic::panic("cannot remove a char from the end of a string"),
+                None => crate::panic::panic!("cannot remove a char from the end of a string"),
             },
-            None => crate::panic::panic("byte index is not a char boundary"),
+            None => crate::panic::panic!("byte index is not a char boundary"),
         };
         let mut k = 0;
         while k < c.len_utf8() {
@@ -394,13 +394,13 @@ fn slice_range<R: crate::ops::RangeBounds<usize>>(range: &R, n: usize) -> (usize
     };
     if start > end {
         crate::panicking::panic_at(
-            &`slice index starts at ${start} but ends at ${end}`,
+            &crate::format_args!("slice index starts at {} but ends at {}", start, end),
             crate::panic::Location::caller(),
         );
     }
     if end > n {
         crate::panicking::panic_at(
-            &`range end index ${end} out of range for slice of length ${n}`,
+            &crate::format_args!("range end index {} out of range for slice of length {}", end, n),
             crate::panic::Location::caller(),
         );
     }
@@ -611,7 +611,7 @@ impl<T: fmt::Display + ?Sized> ToString for T {
         let mut s = String::new();
         let mut f = fmt::Formatter::plain(&mut s);
         if let Err(e) = self.fmt(&mut f) {
-            panic(`a Display implementation returned an error unexpectedly: ${e:?}`);
+            crate::panic!("a Display implementation returned an error unexpectedly: {:?}", e);
         }
         s
     }

@@ -6,10 +6,7 @@ use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
     resolve::{self, Def, Node},
     syntax::{
-        ast::{
-            self, Expr, ExprKind, FieldInit, FormatPiece, LitKind, MatchArm, Stmt, StructKind,
-            TemplatePart,
-        },
+        ast::{self, Expr, ExprKind, FieldInit, FormatPiece, LitKind, MatchArm, Stmt, StructKind},
         source::Pos,
         token::{self, kind_name},
     },
@@ -72,31 +69,6 @@ fn assign_base(op: token::Kind) -> token::Kind {
     }
 }
 
-fn spec_trait(c: u8) -> &'static str {
-    if c == b'?' {
-        return "Debug";
-    }
-    if c == b'x' {
-        return "LowerHex";
-    }
-    if c == b'X' {
-        return "UpperHex";
-    }
-    if c == b'o' {
-        return "Octal";
-    }
-    if c == b'b' {
-        return "Binary";
-    }
-    if c == b'e' {
-        return "LowerExp";
-    }
-    if c == b'E' {
-        return "UpperExp";
-    }
-    ""
-}
-
 impl FnCtx {
     /// Type-checks x expecting want (with coercion).
     pub fn check(&mut self, x: Ref<Expr>, want: Ref<Type>) -> Ref<Type> {
@@ -129,8 +101,7 @@ impl FnCtx {
     pub fn missing_lang(&mut self, name: &str, pos: Pos) {
         self.errorf(
             pos,
-            `this std has no std::${crate::types::collect::lang_path(name)}, which this needs`
-                .to_string(),
+            format!("this std has no std::{}, which this needs", crate::types::collect::lang_path(name)),
         );
     }
 
@@ -138,7 +109,6 @@ impl FnCtx {
         let h = self.inf.shallow_opt(hint);
         match &x.kind {
             ExprKind::Lit { kind, value, .. } => self.literal(kind.clone(), value.as_str(), h),
-            ExprKind::Template { parts, .. } => self.template(x, parts, hint),
             ExprKind::FormatArgs { args, pieces, .. } => self.format_args(x, args, pieces),
             ExprKind::Path(p) => {
                 let t = self.value_path(x, *p);
@@ -400,7 +370,7 @@ impl FnCtx {
                             let r = self.inf.resolve(rt);
                             self.errorf(
                                 *pos,
-                                `return without a value in a function returning ${r}`.to_string(),
+                                format!("return without a value in a function returning {}", r),
                             );
                         }
                     }
@@ -526,46 +496,6 @@ impl FnCtx {
         }
     }
 
-    fn template(
-        &mut self,
-        x: Ref<Expr>,
-        parts: &Vec<Ref<TemplatePart>>,
-        hint: Option<Ref<Type>>,
-    ) -> Ref<Type> {
-        for p in parts.iter() {
-            let px = match p.x {
-                Some(e) => e,
-                None => continue,
-            };
-            let t = self.infer(px, None);
-            let mut tname = "Display";
-            let n = p.spec.len();
-            if n > 0 {
-                let st = spec_trait(p.spec.as_bytes()[n - 1]);
-                if st.len() > 0 {
-                    tname = st;
-                }
-            }
-            if let Some(d) = self.lang(tname) {
-                self.require(
-                    alloc(TraitRef {
-                        tdef: Some(d),
-                        self_ty: Some(t),
-                        args: Vec::new(),
-                        bindings: Vec::new(),
-                    }),
-                    px.pos(),
-                );
-            }
-        }
-        // A template is a lazy fmt::Arguments, whatever the context (a String
-        // is made explicitly: .to_string()).
-        let _ = hint;
-        let t = self.lang_adt("Arguments", Vec::new(), x.pos());
-        self.body.templates.insert(x.id, t);
-        t
-    }
-
     fn format_args(
         &mut self,
         x: Ref<Expr>,
@@ -645,7 +575,7 @@ impl FnCtx {
                 return target;
             }
             let s = self.show(t);
-            self.errorf(op_pos, `type ${s} cannot be dereferenced`.to_string());
+            self.errorf(op_pos, format!("type {} cannot be dereferenced", s));
             return self.ctx().err;
         }
         if op == token::MINUS || op == token::NOT {
@@ -662,10 +592,7 @@ impl FnCtx {
             match op {
                 token::MINUS if (is_float_t(t) || is_int_t(t) && int_signed(t.int)) => return t,
                 token::MINUS if is_int_t(t) => {
-                    self.errorf(
-                        op_pos,
-                        `cannot negate unsigned integer type ${t}`.to_string(),
-                    );
+                    self.errorf(op_pos, format!("cannot negate unsigned integer type {}", t));
                     return t;
                 }
                 token::NOT if (is_int_t(t) || t.kind == K_BOOL) => return t,
@@ -706,9 +633,9 @@ impl FnCtx {
             match rhs {
                 Some(rh) => {
                     let hs = self.show(rh);
-                    self.errorf(pos, `cannot apply ${op} to ${rs} and ${hs}`.to_string());
+                    self.errorf(pos, format!("cannot apply {} to {} and {}", op, rs, hs));
                 }
-                None => self.errorf(pos, `cannot apply ${op} to ${rs}`.to_string()),
+                None => self.errorf(pos, format!("cannot apply {} to {}", op, rs)),
             }
             return self.ctx().err;
         }
@@ -802,7 +729,7 @@ impl FnCtx {
                     };
                     let a = self.show(ls);
                     let b = self.show(rr);
-                    self.errorf(op_pos, `cannot apply ${sym} to ${a} and ${b}`.to_string());
+                    self.errorf(op_pos, format!("cannot apply {} to {} and {}", sym, a, b));
                     return self.ctx().err;
                 }
             }
@@ -860,7 +787,7 @@ impl FnCtx {
                 }
             }
         }
-        let name = `${bin_trait(base)}Assign`.to_string();
+        let name = format!("{}Assign", bin_trait(base));
         if let Some(d) = self.lang(name.as_str()) {
             let mut args = Vec::new();
             args.push(r);
@@ -875,7 +802,7 @@ impl FnCtx {
                 let rr = self.inf.resolve(r);
                 self.errorf(
                     op_pos,
-                    `cannot apply ${kind_name(op)} to ${res} and ${rr}`.to_string(),
+                    format!("cannot apply {} to {} and {}", kind_name(op), res, rr),
                 );
                 return unit;
             }
@@ -948,7 +875,7 @@ impl FnCtx {
         if !ok {
             let a = self.inf.resolve(f);
             let b = self.inf.resolve(t);
-            self.errorf(ty.pos(), `invalid cast from ${a} to ${b}`.to_string());
+            self.errorf(ty.pos(), format!("invalid cast from {} to {}", a, b));
         }
     }
 
@@ -1017,7 +944,7 @@ impl FnCtx {
                 let (_, pos, what) = self.unsafe_paths.remove(k);
                 self.errorf(
                     pos,
-                    `${what} requires an unsafe block or function`.to_string(),
+                    format!("{} requires an unsafe block or function", what),
                 );
             } else {
                 k += 1;
@@ -1066,7 +993,7 @@ impl FnCtx {
         }
         if ft.kind != K_FN {
             let r = self.inf.resolve(ft);
-            self.errorf(lparen, `expected function, found ${r}`.to_string());
+            self.errorf(lparen, format!("expected function, found {}", r));
             for a in args.iter() {
                 self.infer(*a, None);
             }
@@ -1089,7 +1016,7 @@ impl FnCtx {
             }
         }
         if args.len() != ft.elems.len() && !(args.len() > ft.elems.len() && self.c_variadic(fun)) {
-            self.errorf(lparen, `this function takes ${ft.elems.len()} argument${plural(ft.elems.len())} but ${args.len()} were supplied`.to_string());
+            self.errorf(lparen, format!("this function takes {} argument{} but {} were supplied", ft.elems.len(), plural(ft.elems.len()), args.len()));
         }
         let mut i = 0;
         while i < args.len() {
@@ -1141,8 +1068,7 @@ impl FnCtx {
             _ => {
                 self.errorf(
                     args[0].pos(),
-                    `${name} takes a string literal: the file is read when the call is compiled`
-                        .to_string(),
+                    format!("{} takes a string literal: the file is read when the call is compiled", name),
                 );
                 return;
             }
@@ -1290,8 +1216,7 @@ impl FnCtx {
         };
         self.errorf(
             x.pos(),
-            `can't pass \`${type_string(t)}\` to variadic function: cast it to \`${to}\``
-                .to_string(),
+            format!("can't pass `{}` to variadic function: cast it to `{}`", type_string(t), to),
         );
     }
 
@@ -1347,7 +1272,7 @@ impl FnCtx {
                             if !accessible {
                                 self.errorf(
                                     name.pos,
-                                    `field ${f.name} of ${s.d().name} is private`.to_string(),
+                                    format!("field {} of {} is private", f.name, s.d().name),
                                 );
                             }
                             let st = subst(self.ctx(), f.ty, &m, None);
@@ -1391,9 +1316,9 @@ impl FnCtx {
         let r = self.inf.resolve(base);
         if r.kind != K_ERROR {
             if has_infer(r) {
-                self.errorf(name.pos, `type annotations needed: the type of the value must be known to access field ${name.value}`.to_string());
+                self.errorf(name.pos, format!("type annotations needed: the type of the value must be known to access field {}", name.value));
             } else {
-                self.errorf(name.pos, `no field ${name.value} on type ${r}`.to_string());
+                self.errorf(name.pos, format!("no field {} on type {}", name.value, r));
             }
         }
         self.ctx().err
@@ -1444,7 +1369,7 @@ impl FnCtx {
             let ri = self.inf.resolve(idx);
             self.errorf(
                 lbrack,
-                `cannot index into a value of type ${r} with ${ri}`.to_string(),
+                format!("cannot index into a value of type {} with {}", r, ri),
             );
         }
         self.ctx().err
@@ -1479,7 +1404,7 @@ impl FnCtx {
             let r = self.inf.resolve(t);
             self.errorf(
                 question,
-                `the ? operator can only be applied to Result or Option, not ${r}`.to_string(),
+                format!("the ? operator can only be applied to Result or Option, not {}", r),
             );
             return self.ctx().err;
         }
@@ -1563,7 +1488,7 @@ impl FnCtx {
                         &ai.generics.params,
                         path.segments[path.segments.len() - 1].args,
                         &m,
-                        `struct ${d.name}`.to_string(),
+                        format!("struct {}", d.name),
                     );
                     adt = Some(self.ctx().adt(d, vars));
                 }
@@ -1631,7 +1556,7 @@ impl FnCtx {
                 if ai.is_enum {
                     self.errorf(
                         path.pos(),
-                        `expected a struct or variant, found enum ${at.d().name}`.to_string(),
+                        format!("expected a struct or variant, found enum {}", at.d().name),
                     );
                     return self.ctx().err;
                 }
@@ -1650,7 +1575,7 @@ impl FnCtx {
                 None => {
                     self.errorf(
                         fi.name.pos,
-                        `${aname} has no field named ${fi.name.value}`.to_string(),
+                        format!("{} has no field named {}", aname, fi.name.value),
                     );
                     continue;
                 }
@@ -1658,7 +1583,7 @@ impl FnCtx {
             if seen.contains_key(&f.name) {
                 self.errorf(
                     fi.name.pos,
-                    `field ${f.name} is specified more than once`.to_string(),
+                    format!("field {} is specified more than once", f.name),
                 );
             }
             seen.insert(f.name.clone(), true);
@@ -1669,7 +1594,7 @@ impl FnCtx {
             if !accessible {
                 self.errorf(
                     fi.name.pos,
-                    `field ${f.name} of ${aname} is private`.to_string(),
+                    format!("field {} of {} is private", f.name, aname),
                 );
             }
             let st = subst(self.ctx(), f.ty, &m, None);
@@ -1689,7 +1614,7 @@ impl FnCtx {
                         }
                     }
                     if missing.len() > 0 {
-                        self.errorf(path.pos(), `missing field${plural(missing.len())} ${missing.join(", ")} in initializer of ${aname}`.to_string());
+                        self.errorf(path.pos(), format!("missing field{} {} in initializer of {}", plural(missing.len()), missing.join(", "), aname));
                     }
                 }
             }
@@ -1830,7 +1755,7 @@ impl FnCtx {
             if r.kind != K_ERROR && !has_infer(r) && self.holds(tr) == SEL_NO {
                 self.errorf(
                     iter_x.pos(),
-                    `${r} is not an iterator (it does not implement IntoIterator)`.to_string(),
+                    format!("{} is not an iterator (it does not implement IntoIterator)", r),
                 );
             } else {
                 self.require(tr, iter_x.pos());
@@ -1982,7 +1907,7 @@ impl FnCtx {
         if r.kind != K_ERROR && !has_infer(r) && self.holds(tr) == SEL_NO {
             self.errorf(
                 expr_pos,
-                `${r} is not a future (it does not implement IntoFuture)`.to_string(),
+                format!("{} is not a future (it does not implement IntoFuture)", r),
             );
             return self.ctx().err;
         }
@@ -2517,7 +2442,6 @@ impl FnCtx {
             ExprKind::Path(_)
             | ExprKind::Index { .. }
             | ExprKind::Lit { .. }
-            | ExprKind::Template { .. }
             | ExprKind::FormatArgs { .. }
             | ExprKind::Let { .. }
             | ExprKind::Loop { .. }
@@ -2546,7 +2470,7 @@ impl FnCtx {
             ExprKind::Index { x: base, index, .. } => {
                 self.uses(*base, inside) || self.consumes(*index, inside)
             }
-            ExprKind::Lit { .. } | ExprKind::Template { .. } => false,
+            ExprKind::Lit { .. } => false,
             ExprKind::FormatArgs { args, .. } => {
                 for a in args.iter() {
                     if self.uses(*a, inside) {
@@ -2890,7 +2814,7 @@ impl FnCtx {
                 for x in ps.iter() {
                     pr.push(self.inf.resolve(*x).to_string());
                 }
-                eprintln(`sig_from_pending: ${a2} -> ${pr:?}`);
+                eprintln!("sig_from_pending: {} -> {:?}", a2, pr);
             }
             return Some((self.ctx().func(ps, r, ""), is_ab));
         }
@@ -2953,8 +2877,7 @@ impl FnCtx {
                             let r = self.inf.resolve(s);
                             self.errorf(
                                 e.pos(),
-                                `expected (), found ${r}; add a semicolon to discard the value`
-                                    .to_string(),
+                                format!("expected (), found {}; add a semicolon to discard the value", r),
                             );
                         }
                         t
@@ -2987,7 +2910,7 @@ impl FnCtx {
                 let t = self.inf.shallow(t0);
                 match t.kind {
                     K_REF if !t.is_mut => {
-                        self.errorf(pos, `cannot ${what} data behind a & reference`.to_string());
+                        self.errorf(pos, format!("cannot {} data behind a & reference", what));
                         return;
                     }
                     K_REF => {
@@ -2997,7 +2920,7 @@ impl FnCtx {
                         if !t.is_mut {
                             self.errorf(
                                 pos,
-                                `cannot ${what} data behind a *const pointer`.to_string(),
+                                format!("cannot {} data behind a *const pointer", what),
                             );
                         }
                         return;
@@ -3027,7 +2950,7 @@ impl FnCtx {
         }
         let (ok, why) = self.is_mut_place(x);
         if !ok {
-            self.errorf(pos, `cannot ${what} ${why}`.to_string());
+            self.errorf(pos, format!("cannot {} {}", what, why));
         }
     }
 
@@ -3044,7 +2967,7 @@ impl FnCtx {
         }
         let (ok, why) = self.is_mut_place(x);
         if !ok {
-            self.errorf(pos, `cannot assign to ${why}`.to_string());
+            self.errorf(pos, format!("cannot assign to {}", why));
         }
     }
 
@@ -3093,7 +3016,7 @@ impl FnCtx {
                         }
                         return (
                             false,
-                            `immutable variable ${l.name} (declare it with let mut)`.to_string(),
+                            format!("immutable variable {} (declare it with let mut)", l.name),
                         );
                     }
                     resolve::RES_DEF if res.def.unwrap().kind == resolve::DEF_STATIC => {
@@ -3101,7 +3024,7 @@ impl FnCtx {
                         if self.c.const_info(d).is_mut {
                             return (true, String::new());
                         }
-                        return (false, `immutable static ${d.name}`.to_string());
+                        return (false, format!("immutable static {}", d.name));
                     }
                     resolve::RES_DEF if res.def.unwrap().kind == resolve::DEF_EXTERN_STATIC => {
                         return (true, String::new());

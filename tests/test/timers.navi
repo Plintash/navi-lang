@@ -13,7 +13,7 @@ fn sleep() {
     let t0 = Instant::now();
     thread::sleep(Duration::from_millis(50));
     let e = t0.elapsed();
-    assert(e >= Duration::from_millis(50) && e < Duration::from_millis(3000));
+    assert!(e >= Duration::from_millis(50) && e < Duration::from_millis(3000));
 }
 
 #[test]
@@ -36,9 +36,9 @@ fn many_sleepers() {
         sum += h.join().unwrap();
     }
     let e1 = t1.elapsed();
-    assert_eq(sum, 4950);
-    assert(e1 >= Duration::from_millis(109));
-    assert(e1 < Duration::from_millis(5000));
+    assert_eq!(sum, 4950);
+    assert!(e1 >= Duration::from_millis(109));
+    assert!(e1 < Duration::from_millis(5000));
 }
 
 #[test]
@@ -62,10 +62,7 @@ fn deadlines() {
         on_time.push(h.join().unwrap());
     }
     on_time.sort();
-    assert_eq(
-        on_time,
-        Vec::from([(1, true), (2, true), (3, true), (4, true), (5, true)]),
-    );
+    assert_eq!(on_time, Vec::from([(1, true), (2, true), (3, true), (4, true), (5, true)]));
 }
 
 #[test]
@@ -82,9 +79,9 @@ fn condvar_timeout_and_notify() {
             |f: &mut bool| !*f,
         )
         .unwrap();
-    assert(r.timed_out());
-    assert(!*g);
-    assert(t0.elapsed() >= Duration::from_millis(30));
+    assert!(r.timed_out());
+    assert!(!*g);
+    assert!(t0.elapsed() >= Duration::from_millis(30));
     drop(g);
     // Notified well before the timeout.
     let pair2 = pair.clone();
@@ -103,31 +100,24 @@ fn condvar_timeout_and_notify() {
     }
     drop(g);
     h.join().unwrap();
-    assert(!timed);
+    assert!(!timed);
 }
 
 #[test]
 fn system_time() {
     let now = SystemTime::now();
     let since = now.duration_since(UNIX_EPOCH).unwrap();
-    assert(since.as_secs() > 1700000000);
-    assert(UNIX_EPOCH.duration_since(now).is_err());
+    assert!(since.as_secs() > 1700000000);
+    assert!(UNIX_EPOCH.duration_since(now).is_err());
 }
 
 #[test]
 fn duration() {
-    assert_eq(Duration::new(1, 500000000).as_secs_f64(), 1.5);
-    assert_eq(
-        `${Duration::new(1, 500000000).as_secs_f64()}`
-            .to_string()
-            .as_str(),
-        "1.5",
-    );
-    assert_eq((Duration::from_millis(1500) * 2).as_millis(), 3000);
-    assert_eq(
-        Duration::from_secs(1).checked_sub(Duration::from_secs(2)),
-        None,
-    );
+    assert_eq!(Duration::new(1, 500000000).as_secs_f64(), 1.5);
+    assert_eq!(format!("{}", Duration::new(1, 500000000).as_secs_f64())
+            .as_str(), "1.5");
+    assert_eq!((Duration::from_millis(1500) * 2).as_millis(), 3000);
+    assert_eq!(Duration::from_secs(1).checked_sub(Duration::from_secs(2)), None);
 }
 
 // Channel timeouts: recv_timeout gives up after its timeout, or takes a
@@ -136,13 +126,10 @@ fn duration() {
 fn channel_timeouts() {
     let (tx, rx) = channel::<i32>();
     let t0 = Instant::now();
-    assert_eq(
-        rx.recv_timeout(Duration::from_millis(30)),
-        Err(RecvTimeoutError::Timeout),
-    );
-    assert(t0.elapsed() >= Duration::from_millis(30));
+    assert_eq!(rx.recv_timeout(Duration::from_millis(30)), Err(RecvTimeoutError::Timeout));
+    assert!(t0.elapsed() >= Duration::from_millis(30));
     tx.send(1).unwrap();
-    assert_eq(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
     // A message from another thread wins over a later timeout.
     let tx2 = tx.clone();
     let h = thread::spawn(move || {
@@ -150,19 +137,16 @@ fn channel_timeouts() {
         tx2.send(7).unwrap();
     });
     let t1 = Instant::now();
-    assert_eq(rx.recv_timeout(Duration::from_secs(5)), Ok(7));
-    assert(t1.elapsed() < Duration::from_secs(5));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(7));
+    assert!(t1.elapsed() < Duration::from_secs(5));
     h.join().unwrap();
     // try_iter takes what is there without waiting.
     tx.send(2).unwrap();
     tx.send(3).unwrap();
     let got: Vec<i32> = rx.try_iter().collect();
-    assert_eq(got, Vec::from([2, 3]));
+    assert_eq!(got, Vec::from([2, 3]));
     drop(tx);
-    assert_eq(
-        rx.recv_timeout(Duration::from_secs(5)),
-        Err(RecvTimeoutError::Disconnected),
-    );
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
 }
 
 // A sleep of 1 ms ends before the system's tick (Windows: a high-resolution
@@ -180,5 +164,5 @@ fn short_sleeps_are_short() {
         i += 1;
     }
     ts.sort();
-    assert_msg(ts[0] < 12000, `shortest ${ts[0]} us of ${ts:?}`);
+    assert!(ts[0] < 12000, "shortest {} us of {:?}", ts[0], ts);
 }

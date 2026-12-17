@@ -52,7 +52,9 @@ impl<'de, T: FromStr<Err = F>, F: Display> Visitor<'de> for ParseVisitor<T, F> {
     fn visit_str<E: Error>(self, v: &str) -> Result<T, E> {
         match v.parse::<T>() {
             Ok(x) => Ok(x),
-            Err(e) => Err(E::custom(`invalid ${self.what}: ${e}`)),
+            Err(e) => Err(E::custom(
+                crate::format_args!("invalid {}: {}", self.what, e),
+            )),
         }
     }
 }
@@ -164,7 +166,7 @@ impl_serde_datetime!(Local);
 
 impl Serialize for NaiveDateTime {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(`${self:?}`.to_string().as_str())
+        s.serialize_str(crate::format!("{:?}", self).as_str())
     }
 }
 
@@ -176,7 +178,7 @@ impl<'de> Deserialize<'de> for NaiveDateTime {
 
 impl Serialize for NaiveDate {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(`${self:?}`.to_string().as_str())
+        s.serialize_str(crate::format!("{:?}", self).as_str())
     }
 }
 
@@ -188,7 +190,7 @@ impl<'de> Deserialize<'de> for NaiveDate {
 
 impl Serialize for NaiveTime {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(`${self:?}`.to_string().as_str())
+        s.serialize_str(crate::format!("{:?}", self).as_str())
     }
 }
 
@@ -211,7 +213,7 @@ impl<'de> Visitor<'de> for PairVisitor {
     type Value = (u64, u64);
 
     fn expecting(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`struct ${self.name}`)
+        f.write_fmt(crate::format_args!("struct {}", self.name))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(u64, u64), A::Error> {
@@ -277,7 +279,9 @@ fn de_pair<'de, D: Deserializer<'de>>(
 ) -> Result<(u64, u32), D::Error> {
     let (x, y) = d.deserialize_struct(name, &[a, b], PairVisitor { name, a, b })?;
     if y >= 1_000_000_000 {
-        return Err(<D::Error as Error>::custom(`${b} out of range: ${y}`));
+        return Err(<D::Error as Error>::custom(
+            crate::format_args!("{} out of range: {}", b, y),
+        ));
     }
     Ok((x, y as u32))
 }

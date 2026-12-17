@@ -7,7 +7,7 @@ use std::{
 
 pub fn check(cond: bool, msg: String) {
     if !cond {
-        panic(msg);
+        panic!("{}", msg);
     }
 }
 
@@ -34,7 +34,7 @@ pub fn repo_root() -> PathBuf {
             _ => break,
         }
     }
-    panic("cannot find repository root containing lib/std and tests");
+    panic!("cannot find repository root containing lib/std and tests");
 }
 
 pub fn sorted_navi_files(dir: &Path) -> Vec<PathBuf> {
@@ -190,20 +190,12 @@ pub fn match_diags(want: &[Diag], got: &[Diag]) -> Result<(), String> {
             }
         }
         if !found {
-            diff.push_str(
-                `unexpected: ${g.line}: ${g.kind} ${g.text}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            diff.push_str(format!("unexpected: {}: {} {}\n", g.line, g.kind, g.text).as_str());
         }
     }
     for (i, w) in want.iter().enumerate() {
         if !used[i] {
-            diff.push_str(
-                `missing: ${w.line}: ${w.kind} ${w.text}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            diff.push_str(format!("missing: {}: {} {}\n", w.line, w.kind, w.text).as_str());
         }
     }
     if diff.len() > 0 { Err(diff) } else { Ok(()) }

@@ -33,8 +33,8 @@ fn fmt_module_files_and_dirs() {
         .filter(|l| l.starts_with("Diff in"))
         .map(|l| l.to_string())
         .collect();
-    assert_eq(d1, Vec::from(["Diff in src/a/b.navi:".to_string()]));
-    assert_eq(d2, Vec::from(["Diff in loose/sub/y.navi:".to_string()]));
+    assert_eq!(d1, Vec::from(["Diff in src/a/b.navi:".to_string()]));
+    assert_eq!(d2, Vec::from(["Diff in loose/sub/y.navi:".to_string()]));
 }
 
 #[test]
@@ -48,13 +48,10 @@ fn fmt_check_flag() {
     let r1 = navi(&["fmt", "--check", p.as_str()]);
     let r2 = navi(&["fmt", p.as_str()]);
     let r3 = navi(&["fmt", "--check", p.as_str()]);
-    assert_eq(r1.code, 1);
-    assert_eq(r2.code, 0);
-    assert_eq(r3.code, 0);
-    assert_eq(
-        read_text(check_file.as_path()),
-        read_text(root.join("tests/fmt/exprs.out").as_path()),
-    );
+    assert_eq!(r1.code, 1);
+    assert_eq!(r2.code, 0);
+    assert_eq!(r3.code, 0);
+    assert_eq!(read_text(check_file.as_path()), read_text(root.join("tests/fmt/exprs.out").as_path()));
 }
 
 #[test]
@@ -65,26 +62,23 @@ fn fmt_comment_width() {
         "[package]\nname = \"cw\"\n\n[fmt]\ncomment_width = 40\n",
     );
     let long = "// one two three four five six seven eight nine ten";
-    let src = `${long}\nfn main() {}\n`.to_string();
+    let src = format!("{}\nfn main() {{}}\n", long);
     tmp.write("src/main.navi", src.as_str());
     let dir = tmp.str();
 
     let r1 = navi(&["fmt", "--comment-width", "100", dir.as_str()]);
     check(
         r1.success(),
-        `fmt --comment-width 100 failed:\n${r1.combined()}`.to_string(),
+        format!("fmt --comment-width 100 failed:\n{}", r1.combined()),
     );
     let w100 = read_text(tmp.join("src/main.navi").as_path());
 
     let r2 = navi(&["fmt", dir.as_str()]);
-    check(r2.success(), `fmt failed:\n${r2.combined()}`.to_string());
+    check(r2.success(), format!("fmt failed:\n{}", r2.combined()));
     let w40 = read_text(tmp.join("src/main.navi").as_path());
 
-    assert_eq(w100, src);
-    assert_eq(
-        w40,
-        "// one two three four five six seven\n// eight nine ten\nfn main() {}\n",
-    );
+    assert_eq!(w100, src);
+    assert_eq!(w40, "// one two three four five six seven\n// eight nine ten\nfn main() {}\n");
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -107,7 +101,7 @@ fn run_lsp_session(session_rel: &str, expected_rel: &str) {
     let uroot = if root_s.starts_with('/') {
         root_s.clone()
     } else {
-        `/${root_s}`.to_string()
+        format!("/{}", root_s)
     };
     let session = read_text(root.join(session_rel).as_path());
     let mut input: Vec<u8> = Vec::new();
@@ -116,7 +110,7 @@ fn run_lsp_session(session_rel: &str, expected_rel: &str) {
             continue;
         }
         let body = line.replace("@ROOT@", uroot.as_str());
-        let header = `Content-Length: ${body.len()}\r\n\r\n`.to_string();
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
         input.extend_from_slice(header.as_bytes());
         input.extend_from_slice(body.as_bytes());
     }
@@ -129,7 +123,7 @@ fn run_lsp_session(session_rel: &str, expected_rel: &str) {
     );
     check(
         res.success(),
-        `navi lsp failed (${res.code}):\n${res.stderr}`.to_string(),
+        format!("navi lsp failed ({}):\n{}", res.code, res.stderr),
     );
 
     let raw = res.raw_stdout.as_slice();
@@ -139,7 +133,7 @@ fn run_lsp_session(session_rel: &str, expected_rel: &str) {
         let rest = &raw[pos..];
         let hdr_end = match find_bytes(rest, b"\r\n\r\n") {
             Some(i) => i,
-            None => panic(`malformed LSP frame header at ${pos}`.to_string()),
+            None => panic!("malformed LSP frame header at {}", pos),
         };
         let hdr = std::str::from_utf8(&rest[0..hdr_end]).unwrap();
         let mut len: usize = 0;
@@ -160,7 +154,7 @@ fn run_lsp_session(session_rel: &str, expected_rel: &str) {
     }
 
     let want = read_text(root.join(expected_rel).as_path());
-    assert_eq(got.trim_end(), want.trim_end());
+    assert_eq!(got.trim_end(), want.trim_end());
 }
 
 #[test]
@@ -183,15 +177,15 @@ fn navi_doc_geo() {
     let out = res.combined();
     check(
         res.success(),
-        `navi doc failed (${res.code}):\n${out}`.to_string(),
+        format!("navi doc failed ({}):\n{}", res.code, out),
     );
     check(
         out.contains("unresolved link to `missing`"),
-        `missing warning for [missing]:\n${out}`.to_string(),
+        format!("missing warning for [missing]:\n{}", out),
     );
     check(
         !out.contains("unresolved link to `u8`"),
-        `unexpectedly warned about std u8:\n${out}`.to_string(),
+        format!("unexpectedly warned about std u8:\n{}", out),
     );
 
     let doc_dir = geo.join("target/doc");
@@ -214,7 +208,7 @@ fn navi_doc_geo() {
     for rel in expected_files.iter() {
         check(
             doc_dir.join(*rel).is_file(),
-            `missing doc file ${*rel}`.to_string(),
+            format!("missing doc file {}", *rel),
         );
     }
 
@@ -277,18 +271,18 @@ fn navi_doc_geo() {
     let dt_out = dt.combined();
     check(
         dt.success(),
-        `geo doctests failed (${dt.code}):\n${dt_out}`.to_string(),
+        format!("geo doctests failed ({}):\n{}", dt.code, dt_out),
     );
     check(
         dt_out.contains("Doc-tests geo"),
-        `missing Doc-tests geo:\n${dt_out}`.to_string(),
+        format!("missing Doc-tests geo:\n{}", dt_out),
     );
     check(
         dt_out.contains("4 passed, 0 failed"),
-        `missing 4 passed:\n${dt_out}`.to_string(),
+        format!("missing 4 passed:\n{}", dt_out),
     );
     check(
         dt_out.contains("Point::new (line 41) - compile fail"),
-        `missing compile fail doctest:\n${dt_out}`.to_string(),
+        format!("missing compile fail doctest:\n{}", dt_out),
     );
 }

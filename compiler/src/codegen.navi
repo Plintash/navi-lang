@@ -50,18 +50,18 @@ pub struct Target {
 impl Target {
     fn key(&self) -> String {
         if self.kind == T_INST {
-            return `i${self.inst.unwrap().key}`.to_string();
+            return format!("i{}", self.inst.unwrap().key);
         }
         // A type descriptor differs with its type.
         if self.kind == T_INTRINSIC
             && crate::mir::intrinsic::has(self.intrinsic.as_str(), crate::mir::intrinsic::PER_TYPE)
         {
-            return `x${self.intrinsic}<${args_key(&self.type_args)}>`.to_string();
+            return format!("x{}<{}>", self.intrinsic, args_key(&self.type_args));
         }
         if self.kind == T_INTRINSIC {
-            return `x${self.intrinsic}`.to_string();
+            return format!("x{}", self.intrinsic);
         }
-        `v${self.method}`.to_string()
+        format!("v{}", self.method)
     }
 }
 
@@ -89,12 +89,12 @@ fn intrinsic_target(name: &str, def: Mut<Def>) -> Mut<Target> {
 
 /// The key of a function constant site.
 pub fn const_site(c: Ref<Const>) -> String {
-    `c${c.id}`.to_string()
+    format!("c{}", c.id)
 }
 
 /// The key of a MakeDyn site: statement si of block bi in f.
 pub fn dyn_site(f: Mut<Func>, bi: usize, si: usize) -> String {
-    `d${f.id}.${bi}.${si}`.to_string()
+    format!("d{}.{}.{}", f.id, bi, si)
 }
 
 /// One concrete instantiation of a function body.
@@ -147,7 +147,7 @@ pub struct Static {
 
 /// The key of a static or constant item's Static.
 pub fn item_key(d: Mut<Def>) -> String {
-    `#${d.id}`.to_string()
+    format!("#{}", d.id)
 }
 
 /// The symbol of a static or constant item (this code's, or a crate's
@@ -325,7 +325,7 @@ enum Ev {
 fn args_key(ts: &Vec<Ref<Type>>) -> String {
     let mut parts: Vec<String> = Vec::new();
     for t in ts.iter() {
-        parts.push(`${t.id}`.to_string());
+        parts.push(format!("{}", t.id));
     }
     parts.join(",")
 }
@@ -384,7 +384,7 @@ fn new_plan(mut prog: Mut<Program>) -> Mut<Plan> {
             }
             None => p
                 .errors
-                .push(`std::rt::native::${name} is missing`.to_string()),
+                .push(format!("std::rt::native::{} is missing", name)),
         }
     }
     // Everything the runtime reaches first: its statics are initialized
@@ -460,12 +460,10 @@ impl Plan {
             let late = &self.mir.late_built;
             let mut i = 0;
             while i < late.len() && i < 50 {
-                eprintln(`mircheck: code generation: built ${late[i]} after the optimizations`);
+                eprintln!("mircheck: code generation: built {} after the optimizations", late[i]);
                 i += 1;
             }
-            eprintln(
-                `mircheck: code generation: ${late.len()} functions built after the optimizations, ${late.len()} problems`,
-            );
+            eprintln!("mircheck: code generation: {} functions built after the optimizations, {} problems", late.len(), late.len());
         }
         self.order_statics();
         crate::staticdata::evaluate(Mut::from_mut(self));
@@ -477,9 +475,7 @@ impl Plan {
                     shared += 1;
                 }
             }
-            eprintln(
-                `plan: ${self.groups.len()} functions (${shared} reached as several instances), ${self.mir.instances.len()} instances made`,
-            );
+            eprintln!("plan: {} functions ({} reached as several instances), {} instances made", self.groups.len(), shared, self.mir.instances.len());
         }
     }
 }
@@ -545,7 +541,7 @@ impl Plan {
         if let Some(sym) = self.strings.get(s) {
             return sym.clone();
         }
-        let sym = `_navi_str${self.strings.len()}`.to_string();
+        let sym = format!("_navi_str{}", self.strings.len());
         self.strings.insert(s.clone(), sym.clone());
         self.string_list.push(s.clone());
         sym
@@ -586,7 +582,7 @@ impl Plan {
                 self_ty = None;
             }
         }
-        let key = `${f.id}<${args_key(&args)}>${opt_id(self_ty)}`.to_string();
+        let key = format!("{}<{}>{}", f.id, args_key(&args), opt_id(self_ty));
         if let Some(parent) = self.parent_insts {
             if let Some(i) = parent.get(&key) {
                 return *i;
@@ -920,7 +916,7 @@ impl Plan {
     fn assoc_static(&mut self, mut inst: Mut<Inst>, k: &String, t: Mut<Target>) {
         if t.kind != T_INST {
             self.errors
-                .push(`an associated constant read at ${k} is no instance`.to_string());
+                .push(format!("an associated constant read at {} is no instance", k));
             return;
         }
         let key = self.static_inst(t.inst.unwrap(), t.def);
@@ -1029,7 +1025,7 @@ impl Plan {
         if (def.kind == resolve::DEF_ASSOC_FN || def.kind == resolve::DEF_ASSOC_CONST) && in_trait {
             let st = match self_ty {
                 None => {
-                    self.error(`trait item ${def.name} without a self type`.to_string());
+                    self.error(format!("trait item {} without a self type", def.name));
                     return intrinsic_target("unreachable", def);
                 }
                 Some(s) => s,
@@ -1038,7 +1034,7 @@ impl Plan {
             match ri {
                 None => {
                     self.error(
-                        `no impl of ${def.parent.unwrap().name}::${def.name} for ${st}`.to_string(),
+                        format!("no impl of {}::{} for {}", def.parent.unwrap().name, def.name, st),
                     );
                     return intrinsic_target("unreachable", def);
                 }
@@ -1068,7 +1064,7 @@ impl Plan {
             if let Some(m) = resolve::module_of(def) {
                 if m.path() == "std::build" {
                     self.error(
-                        `std::build::${def.name}: the name must be a string literal`.to_string(),
+                        format!("std::build::{}: the name must be a string literal", def.name),
                     );
                 }
             }
@@ -1095,7 +1091,7 @@ impl Plan {
         }
         let f = match self.func_of(def) {
             None => {
-                self.error(`no body for ${def.name}`.to_string());
+                self.error(format!("no body for {}", def.name));
                 return intrinsic_target("unreachable", def);
             }
             Some(f) => f,
@@ -1132,7 +1128,7 @@ impl Plan {
         match crate::mir::mono::instance(self.mir, d, args, self_ty, &mut made, self.depth + 1) {
             Some(g) => g,
             None => {
-                self.error(`${d.name} cannot be instantiated`.to_string());
+                self.error(format!("{} cannot be instantiated", d.name));
                 f
             }
         }
@@ -1200,7 +1196,7 @@ impl Plan {
             }
             i += 1;
         }
-        self.error(`method ${m.name} is not callable through dyn`.to_string());
+        self.error(format!("method {} is not callable through dyn", m.name));
         0
     }
 
@@ -1254,7 +1250,7 @@ impl Plan {
             }
         }
         if e.s.len() == 0 {
-            self.error(`TypeInfo::of::<${t}>(): ${t} is not a struct or enum`.to_string());
+            self.error(format!("TypeInfo::of::<{}>(): {} is not a struct or enum", t, t));
         }
         let d = alloc_mut(Desc {
             sym: crate::symbols::symbol("_navi_ti_", "", what.as_str()),
@@ -1279,11 +1275,11 @@ impl Plan {
 
     fn vtable(&mut self, concrete: Ref<Type>, dyn_ty: Ref<Type>) -> Mut<Vtable> {
         self.depth = 0;
-        let key = `${concrete.id}/${dyn_ty.id}`.to_string();
+        let key = format!("{}/{}", concrete.id, dyn_ty.id);
         if let Some(v) = self.vtables.get(&key) {
             return *v;
         }
-        let what = `${self.canon.ty(concrete)}|${self.canon.ty(dyn_ty)}`.to_string();
+        let what = format!("{}|{}", self.canon.ty(concrete), self.canon.ty(dyn_ty));
         let mut v = alloc_mut(Vtable {
             sym: crate::symbols::symbol("_navi_vt_", "", what.as_str()),
             concrete,
@@ -1307,7 +1303,7 @@ impl Plan {
             match self.info.resolve_method(*m, concrete, targs) {
                 None => {
                     self.errors
-                        .push(`no impl of ${m.name} for ${concrete}`.to_string());
+                        .push(format!("no impl of {} for {}", m.name, concrete));
                     v.methods.push(intrinsic_target("unreachable", *m));
                 }
                 Some(r) => {
@@ -1323,7 +1319,7 @@ impl Plan {
     // instance of its own (crate::mir::mono), so instances share code only
     // when they run the same function.
     fn add_to_group(&mut self, mut inst: Mut<Inst>) {
-        let key = `${inst.func.id}`.to_string();
+        let key = format!("{}", inst.func.id);
         let mut g = match self.groups_by_key.get(&key) {
             Some(g) => *g,
             None => {
@@ -1348,8 +1344,8 @@ impl Plan {
                 let g = alloc_mut(Group {
                     external,
                     key: key.clone(),
-                    rsym: `${sym}.r`.to_string(),
-                    csym: `${sym}.c`.to_string(),
+                    rsym: format!("{}.r", sym),
+                    csym: format!("{}.c", sym),
                     sym,
                     rep: inst,
                     insts: Vec::new(),
@@ -1364,7 +1360,7 @@ impl Plan {
         // an instance of its own, crate::mir::mono.)
         if !inst.func.mono && (inst.args.len() > 0 || inst.self_ty.is_some()) {
             if crate::mir::mono::is_generic(self.mir, inst.func) {
-                self.error(`internal error: ${inst.func.name} was not instantiated`.to_string());
+                self.error(format!("internal error: {} was not instantiated", inst.func.name));
             }
         }
         g.insts.push(inst);
@@ -1379,7 +1375,7 @@ impl Plan {
             Some(d) => crate::symbols::def_id(d),
             None => {
                 let f = inst.func;
-                let mut b = `${crate::symbols::def_id_opt(f.owner)}/${f.name}(`.to_string();
+                let mut b = format!("{}/{}(", crate::symbols::def_id_opt(f.owner), f.name);
                 let mut i = 0;
                 while i <= f.nargs && i < f.locals.len() {
                     b.push_str(self.canon.ty(f.locals[i].ty).as_str());

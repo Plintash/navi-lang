@@ -46,7 +46,7 @@ impl Drop for NaviSlot {
 
 pub fn check(cond: bool, msg: String) {
     if !cond {
-        panic(msg);
+        panic!("{}", msg);
     }
 }
 
@@ -67,7 +67,7 @@ impl TempDir {
     pub fn new(prefix: &str) -> TempDir {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let name = `navi-it-${prefix}-${pid}-${seq}`.to_string();
+        let name = format!("navi-it-{}-{}-{}", prefix, pid, seq);
         let dir = std::env::temp_dir().join(name.as_str());
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -177,7 +177,7 @@ pub fn repo_root() -> PathBuf {
             }
         }
     }
-    panic("cannot find repository root containing lib/std and tests");
+    panic!("cannot find repository root containing lib/std and tests");
 }
 
 pub fn navi_bin() -> String {
@@ -191,7 +191,7 @@ pub fn navi_bin() -> String {
             return p;
         }
     }
-    panic("NAVI_BIN_EXE_navi (or NAVI) is not set");
+    panic!("NAVI_BIN_EXE_navi (or NAVI) is not set");
 }
 
 pub fn std_dir() -> String {
@@ -201,9 +201,9 @@ pub fn std_dir() -> String {
 pub fn to_file_url(p: &Path) -> String {
     let s = to_slash(p);
     if s.starts_with('/') {
-        `file://${s}`.to_string()
+        format!("file://{}", s)
     } else {
-        `file:///${s}`.to_string()
+        format!("file:///{}", s)
     }
 }
 
@@ -418,7 +418,7 @@ pub fn git(dir: &Path, args: &[&str]) -> CmdOutput {
     let out = run_cmd("git", full.as_slice(), None, &[], None);
     check(
         out.success(),
-        `git ${args:?} failed (${out.code}):\n${out.combined()}`.to_string(),
+        format!("git {:?} failed ({}):\n{}", args, out.code, out.combined()),
     );
     out
 }
@@ -554,20 +554,12 @@ pub fn match_diags(want: &[Diag], got: &[Diag]) -> Result<(), String> {
             }
         }
         if !found {
-            diff.push_str(
-                `unexpected: ${g.line}: ${g.kind} ${g.text}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            diff.push_str(format!("unexpected: {}: {} {}\n", g.line, g.kind, g.text).as_str());
         }
     }
     for (i, w) in want.iter().enumerate() {
         if !used[i] {
-            diff.push_str(
-                `missing: ${w.line}: ${w.kind} ${w.text}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            diff.push_str(format!("missing: {}: {} {}\n", w.line, w.kind, w.text).as_str());
         }
     }
     if diff.len() > 0 { Err(diff) } else { Ok(()) }

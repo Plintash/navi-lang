@@ -26,17 +26,17 @@ fn navi_new_run_and_no_manifest() {
         &[],
         None,
     );
-    check(r.success(), `navi new failed:\n${r.combined()}`.to_string());
+    check(r.success(), format!("navi new failed:\n{}", r.combined()));
     tmp.write(
         "one/src/main.navi",
-        "fn main() {\n    let a: Vec<String> = std::env::args().collect();\n    println(`args ${a[1..].join(\" \")}`);\n    std::process::exit(3);\n}\n",
+        "fn main() {\n    let a: Vec<String> = std::env::args().collect();\n    println!(\"args {}\", a[1..].join(\" \"));\n    std::process::exit(3);\n}\n",
     );
     let b = navi_in(&["build"], Some(tmp.join("one/src").as_path()), &[], None);
     check(
         b.success(),
-        `build below crate failed:\n${b.combined()}`.to_string(),
+        format!("build below crate failed:\n{}", b.combined()),
     );
-    let one_rel = `one/target/one${exe_ext()}`.to_string();
+    let one_rel = format!("one/target/one{}", exe_ext());
     check(
         tmp.join(one_rel.as_str()).exists(),
         "expected target/one".to_string(),
@@ -48,14 +48,14 @@ fn navi_new_run_and_no_manifest() {
         &[],
         None,
     );
-    assert_eq(run.code, 3);
-    assert_eq(run.stdout.trim(), "args x y");
+    assert_eq!(run.code, 3);
+    assert_eq!(run.stdout.trim(), "args x y");
 
     tmp.write("none/src/main.navi", "fn main() {}\n");
     let nm = navi_in(&["build"], Some(tmp.join("none").as_path()), &[], None);
     check(
         nm.combined().contains("could not find navi.toml"),
-        `expected missing navi.toml error:\n${nm.combined()}`.to_string(),
+        format!("expected missing navi.toml error:\n{}", nm.combined()),
     );
 }
 
@@ -86,7 +86,7 @@ fn workspace_members_and_tests() {
     let ws_toml = read_text(ws.join("navi.toml").as_path());
     check(
         ws_toml.contains("\"crates/util\","),
-        `workspace navi.toml did not add member:\n${ws_toml}`.to_string(),
+        format!("workspace navi.toml did not add member:\n{}", ws_toml),
     );
 
     let mut app_toml = read_text(ws.join("app/navi.toml").as_path());
@@ -94,7 +94,7 @@ fn workspace_members_and_tests() {
     tmp.write("ws/app/navi.toml", app_toml.as_str());
     tmp.write(
         "ws/app/src/main.navi",
-        "fn main() { println(`twice ${util::twice(21)}`); }\n#[test]\nfn unit() { assert_eq(util::twice(2), 4); }\n",
+        "fn main() { println!(\"twice {}\", util::twice(21)); }\n#[test]\nfn unit() { assert_eq!(util::twice(2), 4); }\n",
     );
     let cli_src = lines(&[
         "#[test]",
@@ -102,7 +102,7 @@ fn workspace_members_and_tests() {
         "    let out = std::task::block_on(async {",
         "        std::process::Command::new(std::env::var(\"NAVI_BIN_EXE_app\").unwrap()).output().await.unwrap()",
         "    });",
-        "    assert_eq(String::from_utf8(out.stdout).unwrap(), \"twice 42\\n\");",
+        "    assert_eq!(String::from_utf8(out.stdout).unwrap(), \"twice 42\\n\");",
         "}",
     ]);
     tmp.write("ws/app/tests/cli.navi", cli_src.as_str());
@@ -112,7 +112,7 @@ fn workspace_members_and_tests() {
     );
     tmp.write(
         "ws/crates/util/tests/api.navi",
-        "use util::twice;\n#[test]\nfn from_outside() { assert_eq(twice(5), 10); }\n",
+        "use util::twice;\n#[test]\nfn from_outside() { assert_eq!(twice(5), 10); }\n",
     );
     tmp.write("ws/crates/old/navi.toml", "[package]\nname = \"old\"\n");
     tmp.write("ws/crates/old/src/main.navi", "fn main() {}\n");
@@ -120,50 +120,47 @@ fn workspace_members_and_tests() {
     let wb = navi_in(&["build"], Some(ws.as_path()), &[], None);
     check(
         wb.success(),
-        `workspace build failed:\n${wb.combined()}`.to_string(),
+        format!("workspace build failed:\n{}", wb.combined()),
     );
     let wr = navi_in(&["run"], Some(ws.as_path()), &[], None);
     check(
         wr.success(),
-        `workspace run failed:\n${wr.combined()}`.to_string(),
+        format!("workspace run failed:\n{}", wr.combined()),
     );
-    assert_eq(wr.stdout.trim(), "twice 42");
+    assert_eq!(wr.stdout.trim(), "twice 42");
 
     let wt = navi_in(&["test"], Some(ws.as_path()), &[], None);
     check(
         wt.success(),
-        `workspace test failed:\n${wt.combined()}`.to_string(),
+        format!("workspace test failed:\n{}", wt.combined()),
     );
     let combined = wt.combined();
     let pass_cnt = combined
         .lines()
         .filter(|l| l.contains("1 passed, 0 failed"))
         .count();
-    assert_eq(pass_cnt, 3);
+    assert_eq!(pass_cnt, 3);
     let runs = running_lines(combined.as_str());
-    assert_eq(
-        runs,
-        Vec::from([
+    assert_eq!(runs, Vec::from([
             "Running unit tests app/src/main.navi".to_string(),
             "Running app/tests/cli.navi".to_string(),
             "Running unit tests crates/util/src/lib.navi".to_string(),
             "Running crates/util/tests/api.navi".to_string(),
-        ]),
-    );
+        ]));
 
     let nope = navi_in(&["build", "-p", "nope"], Some(ws.as_path()), &[], None);
     check(
         nope.combined().contains("no crate called nope"),
-        `expected -p nope error:\n${nope.combined()}`.to_string(),
+        format!("expected -p nope error:\n{}", nope.combined()),
     );
 
     let old_dir = ws.join("crates/old");
     let old_b = navi_in(&["build"], Some(old_dir.as_path()), &[], None);
     check(
         old_b.success(),
-        `excluded crate build failed:\n${old_b.combined()}`.to_string(),
+        format!("excluded crate build failed:\n{}", old_b.combined()),
     );
-    let old_rel = `crates/old/target/old${exe_ext()}`.to_string();
+    let old_rel = format!("crates/old/target/old{}", exe_ext());
     check(
         ws.join(old_rel.as_str()).exists(),
         "expected target/old for excluded crate".to_string(),
@@ -175,7 +172,7 @@ fn workspace_members_and_tests() {
     let stray = navi_in(&["build"], Some(stray_dir.as_path()), &[], None);
     check(
         stray.combined().contains("not one of its members"),
-        `expected stray member error:\n${stray.combined()}`.to_string(),
+        format!("expected stray member error:\n{}", stray.combined()),
     );
 }
 
@@ -190,13 +187,13 @@ fn package_targets_kit_user() {
     let kb = navi_in(&["build"], Some(kit.as_path()), &[], None);
     check(
         kb.success(),
-        `kit build failed:\n${kb.combined()}`.to_string(),
+        format!("kit build failed:\n{}", kb.combined()),
     );
     for b in ["kit", "hello", "tool"].iter() {
-        let rel = `target/${*b}${exe_ext()}`.to_string();
+        let rel = format!("target/{}{}", *b, exe_ext());
         check(
             kit.join(rel.as_str()).exists(),
-            `missing target/${*b}`.to_string(),
+            format!("missing target/{}", *b),
         );
     }
     let kr_none = navi_in(&["run"], Some(kit.as_path()), &[], None);
@@ -204,74 +201,50 @@ fn package_targets_kit_user() {
         kr_none
             .combined()
             .contains("has 3 programs (kit, hello, tool): choose one with --bin"),
-        `unexpected run output:\n${kr_none.combined()}`.to_string(),
+        format!("unexpected run output:\n{}", kr_none.combined()),
     );
-    assert_eq(
-        navi_in(&["run", "--bin", "hello"], Some(kit.as_path()), &[], None)
+    assert_eq!(navi_in(&["run", "--bin", "hello"], Some(kit.as_path()), &[], None)
             .stdout
-            .trim(),
-        "hello 2",
-    );
-    assert_eq(
-        navi_in(&["run", "--bin", "tool"], Some(kit.as_path()), &[], None)
+            .trim(), "hello 2");
+    assert_eq!(navi_in(&["run", "--bin", "tool"], Some(kit.as_path()), &[], None)
             .stdout
-            .trim(),
-        "tool opts",
-    );
-    assert_eq(
-        navi_in(&["run", "--bin", "kit"], Some(kit.as_path()), &[], None)
+            .trim(), "tool opts");
+    assert_eq!(navi_in(&["run", "--bin", "kit"], Some(kit.as_path()), &[], None)
             .stdout
-            .trim(),
-        "kit 42 2",
-    );
+            .trim(), "kit 42 2");
     let knope = navi_in(&["build", "--bin", "nope"], Some(kit.as_path()), &[], None);
     check(
         knope
             .combined()
             .contains("no program called nope (kit, hello, tool)"),
-        `unexpected --bin nope output:\n${knope.combined()}`.to_string(),
+        format!("unexpected --bin nope output:\n{}", knope.combined()),
     );
 
     let kt = navi_in(&["test"], Some(kit.as_path()), &[], None);
-    check(
-        kt.success(),
-        `kit test failed:\n${kt.combined()}`.to_string(),
-    );
+    check(kt.success(), format!("kit test failed:\n{}", kt.combined()));
     let ktc = kt.combined();
-    assert_eq(
-        running_lines(ktc.as_str()),
-        Vec::from([
+    assert_eq!(running_lines(ktc.as_str()), Vec::from([
             "Running unit tests src/lib.navi".to_string(),
             "Running unit tests src/main.navi".to_string(),
             "Running unit tests src/bin/hello.navi".to_string(),
             "Running unit tests src/bin/tool/main.navi".to_string(),
             "Running tests/cli.navi".to_string(),
             "Running Doc-tests kit".to_string(),
-        ]),
-    );
-    assert_eq(
-        ktc.lines()
+        ]));
+    assert_eq!(ktc.lines()
             .filter(|l| l.contains("1 passed, 0 failed"))
-            .count(),
-        4,
-    );
+            .count(), 4);
 
     let kth = navi_in(&["test", "--bin", "hello"], Some(kit.as_path()), &[], None);
     check(
         kth.success(),
-        `kit test --bin hello failed:\n${kth.combined()}`.to_string(),
+        format!("kit test --bin hello failed:\n{}", kth.combined()),
     );
-    assert_eq(
-        running_lines(kth.combined().as_str()),
-        Vec::from(["Running unit tests src/bin/hello.navi".to_string()]),
-    );
+    assert_eq!(running_lines(kth.combined().as_str()), Vec::from(["Running unit tests src/bin/hello.navi".to_string()]));
 
     let ur = navi_in(&["run"], Some(user.as_path()), &[], None);
-    check(
-        ur.success(),
-        `user run failed:\n${ur.combined()}`.to_string(),
-    );
-    assert_eq(ur.stdout.trim(), "8");
+    check(ur.success(), format!("user run failed:\n{}", ur.combined()));
+    assert_eq!(ur.stdout.trim(), "8");
     let user_lock = user.join("navi.lock");
     if user_lock.exists() {
         check(
@@ -290,37 +263,37 @@ fn package_targets_kit_user() {
         !k2b.success()
             && k2b.combined().contains("cannot find")
             && k2b.combined().contains("check"),
-        `expected dev-dependency error:\n${k2b.combined()}`.to_string(),
+        format!("expected dev-dependency error:\n{}", k2b.combined()),
     );
 
     let kf = navi_in(&["fmt", "--check", "."], Some(kit.as_path()), &[], None);
     check(
         kf.success(),
-        `kit fmt --check failed:\n${kf.combined()}`.to_string(),
+        format!("kit fmt --check failed:\n{}", kf.combined()),
     );
 
     let j1_dir = tmp.mkdir("kit-j1");
     let b_j1 = navi_in(&["build", "-a", "-j", "1"], Some(kit.as_path()), &[], None);
     check(
         b_j1.success(),
-        `kit build -a -j 1 failed:\n${b_j1.combined()}`.to_string(),
+        format!("kit build -a -j 1 failed:\n{}", b_j1.combined()),
     );
     for b in ["kit", "hello", "tool"].iter() {
-        let fname = `${*b}${exe_ext()}`.to_string();
-        let src_rel = `target/${fname}`.to_string();
+        let fname = format!("{}{}", *b, exe_ext());
+        let src_rel = format!("target/{}", fname);
         fs::copy(kit.join(src_rel.as_str()), j1_dir.join(fname.as_str())).unwrap();
     }
     let b_par = navi_in(&["build", "-a"], Some(kit.as_path()), &[], None);
     check(
         b_par.success(),
-        `kit build -a failed:\n${b_par.combined()}`.to_string(),
+        format!("kit build -a failed:\n{}", b_par.combined()),
     );
     for b in ["kit", "hello", "tool"].iter() {
-        let fname = `${*b}${exe_ext()}`.to_string();
-        let src_rel = `target/${fname}`.to_string();
+        let fname = format!("{}{}", *b, exe_ext());
+        let src_rel = format!("target/{}", fname);
         let a = fs::read(j1_dir.join(fname.as_str())).unwrap();
         let c = fs::read(kit.join(src_rel.as_str())).unwrap();
-        check(a == c, `${*b} differs when built in parallel`.to_string());
+        check(a == c, format!("{} differs when built in parallel", *b));
     }
 
     let kit3 = tmp.join("kit3");
@@ -343,13 +316,10 @@ fn package_targets_kit_user() {
             }
         }
     }
-    assert_eq(
-        files,
-        Vec::from([
+    assert_eq!(files, Vec::from([
             "src/bin/hello.navi".to_string(),
             "src/bin/tool/main.navi".to_string(),
-        ]),
-    );
+        ]));
 }
 
 #[test]
@@ -361,10 +331,10 @@ fn workspace_default_members_and_inherit() {
     let b = navi_in(&["build"], Some(ws.as_path()), &[], None);
     check(
         b.success(),
-        `wsinherit build failed:\n${b.combined()}`.to_string(),
+        format!("wsinherit build failed:\n{}", b.combined()),
     );
-    let app_rel = `target/app${exe_ext()}`.to_string();
-    let extra_rel = `target/extra${exe_ext()}`.to_string();
+    let app_rel = format!("target/app{}", exe_ext());
+    let extra_rel = format!("target/extra{}", exe_ext());
     check(
         ws.join(app_rel.as_str()).exists(),
         "no target/app".to_string(),
@@ -375,9 +345,9 @@ fn workspace_default_members_and_inherit() {
     );
 
     let r1 = navi_in(&["run"], Some(ws.as_path()), &[], None);
-    assert_eq(r1.stdout.trim(), "app 2.1.0 Navi, Contributors");
+    assert_eq!(r1.stdout.trim(), "app 2.1.0 Navi, Contributors");
     let r2 = navi_in(&["run", "-p", "extra"], Some(ws.as_path()), &[], None);
-    assert_eq(r2.stdout.trim(), "extra 0.1.0");
+    assert_eq!(r2.stdout.trim(), "extra 0.1.0");
 
     let mut toml = read_text(ws.join("app/navi.toml").as_path());
     toml.push_str("description.workspace = true\n");
@@ -387,7 +357,7 @@ fn workspace_default_members_and_inherit() {
     check(
         out.contains("description.workspace = true, but")
             && out.contains("has no description in [workspace.package]"),
-        `unexpected error:\n${out}`.to_string(),
+        format!("unexpected error:\n{}", out),
     );
 }
 
@@ -397,26 +367,17 @@ fn include_str_cache_invalidation() {
     let tmp = TempDir::new("pj-incl");
     let incl = tmp.copy_dir(root.join("tests/packages/incl").as_path(), "incl");
 
-    assert_eq(
-        navi_in(&["run"], Some(incl.as_path()), &[], None)
+    assert_eq!(navi_in(&["run"], Some(incl.as_path()), &[], None)
             .stdout
-            .trim(),
-        "v1 hello hello/1",
-    );
+            .trim(), "v1 hello hello/1");
     fs::write(incl.join("src/banner.txt"), "v2\n").unwrap();
-    assert_eq(
-        navi_in(&["run"], Some(incl.as_path()), &[], None)
+    assert_eq!(navi_in(&["run"], Some(incl.as_path()), &[], None)
             .stdout
-            .trim(),
-        "v2 hello hello/1",
-    );
+            .trim(), "v2 hello hello/1");
     fs::write(incl.join("src/msg.txt"), "bye\n").unwrap();
-    assert_eq(
-        navi_in(&["run"], Some(incl.as_path()), &[], None)
+    assert_eq!(navi_in(&["run"], Some(incl.as_path()), &[], None)
             .stdout
-            .trim(),
-        "v2 bye bye/1",
-    );
+            .trim(), "v2 bye bye/1");
 }
 
 #[test]
@@ -429,63 +390,51 @@ fn build_script_gen() {
     let r1 = navi_in(&["run"], Some(gen.as_path()), &[], None);
     check(
         r1.success(),
-        `gen run 1 failed:\n${r1.combined()}`.to_string(),
+        format!("gen run 1 failed:\n{}", r1.combined()),
     );
-    assert_eq(
-        last_non_empty_line(r1.stdout.as_str()),
-        "7 0 gen 0.3.0 true",
-    );
+    assert_eq!(last_non_empty_line(r1.stdout.as_str()), "7 0 gen 0.3.0 true");
     check(
         r1.combined()
             .contains("warning: gen (build.navi): generated N = 7"),
-        `missing build script warning:\n${r1.combined()}`.to_string(),
+        format!("missing build script warning:\n{}", r1.combined()),
     );
 
     fs::write(gen.join("notes.txt"), "note\n").unwrap();
     let r2 = navi_in(&["run"], Some(gen.as_path()), &[], None);
     check(
         r2.success(),
-        `gen run 2 failed:\n${r2.combined()}`.to_string(),
+        format!("gen run 2 failed:\n{}", r2.combined()),
     );
-    assert_eq(r2.combined().trim(), "7 0 gen 0.3.0 true");
+    assert_eq!(r2.combined().trim(), "7 0 gen 0.3.0 true");
 
     fs::write(gen.join("input.txt"), "9\n").unwrap();
     let r3 = navi_in(&["run"], Some(gen.as_path()), &[], None);
     check(
         r3.success(),
-        `gen run 3 failed:\n${r3.combined()}`.to_string(),
+        format!("gen run 3 failed:\n{}", r3.combined()),
     );
     check(
         r3.combined().contains("generated N = 9"),
-        `missing rerun warning:\n${r3.combined()}`.to_string(),
+        format!("missing rerun warning:\n{}", r3.combined()),
     );
-    assert_eq(
-        last_non_empty_line(r3.stdout.as_str()),
-        "9 0 gen 0.3.0 true",
-    );
+    assert_eq!(last_non_empty_line(r3.stdout.as_str()), "9 0 gen 0.3.0 true");
 
     let r4 = navi_in(&["run"], Some(gen.as_path()), &[("GEN_EXTRA", "5")], None);
     check(
         r4.success(),
-        `gen run 4 failed:\n${r4.combined()}`.to_string(),
+        format!("gen run 4 failed:\n{}", r4.combined()),
     );
-    assert_eq(
-        last_non_empty_line(r4.stdout.as_str()),
-        "9 5 gen 0.3.0 true",
-    );
+    assert_eq!(last_non_empty_line(r4.stdout.as_str()), "9 5 gen 0.3.0 true");
 
     let r5 = navi_in(&["run"], Some(gen.as_path()), &[("GEN_FAIL", "1")], None);
     let c5 = r5.combined();
     check(
         !r5.success() && c5.contains("build.navi failed") && c5.contains("asked to fail"),
-        `expected build script failure:\n${c5}`.to_string(),
+        format!("expected build script failure:\n{}", c5),
     );
 
     let rt = navi_in(&["test"], Some(gen.as_path()), &[], None);
-    check(
-        rt.success(),
-        `gen test failed:\n${rt.combined()}`.to_string(),
-    );
+    check(rt.success(), format!("gen test failed:\n{}", rt.combined()));
 
     let ew_gen = tmp.copy_dir(root.join("tests/packages/gen").as_path(), "elsewhere/gen");
     let _ew_help = tmp.copy_dir(
@@ -495,12 +444,9 @@ fn build_script_gen() {
     let r6 = navi_in(&["run"], Some(ew_gen.as_path()), &[], None);
     check(
         r6.success(),
-        `elsewhere gen run failed:\n${r6.combined()}`.to_string(),
+        format!("elsewhere gen run failed:\n{}", r6.combined()),
     );
-    assert_eq(
-        last_non_empty_line(r6.stdout.as_str()),
-        "7 0 gen 0.3.0 true",
-    );
+    assert_eq!(last_non_empty_line(r6.stdout.as_str()), "7 0 gen 0.3.0 true");
 }
 
 #[test]
@@ -509,12 +455,9 @@ fn path_attr_outside_src() {
     let tmp = TempDir::new("pj-pathmod");
     let pm = tmp.copy_dir(root.join("tests/packages/pathmod").as_path(), "pathmod");
 
-    assert_eq(
-        navi_in(&["run"], Some(pm.as_path()), &[], None)
+    assert_eq!(navi_in(&["run"], Some(pm.as_path()), &[], None)
             .stdout
-            .trim(),
-        "hello world",
-    );
+            .trim(), "hello world");
     fs::write(
         pm.join("shared/greet.navi"),
         "pub mod inner;\n\npub fn hello() -> &'static str {\n    \"hi\"\n}\n",
@@ -525,12 +468,9 @@ fn path_attr_outside_src() {
         "pub fn who() -> &'static str {\n    \"there\"\n}\n",
     )
     .unwrap();
-    assert_eq(
-        navi_in(&["run"], Some(pm.as_path()), &[], None)
+    assert_eq!(navi_in(&["run"], Some(pm.as_path()), &[], None)
             .stdout
-            .trim(),
-        "hi there",
-    );
+            .trim(), "hi there");
 }
 
 #[test]
@@ -538,7 +478,7 @@ fn static_data_readonly_and_smallfn() {
     let root = repo_root();
     let tmp_sd = TempDir::new("pj-staticdata");
     let sd_src = read_text(root.join("tests/test/static_data.navi").as_path());
-    let unique = `${sd_src}\n// ${tmp_sd.str()}\n`.to_string();
+    let unique = format!("{}\n// {}\n", sd_src, tmp_sd.str());
     let sd_path = tmp_sd.write("static_data.navi", unique.as_str());
     let sd_s = to_slash(sd_path.as_path());
     let res = navi_in(
@@ -549,7 +489,7 @@ fn static_data_readonly_and_smallfn() {
     );
     check(
         res.success(),
-        `staticdata= failed:\n${res.combined()}`.to_string(),
+        format!("staticdata= failed:\n{}", res.combined()),
     );
     let comb = res.combined();
     let cases = [
@@ -561,7 +501,7 @@ fn static_data_readonly_and_smallfn() {
         ("COUNTER", false),
     ];
     for (name, readonly) in cases.iter() {
-        let prefix = `staticdata ${*name}: data`.to_string();
+        let prefix = format!("staticdata {}: data", *name);
         let line = comb
             .lines()
             .find(|l| l.starts_with(prefix.as_str()) && !l.ends_with("objects"))
@@ -570,12 +510,12 @@ fn static_data_readonly_and_smallfn() {
         if *readonly {
             check(
                 line.ends_with("read-only"),
-                `expected read-only for ${*name}, got: ${line}`.to_string(),
+                format!("expected read-only for {}, got: {}", *name, line),
             );
         } else {
             check(
                 line.len() == 0,
-                `expected no data line (written) for ${*name}, got: ${line}`.to_string(),
+                format!("expected no data line (written) for {}, got: {}", *name, line),
             );
         }
     }
@@ -585,9 +525,9 @@ fn static_data_readonly_and_smallfn() {
     let run = navi_in(&["run"], Some(sf.as_path()), &[], None);
     check(
         run.success(),
-        `smallfn run failed:\n${run.combined()}`.to_string(),
+        format!("smallfn run failed:\n{}", run.combined()),
     );
-    assert_eq(run.stdout.trim(), "abc 6 42");
+    assert_eq!(run.stdout.trim(), "abc 6 42");
 
     let cache = to_slash(tmp.join("smallfn-cache").as_path());
     let b = navi_in(
@@ -598,7 +538,7 @@ fn static_data_readonly_and_smallfn() {
     );
     check(
         b.success(),
-        `smallfn staticdata build failed:\n${b.combined()}`.to_string(),
+        format!("smallfn staticdata build failed:\n{}", b.combined()),
     );
     let out = b.combined();
     for want in [
@@ -610,7 +550,7 @@ fn static_data_readonly_and_smallfn() {
     {
         check(
             out.lines().any(|l| l.starts_with(*want)),
-            `missing '${*want}' in:\n${out}`.to_string(),
+            format!("missing '{}' in:\n{}", *want, out),
         );
     }
 }
@@ -627,12 +567,12 @@ fn target_subdir_output() {
     let b0 = navi_in(&["build"], Some(app.as_path()), &[], None);
     check(
         b0.success(),
-        `default build failed:\n${b0.combined()}`.to_string(),
+        format!("default build failed:\n{}", b0.combined()),
     );
-    let default_out = `target/app${exe_ext()}`.to_string();
+    let default_out = format!("target/app{}", exe_ext());
     check(
         app.join(default_out.as_str()).exists(),
-        `expected ${default_out}`.to_string(),
+        format!("expected {}", default_out),
     );
 
     // Explicit --target puts output in target/<target>/app(.exe).
@@ -644,7 +584,7 @@ fn target_subdir_output() {
     );
     check(
         b1.success(),
-        `linux-x64 build failed:\n${b1.combined()}`.to_string(),
+        format!("linux-x64 build failed:\n{}", b1.combined()),
     );
     check(
         app.join("target/linux-x64/app").exists(),
@@ -659,7 +599,7 @@ fn target_subdir_output() {
     );
     check(
         b2.success(),
-        `windows-x64 build failed:\n${b2.combined()}`.to_string(),
+        format!("windows-x64 build failed:\n{}", b2.combined()),
     );
     check(
         app.join("target/windows-x64/app.exe").exists(),
@@ -726,7 +666,7 @@ fn macro_rules_cross_crate() {
             "define_const!(OFFSET = 2);",
             "",
             "fn main() {",
-            "    println(`${make_val!(OFFSET)} ${reexported_val!(7)} ${kit::from_kit_macro()} ${kit::m::check_internal()}`);",
+            "    println!(\"{} {} {} {}\", make_val!(OFFSET), reexported_val!(7), kit::from_kit_macro(), kit::m::check_internal());",
             "}",
         ])
         .as_str(),
@@ -735,11 +675,8 @@ fn macro_rules_cross_crate() {
     let app_dir = tmp.join("app");
     // Cold cache: compiles kit to .navih + .lib, then app.
     let r1 = navi_in(&["run"], Some(app_dir.as_path()), &env, None);
-    check(
-        r1.success(),
-        `cold run failed:\n${r1.combined()}`.to_string(),
-    );
-    assert_eq(r1.stdout.trim(), "42 47 99 3");
+    check(r1.success(), format!("cold run failed:\n{}", r1.combined()));
+    assert_eq!(r1.stdout.trim(), "42 47 99 3");
 
     // Warm cache: touch app so app recompiles while loading kit from .navih!
     tmp.write(
@@ -751,17 +688,14 @@ fn macro_rules_cross_crate() {
             "define_const!(OFFSET = 3);",
             "",
             "fn main() {",
-            "    println(`${make_val!(OFFSET)} ${reexported_val!(8)} ${kit::from_kit_macro()} ${kit::m::check_internal()}`);",
+            "    println!(\"{} {} {} {}\", make_val!(OFFSET), reexported_val!(8), kit::from_kit_macro(), kit::m::check_internal());",
             "}",
         ])
         .as_str(),
     );
     let r2 = navi_in(&["run"], Some(app_dir.as_path()), &env, None);
-    check(
-        r2.success(),
-        `warm run failed:\n${r2.combined()}`.to_string(),
-    );
-    assert_eq(r2.stdout.trim(), "43 48 99 3");
+    check(r2.success(), format!("warm run failed:\n{}", r2.combined()));
+    assert_eq!(r2.stdout.trim(), "43 48 99 3");
 
     // Visibility check across crates: pub(crate) and private macros must be
     // rejected.
@@ -778,11 +712,11 @@ fn macro_rules_cross_crate() {
     let r3 = navi_in(&["build"], Some(app_dir.as_path()), &env, None);
     check(
         !r3.success(),
-        `expected cross-crate visibility failure:\n${r3.combined()}`.to_string(),
+        format!("expected cross-crate visibility failure:\n{}", r3.combined()),
     );
     check(
         r3.combined().contains("crate_only is private")
             && r3.combined().contains("priv_only is private"),
-        `unexpected visibility error:\n${r3.combined()}`.to_string(),
+        format!("unexpected visibility error:\n{}", r3.combined()),
     );
 }

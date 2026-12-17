@@ -513,24 +513,22 @@ impl<'a> Checker<'a> {
         let name = self.describe(place);
         let bkind = if b.is_mut { "mutable" } else { "immutable" };
         let mut notes: Vec<(Pos, String)> = Vec::new();
-        notes.push((b.pos, `${bkind} borrow occurs here`.to_string()));
+        notes.push((b.pos, format!("{} borrow occurs here", bkind)));
         let later = self.later_use(bi, p);
         let msg = match k {
             BORROW_MUT => {
                 if b.is_mut {
-                    `cannot borrow ${name} as mutable more than once at a time`.to_string()
+                    format!("cannot borrow {} as mutable more than once at a time", name)
                 } else {
-                    `cannot borrow ${name} as mutable because it is also borrowed as immutable`
-                        .to_string()
+                    format!("cannot borrow {} as mutable because it is also borrowed as immutable", name)
                 }
             }
             BORROW_SHARED => {
-                `cannot borrow ${name} as immutable because it is also borrowed as mutable`
-                    .to_string()
+                format!("cannot borrow {} as immutable because it is also borrowed as mutable", name)
             }
-            READ => `cannot use ${name} because it was mutably borrowed`.to_string(),
-            MOVE => `cannot move out of ${name} because it is borrowed`.to_string(),
-            WRITE => `cannot assign to ${name} because it is borrowed`.to_string(),
+            READ => format!("cannot use {} because it was mutably borrowed", name),
+            MOVE => format!("cannot move out of {} because it is borrowed", name),
+            WRITE => format!("cannot assign to {} because it is borrowed", name),
             _ => {
                 // A local ending while borrowed: by the function returning,
                 // with its borrow in the result, or in a scope.
@@ -543,7 +541,7 @@ impl<'a> Checker<'a> {
                         b.pos,
                         "borrowed value does not live long enough".to_string(),
                     ));
-                    notes.push((pos, `${name} dropped here while still borrowed`.to_string()));
+                    notes.push((pos, format!("{} dropped here while still borrowed", name)));
                     if let Some(lp) = later {
                         notes.push((lp, "borrow later used here".to_string()));
                     }
@@ -551,7 +549,7 @@ impl<'a> Checker<'a> {
                     self.errs.errorf_notes(
                         self.f.file,
                         b.pos,
-                        `${n} does not live long enough`.to_string(),
+                        format!("{} does not live long enough", n),
                         notes,
                     );
                     return;
@@ -559,7 +557,7 @@ impl<'a> Checker<'a> {
             }
         };
         if let Some(lp) = later {
-            notes.push((lp, `${bkind} borrow later used here`.to_string()));
+            notes.push((lp, format!("{} borrow later used here", bkind)));
         }
         self.errs.errorf_notes(self.f.file, pos, msg, notes);
     }
@@ -577,9 +575,9 @@ impl<'a> Checker<'a> {
             let msg = if b.place.proj.len() == 0 && temp {
                 "cannot return reference to temporary value".to_string()
             } else if b.place.proj.len() == 0 {
-                `cannot return reference to local variable ${n}`.to_string()
+                format!("cannot return reference to local variable {}", n)
             } else {
-                `cannot return value referencing local variable ${n}`.to_string()
+                format!("cannot return value referencing local variable {}", n)
             };
             self.errs.errorf(self.f.file, b.pos, msg);
             return;
@@ -592,13 +590,13 @@ impl<'a> Checker<'a> {
         if self.r.holds(b.region, self.r.npoints) {
             notes.push((
                 b.pos,
-                `argument requires that ${n} is borrowed for 'static`.to_string(),
+                format!("argument requires that {} is borrowed for 'static", n),
             ));
         }
         self.errs.errorf_notes(
             self.f.file,
             b.pos,
-            `${n} does not live long enough`.to_string(),
+            format!("{} does not live long enough", n),
             notes,
         );
     }
@@ -763,7 +761,7 @@ impl<'a> Checker<'a> {
         for pr in p.proj.iter() {
             match pr.kind {
                 P_DEREF => {
-                    s = `*${s}`.to_string();
+                    s = format!("*{}", s);
                     variant = -1;
                 }
                 P_FIELD => {
@@ -778,24 +776,24 @@ impl<'a> Checker<'a> {
                                 if pr.field < fs.len() {
                                     fs[pr.field].name.clone()
                                 } else {
-                                    `${pr.field}`.to_string()
+                                    format!("{}", pr.field)
                                 }
                             }
-                            None => `${pr.field}`.to_string(),
+                            None => format!("{}", pr.field),
                         },
-                        _ => `${pr.field}`.to_string(),
+                        _ => format!("{}", pr.field),
                     };
                     if s.starts_with("*") {
-                        s = `(${s})`.to_string();
+                        s = format!("({})", s);
                     }
-                    s = `${s}.${fname}`.to_string();
+                    s = format!("{}.{}", s, fname);
                     variant = -1;
                 }
                 P_DOWNCAST => {
                     variant = pr.variant as i64;
                 }
                 _ => {
-                    s = `${s}[..]`.to_string();
+                    s = format!("{}[..]", s);
                     variant = -1;
                 }
             }

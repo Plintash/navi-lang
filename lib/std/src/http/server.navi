@@ -140,7 +140,7 @@ impl crate::fmt::Debug for Protocols {
         if self.unencrypted_http2() {
             v.push("UnencryptedHTTP2");
         }
-        f.write_fmt(`{${v.join(", ")}}`)
+        f.write_fmt(crate::format_args!("{{{}}}", v.join(", ")))
     }
 }
 
@@ -361,7 +361,7 @@ impl Server {
                     } else {
                         delay * 2
                     };
-                    crate::io::eprintln(`http: accept error: ${e}; retrying in ${delay:?}`);
+                    crate::io::eprintln!("http: accept error: {}; retrying in {:?}", e, delay);
                     crate::time::sleep(delay).await;
                 }
             }
@@ -704,7 +704,7 @@ fn parse_request_line(line: &str) -> Result<(Method, String, Version), StatusCod
 // Answers a request that could not be read, and the connection closes.
 async fn reply_error(w: &mut NetStream, code: StatusCode, msg: &str) {
     let reason = code.canonical_reason().unwrap_or("");
-    let s = `HTTP/1.1 ${code.as_u16()} ${reason}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ${msg.len() + 1}\r\n\r\n${msg}\n`.to_string();
+    let s = crate::format!("HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}\n", code.as_u16(), reason, msg.len() + 1, msg);
     let _ = w.write_all(s.as_bytes()).await;
     let _ = w.flush().await;
 }
@@ -719,12 +719,11 @@ async fn write_response(
     let code = resp.status.as_u16();
     let mut h = String::with_capacity(256);
     h.push_str(
-        `HTTP/1.1 ${code} ${resp.status.canonical_reason().unwrap_or("")}\r\n`
-            .to_string()
+        crate::format!("HTTP/1.1 {} {}\r\n", code, resp.status.canonical_reason().unwrap_or(""))
             .as_str(),
     );
     if !resp.headers.contains_key("date") {
-        h.push_str(`Date: ${wire::now_date()}\r\n`.to_string().as_str());
+        h.push_str(crate::format!("Date: {}\r\n", wire::now_date()).as_str());
     }
     let no_body = code == 204 || code == 304 || (code >= 100 && code < 200);
     let mut chunked = false;
@@ -733,7 +732,7 @@ async fn write_response(
         && !resp.headers.contains_key("transfer-encoding")
     {
         match resp.body.len() {
-            Some(n) => h.push_str(`Content-Length: ${n}\r\n`.to_string().as_str()),
+            Some(n) => h.push_str(crate::format!("Content-Length: {}\r\n", n).as_str()),
             None => {
                 if version == Version::HTTP_11 {
                     if !is_head {

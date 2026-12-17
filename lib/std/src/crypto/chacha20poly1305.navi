@@ -41,7 +41,7 @@
 //!         },
 //!     )
 //!     .unwrap();
-//! assert_eq(pt, b"attack at dawn");
+//! assert_eq!(pt, b"attack at dawn");
 //! ```
 
 use super::{le32, le64};
@@ -81,7 +81,7 @@ fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 /// let nonce = hex::decode("000000090000004a00000000").unwrap();
 /// let mut out = [0u8; 64];
 /// chacha20_block(key.as_slice(), 1, nonce.as_slice(), &mut out);
-/// assert_eq(hex::encode(&out[..16]), "10f1e7e4d13b5915500fdd1fa32071c4");
+/// assert_eq!(hex::encode(&out[..16]), "10f1e7e4d13b5915500fdd1fa32071c4");
 /// ```
 pub fn chacha20_block(key: &[u8], counter: u32, nonce: &[u8], out: &mut [u8]) {
     let mut init: [u32; 16] = [0; 16];
@@ -227,7 +227,7 @@ fn xor_wide(_key: &[u8], _counter: u32, _nonce: &[u8], _buf: &mut [u8]) -> bool 
 /// buf.copy_from_slice(b"hello");
 /// chacha20_xor(&key, 1, &nonce, &mut buf);
 /// chacha20_xor(&key, 1, &nonce, &mut buf);
-/// assert_eq(&buf[..], b"hello");
+/// assert_eq!(&buf[..], b"hello");
 /// ```
 pub fn chacha20_xor(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) {
     if xor_wide(key, counter, nonce, &mut *buf) {
@@ -265,7 +265,7 @@ pub fn chacha20_xor(key: &[u8], counter: u32, nonce: &[u8], buf: &mut [u8]) {
 /// let key =
 ///     hex::decode("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b").unwrap();
 /// let tag = poly1305(key.as_slice(), b"Cryptographic Forum Research Group");
-/// assert_eq(hex::encode(tag), "a8061dc1305136c6c22b8baf0c0127a9");
+/// assert_eq!(hex::encode(tag), "a8061dc1305136c6c22b8baf0c0127a9");
 /// ```
 pub fn poly1305(key: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut p = Poly1305::new(key);
@@ -442,7 +442,7 @@ fn poly1305_blocks(h: *mut u64, r: *const u64, m: *const u8, n: usize, hibit: u6
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn poly_asm(h: &mut [u64; 3], r: &[u64; 2], m: &[u8], at: usize, n: usize, hibit: u64) -> bool {
-    assert(at + 16 * n <= m.len());
+    crate::assert!(at + 16 * n <= m.len());
     unsafe { poly1305_blocks(h.as_mut_ptr(), r.as_ptr(), m.as_ptr().add(at), n, hibit) };
     true
 }
@@ -479,8 +479,8 @@ fn sub64(a: u64, b: u64, borrow: u64) -> (u64, u64) {
 ///
 /// let cipher = ChaCha20Poly1305::new_from_slice(&[0u8; 32]).unwrap();
 /// let ct = cipher.encrypt(&[1u8; 12], b"msg").unwrap();
-/// assert_eq(cipher.decrypt(&[1u8; 12], ct.as_slice()).unwrap(), b"msg");
-/// assert(cipher.decrypt(&[2u8; 12], ct.as_slice()).is_err()); // another nonce
+/// assert_eq!(cipher.decrypt(&[1u8; 12], ct.as_slice()).unwrap(), b"msg");
+/// assert!(cipher.decrypt(&[2u8; 12], ct.as_slice()).is_err()); // another nonce
 /// ```
 #[derive(Clone)]
 pub struct ChaCha20Poly1305 {

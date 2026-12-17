@@ -19,7 +19,7 @@ struct TypeAttr {
     prefix: Option<String>,
 }
 
-pub fn debug_str<T: std::fmt::Debug>(x: &T) -> String { `${x:?}`.to_string() }
+pub fn debug_str<T: std::fmt::Debug>(x: &T) -> String { format!("{:?}", x) }
 
 /// #[derive(Describe)]: "Name key=value ..." with the fields' Debug.
 #[derive_macro(Describe, attrs = [describe])]
@@ -35,15 +35,15 @@ pub fn describe(t: &TypeInfo) -> Result<Code, Error> {
                 Some(r) => r,
                 None => b.field().ident().to_string(),
             };
-            parts.push(quote`s.push_str(" "); s.push_str(${key}); s.push_str(\`=\${::macros::debug_str(&${b})}\`.to_string().as_str());`.at(b));
+            parts.push(quote! { s.push_str(" "); s.push_str(#key); s.push_str(format!("={}", ::macros::debug_str(&#b)).as_str()); }.at(b));
         }
-        let name = `${prefix}${v.name()}`.to_string();
-        Ok(quote`let mut s = String::from(${name}); ${parts} s`)
+        let name = format!("{}{}", prefix, v.name());
+        Ok(quote! { let mut s = String::from(#name); #parts s })
     })?;
-    let item = quote`fn describe(&self) -> String {
-        ${body}
-    }`;
-    Ok(t.impl_for_with("::macros::Describe", quote`::std::fmt::Debug`, item))
+    let item = quote! { fn describe(&self) -> String {
+        #body
+    } };
+    Ok(t.impl_for_with("::macros::Describe", quote! { ::std::fmt::Debug }, item))
 }
 
 /// #[derive(Count)]: fn count() -> usize, the number of fields (structs
@@ -52,7 +52,7 @@ pub fn describe(t: &TypeInfo) -> Result<Code, Error> {
 pub fn count(t: &TypeInfo) -> Result<Code, Error> {
     if t.is_enum() { return Err(Error::at(t, "Count is for structs")); }
     let n = t.fields().len();
-    Ok(t.impl_for("::macros::Count", quote`fn count() -> usize { ${n} }`))
+    Ok(t.impl_for("::macros::Count", quote! { fn count() -> usize { #n } }))
 }
 
 pub trait Count {
@@ -69,7 +69,7 @@ pub mod prelude {
 // (tests/derive/bad).
 #[derive_macro(Unrooted)]
 pub fn unrooted(t: &TypeInfo) -> Result<Code, Error> {
-    Ok(t.impl_for("::macros::Count", quote`fn count() -> usize { std::mem::size_of::<u8>() }`))
+    Ok(t.impl_for("::macros::Count", quote! { fn count() -> usize { std::mem::size_of::<u8>() } }))
 }
 
 // --- Attribute macros (docs/macros.md) ---------------------------------------
@@ -89,15 +89,15 @@ pub fn also_named(a: &Attr, it: &Item) -> Result<Code, Error> {
     let mut args: Vec<Code> = Vec::new();
     for p in f.params().iter() {
         let t = p.ty();
-        params.push(quote`${p}: ${t},`);
-        args.push(quote`${p},`);
+        params.push(quote! { #p: #t, });
+        args.push(quote! { #p, });
     }
     let ret = match f.ret() {
-        Some(t) => quote`-> ${t}`,
+        Some(t) => quote! { -> #t },
         None => Code::new(),
     };
     let path = f.path();
-    Ok(quote`pub fn ${alias}(${params}) ${ret} { ${path}(${args}) }`)
+    Ok(quote! { pub fn #alias(#params) #ret { #path(#args) } })
 }
 
 pub trait Methods {
@@ -120,12 +120,12 @@ pub fn methods(a: &Attr, it: &Item) -> Result<Code, Error> {
             Receiver::Ref => "&self",
             Receiver::RefMut => "&mut self",
         };
-        let s = `${f.name()}(${how}) ${f.params().len()}`.to_string();
-        pushes.push(quote`v.push(${s}.to_string());`);
+        let s = format!("{}({}) {}", f.name(), how, f.params().len());
+        pushes.push(quote! { v.push(#s.to_string()); });
     }
     let ty = im.self_ty();
     Ok(
-        quote`impl ::macros::Methods for ${ty} { fn methods() -> Vec<String> { let mut v: Vec<String> = Vec::new(); ${pushes} v } }`,
+        quote! { impl ::macros::Methods for #ty { fn methods() -> Vec<String> { let mut v: Vec<String> = Vec::new(); #pushes v } } },
     )
 }
 
@@ -152,11 +152,11 @@ pub fn tagged(a: &Attr, it: &Item) -> Result<Code, Error> {
     for f in t.fields().iter() {
         if f.has_attr("tag") {
             let n = f.ident().to_string();
-            fs.push(quote`v.push(${n}.to_string());`);
+            fs.push(quote! { v.push(#n.to_string()); });
         }
     }
     let name = ta.name;
-    Ok(t.impl_for("::macros::Tagged", quote`fn tag() -> String { ${name}.to_string() } fn tagged_fields() -> Vec<String> { let mut v: Vec<String> = Vec::new(); ${fs} v }`))
+    Ok(t.impl_for("::macros::Tagged", quote! { fn tag() -> String { #name.to_string() } fn tagged_fields() -> Vec<String> { let mut v: Vec<String> = Vec::new(); #fs v } }))
 }
 
 /// The plugins of the program: #[plugin] functions, and this crate's own.
@@ -182,9 +182,9 @@ pub fn plugin(a: &Attr, it: &Item) -> Result<Code, Error> {
         _ => return Err(Error::at(a, "#[plugin] goes on a function")),
     };
     let name = f.name().to_string();
-    let reg = std::macros::Ident::with_pos(`__PLUGIN_${name}`.to_string().as_str(), a.pos);
+    let reg = std::macros::Ident::with_pos(format!("__PLUGIN_{}", name).as_str(), a.pos);
     let path = f.path();
-    Ok(quote`#[register(::macros::PLUGINS)] static ${reg}: ::macros::Plugin = ::macros::Plugin { name: ${name}, run: ${path} };`)
+    Ok(quote! { #[register(::macros::PLUGINS)] static #reg: ::macros::Plugin = ::macros::Plugin { name: #name, run: #path }; })
 }
 
 /// #[doubled] on an extern "js" block: each declared function (of i64s)
@@ -201,16 +201,16 @@ pub fn doubled(a: &Attr, it: &Item) -> Result<Code, Error> {
         let mut sum: Vec<Code> = Vec::new();
         for p in f.params().iter() {
             let t = p.ty();
-            params.push(quote`${p}: ${t},`);
-            sum.push(quote`+ ${p}`);
+            params.push(quote! { #p: #t, });
+            sum.push(quote! { + #p });
         }
         let name = f.name();
         let vis = std::macros::Code::from_text(f.vis());
         let ret = match f.ret() {
-            Some(t) => quote`-> ${t}`,
+            Some(t) => quote! { -> #t },
             None => Code::new(),
         };
-        out.push(&quote`${vis} fn ${name}(${params}) ${ret} { 2 * (0 ${sum}) }`);
+        out.push(&quote! { #vis fn #name(#params) #ret { 2 * (0 #sum) } });
     }
     Ok(out)
 }
@@ -226,7 +226,7 @@ pub fn lopsided(a: &Attr, it: &Item) -> Result<Code, Error> {
     let mut out = Code::new();
     for f in x.items().iter() {
         let name = f.name();
-        out.push(&quote`fn ${name}() -> i64 { 0 }`);
+        out.push(&quote! { fn #name() -> i64 { 0 } });
     }
     Ok(out)
 }

@@ -13,11 +13,11 @@ async fn serve(server: Server) -> u16 {
         let _ = server
             .serve(async |req: Request| {
                 if req.uri() == "/boom" {
-                    panic("handler failed");
+                    panic!("handler failed");
                 }
                 if req.uri() == "/boom-after-await" {
                     task::yield_now().await;
-                    panic("handler failed after await");
+                    panic!("handler failed after await");
                 }
                 Response::from_string("fine")
             })
@@ -31,34 +31,26 @@ fn http1_panic_closes_the_connection() {
     block_on(async {
         let port = serve(Server::bind("127.0.0.1:0").await.unwrap()).await;
         let c = Client::new();
-        let base = `http://127.0.0.1:${port}`.to_string();
-        assert(c.get(`${base}/boom`.to_string().as_str()).send().await.is_err());
-        assert_eq(
-            c.get(`${base}/ok`.to_string().as_str())
+        let base = format!("http://127.0.0.1:{}", port);
+        assert!(c.get(format!("{}/boom", base).as_str()).send().await.is_err());
+        assert_eq!(c.get(format!("{}/ok", base).as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "fine",
-        );
-        assert(
-            c.get(`${base}/boom-after-await`.to_string().as_str())
+                .unwrap(), "fine");
+        assert!(c.get(format!("{}/boom-after-await", base).as_str())
                 .send()
                 .await
-                .is_err(),
-        );
-        assert_eq(
-            c.get(`${base}/ok`.to_string().as_str())
+                .is_err());
+        assert_eq!(c.get(format!("{}/ok", base).as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "fine",
-        );
+                .unwrap(), "fine");
     });
 }
 
@@ -69,44 +61,33 @@ fn http2_panic_resets_the_stream() {
         p.set_unencrypted_http2(true);
         let port = serve(Server::bind("127.0.0.1:0").await.unwrap().protocols(p)).await;
         let c = Client::builder().http2_prior_knowledge().build().unwrap();
-        let base = `http://127.0.0.1:${port}`.to_string();
-        assert_eq(
-            c.get(`${base}/ok`.to_string().as_str())
+        let base = format!("http://127.0.0.1:{}", port);
+        assert_eq!(c.get(format!("{}/ok", base).as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "fine",
-        );
-        assert(c.get(`${base}/boom`.to_string().as_str()).send().await.is_err());
+                .unwrap(), "fine");
+        assert!(c.get(format!("{}/boom", base).as_str()).send().await.is_err());
         // The same connection takes the next request.
-        assert_eq(
-            c.get(`${base}/ok`.to_string().as_str())
+        assert_eq!(c.get(format!("{}/ok", base).as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "fine",
-        );
-        assert(
-            c.get(`${base}/boom-after-await`.to_string().as_str())
+                .unwrap(), "fine");
+        assert!(c.get(format!("{}/boom-after-await", base).as_str())
                 .send()
                 .await
-                .is_err(),
-        );
-        assert_eq(
-            c.get(`${base}/ok`.to_string().as_str())
+                .is_err());
+        assert_eq!(c.get(format!("{}/ok", base).as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "fine",
-        );
+                .unwrap(), "fine");
     });
 }

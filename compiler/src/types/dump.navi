@@ -14,30 +14,30 @@ impl BodyInfo {
     pub fn dump_lines(&self, f: Ref<File>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for x in self.type_order.iter() {
-            let mut s = `e ${f.position(x.pos())} ${self.types[&x.id]}`.to_string();
+            let mut s = format!("e {} {}", f.position(x.pos()), self.types[&x.id]);
             if let Some(cl) = self.callees.get(&x.id) {
-                s.push_str(&` -> ${callee_string(*cl)}`.to_string());
+                s.push_str(&format!(" -> {}", callee_string(*cl)));
             }
             if let Some(a) = self.adjust.get(&x.id) {
-                s.push_str(&` adj ${adjust_string(*a)}`.to_string());
+                s.push_str(&format!(" adj {}", adjust_string(*a)));
             }
             if let ExprKind::Field { .. } = &x.kind {
                 if let Some(i) = self.fields.get(&x.id) {
-                    s.push_str(&` field=${i}`.to_string());
+                    s.push_str(&format!(" field={}", i));
                 }
             }
-            if let ExprKind::Template { .. } | ExprKind::FormatArgs { .. } = &x.kind {
+            if let ExprKind::FormatArgs { .. } = &x.kind {
                 if let Some(t) = self.templates.get(&x.id) {
-                    s.push_str(&` tmpl=${t}`.to_string());
+                    s.push_str(&format!(" tmpl={}", t));
                 }
             }
             out.push(s);
         }
         for l in self.local_order.iter() {
-            out.push(`l ${l.name}@${f.position(l.pos)} ${self.locals[&l.id]}`.to_string());
+            out.push(format!("l {}@{} {}", l.name, f.position(l.pos), self.locals[&l.id]));
         }
         for p in self.pat_order.iter() {
-            let mut s = `p ${f.position(p.pos())} ${self.pats[&p.id]}`.to_string();
+            let mut s = format!("p {} {}", f.position(p.pos()), self.pats[&p.id]);
             if let PatKind::Ident { .. } = &p.kind {
                 if self.ref_bindings.contains_key(&p.id) {
                     s.push_str(" ref");
@@ -54,21 +54,20 @@ fn callee_string(cl: Mut<Callee>) -> String {
     for a in cl.args.iter() {
         args.push(type_string(*a));
     }
-    let mut s = `${crate::resolve::def_kind_name(cl.def.kind)} ${cl.def.name} [${args.join(", ")}]`
-        .to_string();
+    let mut s = format!("{} {} [{}]", crate::resolve::def_kind_name(cl.def.kind), cl.def.name, args.join(", "));
     if let Some(st) = cl.self_ty {
-        s.push_str(&` self=${st}`.to_string());
+        s.push_str(&format!(" self={}", st));
     }
     if let Some(r) = cl.recv {
-        s.push_str(&` recv ${adjust_string(r)}`.to_string());
+        s.push_str(&format!(" recv {}", adjust_string(r)));
     }
     s
 }
 
 fn adjust_string(a: Mut<Adjust>) -> String {
-    let mut s = `d=${a.derefs} r=${a.autoref} u=${a.unsize}`.to_string();
+    let mut s = format!("d={} r={} u={}", a.derefs, a.autoref, a.unsize);
     if let Some(t) = a.to_dyn {
-        s.push_str(&` dyn=${t}`.to_string());
+        s.push_str(&format!(" dyn={}", t));
     }
     s
 }

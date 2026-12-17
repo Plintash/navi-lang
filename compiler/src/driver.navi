@@ -46,7 +46,7 @@ fn set_linker(name: &str) -> bool {
         "cc" => LINKER_CC = true,
         "navi" => LINKER_CC = false,
         _ => {
-            eprintln(`navi: unknown linker ${name} (navi, cc)`);
+            eprintln!("navi: unknown linker {} (navi, cc)", name);
             return false;
         }
     }
@@ -78,9 +78,9 @@ pub fn set_target(name: &str) -> bool {
 pub fn target_name() -> String {
     if TARGET_ID < 0 {
         let host =
-            `${host_os()}-${if host_arch() == "aarch64" { "arm64" } else { "x64" }}`.to_string();
+            format!("{}-{}", host_os(), if host_arch() == "aarch64" { "arm64" } else { "x64" });
         if !set_target(host.as_str()) {
-            eprintln(`navi: unknown target ${host} (${known_targets()})`);
+            eprintln!("navi: unknown target {} ({})", host, known_targets());
             std::process::exit(2);
         }
     }
@@ -166,7 +166,7 @@ pub fn std_crate() -> Ref<CrateSpec> {
         Err(_) => default_std(),
     };
     if !Path::new(util::path_join(dir.as_str(), "src/lib.navi").as_str()).exists() {
-        eprintln(`navi: the standard library is not at ${dir} (set NAVI_STD)`);
+        eprintln!("navi: the standard library is not at {} (set NAVI_STD)", dir);
         std::process::exit(2);
     }
     alloc(CrateSpec {
@@ -231,13 +231,13 @@ pub fn host_exe_suffix() -> &'static str {
 /// the program's), using the build cache.
 pub fn macro_build_command(args: &Vec<String>) -> i32 {
     if args.len() != 2 {
-        eprintln("usage: navi macro-build <specs> <exe>");
+        eprintln!("usage: navi macro-build <specs> <exe>");
         return 2;
     }
     let text = match std::fs::read_to_string(args[0].as_str()) {
         Ok(t) => t,
         Err(e) => {
-            eprintln(`${args[0]}: ${e}`);
+            eprintln!("{}: {}", args[0], e);
             return 1;
         }
     };
@@ -268,9 +268,7 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
     }
     let last = specs[specs.len() - 1];
     let key = crate::cache::key(
-        `macro-build target=${target_name()}\n${text}`
-            .to_string()
-            .as_str(),
+        format!("macro-build target={}\n{}", target_name(), text).as_str(),
         util::path_join(last.fs_root.as_str(), last.root.as_str()).as_str(),
     );
     if let Some(k) = &key {
@@ -282,7 +280,7 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
     let (info, errs) = check_specs(host_config(), &specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings.as_str());
+        eprintln!("{}", warnings.as_str());
     }
     if failed || owned_stop() {
         return 1;
@@ -290,12 +288,12 @@ pub fn macro_build_command(args: &Vec<String>) -> i32 {
     let main = match find_main(info, last.name.as_str()) {
         Some(m) => m,
         None => {
-            eprintln("macro-build: no main");
+            eprintln!("macro-build: no main");
             return 1;
         }
     };
     if let Err(e) = native(info, &main_entry(main), exe, false) {
-        eprintln(e);
+        eprintln!("{}", e);
         return 1;
     }
     if late_errors(info, &errs) {
@@ -318,46 +316,32 @@ pub(crate) fn crate_specs_text(specs: &Vec<Ref<CrateSpec>>, key: &str) -> String
     } else {
         target_name()
     };
-    let mut out = `target\t${target}\nkey\t${key}\n`.to_string();
+    let mut out = format!("target\t{}\nkey\t{}\n", target, key);
     for (k, v) in BUILD_VARS.iter() {
-        out.push_str(
-            `var\t${esc(k.as_str())}\t${esc(v.as_str())}\n`
-                .to_string()
-                .as_str(),
-        );
+        out.push_str(format!("var\t{}\t{}\n", esc(k.as_str()), esc(v.as_str())).as_str());
     }
     // (How its files' paths appear in the program.)
     let (root, dirs) = util::display_state();
-    out.push_str(`display-root\t${esc(root.as_str())}\n`.to_string().as_str());
+    out.push_str(format!("display-root\t{}\n", esc(root.as_str())).as_str());
     for (d, to) in dirs.iter() {
-        out.push_str(
-            `display-dir\t${esc(d.as_str())}\t${esc(to.as_str())}\n`
-                .to_string()
-                .as_str(),
-        );
+        out.push_str(format!("display-dir\t{}\t{}\n", esc(d.as_str()), esc(to.as_str())).as_str());
     }
     for c in specs.iter() {
         if let Some(p) = PACKAGES.get(&c.name) {
             out.push_str(
-                `package\t${esc(c.name.as_str())}\t${esc(p.name.as_str())}\t${esc(p.version.as_str())}\t${esc(p.description.as_str())}\t${esc(p.authors.as_str())}\t${esc(p.license.as_str())}\t${esc(p.repository.as_str())}\t${esc(p.homepage.as_str())}\n`
-                    .to_string()
+                format!("package\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", esc(c.name.as_str()), esc(p.name.as_str()), esc(p.version.as_str()), esc(p.description.as_str()), esc(p.authors.as_str()), esc(p.license.as_str()), esc(p.repository.as_str()), esc(p.homepage.as_str()))
                     .as_str(),
             );
         }
     }
     for c in specs[..specs.len() - 1].iter() {
         if let Some(k) = SPLIT_KEYS.get(&c.name) {
-            out.push_str(
-                `dep-key\t${esc(c.name.as_str())}\t${k}\n`
-                    .to_string()
-                    .as_str(),
-            );
+            out.push_str(format!("dep-key\t{}\t{}\n", esc(c.name.as_str()), k).as_str());
         }
     }
     for c in specs.iter() {
         out.push_str(
-            `crate\t${esc(c.name.as_str())}\t${esc(c.fs_root.as_str())}\t${esc(c.root.as_str())}\t${esc(c.dir.as_str())}\t${esc(c.deps.join(",").as_str())}\t${esc(c.display.as_str())}\n`
-                .to_string()
+            format!("crate\t{}\t{}\t{}\t{}\t{}\t{}\n", esc(c.name.as_str()), esc(c.fs_root.as_str()), esc(c.root.as_str()), esc(c.dir.as_str()), esc(c.deps.join(",").as_str()), esc(c.display.as_str()))
                 .as_str(),
         );
     }
@@ -395,13 +379,13 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
     if args.len() == 2 && args[1] == "--timings" {
         TIMINGS = true;
     } else if args.len() != 1 {
-        eprintln("usage: navi compile-crate <specs> [--timings]");
+        eprintln!("usage: navi compile-crate <specs> [--timings]");
         return 2;
     }
     let text = match std::fs::read_to_string(args[0].as_str()) {
         Ok(t) => t,
         Err(e) => {
-            eprintln(`${args[0]}: ${e}`);
+            eprintln!("{}: {}", args[0], e);
             return 1;
         }
     };
@@ -415,7 +399,7 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
         match f[0].as_str() {
             "target" if f.len() == 2 => {
                 if !set_target(f[1].as_str()) {
-                    eprintln(`navi: unknown target ${f[1]} (${known_targets()})`);
+                    eprintln!("navi: unknown target {} ({})", f[1], known_targets());
                     return 2;
                 }
             }
@@ -455,13 +439,13 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
                 }));
             }
             _ => {
-                eprintln(`navi compile-crate: ${args[0]}: bad line: ${line}`);
+                eprintln!("navi compile-crate: {}: bad line: {}", args[0], line);
                 return 2;
             }
         }
     }
     if specs.len() == 0 || key.len() == 0 {
-        eprintln(`navi compile-crate: ${args[0]}: no crate or key`);
+        eprintln!("navi compile-crate: {}: no crate or key", args[0]);
         return 2;
     }
     util::set_display_state(display_root.as_str(), &display_dirs);
@@ -471,16 +455,12 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
     let last = specs[specs.len() - 1];
     for (n, k) in dep_keys.iter() {
         if split_key(n.as_str()).as_ref() != Some(k) {
-            eprintln(
-                `internal error: navi compile-crate: the cache key of crate ${n} is not the build's`,
-            );
+            eprintln!("internal error: navi compile-crate: the cache key of crate {} is not the build's", n);
             return 1;
         }
     }
     if crate_key(last, target_name().as_str()).as_ref() != Some(&key) {
-        eprintln(
-            `internal error: navi compile-crate: the cache key of crate ${last.name} is not the build's`,
-        );
+        eprintln!("internal error: navi compile-crate: the cache key of crate {} is not the build's", last.name);
         return 1;
     }
     let (info, errs) = check_specs_opt(host_config(), &specs, false);
@@ -494,14 +474,14 @@ pub fn compile_crate_command(args: &Vec<String>) -> i32 {
             None => false,
         };
         if !ok {
-            eprintln(`internal error: navi compile-crate: crate ${c.name} is not in the cache`);
+            eprintln!("internal error: navi compile-crate: crate {} is not in the cache", c.name);
             return 1;
         }
         done.insert(c.name.clone(), true);
     }
     let top = info.res.crates[info.res.crates.len() - 1];
     if let Err(e) = compile_alone(info, top, &done, Some(key)) {
-        eprintln(e);
+        eprintln!("{}", e);
         return 1;
     }
     phase("compile and store");
@@ -522,11 +502,11 @@ pub fn load_crate(path0: &str) -> Result<Ref<CrateSpec>, String> {
     let path = ps.as_str();
     let p = Path::new(path);
     if !p.exists() {
-        return Err(`stat ${path}: no such file or directory`.to_string());
+        return Err(format!("stat {}: no such file or directory", path));
     }
     if !p.is_dir() {
         if !path.ends_with(".navi") {
-            return Err(`${path}: not a .navi file or a crate directory`.to_string());
+            return Err(format!("{}: not a .navi file or a crate directory", path));
         }
         let base = util::path_base(path);
         let name = crate_name(&base[0..base.len() - 5]);
@@ -542,7 +522,9 @@ pub fn load_crate(path0: &str) -> Result<Ref<CrateSpec>, String> {
     }
     let pr = crate::project::find(path)?;
     if pr.selected.len() != 1 {
-        return Err(`${path}: the root of a workspace: name one of its members (${crate::deps::member_names(pr)})`.to_string());
+        return Err(
+            format!("{}: the root of a workspace: name one of its members ({})", path, crate::deps::member_names(pr)),
+        );
     }
     let m = pr.selected[0];
     let t = m.default_target();
@@ -637,10 +619,10 @@ pub fn build_var(name: &str) -> Option<String> {
 /// with vars, the --var values.
 pub fn build_info_key(name: &str, vars: bool) -> String {
     let p = package_of(name);
-    let mut out = `package ${p.name}\nversion ${p.version}\ndescription ${p.description}\nauthors ${p.authors}\nlicense ${p.license}\nrepository ${p.repository}\nhomepage ${p.homepage}\n`.to_string();
+    let mut out = format!("package {}\nversion {}\ndescription {}\nauthors {}\nlicense {}\nrepository {}\nhomepage {}\n", p.name, p.version, p.description, p.authors, p.license, p.repository, p.homepage);
     if vars {
         for (k, x) in BUILD_VARS.iter() {
-            out.push_str(`var ${k}=${x}\n`.to_string().as_str());
+            out.push_str(format!("var {}={}\n", k, x).as_str());
         }
     }
     out
@@ -654,7 +636,7 @@ fn add_var(spec: &str) -> bool {
             true
         }
         _ => {
-            eprintln(`navi: --var takes name=value, not ${spec}`);
+            eprintln!("navi: --var takes name=value, not {}", spec);
             false
         }
     }
@@ -682,7 +664,7 @@ pub fn phase(name: &str) {
     if TIMINGS && PHASE_START != 0 {
         let ms = (t - PHASE_START) / 1000000;
         let cpu = (c - PHASE_CPU) / 1000000;
-        eprintln(`  ${name}: ${ms} ms (cpu ${cpu} ms)`);
+        eprintln!("  {}: {} ms (cpu {} ms)", name, ms, cpu);
     }
     PHASE_START = t;
     PHASE_CPU = c;
@@ -895,8 +877,8 @@ pub(crate) fn crate_key(c: Ref<CrateSpec>, target: &str) -> Option<String> {
     let mut dep_keys: Vec<String> = Vec::new();
     for d in spec_deps(c).iter() {
         match SPLIT_KEYS.get(d) {
-            Some(k) => dep_keys.push(`${d} ${k}`.to_string()),
-            None => dep_keys.push(`${d} -`.to_string()),
+            Some(k) => dep_keys.push(format!("{} {}", d, k)),
+            None => dep_keys.push(format!("{} -", d)),
         }
     }
     dep_keys.sort();
@@ -980,7 +962,7 @@ pub fn diagnostics(errs: &Vec<Error>) -> (String, bool) {
         if !e.warning {
             failed = true;
         }
-        lines.push(`${e}`.to_string());
+        lines.push(format!("{}", e));
     }
     (lines.join("\n"), failed)
 }
@@ -1010,7 +992,7 @@ fn late_errors(info: Mut<types::collect::Info>, early: &Vec<Error>) -> bool {
 pub fn report(errs: &Vec<Error>) -> bool {
     let (text, failed) = diagnostics(errs);
     if text.len() > 0 {
-        eprintln(text);
+        eprintln!("{}", text);
     }
     failed
 }
@@ -1154,7 +1136,7 @@ fn lazy_errors(info: Mut<types::collect::Info>) -> Result<(), String> {
         let mut lines: Vec<String> = Vec::new();
         for e in c.errs.sorted().iter() {
             if !e.warning {
-                lines.push(`${e}`.to_string());
+                lines.push(format!("{}", e));
             }
         }
         if lines.len() > 0 {
@@ -1195,7 +1177,7 @@ fn link_sections(info: Mut<types::collect::Info>) -> Vec<(String, Vec<u8>)> {
                 None => continue,
             };
             let key = match resolve::module_of(*d) {
-                Some(m) => `${m.path()}::${d.name}`.to_string(),
+                Some(m) => format!("{}::{}", m.path(), d.name),
                 None => d.name.clone(),
             };
             parts.push((name, key, bytes));
@@ -1285,7 +1267,9 @@ fn code_split(
             Some(x) => x,
             None => {
                 if c.preloaded {
-                    return Err(`internal error: crate ${c.name} was read from its export data, but its object is not in the cache`.to_string());
+                    return Err(
+                        format!("internal error: crate {} was read from its export data, but its object is not in the cache", c.name),
+                    );
                 }
                 compile_alone(info, *c, &done, key)?
             }
@@ -1474,7 +1458,7 @@ pub fn native(
             }
         }
         if let Err(e) = write_new(out, module.as_slice()) {
-            return Err(`${e}`.to_string());
+            return Err(format!("{}", e));
         }
         if WASM_LIB {
             write_wasm_js(out, js.as_slice(), dts.as_slice())?;
@@ -1484,7 +1468,7 @@ pub fn native(
     }
     if sections.len() > 0 {
         return Err(
-            `#[link_section] is supported on js-wasm32 only: section ${sections[0].0}`.to_string(),
+            format!("#[link_section] is supported on js-wasm32 only: section {}", sections[0].0),
         );
     }
     if !use_cc {
@@ -1497,7 +1481,7 @@ pub fn native(
             crate::link::pe::link(o.r())?
         };
         if let Err(e) = write_new(out, exe.as_slice()) {
-            return Err(`${e}`.to_string());
+            return Err(format!("{}", e));
         }
         phase("link");
         chmod_x(out);
@@ -1513,12 +1497,12 @@ pub fn native(
         crate::coff::write(o.r())?
     };
     let obj_path = if os == "windows" {
-        `${out}.navi.obj`.to_string()
+        format!("{}.navi.obj", out)
     } else {
-        `${out}.navi.o`.to_string()
+        format!("{}.navi.o", out)
     };
     if let Err(e) = std::fs::write(obj_path.as_str(), data.as_slice()) {
-        return Err(`${e}`.to_string());
+        return Err(format!("{}", e));
     }
     let _ = std::fs::remove_file(out);
     let mut cmd = std::process::Command::new(if os == "windows" { "clang" } else { "cc" });
@@ -1545,7 +1529,7 @@ pub fn native(
         } else if name.contains('/') || name.contains(".so") || name.ends_with(".dll") {
             cmd.arg(name);
         } else {
-            let flag = `-l${name}`.to_string();
+            let flag = format!("-l{}", name);
             cmd.arg(flag.as_str());
         }
     }
@@ -1557,10 +1541,10 @@ pub fn native(
             if s.success() {
                 Ok(())
             } else {
-                Err(`link: cc exited with status ${s.code().unwrap()}`.to_string())
+                Err(format!("link: cc exited with status {}", s.code().unwrap()))
             }
         }
-        Err(e) => Err(`link: ${e}`.to_string()),
+        Err(e) => Err(format!("link: {}", e)),
     }
 }
 
@@ -1616,7 +1600,7 @@ pub(crate) fn units_bin(
     let ps = util::arg_path(path0);
     let path = ps.as_str();
     if !Path::new(path).exists() {
-        return Err(`${path}: no such file or directory`.to_string());
+        return Err(format!("{}: no such file or directory", path));
     }
     let mut out: Vec<Ref<Unit>> = Vec::new();
     if !Path::new(path).is_dir() {
@@ -1653,8 +1637,7 @@ pub(crate) fn units_bin(
             Some(m) => sel.push(m),
             None => {
                 return Err(
-                    `no crate called ${package} in ${p.root} (${crate::deps::member_names(p)})`
-                        .to_string(),
+                    format!("no crate called {} in {} ({})", package, p.root, crate::deps::member_names(p)),
                 );
             }
         }
@@ -1675,11 +1658,11 @@ pub(crate) fn units_bin(
                     names.push(b.name.clone());
                 }
             }
-            return Err(`no program called ${bin} (${names.join(", ")})`.to_string());
+            return Err(format!("no program called {} ({})", bin, names.join(", ")));
         }
         if with.len() > 1 {
             return Err(
-                `more than one package has a program called ${bin}: choose one with -p`.to_string(),
+                format!("more than one package has a program called {}: choose one with -p", bin),
             );
         }
         sel = with;
@@ -1732,7 +1715,7 @@ fn tests_base(
         let main = m.bins.len() > 0 && s.name == m.bins[0].krate;
         if s.dir == m.dir && (s.name == m.name || !m.has_lib() && main) {
             if m.has_lib() {
-                deps.push(`${m.name}=${m.name}`.to_string());
+                deps.push(format!("{}={}", m.name, m.name));
             }
             for d in s.deps.iter() {
                 deps.push(d.clone());
@@ -1756,7 +1739,7 @@ fn relative(root: &str, dir: &str) -> String {
     if dir == root {
         return String::new();
     }
-    match dir.strip_prefix(`${root}/`.to_string().as_str()) {
+    match dir.strip_prefix(format!("{}/", root).as_str()) {
         Some(r) => r.to_string(),
         None => dir.to_string(),
     }
@@ -1777,7 +1760,7 @@ struct BuildFlags {
 fn set_jobs(cmd: &str, jobs: Option<usize>) -> Result<(), i32> {
     match jobs {
         Some(0) => {
-            eprintln(`navi ${cmd}: -j: not a positive number: 0`);
+            eprintln!("navi {}: -j: not a positive number: 0", cmd);
             Err(2)
         }
         Some(n) => {
@@ -1801,12 +1784,12 @@ fn project_out_dir(root: &str) -> String {
 
 fn apply_common(c: &crate::cli::Common) -> Result<(), i32> {
     if c.release {
-        eprintln(RELEASE_GONE);
+        eprintln!("{}", RELEASE_GONE);
         return Err(2);
     }
     if let Some(t) = &c.target {
         if !set_target(t.as_str()) {
-            eprintln(`navi: unknown target ${t} (${known_targets()})`);
+            eprintln!("navi: unknown target {} ({})", t, known_targets());
             return Err(2);
         }
         TARGET_ARG = t.clone();
@@ -1856,14 +1839,14 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
     let mut us = match units_bin(path.as_str(), f.package.as_str(), bin.as_str(), false) {
         Ok(u) => u,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
     // (--part: one of them, for the build of all of them at once below.)
     if let Some(k) = a.part {
         if k >= us.len() {
-            eprintln(`navi build: --part ${k}: ${path} has ${us.len()} targets`);
+            eprintln!("navi build: --part {}: {} has {} targets", k, path, us.len());
             return 2;
         }
         let u = us[k];
@@ -1885,9 +1868,7 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
         .filter(|u| !skipped(**u) && (u.bin != wasm || u.member.is_none()))
         .count();
     if f.out.len() > 0 && bins != 1 {
-        eprintln(
-            `navi: -o names one output, and ${path} has ${bins} ${if wasm { "libraries" } else { "programs" }}: choose one with -p or --bin`,
-        );
+        eprintln!("navi: -o names one output, and {} has {} {}: choose one with -p or --bin", path, bins, if wasm { "libraries" } else { "programs" });
         return 2;
     }
     // Several targets (a workspace's, a package's programs) at once
@@ -1913,7 +1894,9 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
         next_unit(&read);
         let r = if wasm {
             if u.bin && u.member.is_some() {
-                Err(`${u.root}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]`.to_string())
+                Err(
+                    format!("{}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]", u.root),
+                )
             } else {
                 build_wasm_lib(*u, &f).map(|_| ())
             }
@@ -1924,7 +1907,7 @@ pub fn build_command(a: &crate::cli::BuildArgs) -> i32 {
         };
         if let Err(e) = r {
             if e.len() > 0 {
-                eprintln(e);
+                eprintln!("{}", e);
             }
             code = 1;
         }
@@ -1987,7 +1970,7 @@ fn build_parallel(
     for k in todo.iter() {
         let mut args: Vec<String> = Vec::new();
         args.push("--part".to_string());
-        args.push(`${k}`.to_string());
+        args.push(format!("{}", k));
         for x in pass.iter() {
             args.push(x.clone());
         }
@@ -2001,8 +1984,8 @@ fn build_parallel(
         true,
         &empty_env,
         |_: usize, _: i32, text: &str, etext: &str, _: &str, _: f64| {
-            eprint(etext);
-            print(text);
+            eprint!("{}", etext);
+            print!("{}", text);
         },
     )
 }
@@ -2035,13 +2018,13 @@ pub fn expand_command(a: &crate::cli::ExpandArgs) -> i32 {
             ty = rest[0].clone();
         }
     } else if rest.len() > 2 {
-        eprintln("usage: navi expand [-p name] [dir or file] [type]");
+        eprintln!("usage: navi expand [-p name] [dir or file] [type]");
         return 2;
     }
     let us = match units(path.as_str(), package.as_str()) {
         Ok(u) => u,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
@@ -2054,7 +2037,7 @@ pub fn expand_command(a: &crate::cli::ExpandArgs) -> i32 {
         let (_, errs) = resolve::resolve(host_config(), &u.specs);
         let (warnings, failed) = diagnostics(&errs);
         if warnings.len() > 0 {
-            eprintln(warnings);
+            eprintln!("{}", warnings);
         }
         if failed {
             code = 1;
@@ -2064,14 +2047,14 @@ pub fn expand_command(a: &crate::cli::ExpandArgs) -> i32 {
             if *c != name {
                 continue;
             }
-            if ty.len() > 0 && !what.ends_with(` for ${ty}`.to_string().as_str()) {
+            if ty.len() > 0 && !what.ends_with(format!(" for {}", ty).as_str()) {
                 continue;
             }
             let text = match crate::fmt::format_source(what.as_str(), src.clone()) {
                 Ok(t) => t,
                 Err(_) => src.clone(),
             };
-            println(`// ${what}\n${text.trim_end()}\n`);
+            println!("// {}\n{}\n", what, text.trim_end());
         }
     }
     code
@@ -2082,7 +2065,7 @@ fn check_unit(u: Ref<Unit>) -> Result<(), String> {
     let (_, errs) = check_specs(host_config(), &u.specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings.as_str());
+        eprintln!("{}", warnings.as_str());
     }
     if failed {
         return Err(String::new());
@@ -2098,20 +2081,20 @@ fn build_unit(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
         let win = target_os() == "windows";
         // (The program's name as written: target/NAME, as Cargo's.)
         let base = if f.obj_only {
-            `${u.target}.${if win { "obj" } else { "o" }}`.to_string()
+            format!("{}.{}", u.target, if win { "obj" } else { "o" })
         } else if win {
-            `${u.target}.exe`.to_string()
+            format!("{}.exe", u.target)
         } else {
             u.target.clone()
         };
         if let Err(e) = std::fs::create_dir_all(u.out_dir.as_str()) {
-            return Err(`${u.out_dir}: ${e}`.to_string());
+            return Err(format!("{}: {}", u.out_dir, e));
         }
         out = util::path_join(u.out_dir.as_str(), base.as_str());
     }
     // The output's name is in a Mach-O executable (its code signature's
     // identifier).
-    let key = crate::cache::key(`${if f.obj_only { "obj" } else { "exe" }} strip=${f.strip} target=${target_name()} name=${util::path_base(out.as_str())}`.to_string().as_str(), u.root.as_str());
+    let key = crate::cache::key(format!("{} strip={} target={} name={}", if f.obj_only { "obj" } else { "exe" }, f.strip, target_name(), util::path_base(out.as_str())).as_str(), u.root.as_str());
     if let Some(k) = &key {
         if !f.force && crate::cache::lookup(k.as_str(), out.as_str()) {
             if !f.obj_only {
@@ -2124,14 +2107,14 @@ fn build_unit(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     let (info, errs) = check_specs(host_config(), &u.specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings.as_str());
+        eprintln!("{}", warnings.as_str());
     }
     if failed || owned_stop() {
         return Err(String::new());
     }
     let main = match find_main(info, u.name.as_str()) {
         Some(m) => m,
-        None => return Err(`${u.root}: no main function`.to_string()),
+        None => return Err(format!("{}: no main function", u.root)),
     };
     let entry = Entry {
         panic_abort: match u.member {
@@ -2146,7 +2129,7 @@ fn build_unit(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     if f.obj_only {
         let data = object(info, &entry, !f.strip)?;
         if let Err(e) = std::fs::write(out.as_str(), data.as_slice()) {
-            return Err(`${out}: ${e}`.to_string());
+            return Err(format!("{}: {}", out, e));
         }
     } else {
         native(info, &entry, out.as_str(), !f.strip)?;
@@ -2172,7 +2155,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
     // A js-wasm32 module is loaded by a page (navi build makes it and its
     // glue); only navi test runs one, in a headless browser.
     if target_wasm() {
-        eprintln("navi run: js-wasm32 programs run in a page: build the module with navi build");
+        eprintln!("navi run: js-wasm32 programs run in a page: build the module with navi build");
         return 2;
     }
     let f = BuildFlags {
@@ -2188,7 +2171,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
     let us = match units_bin(path.as_str(), f.package.as_str(), bin.as_str(), false) {
         Ok(u) => u,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
@@ -2209,9 +2192,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
         } else {
             "--bin"
         };
-        eprintln(
-            `navi: ${path} has ${bins.len()} programs${if names.len() > 0 { ` (${names.join(", ")}): choose one with ${how}`.to_string() } else { String::new() }}`,
-        );
+        eprintln!("navi: {} has {} programs{}", path, bins.len(), if names.len() > 0 { format!(" ({}): choose one with {}", names.join(", "), how) } else { String::new() });
         return 1;
     }
     let mut u_val = bins[0].r().clone();
@@ -2219,7 +2200,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
     let file_only = u_val.member.is_none();
     let tmp = util::path_join(
         std::env::temp_dir().to_str().unwrap(),
-        `navi-run-${std::process::id()}`.to_string().as_str(),
+        format!("navi-run-{}", std::process::id()).as_str(),
     );
     if file_only {
         let _ = std::fs::create_dir_all(tmp.as_str());
@@ -2230,7 +2211,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
         Ok(o) => o,
         Err(e) => {
             if e.len() > 0 {
-                eprintln(e);
+                eprintln!("{}", e);
             }
             return 1;
         }
@@ -2249,7 +2230,7 @@ pub fn run_command(a: &crate::cli::RunArgs) -> i32 {
             None => 1,
         },
         Err(e) => {
-            eprintln(`${out}: ${e}`);
+            eprintln!("{}: {}", out, e);
             1
         }
     }
@@ -2273,156 +2254,32 @@ fn write_wasm_js(out: &str, js: &[u8], dts: &[u8]) -> Result<(), String> {
     let glue_path = util::path_join(std_crate().fs_root.as_str(), "wasm/navi_wasm.js");
     let glue = match std::fs::read_to_string(glue_path.as_str()) {
         Ok(t) => t,
-        Err(e) => return Err(`${glue_path}: ${e}`.to_string()),
+        Err(e) => return Err(format!("{}: {}", glue_path, e)),
     };
     // (A source of the build: the cached JS goes when it changes.)
     crate::cache::note(glue_path.as_str(), &glue);
     let wasm = util::quote(base.as_str());
     let tag = util::quote(name.as_str());
-    let mut m = `// Generated by navi build (docs/wasm-bindgen.md): ${base} and its exports.
-`
-    .to_string();
+    let mut m =
+        format!("// Generated by navi build (docs/wasm-bindgen.md): {} and its exports.\n", base);
     m.push_str(glue.as_str());
     m.push_str(
-        `
-const __Navi = globalThis.Navi;
-let __navi = null;
-let __started = null;
-
-function __call(name, args) {
-  if (__navi === null) throw new Error(${tag} + ": call init() first");
-  return __navi.callExport(name, args);
-}
-
-// A #[wasm_export(promise)] function's call: navi settles the promise.
-function __callAsync(name, args) {
-  return new Promise((resolve, reject) => {
-    try {
-      __call(name, [resolve, reject, ...args]);
-    } catch (e) {
-      reject(e);
-    }
-  });
-}
-
-// The ES modules #[wasm_import(module = "...")] imports, by spec.
-const __modules = {};
-
-// Exported classes (#[wasm_export] on a struct and its impl block): their
-// instances hold a handle; what an impl block adds waits for its class.
-const __classes = {};
-const __pending = {};
-const __finalizer = new FinalizationRegistry(([name, h]) => {
-  if (__navi !== null && !__navi.exited) {
-    try {
-      __call(name + ".__free", [h]);
-    } catch (e) {}
-  }
-});
-
-function __class(name, C) {
-  C.__wrap = (h) => {
-    const o = Object.create(C.prototype);
-    o.__navi_class = name;
-    o.__navi_handle = h;
-    __finalizer.register(o, [name, h], o);
-    return o;
-  };
-  __classes[name] = C;
-  for (const f of __pending[name] || []) f(C);
-  delete __pending[name];
-}
-
-function __on(name, f) {
-  if (__classes[name]) f(__classes[name]);
-  else (__pending[name] = __pending[name] || []).push(f);
-}
-
-function __method(name, m, f) {
-  __on(name, (C) => { C.prototype[m] = f; });
-}
-
-function __static(name, m, f) {
-  __on(name, (C) => { C[m] = f; });
-}
-
-function __property(name, p, get, set) {
-  __on(name, (C) => {
-    const d = Object.getOwnPropertyDescriptor(C.prototype, p) || { configurable: true };
-    if (get) d.get = get;
-    if (set) d.set = set;
-    Object.defineProperty(C.prototype, p, d);
-  });
-}
-
-function __getter(name, p, f) {
-  __property(name, p, f, null);
-}
-
-function __setter(name, p, f) {
-  __property(name, p, null, f);
-}
-
-function __construct(name, args) {
-  return __call(name + ".constructor", args);
-}
-
-function __free(o, name) {
-  const h = o.__navi_handle;
-  if (h === undefined) return;
-  o.__navi_handle = undefined;
-  __finalizer.unregister(o);
-  if (__navi !== null && !__navi.exited) __call(name + ".__free", [h]);
-}
-
-// Loads and starts the module (input: its URL, a Response, its bytes or a
-// WebAssembly.Module; by default ${base} next to this file), once.
-export default function __navi_init(input) {
-  if (__started === null) {
-    __started = (async () => {
-      if (input === undefined) input = new URL(${wasm}, import.meta.url);
-      if (typeof input === "string" || input instanceof URL) input = fetch(input);
-      input = await input;
-      const n = new __Navi({ args: [${tag}], env: {}, classes: __classes, modules: __modules });
-      let instance;
-      if (input instanceof WebAssembly.Module) {
-        instance = await WebAssembly.instantiate(input, n.importObject());
-      } else if (typeof Response !== "undefined" && input instanceof Response) {
-        ({ instance } = await WebAssembly.instantiateStreaming(input, n.importObject()));
-      } else {
-        ({ instance } = await WebAssembly.instantiate(input, n.importObject()));
-      }
-      n.run(instance);
-      __navi = n;
-    })();
-  }
-  return __started;
-}
-
-`
-        .to_string()
+        format!("\nconst __Navi = globalThis.Navi;\nlet __navi = null;\nlet __started = null;\n\nfunction __call(name, args) {{\n  if (__navi === null) throw new Error({} + \": call init() first\");\n  return __navi.callExport(name, args);\n}}\n\n// A #[wasm_export(promise)] function's call: navi settles the promise.\nfunction __callAsync(name, args) {{\n  return new Promise((resolve, reject) => {{\n    try {{\n      __call(name, [resolve, reject, ...args]);\n    }} catch (e) {{\n      reject(e);\n    }}\n  }});\n}}\n\n// The ES modules #[wasm_import(module = \"...\")] imports, by spec.\nconst __modules = {{}};\n\n// Exported classes (#[wasm_export] on a struct and its impl block): their\n// instances hold a handle; what an impl block adds waits for its class.\nconst __classes = {{}};\nconst __pending = {{}};\nconst __finalizer = new FinalizationRegistry(([name, h]) => {{\n  if (__navi !== null && !__navi.exited) {{\n    try {{\n      __call(name + \".__free\", [h]);\n    }} catch (e) {{}}\n  }}\n}});\n\nfunction __class(name, C) {{\n  C.__wrap = (h) => {{\n    const o = Object.create(C.prototype);\n    o.__navi_class = name;\n    o.__navi_handle = h;\n    __finalizer.register(o, [name, h], o);\n    return o;\n  }};\n  __classes[name] = C;\n  for (const f of __pending[name] || []) f(C);\n  delete __pending[name];\n}}\n\nfunction __on(name, f) {{\n  if (__classes[name]) f(__classes[name]);\n  else (__pending[name] = __pending[name] || []).push(f);\n}}\n\nfunction __method(name, m, f) {{\n  __on(name, (C) => {{ C.prototype[m] = f; }});\n}}\n\nfunction __static(name, m, f) {{\n  __on(name, (C) => {{ C[m] = f; }});\n}}\n\nfunction __property(name, p, get, set) {{\n  __on(name, (C) => {{\n    const d = Object.getOwnPropertyDescriptor(C.prototype, p) || {{ configurable: true }};\n    if (get) d.get = get;\n    if (set) d.set = set;\n    Object.defineProperty(C.prototype, p, d);\n  }});\n}}\n\nfunction __getter(name, p, f) {{\n  __property(name, p, f, null);\n}}\n\nfunction __setter(name, p, f) {{\n  __property(name, p, null, f);\n}}\n\nfunction __construct(name, args) {{\n  return __call(name + \".constructor\", args);\n}}\n\nfunction __free(o, name) {{\n  const h = o.__navi_handle;\n  if (h === undefined) return;\n  o.__navi_handle = undefined;\n  __finalizer.unregister(o);\n  if (__navi !== null && !__navi.exited) __call(name + \".__free\", [h]);\n}}\n\n// Loads and starts the module (input: its URL, a Response, its bytes or a\n// WebAssembly.Module; by default {} next to this file), once.\nexport default function __navi_init(input) {{\n  if (__started === null) {{\n    __started = (async () => {{\n      if (input === undefined) input = new URL({}, import.meta.url);\n      if (typeof input === \"string\" || input instanceof URL) input = fetch(input);\n      input = await input;\n      const n = new __Navi({{ args: [{}], env: {{}}, classes: __classes, modules: __modules }});\n      let instance;\n      if (input instanceof WebAssembly.Module) {{\n        instance = await WebAssembly.instantiate(input, n.importObject());\n      }} else if (typeof Response !== \"undefined\" && input instanceof Response) {{\n        ({{ instance }} = await WebAssembly.instantiateStreaming(input, n.importObject()));\n      }} else {{\n        ({{ instance }} = await WebAssembly.instantiate(input, n.importObject()));\n      }}\n      n.run(instance);\n      __navi = n;\n    }})();\n  }}\n  return __started;\n}}\n\n", tag, base, wasm, tag)
         .as_str(),
     );
     m.push_str(String::from_utf8_lossy(js).as_ref());
-    let mut d = `// Generated by navi build (docs/wasm-bindgen.md): the exports of ${base}.
-
-/** Loads and starts the module (by default ${base} next to the JS), once. */
-export default function init(
-  input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,
-): Promise<void>;
-`
-    .to_string();
+    let mut d = format!("// Generated by navi build (docs/wasm-bindgen.md): the exports of {}.\n\n/** Loads and starts the module (by default {} next to the JS), once. */\nexport default function init(\n  input?: RequestInfo | URL | Response | BufferSource | WebAssembly.Module,\n): Promise<void>;\n", base, base);
     if dts.len() > 0 {
         d.push('\n');
     }
     d.push_str(String::from_utf8_lossy(dts).as_ref());
-    let js_out = `${stem}.js`.to_string();
+    let js_out = format!("{}.js", stem);
     if let Err(e) = std::fs::write(js_out.as_str(), m.as_bytes()) {
-        return Err(`${js_out}: ${e}`.to_string());
+        return Err(format!("{}: {}", js_out, e));
     }
-    let dts_out = `${stem}.d.ts`.to_string();
+    let dts_out = format!("{}.d.ts", stem);
     if let Err(e) = std::fs::write(dts_out.as_str(), d.as_bytes()) {
-        return Err(`${dts_out}: ${e}`.to_string());
+        return Err(format!("{}: {}", dts_out, e));
     }
     Ok(())
 }
@@ -2434,9 +2291,9 @@ fn build_wasm_lib(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     let mut out = f.out.clone();
     if out.len() == 0 {
         if let Err(e) = std::fs::create_dir_all(u.out_dir.as_str()) {
-            return Err(`${u.out_dir}: ${e}`.to_string());
+            return Err(format!("{}: {}", u.out_dir, e));
         }
-        out = util::path_join(u.out_dir.as_str(), `${u.name}.wasm`.to_string().as_str());
+        out = util::path_join(u.out_dir.as_str(), format!("{}.wasm", u.name).as_str());
     }
     let stem = if out.ends_with(".wasm") {
         out[..out.len() - 5].to_string()
@@ -2445,20 +2302,19 @@ fn build_wasm_lib(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     };
     let files = [
         out.clone(),
-        `${stem}.js`.to_string(),
-        `${stem}.d.ts`.to_string(),
+        format!("{}.js", stem),
+        format!("{}.d.ts", stem),
     ];
     let key = crate::cache::key(
-        `wasmlib strip=${f.strip} target=${target_name()} name=${util::path_base(out.as_str())}`
-            .to_string()
+        format!("wasmlib strip={} target={} name={}", f.strip, target_name(), util::path_base(out.as_str()))
             .as_str(),
         u.root.as_str(),
     );
     if let Some(k) = &key {
         if !f.force
-            && crate::cache::lookup(`${k}w`.to_string().as_str(), files[0].as_str())
-            && crate::cache::lookup(`${k}j`.to_string().as_str(), files[1].as_str())
-            && crate::cache::lookup(`${k}d`.to_string().as_str(), files[2].as_str())
+            && crate::cache::lookup(format!("{}w", k).as_str(), files[0].as_str())
+            && crate::cache::lookup(format!("{}j", k).as_str(), files[1].as_str())
+            && crate::cache::lookup(format!("{}d", k).as_str(), files[2].as_str())
         {
             phase("cached");
             return Ok(out);
@@ -2467,13 +2323,15 @@ fn build_wasm_lib(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     let (info, errs) = check_specs(host_config(), &u.specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings.as_str());
+        eprintln!("{}", warnings.as_str());
     }
     if failed || owned_stop() {
         return Err(String::new());
     }
     if find_main(info, u.name.as_str()).is_some() {
-        return Err(`${u.root}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]`.to_string());
+        return Err(
+            format!("{}: js-wasm32 builds libraries: JS calls what it exports, no main runs; put the code in src/lib.navi and export it with #[wasm_export]", u.root),
+        );
     }
     let entry = Entry {
         main: None,
@@ -2491,12 +2349,12 @@ fn build_wasm_lib(u: Ref<Unit>, f: &BuildFlags) -> Result<String, String> {
     }
     if let Some(k) = key {
         crate::cache::store(
-            `${k}w`.to_string().as_str(),
+            format!("{}w", k).as_str(),
             files[0].as_str(),
             warnings.as_str(),
         );
-        crate::cache::store(`${k}j`.to_string().as_str(), files[1].as_str(), "");
-        crate::cache::store(`${k}d`.to_string().as_str(), files[2].as_str(), "");
+        crate::cache::store(format!("{}j", k).as_str(), files[1].as_str(), "");
+        crate::cache::store(format!("{}d", k).as_str(), files[2].as_str(), "");
     }
     Ok(out)
 }
@@ -2565,7 +2423,7 @@ pub fn test_command(a: &crate::cli::TestArgs, bench: bool) -> i32 {
         TIMEOUT_NS = match parse_duration(t.as_str()) {
             Some(n) => n,
             None => {
-                eprintln(`navi test: --timeout: not a duration (as 90s, 10m or 1h30m): ${t}`);
+                eprintln!("navi test: --timeout: not a duration (as 90s, 10m or 1h30m): {}", t);
                 return 2;
             }
         };
@@ -2711,12 +2569,12 @@ fn test_parallel(paths: &Vec<String>, pass: &Vec<String>, jobs: usize) -> i32 {
                     Some(k) => &t[k + 1..],
                     None => t,
                 };
-                println(`ok   ${paths[i]} (${last}; ${secs:.2}s)`);
+                println!("ok   {} ({}; {:.2}s)", paths[i], last, secs);
             } else {
                 if t.len() > 0 {
-                    println(t);
+                    println!("{}", t);
                 }
-                println(`FAIL ${paths[i]} (${how}; ${secs:.2}s)`);
+                println!("FAIL {} ({}; {:.2}s)", paths[i], how, secs);
             }
         },
     )
@@ -2739,7 +2597,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
     let me = match exe_path() {
         Some(p) => p,
         None => {
-            eprintln(`navi ${sub}: cannot find navi's own path`);
+            eprintln!("navi {}: cannot find navi's own path", sub);
             return 1;
         }
     };
@@ -2790,9 +2648,9 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
                 let (code, text, etext, how) = match run_child_output(&mut cmd, limit, apart) {
                     Ok((s, killed, text, etext)) => {
                         let how = if killed {
-                            `killed after ${limit / 1000000000}s`.to_string()
+                            format!("killed after {}s", limit / 1000000000)
                         } else {
-                            `${s}`.to_string()
+                            format!("{}", s)
                         };
                         let c = match s.code() {
                             Some(c) if !killed => c,
@@ -2801,7 +2659,7 @@ fn run_children<F: FnMut(usize, i32, &str, &str, &str, f64)>(
                         (c, text, etext, how)
                     }
                     Err(e) => {
-                        eprintln(`${me_t}: ${e}`);
+                        eprintln!("{}: {}", me_t, e);
                         (1, String::new(), String::new(), String::new())
                     }
                 };
@@ -2892,7 +2750,7 @@ fn test_path(
     let us = match units_bin(path.as_str(), package, TEST_BIN.as_str(), true) {
         Ok(u) => u,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
@@ -2916,7 +2774,7 @@ fn test_path(
         }
         let label = match u.member {
             Some(_) => {
-                `unit tests ${util::path_join(u.rel.as_str(), u.root_rel.as_str())}`.to_string()
+                format!("unit tests {}", util::path_join(u.rel.as_str(), u.root_rel.as_str()))
             }
             None => u.root.clone(),
         };
@@ -2974,7 +2832,7 @@ fn test_path(
                     }
                 }
                 if let Some(out) = reused {
-                    env.push((`NAVI_BIN_EXE_${pu.target}`.to_string(), out));
+                    env.push((format!("NAVI_BIN_EXE_{}", pu.target), out));
                     continue;
                 }
                 next_unit(&read);
@@ -2986,10 +2844,10 @@ fn test_path(
                     force: false,
                 };
                 match build_unit(*pu, &f) {
-                    Ok(out) => env.push((`NAVI_BIN_EXE_${pu.target}`.to_string(), out)),
+                    Ok(out) => env.push((format!("NAVI_BIN_EXE_{}", pu.target), out)),
                     Err(e) => {
                         if e.len() > 0 {
-                            eprintln(e);
+                            eprintln!("{}", e);
                         }
                         code = 1;
                         built = false;
@@ -3023,7 +2881,7 @@ fn test_path(
                 let c = run_harness(
                     specs,
                     name.as_str(),
-                    util::path_join(u.rel.as_str(), `tests/${stem}`.to_string().as_str()).as_str(),
+                    util::path_join(u.rel.as_str(), format!("tests/{}", stem).as_str()).as_str(),
                     filter.as_str(),
                     false,
                     &env,
@@ -3140,7 +2998,7 @@ fn test_parts_parallel(path: &str, us: &Vec<Ref<Unit>>, n: i64, pass: &Vec<Strin
     for k in 0..n {
         let mut args: Vec<String> = Vec::new();
         args.push("--part".to_string());
-        args.push(`${k}`.to_string());
+        args.push(format!("{}", k));
         for a in pass.iter() {
             args.push(a.clone());
         }
@@ -3156,8 +3014,8 @@ fn test_parts_parallel(path: &str, us: &Vec<Ref<Unit>>, n: i64, pass: &Vec<Strin
         true,
         &extra_env,
         |_: usize, _: i32, text: &str, etext: &str, _: &str, _: f64| {
-            eprint(etext);
-            print(text);
+            eprint!("{}", etext);
+            print!("{}", text);
         },
     )
 }
@@ -3175,8 +3033,8 @@ fn run_doctests(
     let root = util::path_join(m.dir.as_str(), m.lib.as_str());
     let src_dir = util::path_dir(root.as_str());
     let rel = util::path_dir(m.lib.as_str());
-    let bin_dir = `${rel}/bin/`.to_string();
-    let main = `${rel}/main.navi`.to_string();
+    let bin_dir = format!("{}/bin/", rel);
+    let main = format!("{}/main.navi", rel);
     // (Filtered when collected, as rustdoc builds each alone: a broken
     // example elsewhere does not stop these. The library's files only:
     // not the package's programs', src/main.navi and src/bin's.)
@@ -3189,7 +3047,7 @@ fn run_doctests(
             .filter(|t: &crate::doc::doctest::DocTest| -> bool {
                 filter.len() == 0
                     || t.title().contains(filter)
-                    || `${t.module()}::${t.ident()}`.to_string().contains(filter)
+                    || format!("{}::{}", t.module(), t.ident()).contains(filter)
             })
             .collect();
     let runnable = tests
@@ -3207,16 +3065,16 @@ fn run_doctests(
     if runnable == 0 && fails.len() == 0 {
         return 0;
     }
-    let name = `${u.name}_doctests`.to_string();
-    let dir = util::path_join(u.out_dir.as_str(), `doctest/${u.name}`.to_string().as_str());
+    let name = format!("{}_doctests", u.name);
+    let dir = util::path_join(u.out_dir.as_str(), format!("doctest/{}", u.name).as_str());
     let mut code = 0;
     if runnable > 0 {
         let text = crate::doc::doctest::program(&tests);
         if let Err(e) = write_source(dir.as_str(), text.as_str()) {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
-        let label = `Doc-tests ${u.name}`.to_string();
+        let label = format!("Doc-tests {}", u.name);
         code = run_harness(
             doctest_specs(u, m, name.as_str(), dir.as_str()),
             name.as_str(),
@@ -3232,12 +3090,12 @@ fn run_doctests(
         return code;
     }
     for (k, t) in fails.iter().enumerate() {
-        let d = util::path_join(dir.as_str(), `compile_fail_${k}`.to_string().as_str());
+        let d = util::path_join(dir.as_str(), format!("compile_fail_{}", k).as_str());
         if let Err(e) = write_source(
             d.as_str(),
             crate::doc::doctest::compile_fail_program(*t).as_str(),
         ) {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
         let mut cfg = host_config();
@@ -3251,11 +3109,9 @@ fn run_doctests(
             }
         }
         if failed {
-            println(`ok   ${t.title()} - compile fail`.to_string());
+            println!("ok   {} - compile fail", t.title());
         } else {
-            println(
-                `--- FAIL: ${t.title()} - compile fail\n    note: the code compiled`.to_string(),
-            );
+            println!("--- FAIL: {} - compile fail\n    note: the code compiled", t.title());
             code = 1;
         }
     }
@@ -3290,7 +3146,7 @@ fn doctest_specs(
 fn write_source(dir: &str, text: &str) -> Result<(), String> {
     let src = util::path_join(dir, "src");
     if let Err(e) = std::fs::create_dir_all(src.as_str()) {
-        return Err(`${src}: ${e}`.to_string());
+        return Err(format!("{}: {}", src, e));
     }
     let f = util::path_join(src.as_str(), "main.navi");
     if let Ok(old) = std::fs::read_to_string(f.as_str()) {
@@ -3300,7 +3156,7 @@ fn write_source(dir: &str, text: &str) -> Result<(), String> {
     }
     match std::fs::write(f.as_str(), text.as_bytes()) {
         Ok(_) => Ok(()),
-        Err(e) => Err(`${f}: ${e}`.to_string()),
+        Err(e) => Err(format!("{}: {}", f, e)),
     }
 }
 
@@ -3347,25 +3203,21 @@ fn run_harness(
     } else {
         util::path_join(
             tmp.as_str(),
-            `navi-${attr}-${std::process::id()}`.to_string().as_str(),
+            format!("navi-{}-{}", attr, std::process::id()).as_str(),
         )
     };
     if let Err(e) = std::fs::create_dir_all(dir.as_str()) {
-        eprintln(`${dir}: ${e}`);
+        eprintln!("{}: {}", dir, e);
         return 1;
     }
     let exe = util::path_join(
         dir.as_str(),
-        `navi-${attr}-${name}${ext}`.to_string().as_str(),
+        format!("navi-{}-{}{}", attr, name, ext).as_str(),
     );
     let mut opts =
-        `harness ${attr} target=${target_name()} name=${util::path_base(exe.as_str())}`.to_string();
+        format!("harness {} target={} name={}", attr, target_name(), util::path_base(exe.as_str()));
     for s in specs.iter() {
-        opts.push_str(
-            `\n${s.name} ${s.fs_root} ${s.root} ${s.deps:?}`
-                .to_string()
-                .as_str(),
-        );
+        opts.push_str(format!("\n{} {} {} {:?}", s.name, s.fs_root, s.root, s.deps).as_str());
     }
     let last = specs[specs.len() - 1];
     let key = crate::cache::key(
@@ -3386,11 +3238,11 @@ fn run_harness(
         }
     }
     if no_run {
-        eprintln(`  Executable ${label} (${exe})`);
+        eprintln!("  Executable {} ({})", label, exe);
         return 0;
     }
     if announce {
-        eprintln(`     Running ${label}`);
+        eprintln!("     Running {}", label);
     }
     if target_wasm() {
         // In a headless browser (crate::wasmrun), with the same arguments.
@@ -3403,7 +3255,7 @@ fn run_harness(
             wargs.push(a.clone());
         }
         if TIMEOUT_NS > 0 {
-            wargs.push(`--timeout=${TIMEOUT_NS}ns`.to_string());
+            wargs.push(format!("--timeout={}ns", TIMEOUT_NS));
         }
         let mut wenv: Vec<(String, String)> = Vec::new();
         for (k, v) in env.iter() {
@@ -3433,7 +3285,7 @@ fn run_harness(
     }
     // The program reports a timeout itself (what runs); killed if it hangs.
     if TIMEOUT_NS > 0 {
-        cmd.arg(`--timeout=${TIMEOUT_NS}ns`.to_string().as_str());
+        cmd.arg(format!("--timeout={}ns", TIMEOUT_NS).as_str());
     }
     let code = run_timed(&mut cmd, label);
     // (-d keeptemps: the test program kept, to run again alone.)
@@ -3479,19 +3331,19 @@ fn run_timed(cmd: &mut std::process::Command, label: &str) -> i32 {
     match res {
         Ok((s, timed_out)) => {
             if timed_out {
-                eprintln(`${label}: timed out after ${TIMEOUT_TEXT}`);
+                eprintln!("{}: timed out after {}", label, TIMEOUT_TEXT);
                 return 1;
             }
             match s.code() {
                 Some(c) => c,
                 None => {
-                    eprintln(`${label}: the test program ended by ${s}`);
+                    eprintln!("{}: the test program ended by {}", label, s);
                     1
                 }
             }
         }
         Err(e) => {
-            eprintln(`${label}: ${e}`);
+            eprintln!("{}: {}", label, e);
             1
         }
     }
@@ -3579,13 +3431,13 @@ fn build_harness(
     let (info, errs) = check_specs(cfg, &specs);
     let (warnings, failed) = diagnostics(&errs);
     if warnings.len() > 0 {
-        eprintln(warnings.as_str());
+        eprintln!("{}", warnings.as_str());
     }
     if failed || owned_stop() {
         return 1;
     }
     if bench {
-        eprintln("navi bench: not supported with ownership semantics yet");
+        eprintln!("navi bench: not supported with ownership semantics yet");
         return 1;
     }
     let attr = if bench { "bench" } else { "test" };
@@ -3611,7 +3463,7 @@ fn build_harness(
         panic_abort: false,
     };
     if let Err(e) = native(info, &entry, exe, true) {
-        eprintln(e);
+        eprintln!("{}", e);
         return 1;
     }
     if late_errors(info, &errs) {
@@ -3630,14 +3482,14 @@ pub fn update_command(path: Option<String>) -> i32 {
     let p = match crate::project::find(path.as_str()) {
         Ok(p) => p,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             return 1;
         }
     };
     match crate::deps::load_project(p, false, true, true) {
         Ok(_) => 0,
         Err(e) => {
-            eprintln(e);
+            eprintln!("{}", e);
             1
         }
     }

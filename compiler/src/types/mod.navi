@@ -668,7 +668,7 @@ fn types_key(ts: &Vec<Ref<Type>>) -> String {
         if i > 0 {
             b.push(',');
         }
-        b.push_str(&`${ts[i].id}`.to_string());
+        b.push_str(&format!("{}", ts[i].id));
         i += 1;
     }
     b
@@ -679,15 +679,15 @@ pub fn trait_key(tr: Option<Ref<TraitRef>>) -> String {
         None => "-".to_string(),
         Some(t) => {
             let self_key = match t.self_ty {
-                Some(s) => `${s.id}`.to_string(),
+                Some(s) => format!("{}", s.id),
                 None => "-".to_string(),
             };
-            let mut b = `${t.trait_def().id}:${self_key}<${types_key(&t.args)}>`.to_string();
+            let mut b = format!("{}:{}<{}>", t.trait_def().id, self_key, types_key(&t.args));
             for bd in t.bindings.iter() {
                 if bd.args.len() > 0 {
-                    b.push_str(&`{${bd.name}<${types_key(&bd.args)}>=${bd.ty.id}}`.to_string());
+                    b.push_str(&format!("{{{}<{}>={}}}", bd.name, types_key(&bd.args), bd.ty.id));
                 } else {
-                    b.push_str(&`{${bd.name}=${bd.ty.id}}`.to_string());
+                    b.push_str(&format!("{{{}={}}}", bd.name, bd.ty.id));
                 }
             }
             b
@@ -1259,8 +1259,8 @@ pub fn write_type(b: &mut String, t: Ref<Type>) {
                 b.push('\'');
                 b.push_str(t.d().name.as_str());
             }
-            R_VAR => b.push_str(&`'?${t.index}`.to_string()),
-            _ => b.push_str(&`'^${t.len}_${t.index}`.to_string()),
+            R_VAR => b.push_str(&format!("'?{}", t.index)),
+            _ => b.push_str(&format!("'^{}_{}", t.len, t.index)),
         },
         K_PTR => {
             b.push_str(if t.is_mut { "*mut " } else { "*const " });
@@ -1280,13 +1280,13 @@ pub fn write_type(b: &mut String, t: Ref<Type>) {
                     write_type(b, l);
                     b.push(']');
                 }
-                None => b.push_str(&`; ${t.len}]`.to_string()),
+                None => b.push_str(&format!("; {}]", t.len)),
             }
         }
-        K_CONST => b.push_str(&`${t.len}`.to_string()),
+        K_CONST => b.push_str(&format!("{}", t.len)),
         K_FN => {
             if t.abi.len() > 0 {
-                b.push_str(&`extern ${crate::util::quote(t.abi.as_str())} `.to_string());
+                b.push_str(&format!("extern {} ", crate::util::quote(t.abi.as_str())));
             }
             b.push_str("fn(");
             write_types(b, &t.elems);
@@ -1365,7 +1365,7 @@ pub fn write_type(b: &mut String, t: Ref<Type>) {
                 write_type(b, r);
             }
         }
-        K_INFER => b.push_str(&`?${t.var}`.to_string()),
+        K_INFER => b.push_str(&format!("?{}", t.var)),
         _ => {}
     }
 }

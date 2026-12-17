@@ -26,14 +26,14 @@ fn make(a: &crate::cli::NewArgs, new: bool) -> i32 {
             } else if v == "git" {
                 true
             } else {
-                eprintln(`navi ${cmd}: --vcs is git or none`);
+                eprintln!("navi {}: --vcs is git or none", cmd);
                 return 2;
             }
         }
     };
     let name = a.name.clone().unwrap_or(String::new());
     if new && a.path.is_none() {
-        eprintln(`usage: navi new [--lib] [--vcs git|none] [--name name] <path>`);
+        eprintln!("usage: navi new [--lib] [--vcs git|none] [--name name] <path>");
         return 2;
     }
     let paths: Vec<String> = match &a.path {
@@ -47,11 +47,11 @@ fn make(a: &crate::cli::NewArgs, new: bool) -> i32 {
     };
     match create(path.as_str(), new, lib, vcs, name.as_str()) {
         Ok(msg) => {
-            eprintln(msg);
+            eprintln!("{}", msg);
             0
         }
         Err(e) => {
-            eprintln(`navi ${cmd}: ${e}`);
+            eprintln!("navi {}: {}", cmd, e);
             1
         }
     }
@@ -73,18 +73,18 @@ fn create(path: &str, new: bool, lib: bool, vcs: bool, name0: &str) -> Result<St
     }
     if new {
         if exists(path) {
-            return Err(`${path} already exists`.to_string());
+            return Err(format!("{} already exists", path));
         }
         if let Err(e) = std::fs::create_dir_all(path) {
-            return Err(`${path}: ${e}`.to_string());
+            return Err(format!("{}: {}", path, e));
         }
     } else if !std::path::Path::new(path).is_dir() {
-        return Err(`${path} is not a directory`.to_string());
+        return Err(format!("{} is not a directory", path));
     }
     let dir = crate::project::canonical(path)?;
     let toml = util::path_join(dir.as_str(), "navi.toml");
     if exists(toml.as_str()) {
-        return Err(`${toml} already exists`.to_string());
+        return Err(format!("{} already exists", toml));
     }
     let name = if name0.len() > 0 {
         name0.to_string()
@@ -98,13 +98,12 @@ fn create(path: &str, new: bool, lib: bool, vcs: bool, name0: &str) -> Result<St
     let ws = workspace_above(dir.as_str())?;
     write_new(
         toml.as_str(),
-        `[package]\nname = ${crate::toml::quote(name.as_str())}\n\n[dependencies]\n`
-            .to_string()
+        format!("[package]\nname = {}\n\n[dependencies]\n", crate::toml::quote(name.as_str()))
             .as_str(),
     )?;
     let src = util::path_join(dir.as_str(), "src");
     if let Err(e) = std::fs::create_dir_all(src.as_str()) {
-        return Err(`${src}: ${e}`.to_string());
+        return Err(format!("{}: {}", src, e));
     }
     // navi init keeps the sources there are (and takes a library for one).
     let main = util::path_join(src.as_str(), "main.navi");
@@ -124,7 +123,7 @@ fn create(path: &str, new: bool, lib: bool, vcs: bool, name0: &str) -> Result<St
     let mut notes = String::new();
     if let Some((root, file)) = ws {
         if add_member(root.as_str(), file.as_str(), dir.as_str())? {
-            notes.push_str(`\nadded to the members of ${file}`.to_string().as_str());
+            notes.push_str(format!("\nadded to the members of {}", file).as_str());
         }
     } else if vcs && !in_git(dir.as_str()) {
         git_init(dir.as_str())?;
@@ -136,23 +135,22 @@ fn create(path: &str, new: bool, lib: bool, vcs: bool, name0: &str) -> Result<St
         }
     }
     Ok(
-        `created ${if is_lib { "library" } else { "binary (application)" }} ${name}${notes}`
-            .to_string(),
+        format!("created {} {}{}", if is_lib { "library" } else { "binary (application)" }, name, notes),
     )
 }
 
 fn bad_name(name: &str) -> String {
-    `${util::quote(name)} is not a crate name (letters, digits, _ and - only, not starting with a digit; --name sets another)`.to_string()
+    format!("{} is not a crate name (letters, digits, _ and - only, not starting with a digit; --name sets another)", util::quote(name))
 }
 
-const MAIN_TEMPLATE: &str = "fn main() {\n    println(\"Hello, world!\");\n}\n";
+const MAIN_TEMPLATE: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
 
-const LIB_TEMPLATE: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq(result, 4);\n    }\n}\n";
+const LIB_TEMPLATE: &str = "pub fn add(left: u64, right: u64) -> u64 {\n    left + right\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        let result = add(2, 2);\n        assert_eq!(result, 4);\n    }\n}\n";
 
 fn write_new(path: &str, text: &str) -> Result<(), String> {
     match std::fs::write(path, text.as_bytes()) {
         Ok(_) => Ok(()),
-        Err(e) => Err(`${path}: ${e}`.to_string()),
+        Err(e) => Err(format!("{}: {}", path, e)),
     }
 }
 
@@ -165,7 +163,7 @@ fn workspace_above(dir: &str) -> Result<Option<(String, String)>, String> {
             if let Some(w) = m.workspace {
                 for e in w.exclude.iter() {
                     let x = util::path_join(d.as_str(), e.as_str());
-                    if dir == x || dir.starts_with(`${x}/`.to_string().as_str()) {
+                    if dir == x || dir.starts_with(format!("{}/", x).as_str()) {
                         return Ok(None);
                     }
                 }
@@ -186,17 +184,17 @@ fn add_member(root: &str, file: &str, dir: &str) -> Result<bool, String> {
     if let Ok(Some(_)) = crate::project::workspace_of(dir) {
         return Ok(false);
     }
-    let rel = match dir.strip_prefix(`${root}/`.to_string().as_str()) {
+    let rel = match dir.strip_prefix(format!("{}/", root).as_str()) {
         Some(r) => r.to_string(),
         None => return Ok(false),
     };
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
-        Err(e) => return Err(`${file}: ${e}`.to_string()),
+        Err(e) => return Err(format!("{}: {}", file, e)),
     };
     let t = match crate::toml::parse(text.as_str()) {
         Ok(t) => t,
-        Err(e) => return Err(`${file}: ${e}`.to_string()),
+        Err(e) => return Err(format!("{}: {}", file, e)),
     };
     let w = t.table("workspace").unwrap();
     let item = crate::toml::quote(rel.as_str());
@@ -210,24 +208,24 @@ fn add_member(root: &str, file: &str, dir: &str) -> Result<bool, String> {
         }
         if i == lines.len() {
             return Err(
-                `${file}: cannot find [workspace] to add ${rel} to (add it to members)`.to_string(),
+                format!("{}: cannot find [workspace] to add {} to (add it to members)", file, rel),
             );
         }
-        lines.insert(i + 1, `members = [${item}]`.to_string());
+        lines.insert(i + 1, format!("members = [{}]", item));
     } else {
         // Before the array's ], on its line or the line of its own.
         let mut i = at - 1;
         loop {
             if i >= lines.len() {
                 return Err(
-                    `${file}: cannot find the end of members (add ${rel} to it)`.to_string()
+                    format!("{}: cannot find the end of members (add {} to it)", file, rel),
                 );
             }
             if let Some(k) = closing(lines[i].as_str()) {
                 let before = lines[i][0..k].trim_end().to_string();
                 if before.trim().len() == 0 && i + 1 > at {
                     // ] on a line of its own: a line before it.
-                    lines.insert(i, `    ${item},`.to_string());
+                    lines.insert(i, format!("    {},", item));
                 } else {
                     let sep = if before.ends_with("[") {
                         ""
@@ -236,7 +234,7 @@ fn add_member(root: &str, file: &str, dir: &str) -> Result<bool, String> {
                     } else {
                         ", "
                     };
-                    lines[i] = `${before}${sep}${item}${&lines[i][k..]}`.to_string();
+                    lines[i] = format!("{}{}{}{}", before, sep, item, &lines[i][k..]);
                 }
                 break;
             }
@@ -296,8 +294,7 @@ fn git_init(dir: &str) -> Result<(), String> {
                     Ok(())
                 } else {
                     Err(
-                        `git init: ${String::from_utf8_lossy(o.stderr.as_slice()).trim()}`
-                            .to_string(),
+                        format!("git init: {}", String::from_utf8_lossy(o.stderr.as_slice()).trim()),
                     )
                 }
             }

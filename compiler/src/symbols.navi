@@ -32,7 +32,7 @@ pub fn def_id(d: Mut<Def>) -> String {
                 b.push_str(name);
             }
             b.push('@');
-            b.push_str(`${d.pos}`.to_string().as_str());
+            b.push_str(format!("{}", d.pos).as_str());
         }
         None => match d.parent {
             Some(p) => b.push_str(def_id(p).as_str()),
@@ -40,7 +40,7 @@ pub fn def_id(d: Mut<Def>) -> String {
         },
     }
     b.push('#');
-    b.push_str(`${d.kind}`.to_string().as_str());
+    b.push_str(format!("{}", d.kind).as_str());
     if d.ctor {
         b.push('c');
     }
@@ -72,7 +72,7 @@ fn short(s: String) -> String {
         return s;
     }
     let h = hash64(s.as_str());
-    `#${h}`.to_string()
+    format!("#{}", h)
 }
 
 /// Stable descriptions of types, cached by type (a compilation's types are
@@ -168,18 +168,14 @@ impl Canon {
             types::K_ARRAY => {
                 b.push('[');
                 b.push_str(self.ty(t.el()).as_str());
-                b.push_str(`;${t.len}]`.to_string().as_str());
+                b.push_str(format!(";{}]", t.len).as_str());
             }
             types::K_CLOSURE => {
                 b.push_str(if t.is_self { "fnitem" } else { "closure" });
                 b.push_str(def_id(t.d()).as_str());
                 // (A closure by where it is: expression ids differ between
                 // compilations.)
-                b.push_str(
-                    `#${if t.is_self { t.len } else { t.index as i64 }}`
-                        .to_string()
-                        .as_str(),
-                );
+                b.push_str(format!("#{}", if t.is_self { t.len } else { t.index as i64 }).as_str());
                 if !t.is_self && t.int >= 6 {
                     b.push_str(if t.int == 6 { ".once" } else { ".ref" });
                 }
@@ -220,7 +216,7 @@ impl Canon {
                 self.list(&mut b, &t.args);
             }
             types::K_PARAM => {
-                b.push_str(`P${t.index}`.to_string().as_str());
+                b.push_str(format!("P{}", t.index).as_str());
                 if t.is_self {
                     b.push_str("self");
                 }
@@ -229,7 +225,7 @@ impl Canon {
                     None => {}
                 }
             }
-            types::K_CONST => b.push_str(`C${t.len}`.to_string().as_str()),
+            types::K_CONST => b.push_str(format!("C{}", t.len).as_str()),
             _ => b.push_str(types::type_string(t).as_str()),
         }
         b

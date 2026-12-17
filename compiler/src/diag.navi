@@ -26,14 +26,14 @@ pub struct Note {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if self.pos.file.len() == 0 && self.pos.line == 0 {
-            f.write_fmt(`:0:0: ${self.msg}`)?;
+            f.write_fmt(format_args!(":0:0: {}", self.msg))?;
         } else if self.warning {
-            f.write_fmt(`${self.pos}: warning: ${self.msg}`)?;
+            f.write_fmt(format_args!("{}: warning: {}", self.pos, self.msg))?;
         } else {
-            f.write_fmt(`${self.pos}: ${self.msg}`)?;
+            f.write_fmt(format_args!("{}: {}", self.pos, self.msg))?;
         }
         for n in self.notes.iter() {
-            f.write_fmt(`\n  ${n.pos}: note: ${n.msg}`)?;
+            f.write_fmt(format_args!("\n  {}: note: {}", n.pos, n.msg))?;
         }
         Ok(())
     }
@@ -65,7 +65,7 @@ impl Sink {
         };
         self.list.push(Error {
             pos: p,
-            msg: `${msg}${note}`.to_string(),
+            msg: format!("{}{}", msg, note),
             warning: false,
             notes: Vec::new(),
         });
@@ -108,7 +108,7 @@ impl Sink {
         };
         self.list.push(Error {
             pos: p,
-            msg: `${msg}${note}`.to_string(),
+            msg: format!("{}{}", msg, note),
             warning: true,
             notes: Vec::new(),
         });

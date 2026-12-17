@@ -32,21 +32,21 @@ fn aes_fips197() {
         for kk in variants.iter() {
             let mut b = pt.clone();
             kk.encrypt_block(b.as_mut_slice());
-            assert_eq(hex::encode(&b).as_str(), *want);
+            assert_eq!(hex::encode(&b).as_str(), *want);
             kk.decrypt_block(b.as_mut_slice());
-            assert_eq(&b, &pt);
+            assert_eq!(&b, &pt);
         }
     }
     let mut b = pt.clone();
     Aes128::new_from_slice(h(cases[0].0).as_slice()).unwrap().encrypt_block(b.as_mut_slice());
-    assert_eq(hex::encode(&b).as_str(), cases[0].1);
+    assert_eq!(hex::encode(&b).as_str(), cases[0].1);
     let mut b2 = pt.clone();
     Aes192::new_from_slice(h(cases[1].0).as_slice()).unwrap().encrypt_block(b2.as_mut_slice());
-    assert_eq(hex::encode(&b2).as_str(), cases[1].1);
+    assert_eq!(hex::encode(&b2).as_str(), cases[1].1);
     let mut b3 = pt.clone();
     Aes256::new_from_slice(h(cases[2].0).as_slice()).unwrap().encrypt_block(b3.as_mut_slice());
-    assert_eq(hex::encode(&b3).as_str(), cases[2].1);
-    assert(Aes128::new_from_slice(&[0u8; 15]).is_err());
+    assert_eq!(hex::encode(&b3).as_str(), cases[2].1);
+    assert!(Aes128::new_from_slice(&[0u8; 15]).is_err());
 }
 
 #[test]
@@ -60,11 +60,11 @@ fn aes_gcm_against_go() {
             let mut buf = pt.clone();
             let tag = c.encrypt_in_place_detached(nonce.as_slice(), aad.as_slice(), buf.as_mut_slice()).unwrap();
             buf.extend_from_slice(tag.as_slice());
-            assert_eq(hex::encode(&buf), hex::encode(want));
+            assert_eq!(hex::encode(&buf), hex::encode(want));
             let n = want.len() - 16;
             let mut back = want[..n].to_vec();
             c.decrypt_in_place_detached(nonce.as_slice(), aad.as_slice(), back.as_mut_slice(), &want[n..]).unwrap();
-            assert_eq(&back, pt);
+            assert_eq!(&back, pt);
         }
     }
 }
@@ -74,26 +74,26 @@ fn aead_api_and_tampering() {
     let f = fields(GCM[35]);
     let c = Aes256Gcm::new_from_slice(f[0].as_slice()).unwrap();
     let ct = c.encrypt(f[1].as_slice(), Payload { msg: f[3].as_slice(), aad: f[2].as_slice() }).unwrap();
-    assert_eq(hex::encode(&ct), hex::encode(&f[4]));
+    assert_eq!(hex::encode(&ct), hex::encode(&f[4]));
     let pt = c.decrypt(f[1].as_slice(), Payload { msg: ct.as_slice(), aad: f[2].as_slice() }).unwrap();
-    assert_eq(&pt, &f[3]);
+    assert_eq!(&pt, &f[3]);
     // A flipped bit anywhere, other data or another nonce: an error.
     let mut bad = ct.clone();
     bad[3] = bad[3] ^ 1;
-    assert(c.decrypt(f[1].as_slice(), Payload { msg: bad.as_slice(), aad: f[2].as_slice() }).is_err());
+    assert!(c.decrypt(f[1].as_slice(), Payload { msg: bad.as_slice(), aad: f[2].as_slice() }).is_err());
     let mut badtag = ct.clone();
     let last = badtag.len() - 1;
     badtag[last] = badtag[last] ^ 0x80;
-    assert(c.decrypt(f[1].as_slice(), Payload { msg: badtag.as_slice(), aad: f[2].as_slice() }).is_err());
-    assert(c.decrypt(f[1].as_slice(), Payload { msg: ct.as_slice(), aad: b"other" }).is_err());
+    assert!(c.decrypt(f[1].as_slice(), Payload { msg: badtag.as_slice(), aad: f[2].as_slice() }).is_err());
+    assert!(c.decrypt(f[1].as_slice(), Payload { msg: ct.as_slice(), aad: b"other" }).is_err());
     let mut n2 = f[1].clone();
     n2[0] = n2[0] ^ 1;
-    assert(c.decrypt(n2.as_slice(), Payload { msg: ct.as_slice(), aad: f[2].as_slice() }).is_err());
-    assert(c.encrypt(&[0u8; 8], b"x").is_err());
-    assert(Aes128Gcm::new_from_slice(&[0u8; 32]).is_err());
+    assert!(c.decrypt(n2.as_slice(), Payload { msg: ct.as_slice(), aad: f[2].as_slice() }).is_err());
+    assert!(c.encrypt(&[0u8; 8], b"x").is_err());
+    assert!(Aes128Gcm::new_from_slice(&[0u8; 32]).is_err());
     let c128 = Aes128Gcm::new_from_slice(&[7u8; 16]).unwrap();
     let rt = c128.encrypt(&[1u8; 12], b"hello").unwrap();
-    assert_eq(c128.decrypt(&[1u8; 12], rt.as_slice()).unwrap().as_slice(), b"hello");
+    assert_eq!(c128.decrypt(&[1u8; 12], rt.as_slice()).unwrap().as_slice(), b"hello");
 }
 
 // The CPU's instructions (on arm64 counter mode and GHASH in one pass,
@@ -125,14 +125,14 @@ fn aes_gcm_hardware_matches_software() {
             let mut b = pt.clone();
             let ta = hw.encrypt_in_place_detached(nonce.as_slice(), aad.as_slice(), a.as_mut_slice()).unwrap();
             let tb = sw.encrypt_in_place_detached(nonce.as_slice(), aad.as_slice(), b.as_mut_slice()).unwrap();
-            assert_eq(&a, &b);
-            assert_eq(&ta, &tb);
+            assert_eq!(&a, &b);
+            assert_eq!(&ta, &tb);
             let mut bad = ta.clone();
             bad[0] = bad[0] ^ 1;
-            assert(hw.decrypt_in_place_detached(nonce.as_slice(), aad.as_slice(), a.as_mut_slice(), bad.as_slice()).is_err());
-            assert_eq(&a, &b);
+            assert!(hw.decrypt_in_place_detached(nonce.as_slice(), aad.as_slice(), a.as_mut_slice(), bad.as_slice()).is_err());
+            assert_eq!(&a, &b);
             hw.decrypt_in_place_detached(nonce.as_slice(), aad.as_slice(), a.as_mut_slice(), ta.as_slice()).unwrap();
-            assert_eq(&a, &pt);
+            assert_eq!(&a, &pt);
             n += if n < 300 { 1 } else { 37 };
         }
     }
@@ -144,12 +144,12 @@ fn chacha20poly1305_against_go() {
         let f = fields(*v);
         let c = ChaCha20Poly1305::new_from_slice(f[0].as_slice()).unwrap();
         let ct = c.encrypt(f[1].as_slice(), Payload { msg: f[3].as_slice(), aad: f[2].as_slice() }).unwrap();
-        assert_eq(hex::encode(&ct), hex::encode(&f[4]));
+        assert_eq!(hex::encode(&ct), hex::encode(&f[4]));
         let pt = c.decrypt(f[1].as_slice(), Payload { msg: ct.as_slice(), aad: f[2].as_slice() }).unwrap();
-        assert_eq(&pt, &f[3]);
+        assert_eq!(&pt, &f[3]);
         let mut bad = ct.clone();
         bad[0] = bad[0] ^ 4;
-        assert(c.decrypt(f[1].as_slice(), Payload { msg: bad.as_slice(), aad: f[2].as_slice() }).is_err());
+        assert!(c.decrypt(f[1].as_slice(), Payload { msg: bad.as_slice(), aad: f[2].as_slice() }).is_err());
     }
 }
 
@@ -162,17 +162,14 @@ fn hkdf_rfc5869_and_go() {
     let hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), ikm.as_slice());
     let mut okm: [u8; 42] = [0; 42];
     hk.expand(info.as_slice(), &mut okm).unwrap();
-    assert_eq(
-        hex::encode(&okm).as_str(),
-        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
-    );
+    assert_eq!(hex::encode(&okm).as_str(), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
     for v in HKDF256.iter() {
         let f = fields(*v);
         let hk = Hkdf::<Sha256>::new(Some(f[0].as_slice()), f[1].as_slice());
         let mut out: Vec<u8> = Vec::new();
         out.resize(f[3].len(), 0);
         hk.expand(f[2].as_slice(), out.as_mut_slice()).unwrap();
-        assert_eq(hex::encode(&out), hex::encode(&f[3]));
+        assert_eq!(hex::encode(&out), hex::encode(&f[3]));
     }
     for v in HKDF384.iter() {
         let f = fields(*v);
@@ -180,11 +177,11 @@ fn hkdf_rfc5869_and_go() {
         let mut out: Vec<u8> = Vec::new();
         out.resize(f[3].len(), 0);
         hk.expand(f[2].as_slice(), out.as_mut_slice()).unwrap();
-        assert_eq(hex::encode(&out), hex::encode(&f[3]));
+        assert_eq!(hex::encode(&out), hex::encode(&f[3]));
     }
     let mut too_long: Vec<u8> = Vec::new();
     too_long.resize(255 * 32 + 1, 0);
-    assert(hk.expand(b"", too_long.as_mut_slice()).is_err());
+    assert!(hk.expand(b"", too_long.as_mut_slice()).is_err());
 }
 
 // Generated by Go 1.26's crypto (and x/crypto's chacha20poly1305): key nonce aad plaintext ciphertext+tag.

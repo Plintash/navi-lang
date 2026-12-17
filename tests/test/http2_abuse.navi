@@ -83,7 +83,7 @@ fn reset_streams_do_not_pile_up_handlers() {
         s.write_all(out.as_slice()).await.unwrap();
         time::sleep(Duration::from_millis(500)).await;
         let m = most.load(Ordering::SeqCst);
-        assert_msg(m > 0 && m <= 250, `${m} handlers at once`);
+        assert!(m > 0 && m <= 250, "{} handlers at once", m);
         drop(s);
     });
 }
@@ -121,7 +121,7 @@ fn an_unread_peer_is_sent_goaway() {
         loop {
             match time::timeout(Duration::from_secs(10), s.read(&mut buf)).await {
                 Err(_) => {
-                    assert_msg(false, "the connection stayed open");
+                    assert!(false, "the connection stayed open");
                     break;
                 }
                 Ok(Ok(0)) => break,
@@ -134,6 +134,6 @@ fn an_unread_peer_is_sent_goaway() {
         }
         // (Or reset: closed with PINGs unread, Windows resets the connection,
         // and what came before the reset may be dropped unread.)
-        assert(total > 0 || reset);
+        assert!(total > 0 || reset);
     });
 }

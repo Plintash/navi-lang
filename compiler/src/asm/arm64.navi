@@ -256,7 +256,7 @@ struct Asm {
 impl Asm {
     fn key(&self, l: &str) -> String {
         if is_local(l) {
-            `${self.func}${l}`.to_string()
+            format!("{}{}", self.func, l)
         } else {
             l.to_string()
         }
@@ -268,7 +268,7 @@ impl Asm {
         if !is_local(l.trim()) && l.trim() != self.func {
             self.errs.push(Error {
                 line,
-                msg: `${l}: branches go to local labels (.name) of the same function`.to_string(),
+                msg: format!("{}: branches go to local labels (.name) of the same function", l),
             });
             return 0;
         }
@@ -277,7 +277,7 @@ impl Asm {
             None => {
                 self.errs.push(Error {
                     line,
-                    msg: `no label ${l}`.to_string(),
+                    msg: format!("no label {}", l),
                 });
                 0
             }
@@ -304,7 +304,7 @@ pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
             if a.labels.contains_key(&k) {
                 a.errs.push(Error {
                     line: s.line,
-                    msg: `label ${s.label} defined twice`.to_string(),
+                    msg: format!("label {} defined twice", s.label),
                 });
             }
             a.labels.insert(k, pc);
@@ -415,7 +415,7 @@ fn encode(a: &mut Asm, s: &Stmt, pc: i64) -> Vec<u8> {
         Err(m) => {
             a.errs.push(Error {
                 line: s.line,
-                msg: `${s.op}: ${m}`.to_string(),
+                msg: format!("{}: {}", s.op, m),
             });
             word(0)
         }
@@ -424,7 +424,7 @@ fn encode(a: &mut Asm, s: &Stmt, pc: i64) -> Vec<u8> {
 
 fn want(args: &Vec<String>, n: usize) -> Result<(), String> {
     if args.len() != n {
-        return Err(`expected ${n} operands, found ${args.len()}`.to_string());
+        return Err(format!("expected {} operands, found {}", n, args.len()));
     }
     Ok(())
 }
@@ -432,14 +432,14 @@ fn want(args: &Vec<String>, n: usize) -> Result<(), String> {
 fn r_of(s: &str) -> Result<R, String> {
     match reg(s) {
         Some(r) => Ok(r),
-        None => Err(`bad register ${s}`.to_string()),
+        None => Err(format!("bad register {}", s)),
     }
 }
 
 fn gp(s: &str) -> Result<R, String> {
     let r = r_of(s)?;
     if r.kind != X && r.kind != W {
-        return Err(`${s} is not a general purpose register`.to_string());
+        return Err(format!("{} is not a general purpose register", s));
     }
     Ok(r)
 }
@@ -447,7 +447,7 @@ fn gp(s: &str) -> Result<R, String> {
 fn vec(s: &str) -> Result<R, String> {
     let r = r_of(s)?;
     if r.kind != V {
-        return Err(`${s} is not a vector register`.to_string());
+        return Err(format!("{} is not a vector register", s));
     }
     Ok(r)
 }
@@ -455,7 +455,7 @@ fn vec(s: &str) -> Result<R, String> {
 fn imm_of(s: &str) -> Result<i64, String> {
     match imm(s) {
         Some(v) => Ok(v),
-        None => Err(`bad immediate ${s}`.to_string()),
+        None => Err(format!("bad immediate {}", s)),
     }
 }
 
@@ -469,7 +469,7 @@ fn shift(s: &str) -> Result<(u32, u32), String> {
     } else if t.starts_with("asr") {
         (2u32, &t[3..])
     } else {
-        return Err(`bad shift ${s}`.to_string());
+        return Err(format!("bad shift {}", s));
     };
     Ok((k, imm_of(rest)? as u32))
 }
@@ -497,7 +497,7 @@ fn x64(r: &R) -> bool {
 fn fpr(s: &str) -> Result<R, String> {
     let r = r_of(s)?;
     if r.kind != D && r.kind != S {
-        return Err(`${s} is not a d or s register`.to_string());
+        return Err(format!("{} is not a d or s register", s));
     }
     Ok(r)
 }
@@ -506,7 +506,7 @@ fn fpr(s: &str) -> Result<R, String> {
 fn base_only(s: &str) -> Result<u32, String> {
     match mem(s) {
         Some(m) if m.off == 0 && m.index < 0 && !m.pre => Ok(m.base),
-        _ => Err(`bad address ${s} (expected [xn])`.to_string()),
+        _ => Err(format!("bad address {} (expected [xn])", s)),
     }
 }
 
@@ -1373,7 +1373,7 @@ fn ldst(op: &str, args: &Vec<String>) -> Result<u32, String> {
     let (sz, opc) = e::ldst_fields(size, simd, load);
     let m = match mem(args[1].as_str()) {
         Some(m) => m,
-        None => return Err(`bad address ${args[1]}`.to_string()),
+        None => return Err(format!("bad address {}", args[1])),
     };
     if args.len() == 3 {
         // Post-index: [base], #off.
@@ -1442,7 +1442,7 @@ fn ldstp(op: &str, args: &Vec<String>) -> Result<u32, String> {
     };
     let m = match mem(args[2].as_str()) {
         Some(m) => m,
-        None => return Err(`bad address ${args[2]}`.to_string()),
+        None => return Err(format!("bad address {}", args[2])),
     };
     let (mode, off) = if args.len() == 4 {
         (e::PAIR_POST, imm_of(args[3].as_str())?)
@@ -1473,12 +1473,12 @@ fn ld1(op: &str, args: &Vec<String>) -> Result<u32, String> {
     }
     let (first, count, arr) = match vlist(args[0].as_str()) {
         Some(x) => x,
-        None => return Err(`bad register list ${args[0]}`.to_string()),
+        None => return Err(format!("bad register list {}", args[0])),
     };
     let (size, q) = arrangement(arr.as_str())?;
     let m = match mem(args[1].as_str()) {
         Some(m) => m,
-        None => return Err(`bad address ${args[1]}`.to_string()),
+        None => return Err(format!("bad address {}", args[1])),
     };
     let opcode: u32 = match count {
         1 => 7,
@@ -1495,7 +1495,7 @@ fn ld1(op: &str, args: &Vec<String>) -> Result<u32, String> {
                 let off = imm_of(args[2].as_str())?;
                 let want = (count as i64) * (if q == 1 { 16 } else { 8 });
                 if off != want {
-                    return Err(`the post-increment is the size, ${want}`.to_string());
+                    return Err(format!("the post-increment is the size, {}", want));
                 }
             }
         }

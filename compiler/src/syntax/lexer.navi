@@ -166,9 +166,6 @@ impl Lexer {
         if c == b'\'' {
             return self.quote();
         }
-        if c == b'`' {
-            return self.template();
-        }
         match c {
             b'+' => self.two(start, b'=', PLUS_EQ, PLUS),
             b'-' => {
@@ -256,7 +253,7 @@ impl Lexer {
                 let (r, size) = util::decode_rune(self.b(), self.off);
                 self.errorf(
                     start,
-                    `unexpected character ${util::quote_char(r)}`.to_string(),
+                    format!("unexpected character {}", util::quote_char(r)),
                 );
                 self.simple(ILLEGAL, start, size)
             }
@@ -311,7 +308,7 @@ impl Lexer {
             return self.tok(k, start, self.off, "");
         }
         if is_reserved(text) {
-            self.errorf(start, `${util::quote(text)} is a reserved word`.to_string());
+            self.errorf(start, format!("{} is a reserved word", util::quote(text)));
         }
         self.tok(IDENT, start, self.off, text)
     }
@@ -418,7 +415,7 @@ impl Lexer {
                 }
                 _ => self.errorf(
                     suf_start,
-                    `invalid suffix ${util::quote(suf)} on number`.to_string(),
+                    format!("invalid suffix {} on number", util::quote(suf)),
                 ),
             }
         }
@@ -470,10 +467,7 @@ impl Lexer {
                 return;
             }
         }
-        self.errorf(
-            start,
-            `unknown escape sequence \\${(c as char)}`.to_string(),
-        );
+        self.errorf(start, format!("unknown escape sequence \\{}", (c as char)));
     }
 
     fn string_lit(&mut self, start: usize) -> Token {
@@ -569,74 +563,5 @@ impl Lexer {
         self.off += 1;
         let text = self.text(start, self.off);
         self.tok(CHAR, start, self.off, text)
-    }
-
-    // template scans a whole template string with its ${...} holes (lexed
-    // normally, so braces, strings and nested templates are handled).
-    fn template(&mut self) -> Token {
-        let start = self.off;
-        self.off += 1;
-        loop {
-            if self.off >= self.len() {
-                self.errorf(start, "unterminated template string".to_string());
-                break;
-            }
-            let c = self.at();
-            if c == b'`' {
-                self.off += 1;
-                break;
-            }
-            if c == b'\\' {
-                self.off += 1;
-                self.escape("`$");
-                continue;
-            }
-            if c == b'$' && self.peek_byte(1) == b'{' {
-                let hole_start = self.off;
-                self.off += 2;
-                let mut depth = 1;
-                let mut parens = 0;
-                while depth > 0 {
-                    let t = self.scan();
-                    match t.kind {
-                        L_BRACE => {
-                            depth += 1;
-                        }
-                        R_BRACE => {
-                            depth -= 1;
-                        }
-                        L_PAREN | L_BRACKET => {
-                            parens += 1;
-                        }
-                        R_PAREN | R_BRACKET => {
-                            parens -= 1;
-                        }
-                        COLON if depth == 1 && parens == 0 => {
-                            // The format spec: text up to the closing brace.
-                            while self.off < self.len() && self.at() != b'}' && self.at() != b'`' {
-                                self.off += 1;
-                            }
-                            if self.off < self.len() && self.at() == b'}' {
-                                self.off += 1;
-                                depth = 0;
-                            }
-                        }
-                        EOF => {
-                            self.errorf(
-                                hole_start,
-                                "unterminated ${ in template string".to_string(),
-                            );
-                            let text = self.text(start, self.off);
-                            return self.tok(TEMPLATE, start, self.off, text);
-                        }
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-            self.off += 1;
-        }
-        let text = self.text(start, self.off);
-        self.tok(TEMPLATE, start, self.off, text)
     }
 }

@@ -498,52 +498,46 @@ fn main() -> std::io::Result<()> {
 ## 1.12 错误处理与 panic
 
 - 可恢复的错误用 `Result<T, E>` 和 `?`；`Option<T>` 也可以用 `?`
-- ``panic(`bad value ${x}`)``：类型是 `!`。默认**展开**当前线程的栈（同 Rust）：逐帧 drop 各帧里活着的值；没有被捕获就打印消息和栈回溯，结束这个线程（主线程时结束进程，退出码 101）
+- `panic!("bad value {}", x)`：类型是 `!`。默认**展开**当前线程的栈（同 Rust）：逐帧 drop 各帧里活着的值；没有被捕获就打印消息和栈回溯，结束这个线程（主线程时结束进程，退出码 101）
 - 捕获 panic 用 `std::panic::catch_unwind(f)`（`f: FnOnce() -> R + UnwindSafe`）：返回 `Result<R, PanicPayload>`；`resume_unwind(payload)` 重新抛出
 - **`panic = "abort"`**：在 navi.toml 的 `[profile]` 里写 `panic = "abort"`，panic 时打印消息后直接结束进程，不展开、不 drop（同 Rust）；代码更小
 - drop 过程中再次 panic 时进程中止（同 Rust）；panic 不能穿过 `extern "C"` 函数的边界，到那里进程中止
 - 数组越界、除以零、整数溢出、`unwrap()` 失败、`RefCell` 的重复可变借用，都会 panic
 
-## 1.13 模板字符串（字符串插值，JS 写法）
+## 1.13 格式化宏（与 Rust `std::fmt` 一致）
 
 ```rust
 let name = "navi";
-let s: String = `hello ${name}!`.to_string();   // 插值调用 Display；String 要显式转
-let t = `sum = ${a + b}, first = ${v[0]}`;  // ${} 里可以是任意表达式
-let d = `${point:?}`;                       // : 后面是格式说明：? 调用 Debug
-let p = `${point:#?}`;                      // 多行美化的 Debug
-let f = `${pi:.3} ${n:>8} ${n:08} ${n:x} ${n:#b}`;   // 精度、对齐、补零、进制（规则同 Rust）
-let m = `第一行
-第二行 ${x}`;                               // 可以跨行，换行原样保留
-let e = `价格 \${price}，反引号 \``;        // 转义
+let s: String = format!("hello {name}!");
+let t = format!("sum = {}, first = {}", a + b, v[0]);
+let d = format!("{point:?}");                        // Debug
+let p = format!("{point:#?}");                       // 多行美化 Debug
+let h = format!("{point:x?} {point:#X?}");           // 十六进制 Debug
+let f = format!("{pi:.3} {n:>8} {n:08} {n:x} {n:#b} {:p}", &n); // 精度、对齐、补零、进制、指针
+let dyn_w = format!("{:>w$.p$}", "hello");           // 动态宽度与精度（N$ / name$ / .*）
+let esc = format!("literal {{}} = {}", 1);           // 花括号转义
 ```
 
-- 只有反引号字符串会插值，`"..."` 里的 `${` 就是普通字符
-- **格式说明的分隔**：`${...}` 里最外层的单个 `:` 之后是格式说明。`::` 路径不受影响；如果表达式本身在最外层含有单个 `:`（比如带类型标注的闭包），就给表达式加括号
-- 编译器在编译期把模板展开成对 `fmt::Formatter` 的直接调用，运行时不再解析格式
-- 标签模板（JS 的 `` tag`...` ``）只有 `` quote`...` ``（`std::macros::quote`，写派生宏时生成代码用，见 docs/derive.md）：模板的文字是代码，`${x}` 插入 `x` 的代码（`std::macros::ToCode`），不能带格式说明；编译器检查模板的括号是否配对
+- 编译器内置 `format_args!` 宏（`#[builtin_macro]`），在编译期按 Rust `std::fmt` 完整规格解析与校验格式字符串并展开为惰性 `fmt::Arguments<'a>`；没有反引号模板字符串。
+- 派生宏使用编译器内置宏 `std::macros::quote! { ... #ident ... }` 生成 `Code`（同样不含反引号）。
+- `format_args!` 返回惰性 `fmt::Arguments<'a>`：每个参数表达式在创建时按源顺序**仅求值一次**并被借用（不 move），写入时才格式化。
+- `format!`、`write!`、`writeln!`、`print!`、`println!`、`eprint!`、`eprintln!`、`panic!`、`assert*!`、`todo!`、`unreachable!`、`unimplemented!`、`log*!` 均为基于 `format_args!` 的普通 `macro_rules!`。
 
-
-**模板字符串的类型总是 `fmt::Arguments<'a>`**，不随上下文变化（相当于 Rust 的 `format_args!`）：
-- 它是一个**惰性格式化对象**：`${}` 里的表达式在创建时就求值，`Arguments` **借用**这些值（不 move 也不拷贝），写入时才格式化。所以它活不过被借用的值，借用期间这些值也不能被修改（借用检查保证）
-- `fmt::Arguments` 实现了 `Display`。打印、断言、panic 这类函数的参数是 `impl Display`，所以 ``println(`x=${x}`)`` 和 ``f.write_fmt(`...`)`` 都直接写到输出，不会先构造中间的 `String`
-- **要 `String` 时显式转换**：``let s = `...`.to_string();``（相当于 Rust 的 `format!`）。没有隐式转换，期望 `String` 的地方写模板字符串是类型错误
-- 临时值的生命周期按 Rust 2024 的规则：``let a = `${f()}`;`` 里 `f()` 的结果被延长到 `a` 的作用域
-
-**每种格式说明对应一个 trait**，给自己的类型实现对应的 trait 就能用在插值里（同 Rust）：
+**每种格式说明对应一个 trait**（与 Rust 一致）：
 
 | 写法 | trait | 内置 derive |
 |---|---|---|
-| `${x}` | `fmt::Display` | 无（必须手写） |
-| `${x:?}` / `${x:#?}` | `fmt::Debug` | `#[derive(Debug)]` |
-| `${x:x}` / `${x:X}` | `fmt::LowerHex` / `fmt::UpperHex` | 无 |
-| `${x:o}` / `${x:b}` | `fmt::Octal` / `fmt::Binary` | 无 |
-| `${x:e}` | `fmt::LowerExp` | 无 |
+| `{}` | `fmt::Display` | 无（必须手写） |
+| `{:?}` / `{:#?}` / `{:x?}` / `{:X?}` | `fmt::Debug` | `#[derive(Debug)]` |
+| `{:x}` / `{:X}` | `fmt::LowerHex` / `fmt::UpperHex` | 无 |
+| `{:o}` / `{:b}` | `fmt::Octal` / `fmt::Binary` | 无 |
+| `{:p}` / `{:#p}` | `fmt::Pointer` | 无（指针/引用/智能指针内置） |
+| `{:e}` / `{:E}` | `fmt::LowerExp` / `fmt::UpperExp` | 无 |
 
-- 格式说明只有上表这一组固定写法，编译期就检查；类型没实现对应的 trait 时，报错指向 `${}` 的位置
-- 实现了 `Display` 的类型自动获得 `to_string()`（blanket impl）
+- 格式说明在编译期校验（未知 trait、多余/缺失参数、未闭合花括号、命名参数后跟位置参数等均在编译期报错）。
+- 实现了 `Display` 的类型自动获得 `to_string()`（blanket impl）。
 
-**为自己的类型实现插值**：
+**为自己的类型实现格式化**：
 ```rust
 use std::fmt::{self, Display, Debug, Formatter};
 
@@ -551,33 +545,31 @@ struct Point { x: f64, y: f64 }
 
 impl Display for Point {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`(${self.x}, ${self.y})`)   // 模板在这里是 fmt::Arguments，不分配
+        write!(f, "({}, {})", self.x, self.y)
     }
 }
 
-// Debug 一般用 derive；要手写时用 Formatter 的辅助方法，它们会自动处理 {:#?} 的多行缩进
 impl Debug for Point {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.debug_struct("Point").field("x", &self.x).field("y", &self.y).finish()
     }
 }
 
-// 支持宽度、对齐等格式说明
 struct Name(String);
 impl Display for Name {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.pad(&self.0)                     // 按 ${n:>10}、${n:*^10} 的要求补齐
+        f.pad(&self.0)                     // 按 {:>10}、{:*^10} 的要求补齐
     }
 }
 
 let p = Point { x: 1.0, y: 2.0 };
-println(`p = ${p}, debug = ${p:?}`);       // p = (1, 2), debug = Point { x: 1.0, y: 2.0 }
+println!("p = {p}, debug = {p:?}");
 let s: String = p.to_string();
 ```
 
 `Formatter` 的 API（名字和签名同 Rust）：
 - 写入：`write_fmt(Arguments)`、`write_str(&str)`；`fmt::Write` trait 另有 `write_char(char)`
-- 读格式说明：`width()`、`precision()`、`align()`、`fill()`、`alternate()`（`#`）、`sign_plus()`
+- 读格式说明：`width()`、`precision()`、`align()`、`fill()`、`alternate()`（`#`）、`sign_plus()`、`sign_minus()`、`sign_aware_zero_pad()`、`debug_lower_hex()`、`debug_upper_hex()`
 - 套用格式说明：`pad(&str)`、`pad_integral(..)`
 - Debug 辅助：`debug_struct`、`debug_tuple`、`debug_list`、`debug_set`、`debug_map`
 - `fmt::Result` 就是 `Result<(), fmt::Error>`，可以用 `?`
@@ -589,15 +581,15 @@ let s: String = p.to_string();
 **设计规则**：
 
 1. **照搬 Rust std**：模块路径、类型名、trait 名、方法名、参数顺序、返回类型、生命周期都和 Rust 一样，比如 `Option::ok_or`、`Vec::extend_from_slice`、`str::split_whitespace`、`HashMap::entry`、`Mutex::lock`。Rust 文档里查得到的东西，在 navi 里写法相同
-2. **宏与函数并存（模块作用域的 `macro_rules!`）**：
+2. **模块作用域的声明宏 `macro_rules!`（对齐 Rust std）**：
    - navi 支持声明宏 `macro_rules!`，与函数一样遵循模块作用域和常规可见性（`macro_rules!`、`pub macro_rules!`、`pub(crate) macro_rules!`、`pub(super) macro_rules!`），通过子模块和普通 `use` / `pub use` 导入导出（不采用 Rust 的 `#[macro_export]` 提升到 crate 根的机制）
-   - 宏命名空间与值命名空间分离，标准库同时提供常规函数与同名声明宏：
-     - `std::io::{print!, println!, eprint!, eprintln!}`（和同名函数）
-     - `std::panic::{panic!, assert!, assert_eq!, assert_ne!, debug_assert!, debug_assert_eq!, debug_assert_ne!, todo!, unimplemented!, unreachable!}`（宏支持可选自定义消息并惰性求值）
-     - `std::fmt::{format!, write!, writeln!}`（也可以直接用模板字符串 `` `${x}` ``）
-     - `std::vec::vec!`、`std::matches!`、`std::pin::pin!`、`std::json::json!`、`std::log::{log!, error!, warn!, info!, debug!, trace!, log_enabled!}`、`std::{include_str!, include_bytes!}`
-   - 常用宏（`vec!`、`matches!`、`assert*!`、`panic!`、`todo!`、`unimplemented!`、`unreachable!`、`print*!`、`include_*!`）在 prelude 里；子模块宏（如 `std::json::json!`、`std::pin::pin!`、`std::log::info!`）按模块路径按需导入
-   - `panic`、`assert` 系列带 `#[track_caller]`，编译器自动传入调用位置
+   - 标准库对外宏与 Rust 一致（内部辅助函数如 `io::_print` / `io::_eprint` / `panic::_panic_fmt` / `macros::_quote` 均以 `#[doc(hidden)]` 隐藏）：
+     - `std::fmt::{format_args!, format!, write!, writeln!}`（以及 `fmt::format(Arguments) -> String`）
+     - `std::io::{print!, println!, eprint!, eprintln!}`
+     - `std::panic::{panic!, assert!, assert_eq!, assert_ne!, debug_assert!, debug_assert_eq!, debug_assert_ne!, todo!, unimplemented!, unreachable!}`（支持格式字符串并惰性求值，带 `#[track_caller]`）
+     - `std::vec::vec!`、`std::matches!`、`std::json::json!`、`std::macros::quote!`、`std::log::{log!, error!, warn!, info!, debug!, trace!, log_enabled!}`
+   - 纯编译器内建函数不额外做 1-to-1 套壳宏：`std::pin::pin(v)`、`include_str(path)`、`include_bytes(path)` 直接以函数调用
+   - 常用宏（`format!`、`format_args!`、`write!`、`writeln!`、`vec!`、`matches!`、`assert*!`、`panic!`、`todo!`、`unimplemented!`、`unreachable!`、`print*!`）在 prelude 里；子模块宏（如 `std::json::json!`、`std::macros::quote!`、`std::log::info!`）按模块路径按需导入
 3. **比 Rust std 多的**：最小的异步执行器（见 1.11）；Go 标准库那样的模块：`std::http`、`std::tls`、`std::json`、`std::regex`、`std::log`、`std::cli`、`std::csv`、`std::compress`、`std::crypto`、`std::base64`/`hex`、`std::chrono`、`std::rand`、`std::url`、`std::serde`（照常用的 Rust crate 的 API，见 std-diff.md 第 10 节）
 4. **元编程**用派生（`#[derive(...)]`，见 docs/derive.md）和属性宏（docs/macros.md），没有运行时反射；序列化照搬 serde（`std::serde`），`std::json`、`std::csv` 建在它上面
 5. **每一处和 Rust 不同的地方**，都在 `spec/std-diff.md` 里列出来

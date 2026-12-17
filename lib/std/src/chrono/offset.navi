@@ -11,10 +11,7 @@
 //!
 //! let t = Utc.with_ymd_and_hms(2024, 5, 6, 7, 8, 9).unwrap();
 //! let ist = FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
-//! assert_eq(
-//!     t.with_timezone(&ist).to_rfc3339(),
-//!     "2024-05-06T12:38:09+05:30",
-//! );
+//! assert_eq!(t.with_timezone(&ist).to_rfc3339(), "2024-05-06T12:38:09+05:30");
 //! ```
 
 use crate::{
@@ -35,15 +32,10 @@ use crate::{
 /// ```
 /// use std::chrono::{LocalResult, TimeZone, Utc};
 ///
-/// assert(
-///     Utc.with_ymd_and_hms(2024, 2, 29, 0, 0, 0)
+/// assert!(Utc.with_ymd_and_hms(2024, 2, 29, 0, 0, 0)
 ///         .single()
-///         .is_some(),
-/// );
-/// assert_eq(
-///     Utc.with_ymd_and_hms(2023, 2, 29, 0, 0, 0),
-///     LocalResult::None,
-/// );
+///         .is_some());
+/// assert_eq!(Utc.with_ymd_and_hms(2023, 2, 29, 0, 0, 0), LocalResult::None);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LocalResult<T> {
@@ -102,8 +94,8 @@ impl<T> LocalResult<T> {
     pub fn unwrap(self) -> T {
         match self {
             LocalResult::Single(t) => t,
-            LocalResult::Ambiguous(_, _) => panic("Ambiguous local time"),
-            LocalResult::None => panic("No such local time"),
+            LocalResult::Ambiguous(_, _) => crate::panic!("Ambiguous local time"),
+            LocalResult::None => crate::panic!("No such local time"),
         }
     }
 }
@@ -125,11 +117,8 @@ pub trait Offset: Sized + Clone + Debug {
 ///
 /// let tz = FixedOffset::west_opt(4 * 3600).unwrap();
 /// let t = tz.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap();
-/// assert_eq(t.to_rfc3339(), "2024-01-02T03:04:05-04:00");
-/// assert_eq(
-///     tz.timestamp_opt(0, 0).unwrap().to_rfc3339(),
-///     "1969-12-31T20:00:00-04:00",
-/// );
+/// assert_eq!(t.to_rfc3339(), "2024-01-02T03:04:05-04:00");
+/// assert_eq!(tz.timestamp_opt(0, 0).unwrap().to_rfc3339(), "1969-12-31T20:00:00-04:00");
 /// ```
 pub trait TimeZone: Sized + Clone {
     /// The type of the zone's offsets.
@@ -262,9 +251,9 @@ fn to_utc<O: Offset>(local: &NaiveDateTime, o: &O) -> Option<NaiveDateTime> {
 /// use std::chrono::{DateTime, TimeZone, Utc};
 ///
 /// let t: DateTime<Utc> = Utc.timestamp_opt(1_000_000_000, 0).unwrap();
-/// assert_eq(t.to_string(), "2001-09-09 01:46:40 UTC");
+/// assert_eq!(t.to_string(), "2001-09-09 01:46:40 UTC");
 /// let now = Utc::now();
-/// assert(now > t);
+/// assert!(now > t);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Utc;
@@ -349,11 +338,11 @@ impl Default for Utc {
 /// use std::chrono::{FixedOffset, TimeZone};
 ///
 /// let tokyo = FixedOffset::east_opt(9 * 3600).unwrap();
-/// assert_eq(tokyo.to_string(), "+09:00");
-/// assert_eq("+09:00".parse::<FixedOffset>(), Ok(tokyo));
+/// assert_eq!(tokyo.to_string(), "+09:00");
+/// assert_eq!("+09:00".parse::<FixedOffset>(), Ok(tokyo));
 /// let t = tokyo.with_ymd_and_hms(2024, 5, 6, 7, 8, 9).unwrap();
-/// assert_eq(t.to_rfc3339(), "2024-05-06T07:08:09+09:00");
-/// assert(FixedOffset::east_opt(86_400).is_none());
+/// assert_eq!(t.to_rfc3339(), "2024-05-06T07:08:09+09:00");
+/// assert!(FixedOffset::east_opt(86_400).is_none());
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FixedOffset {
@@ -426,9 +415,9 @@ impl Debug for FixedOffset {
         let min = a / 60 % 60;
         let hour = a / 3600;
         if sec == 0 {
-            f.write_fmt(`${sign}${hour:02}:${min:02}`)
+            f.write_fmt(crate::format_args!("{}{:02}:{:02}", sign, hour, min))
         } else {
-            f.write_fmt(`${sign}${hour:02}:${min:02}:${sec:02}`)
+            f.write_fmt(crate::format_args!("{}{:02}:{:02}:{:02}", sign, hour, min, sec))
         }
     }
 }
@@ -463,7 +452,7 @@ impl FromStr for FixedOffset {
 ///
 /// let now: DateTime<Local> = Local::now();
 /// // The same instant as UTC, whatever the zone.
-/// assert_eq(now.to_utc(), now);
+/// assert_eq!(now.to_utc(), now);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Local;

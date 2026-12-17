@@ -16,7 +16,7 @@ impl Log for Collect {
             return;
         }
         let mut v = self.lines.lock().unwrap();
-        v.push(`${r.level()} ${r.target()} ${r.args()} line ${r.line().unwrap_or(0)}`.to_string());
+        v.push(format!("{} {} {} line {}", r.level(), r.target(), r.args(), r.line().unwrap_or(0)));
     }
     fn flush(&self) {}
 }
@@ -41,17 +41,14 @@ fn custom_logger_collects_records() {
         lines: lines.clone(),
     }))
     .unwrap();
-    assert(log::set_logger(&EXTRA).is_err());
+    assert!(log::set_logger(&EXTRA).is_err());
     log::set_max_level(LevelFilter::Trace);
     log::info("one");
     log::debug("two (the logger drops it)");
-    log::error(`three ${3}`);
+    log::error(format_args!("three {}", 3));
     let v = lines.lock().unwrap().clone();
-    assert_eq(
-        v,
-        Vec::from([
+    assert_eq!(v, Vec::from([
             String::from("INFO log_custom one line 46"),
             String::from("ERROR log_custom three 3 line 48"),
-        ]),
-    );
+        ]));
 }

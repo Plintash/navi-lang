@@ -31,14 +31,14 @@ fn rfc8032() {
     ];
     for c in cases.iter() {
         let k = key(c.0);
-        assert_eq(hex::encode(&k.verifying_key().to_bytes()), c.1.to_string());
+        assert_eq!(hex::encode(&k.verifying_key().to_bytes()), c.1.to_string());
         let msg = hex::decode(c.2).unwrap();
         let sig = k.sign(&msg);
-        assert_eq(hex::encode(&sig.to_bytes()), c.3.to_string());
-        assert(k.verifying_key().verify(&msg, &sig).is_ok());
+        assert_eq!(hex::encode(&sig.to_bytes()), c.3.to_string());
+        assert!(k.verifying_key().verify(&msg, &sig).is_ok());
         let mut other = msg.clone();
         other.push(1);
-        assert(k.verifying_key().verify(&other, &sig).is_err());
+        assert!(k.verifying_key().verify(&other, &sig).is_err());
     }
 }
 
@@ -56,12 +56,12 @@ fn go_outputs() {
     for l in lines.iter() {
         let f: Vec<&str> = l.split_whitespace().collect();
         let k = key(f[0]);
-        assert_eq(hex::encode(&k.verifying_key().to_bytes()), f[1].to_string());
+        assert_eq!(hex::encode(&k.verifying_key().to_bytes()), f[1].to_string());
         let msg = if f[2] == "-" { Vec::new() } else { hex::decode(f[2]).unwrap() };
         let sig = Signature::from_slice(&hex::decode(f[3]).unwrap()).unwrap();
         let valid = f[4] == "1";
-        if valid { assert_eq(hex::encode(&k.sign(&msg).to_bytes()), f[3].to_string()); }
-        assert_eq(vkey(f[1]).verify(&msg, &sig).is_ok(), valid);
+        if valid { assert_eq!(hex::encode(&k.sign(&msg).to_bytes()), f[3].to_string()); }
+        assert_eq!(vkey(f[1]).verify(&msg, &sig).is_ok(), valid);
     }
 }
 
@@ -70,5 +70,5 @@ fn malleability() {
     // Go's TestMalleability: S above the order is rejected (RFC 8032 5.1.7).
     let sig = Signature::from_slice(&hex::decode("7c38e026f29e14aabd059a0f2db8b0cd783040609a8be684db12f82a27774ab067654bce3832c2d76f8f6f5dafc08d9339d4eef676573336a5c51eb6f946b31d").unwrap()).unwrap();
     let pk = vkey("7d4d0e7f6153a69b6242b522abbee685fda4420f8834b108c3bdae369ef549fa");
-    assert(pk.verify(b"Test", &sig).is_err());
+    assert!(pk.verify(b"Test", &sig).is_err());
 }

@@ -253,24 +253,20 @@ fn build_rest(mut p: Mut<Program>, defs: Vec<Mut<Def>>) -> Mut<Program> {
     if let Some(w) = crate::dflags::value("mirdump") {
         for f in conc.iter() {
             if f.name == w
-                || f.name.ends_with(`::${w}`.to_string().as_str())
-                || f.name.contains(`::${w}::<`.to_string().as_str())
+                || f.name.ends_with(format!("::{}", w).as_str())
+                || f.name.contains(format!("::{}::<", w).as_str())
             {
-                eprintln(f.to_string());
+                eprintln!("{}", f.to_string());
                 // (The landing pads: D4.)
                 for u in f.unwinds.iter() {
-                    let mut s = `  unwind bb${u.block}:`.to_string();
+                    let mut s = format!("  unwind bb{}:", u.block);
                     for d in u.drops.iter() {
-                        s.push_str(
-                            ` ${operand_string(&copy(d.place.clone()))}`
-                                .to_string()
-                                .as_str(),
-                        );
+                        s.push_str(format!(" {}", operand_string(&copy(d.place.clone()))).as_str());
                         if let Some(fl) = d.flag {
-                            s.push_str(`?_${fl}`.to_string().as_str());
+                            s.push_str(format!("?_{}", fl).as_str());
                         }
                     }
-                    eprintln(s);
+                    eprintln!("{}", s);
                 }
             }
         }
@@ -289,14 +285,14 @@ fn mircheck(funcs: &Vec<Mut<Func>>, pass: &str) {
     let mut n = 0;
     for e in errs.iter() {
         if n < 50 {
-            eprintln(`mircheck: ${e}`);
+            eprintln!("mircheck: {}", e);
         }
         n += 1;
     }
     if n > 50 {
-        eprintln(`mircheck: ${n - 50} more`);
+        eprintln!("mircheck: {} more", n - 50);
     }
-    eprintln(`mircheck: ${pass}: ${funcs.len()} functions, ${n} problems`);
+    eprintln!("mircheck: {}: {} functions, {} problems", pass, funcs.len(), n);
 }
 
 /// The functions of std::rt::native that generated code calls by name
@@ -329,7 +325,7 @@ pub fn allocator_fn(info: Mut<Info>, name: &str) -> Option<Mut<Def>> {
     if !name.starts_with("global_") {
         return None;
     }
-    let want = `__navi_${name}`.to_string();
+    let want = format!("__navi_{}", name);
     for d in info.res.defs.iter() {
         if d.kind == resolve::DEF_FN && d.name == want && d.is_allocator_entry() {
             return Some(*d);
@@ -896,19 +892,19 @@ pub fn qual_name(od: Option<Mut<Def>>) -> String {
                 let ty = ast_type_name(im.ty);
                 match im.trait_path {
                     Some(tp) => {
-                        return `<${ty} as ${ast_path_name(tp)}>::${name}`.to_string();
+                        return format!("<{} as {}>::{}", ty, ast_path_name(tp), name);
                     }
-                    None => name = `${ty}::${name}`.to_string(),
+                    None => name = format!("{}::{}", ty, name),
                 }
             } else {
-                name = `impl::${name}`.to_string();
+                name = format!("impl::{}", name);
             }
         }
     }
     let mut x = d.parent;
     while let Some(p) = x {
         if p.kind == resolve::DEF_MOD || p.kind == resolve::DEF_TRAIT {
-            name = `${p.name}::${name}`.to_string();
+            name = format!("{}::{}", p.name, name);
         }
         x = p.parent;
     }
@@ -921,19 +917,19 @@ pub fn ast_type_name(t: Ref<ast::Type>) -> String {
     match &t.kind {
         ast::TypeKind::Path(p) => ast_path_name(*p),
         ast::TypeKind::Ref { is_mut, elem, .. } => {
-            `&${if *is_mut { "mut " } else { "" }}${ast_type_name(*elem)}`.to_string()
+            format!("&{}{}", if *is_mut { "mut " } else { "" }, ast_type_name(*elem))
         }
         ast::TypeKind::Ptr { is_mut, elem, .. } => {
-            `*${if *is_mut { "mut" } else { "const" }} ${ast_type_name(*elem)}`.to_string()
+            format!("*{} {}", if *is_mut { "mut" } else { "const" }, ast_type_name(*elem))
         }
-        ast::TypeKind::Slice { elem, .. } => `[${ast_type_name(*elem)}]`.to_string(),
-        ast::TypeKind::Array { elem, .. } => `[${ast_type_name(*elem)}; _]`.to_string(),
+        ast::TypeKind::Slice { elem, .. } => format!("[{}]", ast_type_name(*elem)),
+        ast::TypeKind::Array { elem, .. } => format!("[{}; _]", ast_type_name(*elem)),
         ast::TypeKind::Tuple { elems, .. } => {
             let mut parts: Vec<String> = Vec::new();
             for e in elems.iter() {
                 parts.push(ast_type_name(*e));
             }
-            `(${parts.join(", ")})`.to_string()
+            format!("({})", parts.join(", "))
         }
         ast::TypeKind::Dyn { bounds, .. } => {
             let mut parts: Vec<String> = Vec::new();
@@ -942,7 +938,7 @@ pub fn ast_type_name(t: Ref<ast::Type>) -> String {
                     parts.push(ast_path_name(p));
                 }
             }
-            `dyn ${parts.join(" + ")}`.to_string()
+            format!("dyn {}", parts.join(" + "))
         }
         ast::TypeKind::Never(_) => "!".to_string(),
         ast::TypeKind::Fn { .. } => "fn".to_string(),
@@ -954,7 +950,7 @@ pub fn ast_type_name(t: Ref<ast::Type>) -> String {
 pub fn ast_path_name(p: Ref<ast::Path>) -> String {
     let mut s = String::new();
     if let Some(q) = p.qself {
-        s.push_str(&`<${ast_type_name(q.ty)}>`.to_string());
+        s.push_str(&format!("<{}>", ast_type_name(q.ty)));
     }
     let mut i = 0;
     while i < p.segments.len() {
@@ -969,7 +965,7 @@ pub fn ast_path_name(p: Ref<ast::Path>) -> String {
                 parts.push(ast_type_name(*a));
             }
             if parts.len() > 0 {
-                s.push_str(&`<${parts.join(", ")}>`.to_string());
+                s.push_str(&format!("<{}>", parts.join(", ")));
             }
         }
         i += 1;
@@ -1102,7 +1098,7 @@ impl Builder {
                 let mut i = 0;
                 while i < n.params.len() {
                     self.fn_.nargs += 1;
-                    arg_locals.push(self.new_local(sig.params[i], `arg${i}`.to_string().as_str()));
+                    arg_locals.push(self.new_local(sig.params[i], format!("arg{}", i).as_str()));
                     i += 1;
                 }
                 if let Some((_, idx)) = self_arg {
@@ -1399,7 +1395,7 @@ impl Builder {
         }
         let idx = match self.locals.get(&l.id) {
             Some(i) => *i,
-            None => panic(`mir: local ${l.name} has no slot in ${self.fn_.name}`),
+            None => panic!("mir: local {} has no slot in {}", l.name, self.fn_.name),
         };
         local_place(idx)
     }

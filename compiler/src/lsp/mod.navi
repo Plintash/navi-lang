@@ -154,7 +154,7 @@ fn read_messages<R: Read>(f: &mut R, tx: std::sync::mpsc::Sender<Option<Json>>) 
                     return;
                 }
             }
-            Err(e) => log(`bad message: ${e}`.to_string()),
+            Err(e) => log(format!("bad message: {}", e)),
         }
     }
 }
@@ -184,7 +184,7 @@ fn read_line<R: Read>(f: &mut R) -> Option<String> {
 /// Writes a message.
 pub fn send(msg: &Json) {
     let body = msg.to_string();
-    let mut out = `Content-Length: ${body.len()}\r\n\r\n`.to_string();
+    let mut out = format!("Content-Length: {}\r\n\r\n", body.len());
     out.push_str(body.as_str());
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(out.as_bytes());
@@ -192,7 +192,7 @@ pub fn send(msg: &Json) {
 }
 
 pub fn log(msg: String) {
-    eprintln(`navi lsp: ${msg}`);
+    eprintln!("navi lsp: {}", msg);
 }
 
 pub fn notify(method: &str, params: Json) {
@@ -260,7 +260,7 @@ impl Server {
                     self.notification(method, &params);
                 });
                 if r.is_err() {
-                    log(`${method}: internal error`.to_string());
+                    log(format!("{}: internal error", method));
                 }
                 None
             }
@@ -301,7 +301,7 @@ impl Server {
             "textDocument/inlayHint" => self.inlay_hints(p),
             "textDocument/foldingRange" => self.folding(p),
             "textDocument/semanticTokens/full" => self.semantic_tokens(p),
-            _ => Err((-32601, `unsupported method ${method}`.to_string())),
+            _ => Err((-32601, format!("unsupported method {}", method))),
         }
     }
 

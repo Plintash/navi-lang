@@ -116,9 +116,9 @@ fn rfc8448_simple_1rtt() {
             let mut tls = c.connect("server", pipe).await.unwrap();
             let mut want = h(&CLIENT_HELLO_RECORD);
             want.extend_from_slice(h(&CLIENT_FINISHED_RECORD).as_slice());
-            assert(tls.get_ref().output == want);
-            assert_eq(tls.peer_certificates().len(), 1);
-            assert_eq(tls.protocol_version(), Protocol::Tlsv13);
+            assert!(tls.get_ref().output == want);
+            assert_eq!(tls.peer_certificates().len(), 1);
+            assert_eq!(tls.protocol_version(), Protocol::Tlsv13);
             // The client's data: 50 bytes 00..31.
             let mut data: Vec<u8> = Vec::new();
             let mut i = 0u8;
@@ -131,17 +131,17 @@ fn rfc8448_simple_1rtt() {
                 tls.flush().await.unwrap();
             }
             want.extend_from_slice(h(&CLIENT_DATA_RECORD).as_slice());
-            assert(tls.get_ref().output == want);
+            assert!(tls.get_ref().output == want);
             // The server's (after its NewSessionTicket), the same bytes.
             let mut got = [0u8; 50];
             tls.read_exact(&mut got).await.unwrap();
-            assert(got.to_vec() == data);
+            assert!(got.to_vec() == data);
             tls.shutdown().await.unwrap();
             want.extend_from_slice(h(&CLIENT_ALERT_RECORD).as_slice());
-            assert(tls.get_ref().output == want);
+            assert!(tls.get_ref().output == want);
             // The server's close_notify: the end.
             let mut rest: Vec<u8> = Vec::new();
-            assert_eq(tls.read_to_end(&mut rest).await.unwrap(), 0);
+            assert_eq!(tls.read_to_end(&mut rest).await.unwrap(), 0);
         }
     });
 }
@@ -162,8 +162,8 @@ fn tampered_records_fail() {
             .build()
             .unwrap();
         match c.connect("server", pipe).await {
-            Ok(_) => panic("accepted a bad record"),
-            Err(e) => assert_eq(e.to_string(), "tls: bad record MAC".to_string()),
+            Ok(_) => panic!("accepted a bad record"),
+            Err(e) => assert_eq!(e.to_string(), "tls: bad record MAC".to_string()),
         }
         // Another X25519 key: another secret, the record does not decrypt.
         let mut key = h(&CLIENT_PRIVATE);
@@ -176,7 +176,7 @@ fn tampered_records_fail() {
             .test_client_hello(hello, key)
             .build()
             .unwrap();
-        assert(c2.connect("server", pipe2).await.is_err());
+        assert!(c2.connect("server", pipe2).await.is_err());
         // The trace's certificate (self-signed) is not trusted by default.
         let pipe3 = Pipe::new({
             let mut v = h(&SERVER_HELLO_RECORD);
@@ -189,8 +189,8 @@ fn tampered_records_fail() {
             .build()
             .unwrap();
         match c3.connect("server", pipe3).await {
-            Ok(_) => panic("accepted an untrusted certificate"),
-            Err(e) => assert(e.certificate_error().is_some()),
+            Ok(_) => panic!("accepted an untrusted certificate"),
+            Err(e) => assert!(e.certificate_error().is_some()),
         }
     });
 }
@@ -224,20 +224,20 @@ async fn replay(name: &str, rec: &[&str; 3], alpn: bool) {
     let pipe = Pipe::new(hex::decode(rec[1]).unwrap());
     let mut tls = match b.build().unwrap().connect("localhost", pipe).await {
         Ok(t) => t,
-        Err(e) => panic(`${name}: ${e}`),
+        Err(e) => panic!("{}: {}", name, e),
     };
     tls.write_all(b"100\n").await.unwrap();
     let mut out: Vec<u8> = Vec::new();
     tls.read_to_end(&mut out).await.unwrap();
     if out != hex::decode(rec[2]).unwrap() {
-        panic(`${name}: the data differs`);
+        panic!("{}: the data differs", name);
     }
     if tls.get_ref().output != hex::decode(rec[0]).unwrap() {
-        panic(`${name}: the client's bytes differ`);
+        panic!("{}: the client's bytes differ", name);
     }
     if alpn {
-        assert(tls.negotiated_alpn().unwrap() == Some(b"http/1.1".to_vec()));
-        assert(tls.alpn_protocol() == Some(b"http/1.1"));
+        assert!(tls.negotiated_alpn().unwrap() == Some(b"http/1.1".to_vec()));
+        assert!(tls.alpn_protocol() == Some(b"http/1.1"));
     }
 }
 
@@ -260,7 +260,7 @@ fn go_servers() {
             .test_randomness(randomness())
             .build()
             .unwrap();
-        assert(c.connect("localhost", pipe).await.is_err());
+        assert!(c.connect("localhost", pipe).await.is_err());
         // A tampered ServerKeyExchange signature.
         let mut bad = hex::decode(TLS12_ECDSA_AES128[1]).unwrap();
         // (The ServerKeyExchange: its header, the X25519 share, the scheme;
@@ -274,8 +274,8 @@ fn go_servers() {
             .build()
             .unwrap();
         match c2.connect("localhost", pipe2).await {
-            Ok(_) => panic("accepted a bad signature"),
-            Err(e) => assert(e.to_string().contains("tls: invalid signature")),
+            Ok(_) => panic!("accepted a bad signature"),
+            Err(e) => assert!(e.to_string().contains("tls: invalid signature")),
         }
     });
 }

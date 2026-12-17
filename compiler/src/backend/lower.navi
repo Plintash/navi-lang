@@ -337,7 +337,7 @@ fn check_symbols(p: Mut<Plan>) -> Result<(), String> {
 
 fn add_symbol(seen: &mut HashMap<String, bool>, s: &String) -> Result<(), String> {
     if seen.contains_key(s) {
-        return Err(`internal error: two definitions named ${s}`.to_string());
+        return Err(format!("internal error: two definitions named {}", s));
     }
     seen.insert(s.clone(), true);
     Ok(())
@@ -449,7 +449,7 @@ impl Gen {
     /// The symbol of a C function, declared undefined when the function
     /// naming it is placed (merge).
     pub(crate) fn extern_sym(&mut self, name: &str) -> String {
-        let sym = `${self.tgt.c_prefix}${name}`.to_string();
+        let sym = format!("{}{}", self.tgt.c_prefix, name);
         self.fundef.push(sym.clone());
         // (wasm: the functions the compiler calls itself are the glue's,
         // module navi.)
@@ -525,9 +525,9 @@ impl Gen {
     // The index of a location in the function's (flocs).
     fn loc_index(&mut self, file: &str, line: i64, col: i64, args: &str) -> usize {
         let key = if args.len() == 0 {
-            `${file}:${line}:${col}`.to_string()
+            format!("{}:{}:{}", file, line, col)
         } else {
-            `${file}:${line}:${col}:${args}`.to_string()
+            format!("{}:{}:{}:{}", file, line, col, args)
         };
         if let Some(k) = self.floc_ix.get(&key) {
             return *k;
@@ -549,7 +549,7 @@ impl Gen {
     /// The symbol of a location merge meets first (_navi_loc<n>; its data
     /// is gen_data's).
     pub(crate) fn loc_symbol(&mut self, l: &LocData) -> String {
-        let s = `_navi_loc${self.loc_list.len()}`.to_string();
+        let s = format!("_navi_loc{}", self.loc_list.len());
         let module = self.module_of_file(l.file.as_str());
         self.p.str_sym(&module.as_bytes().to_vec());
         self.loc_list.push(LocData {
@@ -610,9 +610,9 @@ impl Gen {
         while v.len() <= k {
             let n = v.len();
             v.push(if kind == 1 {
-                `%S${n}`.to_string()
+                format!("%S{}", n)
             } else {
-                `%L${n}`.to_string()
+                format!("%L{}", n)
             });
         }
         v[k].clone()
@@ -637,7 +637,7 @@ impl Gen {
         }
         let l = self.lay_of(ty);
         if l.unsized {
-            self.errorf(`size of unsized type ${ty}`.to_string());
+            self.errorf(format!("size of unsized type {}", ty));
             return 0;
         }
         l.size

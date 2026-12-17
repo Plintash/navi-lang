@@ -385,7 +385,7 @@ impl Collector {
 
     fn check_fn_body(&mut self, d: Mut<Def>, n: Mut<ast::FnDecl>) {
         if n.elided {
-            panic(`internal error: the body of ${d.name} is not in ${d.krate.name}'s export data`);
+            panic!("internal error: the body of {} is not in {}'s export data", d.name, d.krate.name);
         }
         let fs = self.fn_sig(d);
         let mut fc = self.new_fn_ctx(d);
@@ -641,7 +641,7 @@ impl FnCtx {
             let (hi, lo, ok) = crate::types::consteval::parse_int_bits128(value.as_str());
             if !ok {
                 // More than 128 bits.
-                self.errorf(pos, `literal out of range for ${t}`.to_string());
+                self.errorf(pos, format!("literal out of range for {}", t));
                 continue;
             }
             // The largest magnitude: 2^bits - 1, or 2^(bits-1) - 1 (one more
@@ -665,7 +665,7 @@ impl FnCtx {
                 fits = hi == ehi && lo == elo;
             }
             if !fits {
-                self.errorf(pos, `literal out of range for ${t}`.to_string());
+                self.errorf(pos, format!("literal out of range for {}", t));
             }
         }
     }
@@ -796,7 +796,7 @@ impl FnCtx {
             if !*reported {
                 self.errorf(
                     pos,
-                    `type annotations needed: cannot infer the type ${r}`.to_string(),
+                    format!("type annotations needed: cannot infer the type {}", r),
                 );
                 *reported = true;
             }
@@ -870,14 +870,14 @@ impl FnCtx {
         if ws == gs {
             if let (Some(a), Some(b)) = (w.def, g.def) {
                 if a.krate.name != b.krate.name {
-                    ws = `${a.krate.name}::${ws}`.to_string();
-                    gs = `${b.krate.name}::${gs}`.to_string();
+                    ws = format!("{}::{}", a.krate.name, ws);
+                    gs = format!("{}::{}", b.krate.name, gs);
                 }
             }
         }
         self.errorf(
             pos,
-            `mismatched types: expected ${ws}, found ${gs}`.to_string(),
+            format!("mismatched types: expected {}, found {}", ws, gs),
         );
     }
 
@@ -891,7 +891,7 @@ impl FnCtx {
         let mut i = self.inf.vars.len() as i32 - 1;
         while i >= 0 {
             let v = self.inf.vars[i as usize];
-            let name = `?${i}`.to_string();
+            let name = format!("?{}", i);
             if v.bound.is_none() {
                 match v.kind {
                     VAR_INT => {

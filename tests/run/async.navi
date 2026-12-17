@@ -11,7 +11,7 @@ struct Noisy(&'static str);
 
 impl Drop for Noisy {
     fn drop(&mut self) {
-        println(`drop ${self.0}`);
+        println!("drop {}", self.0);
     }
 }
 
@@ -43,7 +43,7 @@ async fn add(a: i32, b: i32) -> i32 {
 
 async fn twice(s: &str) -> String {
     let x = add(1, 2).await;
-    `${s}${s}${x}`.to_string()
+    format!("{}{}{}", s, s, x)
 }
 
 fn run<F: Future>(f: F) -> F::Output {
@@ -53,14 +53,14 @@ fn run<F: Future>(f: F) -> F::Output {
     loop {
         polls += 1;
         if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            println(`(${polls} polls)`);
+            println!("({} polls)", polls);
             return v;
         }
     }
 }
 
 fn main() {
-    println(`${run(add(2, 3))}`);
+    println!("{}", run(add(2, 3)));
     let s = String::from("ab");
     let f = async move {
         let a = Noisy("a");
@@ -72,18 +72,18 @@ fn main() {
         let y = Yield { n: 1, v: v[i] }.await;
         n + t.len() as i32 + y + v[i]
     };
-    println(`size ${std::mem::size_of_val(&f)}`);
-    println(`${run(f)}`);
+    println!("size {}", std::mem::size_of_val(&f));
+    println!("{}", run(f));
     // Dropped while suspended.
     let g = async {
         let _b = Noisy("b");
         Yield { n: 5, v: 0 }.await;
-        println("not reached");
+        println!("not reached");
     };
     let mut g = Box::pin(g);
     let mut cx = Context::from_waker(Waker::noop());
     let _ = g.as_mut().poll(&mut cx);
-    println("dropping g");
+    println!("dropping g");
     drop(g);
     // Never started.
     let h = async {
@@ -95,5 +95,5 @@ fn main() {
         let _n = n;
     };
     drop(h2);
-    println("end");
+    println!("end");
 }

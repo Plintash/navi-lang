@@ -11,33 +11,33 @@ fn vec_push_iterate_map() {
     v.push(1);
     v.push(2);
     v.push(3);
-    assert_eq(`${v:?}`.to_string(), "[1, 2, 3]");
-    assert_eq(v.len(), 3);
+    assert_eq!(format!("{:?}", v), "[1, 2, 3]");
+    assert_eq!(v.len(), 3);
     let mut sum = 0;
     for x in &v {
         sum += *x;
     }
-    assert_eq(sum, 6);
+    assert_eq!(sum, 6);
     let doubled: Vec<i32> = v.iter().map(|x| *x * 2).collect();
-    assert_eq(`${doubled:?}`.to_string(), "[2, 4, 6]");
-    assert_eq(`${v.get(2):?} ${v.get(9):?}`.to_string(), "Some(3) None");
+    assert_eq!(format!("{:?}", doubled), "[2, 4, 6]");
+    assert_eq!(format!("{:?} {:?}", v.get(2), v.get(9)), "Some(3) None");
 }
 
 #[test]
 fn string_push_str() {
     let mut s = String::from("hello");
     s.push_str(" world");
-    assert_eq(s.as_str(), "hello world");
-    assert_eq(s.len(), 11);
+    assert_eq!(s.as_str(), "hello world");
+    assert_eq!(s.len(), 11);
 }
 
 #[test]
 fn vec_from_slice_and_sort() {
     let mut w = vec_of(&[5, 3, 1, 4, 2]);
     w.sort();
-    assert_eq(`${w:?}`.to_string(), "[1, 2, 3, 4, 5]");
+    assert_eq!(format!("{:?}", w), "[1, 2, 3, 4, 5]");
     let names = vec_of(&["a", "b"]);
-    assert_eq(`${names:?}`.to_string(), "[\"a\", \"b\"]");
+    assert_eq!(format!("{:?}", names), "[\"a\", \"b\"]");
 }
 
 // A Vec moved to another variable keeps its elements (the old name cannot
@@ -48,13 +48,10 @@ fn vec_moves_and_clones() {
     let alias = v;
     let mut a2 = alias;
     a2.push(99);
-    assert_eq(`${a2:?}`.to_string(), "[1, 2, 3, 99]");
+    assert_eq!(format!("{:?}", a2), "[1, 2, 3, 99]");
     let c = a2.clone();
     a2.push(100);
-    assert_eq(
-        `${c:?} ${a2:?}`.to_string(),
-        "[1, 2, 3, 99] [1, 2, 3, 99, 100]",
-    );
+    assert_eq!(format!("{:?} {:?}", c, a2), "[1, 2, 3, 99] [1, 2, 3, 99, 100]");
 }
 
 // HashMap's Entry is an enum, as Rust's (and BTreeMap's).
@@ -64,26 +61,26 @@ fn hash_map_entry_enum() {
     let mut m: HashMap<String, i32> = HashMap::new();
     let mut i = 0;
     while i < 100 {
-        *m.entry(`k${i % 7}`.to_string()).or_insert(0) += 1;
+        *m.entry(format!("k{}", i % 7)).or_insert(0) += 1;
         i += 1;
     }
-    assert_eq(m[&"k0".to_string()], 15);
+    assert_eq!(m[&"k0".to_string()], 15);
     match m.entry("k1".to_string()) {
         Entry::Occupied(mut e) => {
-            assert_eq(*e.get(), 15);
-            assert_eq(e.insert(100), 15);
+            assert_eq!(*e.get(), 15);
+            assert_eq!(e.insert(100), 15);
         }
-        Entry::Vacant(_) => panic("k1 is there"),
+        Entry::Vacant(_) => panic!("k1 is there"),
     }
     match m.entry("new".to_string()) {
         Entry::Vacant(e) => {
-            assert_eq(e.key(), "new");
+            assert_eq!(e.key(), "new");
             *e.insert(1) += 1;
         }
-        Entry::Occupied(_) => panic("new is not there"),
+        Entry::Occupied(_) => panic!("new is not there"),
     }
-    assert_eq(m[&"new".to_string()], 2);
-    assert_eq(m[&"k1".to_string()], 100);
+    assert_eq!(m[&"new".to_string()], 2);
+    assert_eq!(m[&"k1".to_string()], 100);
     // Inserting through entries while the table grows.
     let mut g: HashMap<i32, i32> = HashMap::new();
     let mut k = 0;
@@ -92,9 +89,9 @@ fn hash_map_entry_enum() {
         *v += 1;
         k += 1;
     }
-    assert_eq(g.len(), 1000);
-    assert_eq(g[&999], 1999);
-    assert_eq(g.entry(5).or_default(), &mut 11);
+    assert_eq!(g.len(), 1000);
+    assert_eq!(g[&999], 1999);
+    assert_eq!(g.entry(5).or_default(), &mut 11);
 }
 
 // Lookups take any form the keys borrow as (std::borrow::Borrow, as
@@ -104,24 +101,24 @@ fn hash_map_entry_enum() {
 fn borrowed_lookups() {
     let mut h: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
     h.insert("a".to_string(), 1);
-    assert_eq(h.get("a"), Some(&1));
-    assert_eq(h.get(&"a".to_string()), Some(&1));
-    assert(!h.contains_key("b"));
+    assert_eq!(h.get("a"), Some(&1));
+    assert_eq!(h.get(&"a".to_string()), Some(&1));
+    assert!(!h.contains_key("b"));
     *h.get_mut("a").unwrap() += 1;
-    assert_eq(h.remove("a"), Some(2));
+    assert_eq!(h.remove("a"), Some(2));
     let mut b: std::collections::BTreeMap<Vec<u8>, i32> = std::collections::BTreeMap::new();
     b.insert(Vec::from([1u8, 2]), 5);
     b.insert(Vec::from([0u8]), 6);
-    assert_eq(b.get(&[1u8, 2][..]), Some(&5));
-    assert_eq(b.remove(&[0u8][..]), Some(6));
-    assert_eq(b.len(), 1);
+    assert_eq!(b.get(&[1u8, 2][..]), Some(&5));
+    assert_eq!(b.remove(&[0u8][..]), Some(6));
+    assert_eq!(b.len(), 1);
     let s: std::collections::HashSet<String> = std::collections::HashSet::from(["x".to_string()]);
-    assert(s.contains("x") && !s.contains("y"));
+    assert!(s.contains("x") && !s.contains("y"));
     let mut t: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::from(["y".to_string(), "z".to_string()]);
-    assert(t.contains("y"));
-    assert(t.remove("z"));
-    assert_eq(t.len(), 1);
+    assert!(t.contains("y"));
+    assert!(t.remove("z"));
+    assert_eq!(t.len(), 1);
     let m: std::collections::HashMap<i64, i64> = std::collections::HashMap::from([(1, 2)]);
-    assert_eq(m.get(&1), Some(&2));
+    assert_eq!(m.get(&1), Some(&2));
 }

@@ -240,7 +240,7 @@ fn parse_pat_tts(tts: &Vec<TT>) -> Result<Vec<PatTT>, String> {
                         };
                         if i + 3 >= tts.len() {
                             return Err(
-                                `expected ':fragment' after $${mname} in macro pattern`.to_string()
+                                format!("expected ':fragment' after ${} in macro pattern", mname),
                             );
                         }
                         match (&tts[i + 2], &tts[i + 3]) {
@@ -250,7 +250,7 @@ fn parse_pat_tts(tts: &Vec<TT>) -> Result<Vec<PatTT>, String> {
                                 let frag = fk.text.to_string();
                                 if !valid_frag(frag.as_str()) {
                                     return Err(
-                                        `unknown macro fragment specifier '${frag}'`.to_string()
+                                        format!("unknown macro fragment specifier '{}'", frag),
                                     );
                                 }
                                 out.push(PatTT::Meta { name: mname, frag });
@@ -258,8 +258,7 @@ fn parse_pat_tts(tts: &Vec<TT>) -> Result<Vec<PatTT>, String> {
                             }
                             _ => {
                                 return Err(
-                                    `expected ':fragment' after $${mname} in macro pattern`
-                                        .to_string(),
+                                    format!("expected ':fragment' after ${} in macro pattern", mname),
                                 );
                             }
                         }
@@ -489,8 +488,8 @@ fn match_frag(file: Ref<File>, frag: &str, tts: &[TT], ti: usize) -> Option<(usi
                         }
                     }
                     match tk.kind {
-                        INT | FLOAT | CHAR | BYTE | STRING | RAW_STRING | BYTE_STRING
-                        | TEMPLATE | KW_TRUE | KW_FALSE => {
+                        INT | FLOAT | CHAR | BYTE | STRING | RAW_STRING | BYTE_STRING | KW_TRUE
+                        | KW_FALSE => {
                             let mut v = Vec::new();
                             v.push(*tk);
                             Some((ti + 1, v))
@@ -992,8 +991,7 @@ fn transcribe_tts(
                                         None => count = Some(vs.len()),
                                         Some(prev) if prev != vs.len() => {
                                             return Err(
-                                                `macro repetition count mismatch: ${prev} vs ${vs.len()}`
-                                                    .to_string(),
+                                                format!("macro repetition count mismatch: {} vs {}", prev, vs.len()),
                                             );
                                         }
                                         _ => {}
@@ -1053,12 +1051,11 @@ fn transcribe_tts(
                                 }
                                 Some(BindVal::Seq(_)) => {
                                     return Err(
-                                        `metavariable $${vname} is still repeating at this depth`
-                                            .to_string(),
+                                        format!("metavariable ${} is still repeating at this depth", vname),
                                     );
                                 }
                                 None => {
-                                    return Err(`metavariable $${vname} out of bounds`.to_string());
+                                    return Err(format!("metavariable ${} out of bounds", vname));
                                 }
                             },
                             None => {
@@ -1105,115 +1102,16 @@ fn transcribe_tts(
                 i += 1;
             }
             TT::Leaf(tk) => {
-                if tk.kind == TEMPLATE && tk.text.contains("${") {
-                    let expanded =
-                        transcribe_template(tk.text, binds, indices, def_crate, call_pos)?;
-                    out.push(Token {
-                        kind: TEMPLATE,
-                        pos: call_pos,
-                        end: call_pos,
-                        text: alloc_str(expanded),
-                    });
-                } else {
-                    out.push(Token {
-                        pos: call_pos,
-                        end: call_pos,
-                        ..*tk
-                    });
-                }
+                out.push(Token {
+                    pos: call_pos,
+                    end: call_pos,
+                    ..*tk
+                });
                 i += 1;
             }
         }
     }
     Ok(())
-}
-
-fn render_tokens(toks: &Vec<Token>) -> String {
-    let mut s = String::new();
-    let mut prev_word = false;
-    for tk in toks.iter() {
-        let piece = if tk.text.len() > 0 {
-            tk.text
-        } else {
-            kind_name(tk.kind)
-        };
-        let is_word = tk.kind == IDENT
-            || is_keyword(tk.kind)
-            || tk.kind == INT
-            || tk.kind == FLOAT
-            || tk.kind == LIFETIME;
-        if prev_word && is_word {
-            s.push(' ');
-        }
-        s.push_str(piece);
-        prev_word = is_word;
-    }
-    s
-}
-
-fn transcribe_template(
-    raw: &str,
-    binds: &Bindings,
-    indices: &mut Vec<usize>,
-    def_crate: &str,
-    call_pos: Pos,
-) -> Result<String, String> {
-    let b = raw.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            out.push(b[i] as char);
-            out.push(b[i + 1] as char);
-            i += 2;
-            continue;
-        }
-        if b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
-            out.push_str("${");
-            let start = i + 2;
-            let mut j = start;
-            let mut depth = 0i32;
-            while j < b.len() {
-                let c = b[j];
-                if c == b'{' {
-                    depth += 1;
-                } else if c == b'}' {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                j += 1;
-            }
-            let inner = &raw[start..j];
-            if inner.contains('$') {
-                let f = File::new("macro_tpl", inner.to_string());
-                let errs = crate::syntax::source::Errors::new(f);
-                let toks = crate::syntax::lexer::tokenize(f.r().src.as_str(), errs);
-                let mut trimmed = toks;
-                if trimmed.len() > 0 && trimmed[trimmed.len() - 1].kind == EOF {
-                    trimmed.pop();
-                }
-                let tts = to_tts(&trimmed);
-                let mut expanded: Vec<Token> = Vec::new();
-                transcribe_tts(&tts, binds, indices, def_crate, call_pos, &mut expanded)?;
-                out.push_str(render_tokens(&expanded).as_str());
-            } else {
-                out.push_str(inner);
-            }
-            if j < b.len() {
-                out.push('}');
-                i = j + 1;
-            } else {
-                i = j;
-            }
-            continue;
-        }
-        let (ch, sz) = crate::util::decode_rune(b, i);
-        out.push(ch);
-        i += sz;
-    }
-    Ok(out)
 }
 
 /// Expands a single `MacroCall` against `md` (defined in crate `def_crate`),
@@ -1244,7 +1142,7 @@ fn expand_call_tokens(
             return Ok(out);
         }
     }
-    Err(`no rules expected the tokens in macro invocation ${md.name.value}!`.to_string())
+    Err(format!("no rules expected the tokens in macro invocation {}!", md.name.value))
 }
 
 // --- Macro lookup (module-scoped MACRO_NS + local block macros) --------------
@@ -1283,11 +1181,11 @@ fn lookup_macro(
                 return check_macro_def(r.info, b.unwrap().res.def, name);
             }
             if st == resolve::imports::PRIVATE {
-                return LookupResult::Error(`macro ${name} is private`.to_string());
+                return LookupResult::Error(format!("macro {} is private", name));
             }
             if st == resolve::imports::AMBIGUOUS {
                 return LookupResult::Error(
-                    `macro ${name} is ambiguous (imported by more than one glob)`.to_string(),
+                    format!("macro {} is ambiguous (imported by more than one glob)", name),
                 );
             }
             if !cur.anonymous {
@@ -1320,10 +1218,10 @@ fn lookup_macro(
     match st {
         resolve::imports::FOUND => check_macro_def(r.info, b.unwrap().res.def, last),
         resolve::imports::PRIVATE => {
-            LookupResult::Error(`macro ${last} is private in ${src.path()}`.to_string())
+            LookupResult::Error(format!("macro {} is private in {}", last, src.path()))
         }
         resolve::imports::AMBIGUOUS => {
-            LookupResult::Error(`macro ${last} is ambiguous in ${src.path()}`.to_string())
+            LookupResult::Error(format!("macro {} is ambiguous in {}", last, src.path()))
         }
         _ => LookupResult::NotFound,
     }
@@ -1338,7 +1236,7 @@ fn check_macro_def(info: Mut<resolve::Info>, def: Option<Mut<Def>>, name: &str) 
                     return LookupResult::Found(md, d.krate.name.clone());
                 }
             }
-            LookupResult::Error(`${name} is not a macro_rules! macro`.to_string())
+            LookupResult::Error(format!("{} is not a macro_rules! macro", name))
         }
         None => LookupResult::NotFound,
     }
@@ -1385,7 +1283,7 @@ fn expand_module_items(
                         match expand_call_tokens(file, md, def_crate.as_str(), mci.call) {
                             Ok(mut toks) => {
                                 *seq += 1;
-                                let gname = `${file.name}[macro ${md.name.value}@${mci.call.path.pos()}#${*seq}]`.to_string();
+                                let gname = format!("{}[macro {}@{}#{}]", file.name, md.name.value, mci.call.path.pos(), *seq);
                                 let mut off: Pos = 1;
                                 for tk in toks.iter_mut() {
                                     let len = if tk.text.len() > 0 {
@@ -1404,7 +1302,7 @@ fn expand_module_items(
                                         file,
                                         at: mci.call.path.pos(),
                                         spans: Vec::new(),
-                                        what: `macro ${md.name.value}!`.to_string(),
+                                        what: format!("macro {}!", md.name.value),
                                     }),
                                 );
                                 let (gen_items, errs) =
@@ -1462,7 +1360,7 @@ fn expand_module_items(
                             r.errorf(
                                 Some(file),
                                 mci.call.path.pos(),
-                                `cannot find macro ${pn}! in this scope`.to_string(),
+                                format!("cannot find macro {}! in this scope", pn),
                             );
                         } else {
                             new_items.push(*it);
@@ -1564,7 +1462,7 @@ fn expand_assoc_macros(
                         r.errorf(
                             Some(file),
                             mci.call.path.pos(),
-                            `cannot find macro ${pn}! in this scope`.to_string(),
+                            format!("cannot find macro {}! in this scope", pn),
                         );
                     } else {
                         out.push(*it);
@@ -2047,7 +1945,7 @@ impl<'a> BodyExpander<'a> {
                         self.r.errorf(
                             Some(file),
                             mc.path.pos(),
-                            `cannot find macro ${pn}! in this scope`.to_string(),
+                            format!("cannot find macro {}! in this scope", pn),
                         );
                         alloc(Type {
                             id: new_id(),
@@ -2304,7 +2202,7 @@ impl<'a> BodyExpander<'a> {
                         self.r.errorf(
                             Some(file),
                             mc.path.pos(),
-                            `cannot find macro ${pn}! in this scope`.to_string(),
+                            format!("cannot find macro {}! in this scope", pn),
                         );
                         alloc(Pat {
                             id: new_id(),
@@ -2686,7 +2584,7 @@ impl<'a> BodyExpander<'a> {
                 self.r.errorf(
                     Some(file),
                     mc.path.pos(),
-                    `cannot find macro ${pn}! in this scope`.to_string(),
+                    format!("cannot find macro {}! in this scope", pn),
                 );
             }
         }
@@ -2758,7 +2656,7 @@ impl<'a> BodyExpander<'a> {
                         self.r.errorf(
                             Some(file),
                             mc.path.pos(),
-                            `cannot find macro ${pn}! in this scope`.to_string(),
+                            format!("cannot find macro {}! in this scope", pn),
                         );
                         alloc(Expr {
                             id: new_id(),
@@ -2770,34 +2668,6 @@ impl<'a> BodyExpander<'a> {
             ExprKind::Block(b) => {
                 self.expand_block(m, file, *b);
                 x
-            }
-            ExprKind::Template { pos, parts } => {
-                let mut chg = false;
-                let mut nps: Vec<Ref<TemplatePart>> = Vec::with_capacity(parts.len());
-                for p in parts.iter() {
-                    let (nx, c) = self.expand_opt_expr(m, file, p.x);
-                    if c {
-                        chg = true;
-                        nps.push(alloc(TemplatePart {
-                            text: p.text.clone(),
-                            x: nx,
-                            spec: p.spec.clone(),
-                        }));
-                    } else {
-                        nps.push(*p);
-                    }
-                }
-                if !chg {
-                    x
-                } else {
-                    alloc(Expr {
-                        id: x.id,
-                        kind: ExprKind::Template {
-                            pos: *pos,
-                            parts: nps,
-                        },
-                    })
-                }
             }
             ExprKind::FormatArgs { pos, args, pieces } => {
                 let mut chg = false;
@@ -3466,8 +3336,7 @@ impl<'a> BodyExpander<'a> {
     }
 }
 
-// --- Built-in macros (`format_args!`, `format_args_nl!`, `quote!`,
-// `stringify!`)
+// --- Built-in macros (`format_args!`, `format_args_nl!`, `quote!`) -----------
 
 fn is_builtin_macro(md: Mut<MacroDef>, def_crate: &str) -> bool {
     def_crate == "std" && crate::types::collect::has_attr(&md.base.attrs, "builtin_macro")
@@ -3483,7 +3352,7 @@ fn expand_builtin_macro(
         "format_args_nl" => expand_format_args(file, mc, true),
         "quote" => expand_quote_macro(file, mc),
         "stringify" => expand_stringify_macro(file, mc),
-        n => Err(`unknown builtin macro ${n}!`.to_string()),
+        n => Err(format!("unknown builtin macro {}!", n)),
     }
 }
 
@@ -3491,7 +3360,7 @@ fn decode_str_literal(tk: Token) -> Result<String, String> {
     let text = tk.text;
     if tk.kind == RAW_STRING {
         let b = text.as_bytes();
-        let mut i = 1usize;
+        let mut i = 1usize; // skip 'r'
         while i < b.len() && b[i] == b'#' {
             i += 1;
         }
@@ -3655,8 +3524,7 @@ impl FmtArgTable {
     fn resolve_num(&mut self, n: usize) -> Result<usize, String> {
         if n >= self.pos_args.len() {
             return Err(
-                `invalid reference to positional argument ${n} (there are ${self.pos_args.len()} positional arguments)`
-                    .to_string(),
+                format!("invalid reference to positional argument {} (there are {} positional arguments)", n, self.pos_args.len()),
             );
         }
         let idx = self.pos_args[n];
@@ -3680,6 +3548,7 @@ impl FmtArgTable {
         if let Some(idx) = self.implicit_map.get(&key) {
             return Ok(*idx);
         }
+        // Implicitly capture local variable `ident` (Rust 2021+).
         let seg = alloc(PathSegment {
             name: alloc(Name {
                 pos: self.fmt_pos,
@@ -3739,7 +3608,7 @@ fn expand_format_args(
             Some(name) => {
                 seen_named = true;
                 if tab.named_map.contains_key(&name) {
-                    return Err(`duplicate argument named \`${name}\``.to_string());
+                    return Err(format!("duplicate argument named `{}`", name));
                 }
                 let idx = tab.args.len();
                 tab.args.push(ex);
@@ -3774,7 +3643,8 @@ fn expand_format_args(
                 pieces.push(fmt_lit_piece(lit));
                 lit = String::new();
             }
-            i += 1;
+            i += 1; // skip '{'
+            // Parse optional argument selector before ':' or '}'.
             let arg_start = i;
             while i < n && cs[i] != ':' && cs[i] != '}' {
                 if cs[i] == '{' {
@@ -3787,6 +3657,7 @@ fn expand_format_args(
                     "invalid format string: expected `}` but string was terminated".to_string(),
                 );
             }
+            // 0 = implicit, 1 = positional num, 2 = ident
             let mut arg_mode: u8 = 0;
             let mut arg_num: usize = 0;
             let mut arg_ident = String::new();
@@ -3834,7 +3705,7 @@ fn expand_format_args(
             let mut prec_arg: i32 = -1;
 
             if cs[i] == ':' {
-                i += 1;
+                i += 1; // skip ':'
                 let spec_start = i;
                 while i < n && cs[i] != '}' {
                     if cs[i] == '{' {
@@ -3849,6 +3720,7 @@ fn expand_format_args(
                 }
                 let end = i;
                 let mut k = spec_start;
+                // [[fill]align]
                 if k + 1 < end && fmt_align_of(cs[k + 1]) != 0 {
                     fill = cs[k] as u32;
                     align = fmt_align_of(cs[k + 1]);
@@ -3857,6 +3729,7 @@ fn expand_format_args(
                     align = fmt_align_of(cs[k]);
                     k += 1;
                 }
+                // [sign]
                 if k < end && cs[k] == '+' {
                     flags = flags | 1;
                     k += 1;
@@ -3864,14 +3737,17 @@ fn expand_format_args(
                     flags = flags | 2;
                     k += 1;
                 }
+                // ['#']
                 if k < end && cs[k] == '#' {
                     flags = flags | 4;
                     k += 1;
                 }
+                // ['0'] (unless '0$' dynamic width from arg 0!)
                 if k < end && cs[k] == '0' && !(k + 1 < end && cs[k + 1] == '$') {
                     flags = flags | 8;
                     k += 1;
                 }
+                // [width]: digits | digits '$' | ident '$'
                 if k < end && fmt_is_digit(cs[k]) {
                     let mut v = 0usize;
                     while k < end && fmt_is_digit(cs[k]) {
@@ -3887,6 +3763,7 @@ fn expand_format_args(
                         flags = flags | 16;
                     }
                 } else if k < end && fmt_is_ident_start(cs[k]) {
+                    // Only treat as width param if followed by '$'.
                     let mut j = k;
                     let mut nm = String::new();
                     while j < end && fmt_is_ident_cont(cs[j]) {
@@ -3904,6 +3781,7 @@ fn expand_format_args(
                         k = j + 1;
                     }
                 }
+                // ['.' precision]
                 if k < end && cs[k] == '.' {
                     k += 1;
                     if k < end && cs[k] == '*' {
@@ -3952,6 +3830,7 @@ fn expand_format_args(
                         );
                     }
                 }
+                // [type]
                 let mut ty_str = String::new();
                 while k < end {
                     ty_str.push(cs[k]);
@@ -3976,12 +3855,14 @@ fn expand_format_args(
                     "e" => trait_kind = 7,
                     "E" => trait_kind = 8,
                     other => {
-                        return Err(`unknown format trait \`${other}\``.to_string());
+                        return Err(format!("unknown format trait `{}`", other));
                     }
                 }
             }
-            i += 1;
+            i += 1; // skip '}'
 
+            // Resolve value argument AFTER precision `.*` (matches Rust
+            // order!).
             let arg_idx = match arg_mode {
                 0 => tab.next_positional()?,
                 1 => tab.resolve_num(arg_num)?,

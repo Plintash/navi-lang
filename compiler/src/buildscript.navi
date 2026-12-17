@@ -50,7 +50,7 @@ fn outs() -> &'static Vec<(String, String, String)> {
 fn publish() {
     let mut t = String::new();
     for (d, o, h) in outs().iter() {
-        t.push_str(`${d}\t${o}\t${h}\n`.to_string().as_str());
+        t.push_str(format!("{}\t{}\t{}\n", d, o, h).as_str());
     }
     unsafe {
         std::env::set_var(ENV, t.as_str());
@@ -68,7 +68,7 @@ fn known(dir: &str) -> bool {
 pub fn out_dir(file: &str) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
     for (d, o, _) in outs().iter() {
-        let prefix = `${d}/`.to_string();
+        let prefix = format!("{}/", d);
         if file.starts_with(prefix.as_str()) {
             if best
                 .as_ref()
@@ -109,7 +109,7 @@ pub fn key_line(root: &str) -> String {
                     cache::note_bytes(f.as_str(), &b);
                 }
             }
-            return `out ${h}\n`.to_string();
+            return format!("out {}\n", h);
         }
     }
     String::new()
@@ -154,8 +154,7 @@ fn run(
     }
     if stack.contains(&dir) {
         return Err(
-            `${dir}: the build-dependencies of its build script reach the package again`
-                .to_string(),
+            format!("{}: the build-dependencies of its build script reach the package again", dir),
         );
     }
     // The crates of its program: std, its build-dependencies and what they
@@ -178,12 +177,12 @@ fn run(
     stack.pop();
     let (work, out) = dirs(dir.as_str());
     if let Err(e) = std::fs::create_dir_all(out.as_str()) {
-        return Err(`${out}: ${e}`.to_string());
+        return Err(format!("{}: {}", out, e));
     }
     let exe = build_program(s, &crates, work.as_str())?;
     let script = match std::fs::read(exe.as_str()) {
         Ok(b) => cache::hex(&sha256::sum(b.as_slice())),
-        Err(e) => return Err(`${exe}: ${e}`.to_string()),
+        Err(e) => return Err(format!("{}: {}", exe, e)),
     };
     let target = crate::driver::target_name();
     // The output kept, if nothing it read has changed.
@@ -210,14 +209,13 @@ fn run(
         .env_remove(ENV);
     let res = match std::task::block_on(async { cmd.output().await }) {
         Ok(r) => r,
-        Err(e) => return Err(`${exe}: ${e}`.to_string()),
+        Err(e) => return Err(format!("{}: {}", exe, e)),
     };
     let stdout = String::from_utf8_lossy(&res.stdout).into_owned();
     if !res.status.success() {
         let stderr = String::from_utf8_lossy(&res.stderr).into_owned();
         return Err(
-            `${dir}/build.navi failed (${res.status}):\n--- stdout\n${stdout}--- stderr\n${stderr}`
-                .to_string(),
+            format!("{}/build.navi failed ({}):\n--- stdout\n{}--- stderr\n{}", dir, res.status, stdout, stderr),
         );
     }
     let mut rerun: Vec<String> = Vec::new();
@@ -230,9 +228,11 @@ fn run(
         match k {
             "rerun-if-changed" => rerun.push(v.to_string()),
             "rerun-if-env-changed" => env.push(v.to_string()),
-            "warning" => eprintln(`warning: ${m.manifest.name} (build.navi): ${v}`),
+            "warning" => eprintln!("warning: {} (build.navi): {}", m.manifest.name, v),
             _ => {
-                return Err(`${dir}/build.navi: unknown instruction ${line} (navi:rerun-if-changed=, navi:rerun-if-env-changed=, navi:warning=)`.to_string());
+                return Err(
+                    format!("{}/build.navi: unknown instruction {} (navi:rerun-if-changed=, navi:rerun-if-env-changed=, navi:warning=)", dir, line),
+                );
             }
         }
     }
@@ -256,9 +256,7 @@ fn run(
 // the temporary directory without one).
 fn dirs(dir: &str) -> (String, String) {
     let id = cache::hex(&sha256::sum(
-        `${dir}\n${crate::driver::target_name()}`
-            .to_string()
-            .as_bytes(),
+        format!("{}\n{}", dir, crate::driver::target_name()).as_bytes(),
     ));
     let base = match cache::dir() {
         Some(d) => util::path_join(d.as_str(), "build"),
@@ -279,26 +277,22 @@ fn build_program(
     let mut text = String::new();
     for c in crates.iter() {
         text.push_str(
-            `${c.name}\t${c.fs_root}\t${c.root}\t${c.dir}\t${c.deps.join(",")}\n`
-                .to_string()
+            format!("{}\t{}\t{}\t{}\t{}\n", c.name, c.fs_root, c.root, c.dir, c.deps.join(","))
                 .as_str(),
         );
     }
     let dir = s.member.dir.as_str();
     text.push_str(
-        `${s.member.name}__build\t${dir}\tbuild.navi\t${dir}\t${s.deps.join(",")}\n`
-            .to_string()
+        format!("{}__build\t{}\tbuild.navi\t{}\t{}\n", s.member.name, dir, dir, s.deps.join(","))
             .as_str(),
     );
     let specs = util::path_join(work, "specs");
     if let Err(e) = std::fs::write(specs.as_str(), text.as_bytes()) {
-        return Err(`${specs}: ${e}`.to_string());
+        return Err(format!("{}: {}", specs, e));
     }
     let exe = util::path_join(
         work,
-        `build-script${crate::driver::host_exe_suffix()}`
-            .to_string()
-            .as_str(),
+        format!("build-script{}", crate::driver::host_exe_suffix()).as_str(),
     );
     let navi = match crate::driver::exe_path() {
         Some(p) => p,
@@ -314,8 +308,8 @@ fn build_program(
     });
     match st {
         Ok(s) if s.success() => Ok(exe),
-        Ok(_) => Err(`${dir}/build.navi: its program did not build (errors above)`.to_string()),
-        Err(e) => Err(`${navi}: ${e}`.to_string()),
+        Ok(_) => Err(format!("{}/build.navi: its program did not build (errors above)", dir)),
+        Err(e) => Err(format!("{}: {}", navi, e)),
     }
 }
 
@@ -359,18 +353,18 @@ fn read_state(work: &str) -> Option<State> {
 }
 
 fn write_state(work: &str, st: &State) -> Result<(), String> {
-    let mut t = `script ${st.script}\ntarget ${st.target}\n`.to_string();
+    let mut t = format!("script {}\ntarget {}\n", st.script, st.target);
     for r in st.rerun.iter() {
-        t.push_str(`rerun ${r}\n`.to_string().as_str());
+        t.push_str(format!("rerun {}\n", r).as_str());
     }
     for e in st.env.iter() {
-        t.push_str(`env ${e}\n`.to_string().as_str());
+        t.push_str(format!("env {}\n", e).as_str());
     }
-    t.push_str(`inputs ${st.inputs}\nout ${st.out}\n`.to_string().as_str());
+    t.push_str(format!("inputs {}\nout {}\n", st.inputs, st.out).as_str());
     let p = util::path_join(work, "state");
     match std::fs::write(p.as_str(), t.as_bytes()) {
         Ok(_) => Ok(()),
-        Err(e) => Err(`${p}: ${e}`.to_string()),
+        Err(e) => Err(format!("{}: {}", p, e)),
     }
 }
 
@@ -402,12 +396,12 @@ fn inputs(dir: &str, rerun: &Vec<String>, env: &Vec<String>) -> String {
             Ok(b) => cache::hex(&sha256::sum(b.as_slice())),
             Err(_) => "missing".to_string(),
         };
-        t.push_str(`file ${h} ${f}\n`.to_string().as_str());
+        t.push_str(format!("file {} {}\n", h, f).as_str());
     }
     for e in env.iter() {
         match std::env::var(e.as_str()) {
-            Ok(v) => t.push_str(`env ${e}=${v}\n`.to_string().as_str()),
-            Err(_) => t.push_str(`env ${e} unset\n`.to_string().as_str()),
+            Ok(v) => t.push_str(format!("env {}={}\n", e, v).as_str()),
+            Err(_) => t.push_str(format!("env {} unset\n", e).as_str()),
         }
     }
     cache::hex(&sha256::sum(t.as_bytes()))
@@ -448,7 +442,7 @@ fn tree_hash(dir: &str) -> String {
             Ok(b) => cache::hex(&sha256::sum(b.as_slice())),
             Err(_) => "missing".to_string(),
         };
-        t.push_str(`${h} ${&f[dir.len()..]}\n`.to_string().as_str());
+        t.push_str(format!("{} {}\n", h, &f[dir.len()..]).as_str());
     }
     cache::hex(&sha256::sum(t.as_bytes()))
 }

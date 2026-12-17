@@ -113,7 +113,7 @@ impl FnCtx {
             let r = self.inf.resolve(p.step.unwrap());
             let t = r.el();
             if r.kind != K_ERROR && t.kind != K_ERROR && !has_infer(r) {
-                self.errorf(pos, `${t} does not implement Clone, so ${r} cannot be cloned (copy the reference by assigning it)`.to_string());
+                self.errorf(pos, format!("{} does not implement Clone, so {} cannot be cloned (copy the reference by assigning it)", t, r));
             }
         }
         held
@@ -274,7 +274,7 @@ impl FnCtx {
         if picks.len() > 1 {
             let a = picks[0].trait_d.unwrap().name.clone();
             let b = picks[1].trait_d.unwrap().name.clone();
-            self.errorf(pos, `multiple applicable methods named ${name} (from traits ${a} and ${b}); call it as Trait::${name}(...)`.to_string());
+            self.errorf(pos, format!("multiple applicable methods named {} (from traits {} and {}); call it as Trait::{}(...)", name, a, b, name));
         }
         if picks.len() > 0 {
             return Some(picks[0]);
@@ -337,13 +337,13 @@ impl FnCtx {
                 let r = self.inf.resolve(recv);
                 if r.kind != K_ERROR {
                     if has_infer(r) {
-                        self.errorf(name.pos, `type annotations needed: the type of the receiver of ${mname} must be known`.to_string());
+                        self.errorf(name.pos, format!("type annotations needed: the type of the receiver of {} must be known", mname));
                     } else if self.has_field(r, mname.as_str()) {
-                        self.errorf(name.pos, `${mname} is a field, not a method; to call a function stored in a field write (expr.${mname})(...)`.to_string());
+                        self.errorf(name.pos, format!("{} is a field, not a method; to call a function stored in a field write (expr.{})(...)", mname, mname));
                     } else {
                         self.errorf(
                             name.pos,
-                            `no method named ${mname} found for ${r}`.to_string(),
+                            format!("no method named {} found for {}", mname, r),
                         );
                     }
                 }
@@ -358,7 +358,7 @@ impl FnCtx {
             None => true,
         };
         if !accessible {
-            self.errorf(name.pos, `method ${mname} is private`.to_string());
+            self.errorf(name.pos, format!("method {} is private", mname));
         }
         // (The step may be the reference to it: &dyn Trait for &self.)
         let mut st = self.inf.shallow(p.step.unwrap());
@@ -366,7 +366,7 @@ impl FnCtx {
             st = self.inf.shallow(st.el());
         }
         if st.kind == K_DYN && p.trait_d.is_some() && !self.c.dyn_callable(p.def) {
-            self.errorf(name.pos, `method ${mname} cannot be called on dyn ${st.bounds[0].trait_def().name}: it is generic, takes self by value, mentions Self or returns impl Trait (an async fn does)`.to_string());
+            self.errorf(name.pos, format!("method {} cannot be called on dyn {}: it is generic, takes self by value, mentions Self or returns impl Trait (an async fn does)", mname, st.bounds[0].trait_def().name));
         }
         let fs = self.c.fn_sig(p.def);
         let mut m: ParamMap = HashMap::new();
@@ -421,7 +421,7 @@ impl FnCtx {
             &fs.generics.params,
             type_args,
             &m,
-            `method ${mname}`.to_string(),
+            format!("method {}", mname),
         );
         let g = alloc_mut(Generics {
             parent: None,
@@ -466,11 +466,11 @@ impl FnCtx {
             }),
         );
         if fs.is_unsafe {
-            self.require_unsafe(x.pos(), `call to unsafe method ${mname}`.to_string());
+            self.require_unsafe(x.pos(), format!("call to unsafe method {}", mname));
         }
         self.no_destructor_call(p.def, name.pos);
         if call_args.len() != fs.params.len() {
-            self.errorf(name.pos, `method ${mname} takes ${fs.params.len()} argument${plural(fs.params.len())} but ${call_args.len()} were supplied`.to_string());
+            self.errorf(name.pos, format!("method {} takes {} argument{} but {} were supplied", mname, fs.params.len(), plural(fs.params.len()), call_args.len()));
         }
         let mut i = 0;
         while i < call_args.len() {

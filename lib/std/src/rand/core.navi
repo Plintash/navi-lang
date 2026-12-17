@@ -142,7 +142,7 @@ impl OsError {
 impl Display for OsError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         if self.code != 0 {
-            f.write_fmt(`${self.msg} (os error ${self.code})`)
+            f.write_fmt(crate::format_args!("{} (os error {})", self.msg, self.code))
         } else {
             f.write_str(self.msg)
         }
@@ -151,7 +151,7 @@ impl Display for OsError {
 
 impl Debug for OsError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`OsError(${self})`)
+        f.write_fmt(crate::format_args!("OsError({})", self))
     }
 }
 
@@ -181,7 +181,7 @@ pub trait SeedableRng: Sized {
     ///
     /// let mut a = StdRng::from_seed([1u8; 32]);
     /// let mut b = StdRng::from_seed([1u8; 32]);
-    /// assert_eq(a.next_u64(), b.next_u64());
+    /// assert_eq!(a.next_u64(), b.next_u64());
     /// ```
     fn from_seed(seed: Self::Seed) -> Self;
 
@@ -202,7 +202,7 @@ pub trait SeedableRng: Sized {
     /// let mut b = SmallRng::seed_from_u64(42);
     /// let xs: Vec<u32> = a.random_iter().take(3).collect();
     /// let ys: Vec<u32> = b.random_iter().take(3).collect();
-    /// assert_eq(xs, ys);
+    /// assert_eq!(xs, ys);
     /// ```
     fn seed_from_u64(state: u64) -> Self {
         let mut seed: Self::Seed = Default::default();
@@ -258,7 +258,7 @@ pub trait SeedableRng: Sized {
     fn from_os_rng() -> Self {
         match Self::try_from_os_rng() {
             Ok(r) => r,
-            Err(e) => panic(`from_os_rng failed: ${e}`),
+            Err(e) => crate::panic!("from_os_rng failed: {}", e),
         }
     }
 

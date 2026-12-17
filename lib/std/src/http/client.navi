@@ -617,7 +617,7 @@ impl Client {
         if url.scheme() != "http" && !https {
             return Err(Error::new(
                 ErrorKind::Builder,
-                `unsupported URL scheme ${url.scheme()}`.to_string(),
+                crate::format!("unsupported URL scheme {}", url.scheme()),
             )
             .with_url(url));
         }
@@ -629,7 +629,7 @@ impl Client {
             .port_or_known_default()
             .unwrap_or(if https { 443 } else { 80 });
         // Pooled by scheme too: http and https to the same port differ.
-        let key = `${url.scheme()}://${host}:${port}`.to_string();
+        let key = crate::format!("{}://{}:{}", url.scheme(), host, port);
         let h2_ok = (https && !self.inner.http1_only) || (!https && self.inner.h2_prior);
         let resendable = req.body.as_bytes().is_some();
 
@@ -799,7 +799,7 @@ impl Client {
             h.push_str("Host: ");
             h.push_str(host);
             if explicit_port {
-                h.push_str(`:${port}`.to_string().as_str());
+                h.push_str(crate::format!(":{}", port).as_str());
             }
             h.push_str("\r\n");
         }
@@ -807,11 +807,7 @@ impl Client {
             && !self.inner.headers.contains_key("user-agent")
             && self.inner.user_agent.len() > 0
         {
-            h.push_str(
-                `User-Agent: ${self.inner.user_agent}\r\n`
-                    .to_string()
-                    .as_str(),
-            );
+            h.push_str(crate::format!("User-Agent: {}\r\n", self.inner.user_agent).as_str());
         }
         if !req.headers.contains_key("accept") && !self.inner.headers.contains_key("accept") {
             h.push_str("Accept: */*\r\n");
@@ -830,7 +826,7 @@ impl Client {
             match req.body.len() {
                 Some(n) => {
                     if n > 0 || !(req.method == Method::GET || req.method == Method::HEAD) {
-                        h.push_str(`Content-Length: ${n}\r\n`.to_string().as_str());
+                        h.push_str(crate::format!("Content-Length: {}\r\n", n).as_str());
                     }
                 }
                 None => h.push_str("Transfer-Encoding: chunked\r\n"),
@@ -885,14 +881,14 @@ impl Client {
                     if e.kind() == io::ErrorKind::TimedOut {
                         return Err(Error::new(
                             ErrorKind::Timeout,
-                            `connect to ${key} timed out`.to_string(),
+                            crate::format!("connect to {} timed out", key),
                         )
                         .with_url(url.clone())
                         .with_cause(Cause::Io(e)));
                     }
                     return Err(Error::new(
                         ErrorKind::Connect,
-                        `cannot resolve ${key}: ${e}`.to_string(),
+                        crate::format!("cannot resolve {}: {}", key, e),
                     )
                     .with_url(url.clone())
                     .with_cause(Cause::Io(e)));
@@ -928,14 +924,14 @@ impl Client {
                         if e.kind() == io::ErrorKind::TimedOut {
                             Err(Error::new(
                                 ErrorKind::Timeout,
-                                `connect to ${key} timed out`.to_string(),
+                                crate::format!("connect to {} timed out", key),
                             )
                             .with_url(url.clone())
                             .with_cause(Cause::Io(e)))
                         } else {
                             Err(Error::new(
                                 ErrorKind::Connect,
-                                `cannot connect to ${key}: ${e}`.to_string(),
+                                crate::format!("cannot connect to {}: {}", key, e),
                             )
                             .with_url(url.clone())
                             .with_cause(Cause::Io(e)))
@@ -943,7 +939,7 @@ impl Client {
                     }
                     None => Err(Error::new(
                         ErrorKind::Connect,
-                        `no addresses for ${key}`.to_string(),
+                        crate::format!("no addresses for {}", key),
                     )
                     .with_url(url.clone())),
                 };
@@ -1043,7 +1039,7 @@ impl Client {
                 None => {
                     return Err(Error::new(
                         ErrorKind::Protocol,
-                        `malformed status line ${line:?}`.to_string(),
+                        crate::format!("malformed status line {:?}", line),
                     )
                     .with_url(url.clone()));
                 }
@@ -1209,16 +1205,19 @@ impl RequestBuilder {
     /// `user` and optional `password`.
     pub fn basic_auth(self, user: &str, password: Option<&str>) -> RequestBuilder {
         let cred = match password {
-            Some(p) => `${user}:${p}`.to_string(),
-            None => `${user}:`.to_string(),
+            Some(p) => crate::format!("{}:{}", user, p),
+            None => crate::format!("{}:", user),
         };
         let encoded = BASE64_STANDARD.encode(cred.as_bytes());
-        self.header("Authorization", `Basic ${encoded}`.to_string().as_str())
+        self.header(
+            "Authorization",
+            crate::format!("Basic {}", encoded).as_str(),
+        )
     }
 
     /// Adds an `Authorization` header with the bearer token.
     pub fn bearer_auth(self, token: &str) -> RequestBuilder {
-        self.header("Authorization", `Bearer ${token}`.to_string().as_str())
+        self.header("Authorization", crate::format!("Bearer {}", token).as_str())
     }
 
     /// Sets the request's body.

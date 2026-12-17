@@ -147,7 +147,7 @@ fn self_path() -> Option<String> {
         if std::path::Path::new(p.as_str()).exists() {
             return Some(p);
         }
-        let pe = `${p}.exe`.to_string();
+        let pe = format!("{}.exe", p);
         if cfg_windows() && std::path::Path::new(pe.as_str()).exists() {
             return Some(pe);
         }
@@ -179,16 +179,14 @@ fn compiler_id_now() -> Option<String> {
     let cid_file = match dir() {
         Some(d) => Some(util::path_join(
             d.as_str(),
-            `cid-${hex(&sha256::sum(sp.as_bytes()))}`
-                .to_string()
-                .as_str(),
+            format!("cid-{}", hex(&sha256::sum(sp.as_bytes()))).as_str(),
         )),
         None => None,
     };
     if let (Some((sz, ms, mn)), Some(cf)) = (sig, &cid_file) {
         if ms + 1 < now {
             if let Ok(text) = std::fs::read_to_string(cf.as_str()) {
-                let want = `${sz} ${ms} ${mn} `.to_string();
+                let want = format!("{} {} {} ", sz, ms, mn);
                 if let Some(rest) = text.strip_prefix(want.as_str()) {
                     let id = rest.trim();
                     if id.len() > 0 {
@@ -224,7 +222,7 @@ fn compiler_id_now() -> Option<String> {
     };
     if let (Some((sz, ms, mn)), Some(cf)) = (sig, &cid_file) {
         if ms + 1 < now {
-            let line = `${sz} ${ms} ${mn} ${id}\n`.to_string();
+            let line = format!("{} {} {} {}\n", sz, ms, mn, id);
             let _ = std::fs::write(cf.as_str(), line.as_bytes());
         }
     }
@@ -242,8 +240,8 @@ pub fn key(options: &str, root: &str) -> Option<String> {
         Ok(v) => v,
         Err(_) => "-".to_string(),
     };
-    let env = `NAVI_STD=${std_dir}\nlinker ${crate::driver::linker_cc()} bionic ${crate::driver::bionic()}\n${crate::dflags::key()}${crate::driver::build_info_key("", true)}`.to_string();
-    let text = `navi ${id}\n${options}\n${pwd}\n${root}\n${env}`.to_string();
+    let env = format!("NAVI_STD={}\nlinker {} bionic {}\n{}{}", std_dir, crate::driver::linker_cc(), crate::driver::bionic(), crate::dflags::key(), crate::driver::build_info_key("", true));
+    let text = format!("navi {}\n{}\n{}\n{}\n{}", id, options, pwd, root, env);
     Some(hex(&sha256::sum(text.as_bytes())))
 }
 
@@ -255,7 +253,7 @@ pub fn lookup(key: &str, out: &str) -> bool {
         None => return false,
     };
     let manifest = match std::fs::read_to_string(
-        util::path_join(d.as_str(), `${key}.m`.to_string().as_str()).as_str(),
+        util::path_join(d.as_str(), format!("{}.m", key).as_str()).as_str(),
     ) {
         Ok(m) => m,
         Err(_) => return false,
@@ -276,7 +274,7 @@ pub fn lookup(key: &str, out: &str) -> bool {
         }
     }
     let data = match std::fs::read(
-        util::path_join(d.as_str(), `${key}.out`.to_string().as_str()).as_str(),
+        util::path_join(d.as_str(), format!("{}.out", key).as_str()).as_str(),
     ) {
         Ok(b) => b,
         Err(_) => return false,
@@ -289,14 +287,14 @@ pub fn lookup(key: &str, out: &str) -> bool {
         return false;
     }
     for ext in ["m", "out", "w"].iter() {
-        mark_used(util::path_join(d.as_str(), `${key}.${*ext}`.to_string().as_str()).as_str());
+        mark_used(util::path_join(d.as_str(), format!("{}.{}", key, *ext).as_str()).as_str());
     }
     // The build's warnings again (as cargo replays them).
-    if let Ok(w) = std::fs::read_to_string(
-        util::path_join(d.as_str(), `${key}.w`.to_string().as_str()).as_str(),
-    ) {
+    if let Ok(w) =
+        std::fs::read_to_string(util::path_join(d.as_str(), format!("{}.w", key).as_str()).as_str())
+    {
         if w.len() > 0 {
-            eprintln(w);
+            eprintln!("{}", w);
         }
     }
     true
@@ -321,7 +319,7 @@ pub fn store(key: &str, out: &str, warnings: &str) {
         m.push('\n');
     }
     if std::fs::write(
-        util::path_join(d.as_str(), `${key}.w`.to_string().as_str()).as_str(),
+        util::path_join(d.as_str(), format!("{}.w", key).as_str()).as_str(),
         warnings.as_bytes(),
     )
     .is_err()
@@ -330,7 +328,7 @@ pub fn store(key: &str, out: &str, warnings: &str) {
     }
     // The output first: a manifest without its output is a miss.
     if std::fs::write(
-        util::path_join(d.as_str(), `${key}.out`.to_string().as_str()).as_str(),
+        util::path_join(d.as_str(), format!("{}.out", key).as_str()).as_str(),
         data.as_slice(),
     )
     .is_err()
@@ -338,7 +336,7 @@ pub fn store(key: &str, out: &str, warnings: &str) {
         return;
     }
     let _ = std::fs::write(
-        util::path_join(d.as_str(), `${key}.m`.to_string().as_str()).as_str(),
+        util::path_join(d.as_str(), format!("{}.m", key).as_str()).as_str(),
         m.as_bytes(),
     );
     trim(d.as_str());
@@ -391,7 +389,7 @@ pub fn trim(dir: &str) {
             }
         }
     }
-    if std::fs::write(mark.as_str(), `${now}\n`.to_string().as_bytes()).is_err() {
+    if std::fs::write(mark.as_str(), format!("{}\n", now).as_bytes()).is_err() {
         return;
     }
     let rd = match std::fs::read_dir(dir) {
@@ -426,9 +424,7 @@ pub fn trim(dir: &str) {
 /// -cache and -modcache, saying how much went.
 pub fn clean_command(a: &crate::cli::CleanArgs) -> i32 {
     if !a.cache && !a.pkg {
-        eprintln(
-            "navi clean: say what to remove: --cache (the build cache) or --pkg (the checkouts of git dependencies)",
-        );
+        eprintln!("navi clean: say what to remove: --cache (the build cache) or --pkg (the checkouts of git dependencies)");
         return 2;
     }
     let pkg = match std::env::var("NAVI_PKG") {
@@ -463,12 +459,12 @@ pub fn clean_command(a: &crate::cli::CleanArgs) -> i32 {
                         }
                     }
                     if let Err(err) = remove(p.as_str(), &mut n) {
-                        eprintln(`navi clean: ${p}: ${err}`);
+                        eprintln!("navi clean: {}: {}", p, err);
                         code = 1;
                     }
                 }
             }
-            println(`removed the build cache (${d}): ${files(n.0)}, ${mib(n.1)}`);
+            println!("removed the build cache ({}): {}, {}", d, files(n.0), mib(n.1));
         }
     }
     if a.pkg {
@@ -476,11 +472,11 @@ pub fn clean_command(a: &crate::cli::CleanArgs) -> i32 {
             let mut n = (0u64, 0u64);
             if std::path::Path::new(k.as_str()).exists() {
                 if let Err(err) = remove(k.as_str(), &mut n) {
-                    eprintln(`navi clean: ${k}: ${err}`);
+                    eprintln!("navi clean: {}: {}", k, err);
                     code = 1;
                 }
             }
-            println(`removed the checkouts of git dependencies (${k}): ${files(n.0)}, ${mib(n.1)}`);
+            println!("removed the checkouts of git dependencies ({}): {}, {}", k, files(n.0), mib(n.1));
         }
     }
     code
@@ -507,14 +503,14 @@ fn files(n: u64) -> String {
     if n == 1 {
         "1 file".to_string()
     } else {
-        `${n} files`.to_string()
+        format!("{} files", n)
     }
 }
 
 fn mib(b: u64) -> String {
     if b >= 1 << 30 {
-        `${(b as f64 / 1073741824.0):.1} GiB`.to_string()
+        format!("{:.1} GiB", (b as f64 / 1073741824.0))
     } else {
-        `${(b as f64 / 1048576.0):.1} MiB`.to_string()
+        format!("{:.1} MiB", (b as f64 / 1048576.0))
     }
 }

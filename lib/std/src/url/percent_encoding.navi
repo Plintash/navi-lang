@@ -17,18 +17,12 @@
 //!     AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode,
 //! };
 //!
-//! assert_eq(
-//!     utf8_percent_encode("a b&c", NON_ALPHANUMERIC).to_string(),
-//!     "a%20b%26c",
-//! );
-//! assert_eq(percent_decode_str("a%20b").decode_utf8().unwrap(), "a b");
+//! assert_eq!(utf8_percent_encode("a b&c", NON_ALPHANUMERIC).to_string(), "a%20b%26c");
+//! assert_eq!(percent_decode_str("a%20b").decode_utf8().unwrap(), "a b");
 //!
 //! // The set of the URL Standard's fragment.
 //! let frag: AsciiSet = CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
-//! assert_eq(
-//!     utf8_percent_encode("foo <bar>", frag).to_string(),
-//!     "foo%20%3Cbar%3E",
-//! );
+//! assert_eq!(utf8_percent_encode("foo <bar>", frag).to_string(), "foo%20%3Cbar%3E");
 //! ```
 
 use crate::{
@@ -48,13 +42,13 @@ use crate::{
 ///
 /// // The bytes a path segment must encode, as a set built from the empty one.
 /// let set = AsciiSet::EMPTY.add(b' ').add(b'/').add(b'?').add(b'#');
-/// assert(set.contains(b'/'));
-/// assert(!set.contains(b'a'));
+/// assert!(set.contains(b'/'));
+/// assert!(!set.contains(b'a'));
 ///
 /// // Everything but letters, digits, '-' and '_'.
 /// let ident = NON_ALPHANUMERIC.remove(b'-').remove(b'_');
-/// assert(!ident.should_percent_encode(b'_'));
-/// assert(ident.should_percent_encode(b'.'));
+/// assert!(!ident.should_percent_encode(b'_'));
+/// assert!(ident.should_percent_encode(b'.'));
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AsciiSet {
@@ -74,7 +68,7 @@ impl AsciiSet {
     /// use std::url::percent_encoding::{CONTROLS, utf8_percent_encode};
     ///
     /// let set = CONTROLS.add(b' ');
-    /// assert_eq(utf8_percent_encode("a b", set).to_string(), "a%20b");
+    /// assert_eq!(utf8_percent_encode("a b", set).to_string(), "a%20b");
     /// ```
     pub const fn add(&self, b: u8) -> AsciiSet {
         if b < 64 {
@@ -98,10 +92,7 @@ impl AsciiSet {
     /// use std::url::percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     ///
     /// let set = NON_ALPHANUMERIC.remove(b'.');
-    /// assert_eq(
-    ///     utf8_percent_encode("v1.2 beta", set).to_string(),
-    ///     "v1.2%20beta",
-    /// );
+    /// assert_eq!(utf8_percent_encode("v1.2 beta", set).to_string(), "v1.2%20beta");
     /// ```
     pub const fn remove(&self, b: u8) -> AsciiSet {
         if b < 64 {
@@ -125,8 +116,8 @@ impl AsciiSet {
     /// use std::url::percent_encoding::{AsciiSet, CONTROLS};
     ///
     /// let set = CONTROLS.union(AsciiSet::EMPTY.add(b'%'));
-    /// assert(set.contains(b'%'));
-    /// assert(set.contains(b'\n'));
+    /// assert!(set.contains(b'%'));
+    /// assert!(set.contains(b'\n'));
     /// ```
     pub const fn union(&self, o: AsciiSet) -> AsciiSet {
         AsciiSet {
@@ -143,8 +134,8 @@ impl AsciiSet {
     /// use std::url::percent_encoding::NON_ALPHANUMERIC;
     ///
     /// let alnum = NON_ALPHANUMERIC.complement();
-    /// assert(alnum.contains(b'a'));
-    /// assert(!alnum.contains(b'-'));
+    /// assert!(alnum.contains(b'a'));
+    /// assert!(!alnum.contains(b'-'));
     /// ```
     pub const fn complement(&self) -> AsciiSet {
         AsciiSet {
@@ -162,9 +153,9 @@ impl AsciiSet {
     /// use std::url::percent_encoding::AsciiSet;
     ///
     /// let set = AsciiSet::EMPTY.add(b'&');
-    /// assert(set.should_percent_encode(b'&'));
-    /// assert(set.should_percent_encode(0xE9));
-    /// assert(!set.should_percent_encode(b'a'));
+    /// assert!(set.should_percent_encode(b'&'));
+    /// assert!(set.should_percent_encode(0xE9));
+    /// assert!(!set.should_percent_encode(b'a'));
     /// ```
     pub fn should_percent_encode(&self, b: u8) -> bool {
         if b >= 128 {
@@ -185,8 +176,8 @@ impl AsciiSet {
     /// use std::url::percent_encoding::AsciiSet;
     ///
     /// let set = AsciiSet::EMPTY.add(b'&');
-    /// assert(set.contains(b'&'));
-    /// assert(!set.contains(0xE9));
+    /// assert!(set.contains(b'&'));
+    /// assert!(!set.contains(0xE9));
     /// ```
     pub fn contains(&self, b: u8) -> bool {
         b < 128 && self.should_percent_encode(b)
@@ -212,8 +203,8 @@ pub const NON_ALPHANUMERIC: AsciiSet = AsciiSet {
 /// ```
 /// use std::url::percent_encoding::percent_encode_byte;
 ///
-/// assert_eq(percent_encode_byte(b' '), "%20");
-/// assert_eq(percent_encode_byte(0xFF), "%FF");
+/// assert_eq!(percent_encode_byte(b' '), "%20");
+/// assert_eq!(percent_encode_byte(0xFF), "%FF");
 /// ```
 pub fn percent_encode_byte(b: u8) -> &'static str {
     let i = b as usize;
@@ -236,7 +227,7 @@ const PCT_TABLE: &str = "%00%01%02%03%04%05%06%07%08%09%0A%0B%0C%0D%0E%0F%10%11%
 /// use std::url::percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 ///
 /// let pieces: Vec<&str> = utf8_percent_encode("ab cd", NON_ALPHANUMERIC).collect();
-/// assert_eq(pieces, Vec::from(["ab", "%20", "cd"]));
+/// assert_eq!(pieces, Vec::from(["ab", "%20", "cd"]));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PercentEncode<'a> {
@@ -252,14 +243,8 @@ pub struct PercentEncode<'a> {
 /// ```
 /// use std::url::percent_encoding::{NON_ALPHANUMERIC, percent_encode};
 ///
-/// assert_eq(
-///     percent_encode(b"foo bar?", NON_ALPHANUMERIC).to_string(),
-///     "foo%20bar%3F",
-/// );
-/// assert_eq(
-///     percent_encode(&[0, 255], NON_ALPHANUMERIC).to_string(),
-///     "%00%FF",
-/// );
+/// assert_eq!(percent_encode(b"foo bar?", NON_ALPHANUMERIC).to_string(), "foo%20bar%3F");
+/// assert_eq!(percent_encode(&[0, 255], NON_ALPHANUMERIC).to_string(), "%00%FF");
 /// ```
 pub fn percent_encode<'a>(input: &'a [u8], set: AsciiSet) -> PercentEncode<'a> {
     PercentEncode { bytes: input, set }
@@ -273,14 +258,8 @@ pub fn percent_encode<'a>(input: &'a [u8], set: AsciiSet) -> PercentEncode<'a> {
 /// ```
 /// use std::url::percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 ///
-/// assert_eq(
-///     utf8_percent_encode("foo bar?", NON_ALPHANUMERIC).to_string(),
-///     "foo%20bar%3F",
-/// );
-/// assert_eq(
-///     utf8_percent_encode("é", NON_ALPHANUMERIC).to_string(),
-///     "%C3%A9",
-/// );
+/// assert_eq!(utf8_percent_encode("foo bar?", NON_ALPHANUMERIC).to_string(), "foo%20bar%3F");
+/// assert_eq!(utf8_percent_encode("é", NON_ALPHANUMERIC).to_string(), "%C3%A9");
 /// ```
 pub fn utf8_percent_encode<'a>(input: &'a str, set: AsciiSet) -> PercentEncode<'a> {
     PercentEncode {
@@ -386,7 +365,7 @@ fn hexval(b: u8) -> Option<u8> {
 /// use std::url::percent_encoding::percent_decode;
 ///
 /// let bytes: Vec<u8> = percent_decode(b"%41%zz").collect();
-/// assert_eq(bytes, Vec::from([b'A', b'%', b'z', b'z']));
+/// assert_eq!(bytes, Vec::from([b'A', b'%', b'z', b'z']));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PercentDecode<'a> {
@@ -400,10 +379,7 @@ pub struct PercentDecode<'a> {
 /// ```
 /// use std::url::percent_encoding::percent_decode;
 ///
-/// assert_eq(
-///     percent_decode(b"foo%20bar%3f").decode_utf8().unwrap(),
-///     "foo bar?",
-/// );
+/// assert_eq!(percent_decode(b"foo%20bar%3f").decode_utf8().unwrap(), "foo bar?");
 /// ```
 pub fn percent_decode<'a>(input: &'a [u8]) -> PercentDecode<'a> {
     PercentDecode { bytes: input }
@@ -416,11 +392,8 @@ pub fn percent_decode<'a>(input: &'a [u8]) -> PercentDecode<'a> {
 /// ```
 /// use std::url::percent_encoding::percent_decode_str;
 ///
-/// assert_eq(
-///     percent_decode_str("foo%20bar%3F").decode_utf8().unwrap(),
-///     "foo bar?",
-/// );
-/// assert_eq(percent_decode_str("100%").decode_utf8().unwrap(), "100%");
+/// assert_eq!(percent_decode_str("foo%20bar%3F").decode_utf8().unwrap(), "foo bar?");
+/// assert_eq!(percent_decode_str("100%").decode_utf8().unwrap(), "100%");
 /// ```
 pub fn percent_decode_str<'a>(input: &'a str) -> PercentDecode<'a> {
     PercentDecode {
@@ -472,11 +445,8 @@ impl<'a> PercentDecode<'a> {
     /// ```
     /// use std::url::percent_encoding::percent_decode_str;
     ///
-    /// assert_eq(
-    ///     percent_decode_str("caf%C3%A9").decode_utf8().unwrap(),
-    ///     "café",
-    /// );
-    /// assert(percent_decode_str("%FF").decode_utf8().is_err());
+    /// assert_eq!(percent_decode_str("caf%C3%A9").decode_utf8().unwrap(), "café");
+    /// assert!(percent_decode_str("%FF").decode_utf8().is_err());
     /// ```
     pub fn decode_utf8(&self) -> Result<Cow<'a, str>, crate::str::Utf8Error> {
         match self.if_any() {
@@ -499,7 +469,7 @@ impl<'a> PercentDecode<'a> {
     /// ```
     /// use std::url::percent_encoding::percent_decode_str;
     ///
-    /// assert_eq(percent_decode_str("%FFa").decode_utf8_lossy(), "\u{FFFD}a");
+    /// assert_eq!(percent_decode_str("%FFa").decode_utf8_lossy(), "\u{FFFD}a");
     /// ```
     pub fn decode_utf8_lossy(&self) -> Cow<'a, str> {
         match self.if_any() {
@@ -515,10 +485,7 @@ impl<'a> PercentDecode<'a> {
     /// ```
     /// use std::url::percent_encoding::percent_decode_str;
     ///
-    /// assert_eq(
-    ///     percent_decode_str("%00%01a").to_vec(),
-    ///     Vec::from([0u8, 1, b'a']),
-    /// );
+    /// assert_eq!(percent_decode_str("%00%01a").to_vec(), Vec::from([0u8, 1, b'a']));
     /// ```
     pub fn to_vec(&self) -> Vec<u8> {
         decode_bytes(self.bytes)

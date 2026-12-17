@@ -57,8 +57,7 @@ fn export_fn(a: &Attr, f: &FnInfo) -> Result<Code, Error> {
             _ => {
                 return Err(Error::at(
                     g,
-                    `unknown argument ${g.key} in #[wasm_export] (js_name = "...", start, promise)`
-                        .to_string()
+                    crate::format!("unknown argument {} in #[wasm_export] (js_name = \"...\", start, promise)", g.key)
                         .as_str(),
                 ));
             }
@@ -81,47 +80,45 @@ fn export_fn(a: &Attr, f: &FnInfo) -> Result<Code, Error> {
         ));
     }
     let name = f.name().to_string();
-    let wrapper = Ident::with_pos(`__wasm_export_${name}`.to_string().as_str(), a.pos);
-    let reg = Ident::with_pos(`__WASM_EXPORT_${name}`.to_string().as_str(), a.pos);
+    let wrapper = Ident::with_pos(crate::format!("__wasm_export_{}", name).as_str(), a.pos);
+    let reg = Ident::with_pos(crate::format!("__WASM_EXPORT_{}", name).as_str(), a.pos);
     // (promise: JS passes the promise's resolve and reject first; the
     // function runs as a spawned async task that settles it.)
     let ps = params(f, if promise { 2 } else { 0 }, "");
     let lets = ps.lets;
     let mut body = result_code(f, f.path(), ps.args);
     if promise {
-        body = quote`
+        body = quote! { 
             let __resolve = if args.len() > 0 { args[0].clone() } else { ::std::js::Value::undefined() };
             let __reject = if args.len() > 1 { args[1].clone() } else { ::std::js::Value::undefined() };
             let _ = ::std::task::spawn(async move {
-                let __r: ::std::result::Result<::std::js::Value, ::std::js::JsError> = { ${body} };
+                let __r: ::std::result::Result<::std::js::Value, ::std::js::JsError> = { #body };
                 ::std::js::settle(&__resolve, &__reject, __r);
             });
             ::std::result::Result::Ok(::std::js::Value::undefined())
-        `;
+         };
     }
-    let mut out = quote`
+    let mut out = quote! { 
         #[cfg(target_os = "js")]
-        fn ${wrapper}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
+        fn #wrapper(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
             let _ = &args;
-            ${lets}
-            ${body}
+            #lets
+            #body
         }
         #[cfg(target_os = "js")]
         #[register(::std::js::EXPORTS)]
-        static ${reg}: ::std::js::Export = ::std::js::Export { name: ${js_name}, start: ${start}, call: ${wrapper} };
-    `;
+        static #reg: ::std::js::Export = ::std::js::Export { name: #js_name, start: #start, call: #wrapper };
+     };
     if !start {
         let jp = ps.js.join(", ");
         let caller = if promise { "__callAsync" } else { "__call" };
-        let js = `export function ${js_name}(${jp}) {\n  return ${caller}(${quote_js(js_name.as_str())}, [${jp}]);\n}\n`.to_string();
+        let js = crate::format!("export function {}({}) {{\n  return {}({}, [{}]);\n}}\n", js_name, jp, caller, quote_js(js_name.as_str()), jp);
         let ret = if promise {
-            `Promise<${ret_ts(f, "")}>`.to_string()
+            crate::format!("Promise<{}>", ret_ts(f, ""))
         } else {
             ret_ts(f, "")
         };
-        let ts =
-            `${doc_comment(f.doc(), "")}export function ${js_name}(${ps.ts.join(", ")}): ${ret};\n`
-                .to_string();
+        let ts = crate::format!("{}export function {}({}): {};\n", doc_comment(f.doc(), ""), js_name, ps.ts.join(", "), ret);
         out.push(&sections(name.as_str(), a.pos, js, ts));
     }
     Ok(out)
@@ -150,51 +147,54 @@ fn export_class(a: &Attr, t: &TypeInfo) -> Result<Code, Error> {
     }
     let name = t.name();
     let cname = name.to_string();
-    let table = Ident::with_pos(`__WASM_CLASS_${cname}`.to_string().as_str(), a.pos);
-    let free = Ident::with_pos(`__wasm_free_${cname}`.to_string().as_str(), a.pos);
-    let reg = Ident::with_pos(`__WASM_EXPORT_${cname}__free`.to_string().as_str(), a.pos);
-    let free_name = `${cname}.__free`.to_string();
-    let mut out = quote`
+    let table = Ident::with_pos(crate::format!("__WASM_CLASS_{}", cname).as_str(), a.pos);
+    let free = Ident::with_pos(crate::format!("__wasm_free_{}", cname).as_str(), a.pos);
+    let reg = Ident::with_pos(
+        crate::format!("__WASM_EXPORT_{}__free", cname).as_str(),
+        a.pos,
+    );
+    let free_name = crate::format!("{}.__free", cname);
+    let mut out = quote! { 
         #[cfg(target_os = "js")]
-        static ${table}: ::std::js::Handles<${name}> = ::std::js::Handles::new();
+        static #table: ::std::js::Handles<#name> = ::std::js::Handles::new();
         #[cfg(target_os = "js")]
-        impl ::std::js::Class for ${name} {
-            fn class_name() -> &'static str { ${cname} }
-            fn handles() -> &'static ::std::js::Handles<${name}> { &${table} }
+        impl ::std::js::Class for #name {
+            fn class_name() -> &'static str { #cname }
+            fn handles() -> &'static ::std::js::Handles<#name> { &#table }
         }
         #[cfg(target_os = "js")]
-        impl ::std::js::ToJs for ${name} {
+        impl ::std::js::ToJs for #name {
             fn to_js(&self) -> ::std::js::Value {
                 ::std::js::class_to_js_owned(::std::clone::Clone::clone(self))
             }
             fn into_js(self) -> ::std::js::Value {
                 ::std::js::class_to_js_owned(self)
             }
-            fn ref_to_js(x: &${name}) -> ::std::js::Value {
-                ::std::js::class_to_js_ref(x as *const ${name} as *mut ${name})
+            fn ref_to_js(x: &#name) -> ::std::js::Value {
+                ::std::js::class_to_js_ref(x as *const #name as *mut #name)
             }
         }
         #[cfg(target_os = "js")]
-        impl ::std::js::FromJs for ${name} {
-            fn from_js(v: ::std::js::Value) -> ::std::result::Result<${name}, ::std::js::JsError> {
-                let x = ::std::js::class_from_js::<${name}>(&v)?;
+        impl ::std::js::FromJs for #name {
+            fn from_js(v: ::std::js::Value) -> ::std::result::Result<#name, ::std::js::JsError> {
+                let x = ::std::js::class_from_js::<#name>(&v)?;
                 ::std::result::Result::Ok(::std::clone::Clone::clone(x))
             }
-            fn ref_from_js(v: ::std::js::Value) -> ::std::result::Result<&'static mut ${name}, ::std::js::JsError> {
-                ::std::js::class_from_js::<${name}>(&v)
+            fn ref_from_js(v: ::std::js::Value) -> ::std::result::Result<&'static mut #name, ::std::js::JsError> {
+                ::std::js::class_from_js::<#name>(&v)
             }
         }
         #[cfg(target_os = "js")]
-        fn ${free}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
-            ::std::js::free_class::<${name}>(args)
+        fn #free(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
+            ::std::js::free_class::<#name>(args)
         }
         #[cfg(target_os = "js")]
         #[register(::std::js::EXPORTS)]
-        static ${reg}: ::std::js::Export = ::std::js::Export { name: ${free_name}, start: false, call: ${free} };
-    `;
+        static #reg: ::std::js::Export = ::std::js::Export { name: #free_name, start: false, call: #free };
+     };
     let q = quote_js(cname.as_str());
-    let js = `export class ${cname} {\n  constructor(...args) {\n    return __construct(${q}, args);\n  }\n  free() {\n    __free(this, ${q});\n  }\n}\n__class(${q}, ${cname});\n`.to_string();
-    let ts = `${doc_comment(t.doc(), "")}export class ${cname} {\n  constructor(...args: any[]);\n  /** Frees the object now (else when JS collects the instance); using it after throws. */\n  free(): void;\n}\n`.to_string();
+    let js = crate::format!("export class {} {{\n  constructor(...args) {{\n    return __construct({}, args);\n  }}\n  free() {{\n    __free(this, {});\n  }}\n}}\n__class({}, {});\n", cname, q, q, q, cname);
+    let ts = crate::format!("{}export class {} {{\n  constructor(...args: any[]);\n  /** Frees the object now (else when JS collects the instance); using it after throws. */\n  free(): void;\n}}\n", doc_comment(t.doc(), ""), cname);
     out.push(&sections(cname.as_str(), a.pos, js, ts));
     Ok(out)
 }
@@ -230,8 +230,7 @@ fn js_attrs(f: &FnInfo) -> Result<JsFn, Error> {
                 _ => {
                     return Err(Error::at(
                         g,
-                        `unknown argument ${g.key} in #[js] (constructor, getter, setter, js_name = "...")`
-                            .to_string()
+                        crate::format!("unknown argument {} in #[js] (constructor, getter, setter, js_name = \"...\")", g.key)
                             .as_str(),
                     ));
                 }
@@ -298,15 +297,15 @@ fn export_impl(a: &Attr, im: &ImplInfo) -> Result<Code, Error> {
             ));
         }
         let export = if j.constructor {
-            `${class}.constructor`.to_string()
+            crate::format!("{}.constructor", class)
         } else if j.setter {
-            `${class}.set:${js_name}`.to_string()
+            crate::format!("{}.set:{}", class, js_name)
         } else {
-            `${class}.${js_name}`.to_string()
+            crate::format!("{}.{}", class, js_name)
         };
-        let key = `${class}__${fname}`.to_string();
-        let wrapper = Ident::with_pos(`__wasm_method_${key}`.to_string().as_str(), a.pos);
-        let reg = Ident::with_pos(`__WASM_EXPORT_${key}`.to_string().as_str(), a.pos);
+        let key = crate::format!("{}__{}", class, fname);
+        let wrapper = Ident::with_pos(crate::format!("__wasm_method_{}", key).as_str(), a.pos);
+        let reg = Ident::with_pos(crate::format!("__WASM_EXPORT_{}", key).as_str(), a.pos);
         let first = if has_self { 1 } else { 0 };
         let ps = params(f, first, class.as_str());
         let mut lets = ps.lets;
@@ -315,31 +314,31 @@ fn export_impl(a: &Attr, im: &ImplInfo) -> Result<Code, Error> {
             let t = ty;
             lets.insert(
                 0,
-                quote`let this: &mut ${t} = ::std::js::this_arg::<${t}>(&args)?;`,
+                quote! { let this: &mut #t = ::std::js::this_arg::<#t>(&args)?; },
             );
             let recv = if f.receiver() == Receiver::Value {
-                quote`::std::clone::Clone::clone(this),`
+                quote! { ::std::clone::Clone::clone(this), }
             } else {
-                quote`this,`
+                quote! { this, }
             };
             args.insert(0, recv);
         }
         let body = result_code(f, f.path(), args);
-        out.push(&quote`
+        out.push(&quote! { 
             #[cfg(target_os = "js")]
-            fn ${wrapper}(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
+            fn #wrapper(args: ::std::vec::Vec<::std::js::Value>) -> ::std::result::Result<::std::js::Value, ::std::js::JsError> {
                 let _ = &args;
-                ${lets}
-                ${body}
+                #lets
+                #body
             }
             #[cfg(target_os = "js")]
             #[register(::std::js::EXPORTS)]
-            static ${reg}: ::std::js::Export = ::std::js::Export { name: ${export}, start: false, call: ${wrapper} };
-        `);
+            static #reg: ::std::js::Export = ::std::js::Export { name: #export, start: false, call: #wrapper };
+         });
         let jp = ps.js.join(", ");
         let call_args = if has_self {
             if jp.len() > 0 {
-                `this, ${jp}`.to_string()
+                crate::format!("this, {}", jp)
             } else {
                 "this".to_string()
             }
@@ -354,26 +353,23 @@ fn export_impl(a: &Attr, im: &ImplInfo) -> Result<Code, Error> {
             (String::new(), String::new())
         } else if j.getter {
             (
-                `__getter(${q}, ${qn}, function () {\n  return __call(${qe}, [this]);\n});\n`
-                    .to_string(),
-                `export interface ${class} {\n${doc}  ${js_name}: ${ret};\n}\n`.to_string(),
+                crate::format!("__getter({}, {}, function () {{\n  return __call({}, [this]);\n}});\n", q, qn, qe),
+                crate::format!("export interface {} {{\n{}  {}: {};\n}}\n", class, doc, js_name, ret),
             )
         } else if j.setter {
             (
-                `__setter(${q}, ${qn}, function (${jp}) {\n  __call(${qe}, [${call_args}]);\n});\n`
-                    .to_string(),
-                `export interface ${class} {\n${doc}  ${js_name}: ${ps.ts_types.join("")};\n}\n`
-                    .to_string(),
+                crate::format!("__setter({}, {}, function ({}) {{\n  __call({}, [{}]);\n}});\n", q, qn, jp, qe, call_args),
+                crate::format!("export interface {} {{\n{}  {}: {};\n}}\n", class, doc, js_name, ps.ts_types.join("")),
             )
         } else if has_self {
             (
-                `__method(${q}, ${qn}, function (${jp}) {\n  return __call(${qe}, [${call_args}]);\n});\n`.to_string(),
-                `export interface ${class} {\n${doc}  ${js_name}(${ps.ts.join(", ")}): ${ret};\n}\n`.to_string(),
+                crate::format!("__method({}, {}, function ({}) {{\n  return __call({}, [{}]);\n}});\n", q, qn, jp, qe, call_args),
+                crate::format!("export interface {} {{\n{}  {}({}): {};\n}}\n", class, doc, js_name, ps.ts.join(", "), ret),
             )
         } else {
             (
-                `__static(${q}, ${qn}, function (${jp}) {\n  return __call(${qe}, [${call_args}]);\n});\n`.to_string(),
-                `export namespace ${class} {\n${doc}  function ${js_name}(${ps.ts.join(", ")}): ${ret};\n}\n`.to_string(),
+                crate::format!("__static({}, {}, function ({}) {{\n  return __call({}, [{}]);\n}});\n", q, qn, jp, qe, call_args),
+                crate::format!("export namespace {} {{\n{}  function {}({}): {};\n}}\n", class, doc, js_name, ps.ts.join(", "), ret),
             )
         };
         if js.len() > 0 {
@@ -404,7 +400,7 @@ pub fn wasm_import(a: &Attr, it: &Item) -> Result<Code, Error> {
             "#[wasm_import] goes on an extern \"js\" block",
         ));
     }
-    let mut target = quote`::std::js::global()`;
+    let mut target = quote! { ::std::js::global() };
     let mut import_js = String::new();
     for g in a.args.iter() {
         let v = match &g.value {
@@ -412,24 +408,21 @@ pub fn wasm_import(a: &Attr, it: &Item) -> Result<Code, Error> {
             _ => {
                 return Err(Error::at(
                     g,
-                    `${g.key} takes a string: ${g.key} = "..."`
-                        .to_string()
-                        .as_str(),
+                    crate::format!("{} takes a string: {} = \"...\"", g.key, g.key).as_str(),
                 ));
             }
         };
         match g.key.as_str() {
-            "js_namespace" => target = quote`::std::js::global().get(${v})`,
+            "js_namespace" => target = quote! { ::std::js::global().get(#v) },
             "module" => {
                 let alias = module_alias(v.as_str());
-                import_js = `import * as ${alias} from ${quote_js(v.as_str())};\n__modules[${quote_js(v.as_str())}] = ${alias};\n`.to_string();
-                target = quote`::std::js::module(${v})`;
+                import_js = crate::format!("import * as {} from {};\n__modules[{}] = {};\n", alias, quote_js(v.as_str()), quote_js(v.as_str()), alias);
+                target = quote! { ::std::js::module(#v) };
             }
             _ => {
                 return Err(Error::at(
                     g,
-                    `unknown argument ${g.key} in #[wasm_import] (js_namespace = "...", module = "...")`
-                        .to_string()
+                    crate::format!("unknown argument {} in #[wasm_import] (js_namespace = \"...\", module = \"...\")", g.key)
                         .as_str(),
                 ));
             }
@@ -439,41 +432,39 @@ pub fn wasm_import(a: &Attr, it: &Item) -> Result<Code, Error> {
     for t in x.types().iter() {
         let name = t.name();
         let vis = Code::from_text(t.vis());
-        out.push(&quote`
+        out.push(&quote! { 
             #[cfg(target_os = "js")]
             #[derive(Clone)]
-            ${vis} struct ${name} {
+            #vis struct #name {
                 v: ::std::js::Value,
             }
             #[cfg(target_os = "js")]
-            impl ${name} {
+            impl #name {
                 /// Returns the JS value.
                 pub fn js_value(&self) -> ::std::js::Value {
                     self.v.clone()
                 }
             }
             #[cfg(target_os = "js")]
-            impl ::std::js::ToJs for ${name} {
+            impl ::std::js::ToJs for #name {
                 fn to_js(&self) -> ::std::js::Value {
                     self.v.clone()
                 }
             }
             #[cfg(target_os = "js")]
-            impl ::std::js::FromJs for ${name} {
-                fn from_js(v: ::std::js::Value) -> ::std::result::Result<${name}, ::std::js::JsError> {
-                    ::std::result::Result::Ok(${name} { v })
+            impl ::std::js::FromJs for #name {
+                fn from_js(v: ::std::js::Value) -> ::std::result::Result<#name, ::std::js::JsError> {
+                    ::std::result::Result::Ok(#name { v })
                 }
             }
-        `);
+         });
     }
     for f in x.items().iter() {
         out.push(&import_fn(f, &target)?);
     }
     if import_js.len() > 0 {
         out.push(&sections(
-            `import_${crate::macros::Spanned::pos(x)}`
-                .to_string()
-                .as_str(),
+            crate::format!("import_{}", crate::macros::Spanned::pos(x)).as_str(),
             a.pos,
             import_js,
             String::new(),
@@ -489,7 +480,7 @@ fn module_alias(spec: &str) -> String {
         if c.is_ascii_alphanumeric() {
             out.push(c);
         } else {
-            out.push_str(`_${c as u32}_`.to_string().as_str());
+            out.push_str(crate::format!("_{}_", c as u32).as_str());
         }
     }
     out
@@ -516,8 +507,7 @@ fn import_fn(f: &FnInfo, target: &Code) -> Result<Code, Error> {
                 _ => {
                     return Err(Error::at(
                         g,
-                        `unknown argument ${g.key} in #[js] (name = "...", method, getter, setter, constructor)`
-                            .to_string()
+                        crate::format!("unknown argument {} in #[js] (name = \"...\", method, getter, setter, constructor)", g.key)
                             .as_str(),
                     ));
                 }
@@ -543,23 +533,23 @@ fn import_fn(f: &FnInfo, target: &Code) -> Result<Code, Error> {
     for p in f.params().iter() {
         let id = p.ident();
         let t = p.ty();
-        params.push(quote`${id}: ${t},`);
+        params.push(quote! { #id: #t, });
         if on_this && p.index() == 0 {
-            this = quote`::std::js::ToJs::to_js(&${id})`;
+            this = quote! { ::std::js::ToJs::to_js(&#id) };
         } else {
-            vals.push(quote`::std::js::ToJs::to_js(&${id}),`);
+            vals.push(quote! { ::std::js::ToJs::to_js(&#id), });
         }
     }
     let ret = match f.ret() {
-        Some(t) => quote`-> ${t}`,
+        Some(t) => quote! { -> #t },
         None => Code::new(),
     };
     let call = if getter {
-        quote`${this}.get(${js_name})`
+        quote! { #this.get(#js_name) }
     } else if setter {
-        quote`{ ${this}.set(${js_name}, ${vals}); ::std::js::Value::undefined() }`
+        quote! { { #this.set(#js_name, #vals); ::std::js::Value::undefined() } }
     } else if method {
-        quote`${this}.call(${js_name}, &[${vals}])`
+        quote! { #this.call(#js_name, &[#vals]) }
     } else if ctor {
         let class = if renamed {
             js_name.clone()
@@ -574,21 +564,21 @@ fn import_fn(f: &FnInfo, target: &Code) -> Result<Code, Error> {
                 }
             }
         };
-        quote`${target}.get(${class}).new(&[${vals}])`
+        quote! { #target.get(#class).new(&[#vals]) }
     } else {
-        quote`${target}.call(${js_name}, &[${vals}])`
+        quote! { #target.call(#js_name, &[#vals]) }
     };
     let what = f.name().to_string();
     let body = match f.ret() {
-        Some(_) => quote`::std::js::import_result(${call}, ${what})`,
-        None => quote`let _ = ${call};`,
+        Some(_) => quote! { ::std::js::import_result(#call, #what) },
+        None => quote! { let _ = #call; },
     };
-    Ok(quote`
+    Ok(quote! { 
         #[cfg(target_os = "js")]
-        ${vis} fn ${name}(${params}) ${ret} {
-            ${body}
+        #vis fn #name(#params) #ret {
+            #body
         }
-    `)
+     })
 }
 
 fn check_fn(f: &FnInfo) -> Result<(), Error> {
@@ -623,7 +613,7 @@ fn params(f: &FnInfo, first: usize, class: &str) -> Params {
         let id = p.ident();
         let pname = match p.name() {
             Some(n) => n.to_string(),
-            None => `arg${p.index()}`.to_string(),
+            None => crate::format!("arg{}", p.index()),
         };
         let i = p.index() + first;
         let t = p.ty();
@@ -633,30 +623,30 @@ fn params(f: &FnInfo, first: usize, class: &str) -> Params {
                 match inner.kind() {
                     TypeKind::Slice(e) => {
                         let e = &**e;
-                        ps.lets.push(quote`let mut ${id}: ::std::vec::Vec<${e}> = ::std::js::arg(&args, ${i}, ${pname})?;`);
-                        ps.args.push(quote`${how}${id},`);
+                        ps.lets.push(quote! { let mut #id: ::std::vec::Vec<#e> = ::std::js::arg(&args, #i, #pname)?; });
+                        ps.args.push(quote! { #how#id, });
                     }
                     _ => {
                         let x = &**inner;
                         if inner.is("str") {
-                            ps.lets.push(quote`let mut ${id}: ::std::string::String = ::std::js::arg(&args, ${i}, ${pname})?;`);
-                            ps.args.push(quote`${how}${id},`);
+                            ps.lets.push(quote! { let mut #id: ::std::string::String = ::std::js::arg(&args, #i, #pname)?; });
+                            ps.args.push(quote! { #how#id, });
                         } else {
-                            ps.lets.push(quote`let ${id}: &mut ${x} = ::std::js::arg_ref::<${x}>(&args, ${i}, ${pname})?;`);
-                            ps.args.push(quote`${id},`);
+                            ps.lets.push(quote! { let #id: &mut #x = ::std::js::arg_ref::<#x>(&args, #i, #pname)?; });
+                            ps.args.push(quote! { #id, });
                         }
                     }
                 }
             }
             _ => {
                 ps.lets
-                    .push(quote`let ${id}: ${t} = ::std::js::arg(&args, ${i}, ${pname})?;`);
-                ps.args.push(quote`${id},`);
+                    .push(quote! { let #id: #t = ::std::js::arg(&args, #i, #pname)?; });
+                ps.args.push(quote! { #id, });
             }
         }
         let tt = ts_type(t, class);
         ps.js.push(pname.clone());
-        ps.ts.push(`${pname}: ${tt}`.to_string());
+        ps.ts.push(crate::format!("{}: {}", pname, tt));
         ps.ts_types.push(tt);
     }
     ps
@@ -666,9 +656,9 @@ fn params(f: &FnInfo, first: usize, class: &str) -> Params {
 // reference through ToJs::ref_to_js).
 fn result_code(f: &FnInfo, path: Code, args: Vec<Code>) -> Code {
     let call = if f.is_async() {
-        quote`${path}(${args}).await`
+        quote! { #path(#args).await }
     } else {
-        quote`${path}(${args})`
+        quote! { #path(#args) }
     };
     let ret = f.ret();
     let is_result = match ret {
@@ -676,36 +666,38 @@ fn result_code(f: &FnInfo, path: Code, args: Vec<Code>) -> Code {
         None => false,
     };
     if is_result {
-        return quote`match ${call} {
+        return quote! { match #call {
             ::std::result::Result::Ok(v) => ::std::result::Result::Ok(::std::js::ToJs::into_js(v)),
             ::std::result::Result::Err(e) => ::std::result::Result::Err(::std::js::JsError::new(::std::string::ToString::to_string(&e).as_str())),
-        }`;
+        } };
     }
     if let Some(t) = ret {
         if let TypeKind::Ref(_, inner) = t.kind() {
             let x = &**inner;
-            return quote`let r = ${call}; ::std::result::Result::Ok(<${x} as ::std::js::ToJs>::ref_to_js(r))`;
+            return quote! { let r = #call; ::std::result::Result::Ok(<#x as ::std::js::ToJs>::ref_to_js(r)) };
         }
     }
-    quote`let r = ${call}; ::std::result::Result::Ok(::std::js::ToJs::into_js(r))`
+    quote! { let r = #call; ::std::result::Result::Ok(::std::js::ToJs::into_js(r)) }
 }
 
 // The JS and TypeScript of an export: statics in the module's custom
 // sections navi.js and navi.d.ts.
 fn sections(key: &str, pos: i32, js: String, ts: String) -> Code {
-    let js_static = Ident::with_pos(`__WASM_JS_${key}`.to_string().as_str(), pos);
-    let ts_static = Ident::with_pos(`__WASM_DTS_${key}`.to_string().as_str(), pos);
-    let mut c = quote`
+    let js_static = Ident::with_pos(crate::format!("__WASM_JS_{}", key).as_str(), pos);
+    let ts_static = Ident::with_pos(crate::format!("__WASM_DTS_{}", key).as_str(), pos);
+    let mut c = quote! { 
         #[cfg(target_os = "js")]
         #[link_section = "navi.js"]
-        static ${js_static}: &str = ${js};
-    `;
+        static #js_static: &str = #js;
+     };
     if ts.len() > 0 {
-        c.push(&quote`
+        c.push(
+            &quote! { 
             #[cfg(target_os = "js")]
             #[link_section = "navi.d.ts"]
-            static ${ts_static}: &str = ${ts};
-        `);
+            static #ts_static: &str = #ts;
+         },
+        );
     }
     c
 }
@@ -713,11 +705,11 @@ fn sections(key: &str, pos: i32, js: String, ts: String) -> Code {
 fn doc_comment(d: Option<String>, indent: &str) -> String {
     let mut out = String::new();
     if let Some(d) = d {
-        out.push_str(`${indent}/**\n`.to_string().as_str());
+        out.push_str(crate::format!("{}/**\n", indent).as_str());
         for l in d.lines() {
-            out.push_str(`${indent} * ${l.trim()}\n`.to_string().as_str());
+            out.push_str(crate::format!("{} * {}\n", indent, l.trim()).as_str());
         }
-        out.push_str(`${indent} */\n`.to_string().as_str());
+        out.push_str(crate::format!("{} */\n", indent).as_str());
     }
     out
 }
@@ -733,14 +725,14 @@ fn ret_ts(f: &FnInfo, class: &str) -> String {
 /// ([`to_value`](crate::js::to_value)); it also derives `Serialize`.
 #[derive_macro(ToJs)]
 pub fn to_js_derive(t: &TypeInfo) -> Result<Code, Error> {
-    let body = quote`fn to_js(&self) -> ::std::js::Value {
+    let body = quote! { fn to_js(&self) -> ::std::js::Value {
         match ::std::js::to_value(self) {
             ::std::result::Result::Ok(v) => v,
             ::std::result::Result::Err(e) => ::std::panic::panic(::std::string::ToString::to_string(&e)),
         }
-    }`;
+    } };
     let mut c = Code::from_text("#[cfg(target_os = \"js\")]");
-    c.push(&t.impl_for_with("::std::js::ToJs", quote`::std::serde::Serialize`, body));
+    c.push(&t.impl_for_with("::std::js::ToJs", quote! { ::std::serde::Serialize }, body));
     Ok(c)
 }
 
@@ -748,14 +740,13 @@ pub fn to_js_derive(t: &TypeInfo) -> Result<Code, Error> {
 /// ([`from_value`](crate::js::from_value)); it also derives `Deserialize`.
 #[derive_macro(FromJs)]
 pub fn from_js_derive(t: &TypeInfo) -> Result<Code, Error> {
-    let body =
-        quote`fn from_js(v: ::std::js::Value) -> ::std::result::Result<Self, ::std::js::JsError> {
+    let body = quote! { fn from_js(v: ::std::js::Value) -> ::std::result::Result<Self, ::std::js::JsError> {
         ::std::js::from_value(v)
-    }`;
+    } };
     let mut c = Code::from_text("#[cfg(target_os = \"js\")]");
     c.push(&t.impl_for_with(
         "::std::js::FromJs",
-        quote`::std::serde::DeserializeOwned`,
+        quote! { ::std::serde::DeserializeOwned },
         body,
     ));
     Ok(c)
@@ -770,7 +761,7 @@ fn ts_type(t: &TypeRef, class: &str) -> String {
             if e.is("u8") {
                 "Uint8Array".to_string()
             } else {
-                `${ts_type(&**e, class)}[]`.to_string()
+                crate::format!("{}[]", ts_type(&**e, class))
             }
         }
         TypeKind::Tuple(ts) => {
@@ -793,15 +784,15 @@ fn ts_type(t: &TypeRef, class: &str) -> String {
                     if args[0].is("u8") {
                         "Uint8Array".to_string()
                     } else {
-                        `${ts_type(&args[0], class)}[]`.to_string()
+                        crate::format!("{}[]", ts_type(&args[0], class))
                     }
                 }
                 "Option" if args.len() == 1 => {
-                    `${ts_type(&args[0], class)} | undefined`.to_string()
+                    crate::format!("{} | undefined", ts_type(&args[0], class))
                 }
                 "Result" if args.len() >= 1 => ts_type(&args[0], class),
                 "HashMap" if args.len() == 2 => {
-                    `Record<string, ${ts_type(&args[1], class)}>`.to_string()
+                    crate::format!("Record<string, {}>", ts_type(&args[1], class))
                 }
                 "Self" => {
                     if class.len() > 0 {

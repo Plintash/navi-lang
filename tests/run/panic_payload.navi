@@ -5,9 +5,9 @@ fn what(r: Result<(), Box<dyn std::any::Any + Send>>) -> String {
         Ok(()) => "ok".to_string(),
         Err(p) => {
             if let Some(s) = p.downcast_ref::<&str>() {
-                `&str ${s}`.to_string()
+                format!("&str {}", s)
             } else if let Some(s) = p.downcast_ref::<String>() {
-                `String ${s}`.to_string()
+                format!("String {}", s)
             } else {
                 "other".to_string()
             }
@@ -16,24 +16,24 @@ fn what(r: Result<(), Box<dyn std::any::Any + Send>>) -> String {
 }
 
 fn main() {
-    println(what(catch_unwind(|| panic("literal"))));
-    println(what(catch_unwind(|| panic(`no holes`))));
+    println!("{}", what(catch_unwind(|| panic!("literal"))));
+    println!("{}", what(catch_unwind(|| panic!("no holes"))));
     let n = 3;
-    println(what(catch_unwind(|| panic(`n = ${n}`))));
-    println(what(catch_unwind(|| panic(String::from("owned")))));
-    println(what(catch_unwind(|| {
+    println!("{}", what(catch_unwind(|| panic!("n = {}", n))));
+    println!("{}", what(catch_unwind(|| panic!("{}", String::from("owned")))));
+    println!("{}", what(catch_unwind(|| {
         let v: Option<i32> = None;
         v.unwrap();
     })));
-    println(what(catch_unwind(|| {
+    println!("{}", what(catch_unwind(|| {
         let v: Vec<i32> = Vec::new();
         let _ = v[n as usize];
     })));
-    println(what(catch_unwind(|| {
+    println!("{}", what(catch_unwind(|| {
         let x: i32 = std::hint::black_box(1);
         let z: i32 = std::hint::black_box(0);
         let _ = x / z;
     })));
-    println(what(catch_unwind(|| std::panic::panic_any(5))));
-    println(what(catch_unwind(|| assert_eq(1, 2))));
+    println!("{}", what(catch_unwind(|| std::panic::panic_any(5))));
+    println!("{}", what(catch_unwind(|| assert_eq!(1, 2))));
 }

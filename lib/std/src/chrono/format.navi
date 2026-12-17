@@ -75,19 +75,10 @@
 //!
 //! let tz = FixedOffset::east_opt(9 * 3600 + 1800).unwrap();
 //! let t = tz.with_ymd_and_hms(2001, 7, 8, 0, 34, 59).unwrap();
-//! assert_eq(
-//!     t.format("%Y-%m-%d %H:%M:%S %z").to_string(),
-//!     "2001-07-08 00:34:59 +0930",
-//! );
-//! assert_eq(
-//!     t.format("%a %-d %B %Y, %I:%M %p").to_string(),
-//!     "Sun 8 July 2001, 12:34 AM",
-//! );
-//! assert_eq(
-//!     t.format("%j %U %W %G-W%V-%u").to_string(),
-//!     "189 27 27 2001-W27-7",
-//! );
-//! assert_eq(t.format("%s").to_string(), "994518299");
+//! assert_eq!(t.format("%Y-%m-%d %H:%M:%S %z").to_string(), "2001-07-08 00:34:59 +0930");
+//! assert_eq!(t.format("%a %-d %B %Y, %I:%M %p").to_string(), "Sun 8 July 2001, 12:34 AM");
+//! assert_eq!(t.format("%j %U %W %G-W%V-%u").to_string(), "189 27 27 2001-W27-7");
+//! assert_eq!(t.format("%s").to_string(), "994518299");
 //! ```
 
 use crate::{
@@ -128,10 +119,10 @@ pub enum ParseErrorKind {
 /// use std::chrono::{NaiveDate, ParseErrorKind};
 ///
 /// let e = NaiveDate::parse_from_str("2024-13-01", "%Y-%m-%d").unwrap_err();
-/// assert_eq(e.kind(), ParseErrorKind::OutOfRange);
-/// assert_eq(e.to_string(), "input is out of range");
+/// assert_eq!(e.kind(), ParseErrorKind::OutOfRange);
+/// assert_eq!(e.to_string(), "input is out of range");
 /// let e = NaiveDate::parse_from_str("2024-01-01 x", "%Y-%m-%d").unwrap_err();
-/// assert_eq(e.kind(), ParseErrorKind::TooLong);
+/// assert_eq!(e.kind(), ParseErrorKind::TooLong);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ParseError(ParseErrorKind);
@@ -162,7 +153,7 @@ impl Display for ParseError {
 
 impl Debug for ParseError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`ParseError(${self.0:?})`)
+        f.write_fmt(crate::format_args!("ParseError({:?})", self.0))
     }
 }
 
@@ -182,11 +173,11 @@ pub(crate) fn frac_auto(nano: u32) -> String {
     if nano == 0 {
         String::new()
     } else if nano % 1_000_000 == 0 {
-        `.${nano / 1_000_000:03}`.to_string()
+        crate::format!(".{:03}", nano / 1_000_000)
     } else if nano % 1000 == 0 {
-        `.${nano / 1000:06}`.to_string()
+        crate::format!(".{:06}", nano / 1000)
     } else {
-        `.${nano:09}`.to_string()
+        crate::format!(".{:09}", nano)
     }
 }
 
@@ -197,11 +188,11 @@ pub(crate) fn offset_string(off: i32, colon: bool, seconds: bool) -> String {
     let m = a / 60 % 60;
     let s = a % 60;
     if seconds {
-        `${sign}${h:02}:${m:02}:${s:02}`.to_string()
+        crate::format!("{}{:02}:{:02}:{:02}", sign, h, m, s)
     } else if colon {
-        `${sign}${h:02}:${m:02}`.to_string()
+        crate::format!("{}{:02}:{:02}", sign, h, m)
     } else {
-        `${sign}${h:02}${m:02}`.to_string()
+        crate::format!("{}{:02}{:02}", sign, h, m)
     }
 }
 
@@ -296,8 +287,8 @@ fn composite(c: char) -> Option<&'static str> {
 ///
 /// let d = NaiveDate::from_ymd_opt(2024, 5, 6).unwrap();
 /// let f = d.format("%d.%m.%Y");
-/// assert_eq(f.to_string(), "06.05.2024");
-/// assert_eq(`date: ${f}`.to_string(), "date: 06.05.2024");
+/// assert_eq!(f.to_string(), "06.05.2024");
+/// assert_eq!(format!("date: {}", f), "date: 06.05.2024");
 /// ```
 #[derive(Clone)]
 pub struct DelayedFormat<'a> {
@@ -532,7 +523,7 @@ impl<'a> DelayedFormat<'a> {
                                     1,
                                 ][digits];
                             let d = pad_num(v as i64, digits, '0');
-                            if dot { `.${d}`.to_string() } else { d }
+                            if dot { crate::format!(".{}", d) } else { d }
                         } else {
                             num(pad0, nano as i64, 9, '0')
                         }
@@ -553,7 +544,7 @@ impl<'a> DelayedFormat<'a> {
                 };
                 let s = if colons == 3 {
                     let (sign, a) = if o < 0 { ('-', -o) } else { ('+', o) };
-                    `${sign}${a / 3600:02}`.to_string()
+                    crate::format!("{}{:02}", sign, a / 3600)
                 } else if colons == 2 {
                     offset_string(o, true, true)
                 } else {
@@ -574,8 +565,7 @@ impl<'a> DelayedFormat<'a> {
                 };
                 out.push_str(year_str(d.year() as i64, 4, '0').as_str());
                 out.push_str(
-                    `-${d.month():02}-${d.day():02}T${t.hour():02}:${t.minute():02}:${sec:02}`
-                        .to_string()
+                    crate::format!("-{:02}-{:02}T{:02}:{:02}:{:02}", d.month(), d.day(), t.hour(), t.minute(), sec)
                         .as_str(),
                 );
                 out.push_str(frac_auto(t.nanosecond() % 1_000_000_000).as_str());
@@ -622,14 +612,8 @@ impl<'a> Debug for DelayedFormat<'a> {
 /// use std::chrono::{NaiveDate, format};
 ///
 /// let p = format::parse("2024-05-06 07:08 +0200", "%Y-%m-%d %H:%M %z").unwrap();
-/// assert_eq(
-///     p.to_naive_date(),
-///     Ok(NaiveDate::from_ymd_opt(2024, 5, 6).unwrap()),
-/// );
-/// assert_eq(
-///     p.to_datetime().unwrap().to_rfc3339(),
-///     "2024-05-06T07:08:00+02:00",
-/// );
+/// assert_eq!(p.to_naive_date(), Ok(NaiveDate::from_ymd_opt(2024, 5, 6).unwrap()));
+/// assert_eq!(p.to_datetime().unwrap().to_rfc3339(), "2024-05-06T07:08:00+02:00");
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Parsed {
@@ -1156,8 +1140,8 @@ const WEEKDAY_ORDER: [&'static str; 7] = [
 /// use std::chrono::format;
 ///
 /// let p = format::parse("07:08:09", "%H:%M:%S").unwrap();
-/// assert_eq(p.to_naive_time().unwrap().to_string(), "07:08:09");
-/// assert(format::parse("07:08", "%H:%M:%S").is_err());
+/// assert_eq!(p.to_naive_time().unwrap().to_string(), "07:08:09");
+/// assert!(format::parse("07:08", "%H:%M:%S").is_err());
 /// ```
 pub fn parse(s: &str, fmt: &str) -> ParseResult<Parsed> {
     let mut p = Parsed::new();

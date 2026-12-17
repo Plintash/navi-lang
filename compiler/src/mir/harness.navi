@@ -16,7 +16,7 @@ pub fn test_name(d: Mut<Def>) -> String {
     let mut x = d.parent;
     while let Some(p) = x {
         if p.kind == resolve::DEF_MOD && p.parent.is_some() {
-            name = `${p.name}::${name}`.to_string();
+            name = format!("{}::{}", p.name, name);
         }
         x = p.parent;
     }
@@ -47,9 +47,11 @@ pub fn panic_spec(d: Mut<Def>) -> Result<String, String> {
         {
             let text = String::from_utf8_lossy(crate::mir::expr::unquote(t[2].text).as_slice())
                 .into_owned();
-            return Ok(`panic:${text}`.to_string());
+            return Ok(format!("panic:{}", text));
         }
-        return Err(`malformed #[should_panic]: expected #[should_panic] or #[should_panic(expected = "...")]`.to_string());
+        return Err(
+            format!("malformed #[should_panic]: expected #[should_panic] or #[should_panic(expected = \"...\")]"),
+        );
     }
     Ok(String::new())
 }
@@ -81,7 +83,7 @@ pub fn ignore_spec(d: Mut<Def>) -> Result<Option<String>, String> {
             }
             None => {}
         }
-        return Err(`malformed #[ignore]: expected #[ignore] or #[ignore = "reason"]`.to_string());
+        return Err(format!("malformed #[ignore]: expected #[ignore] or #[ignore = \"reason\"]"));
     }
     Ok(None)
 }
@@ -94,7 +96,7 @@ pub fn test_spec(d: Mut<Def>) -> String {
         Err(_) => String::new(),
     };
     match ignore_spec(d) {
-        Ok(Some(r)) => `ignore:${r}\0${p}`.to_string(),
+        Ok(Some(r)) => format!("ignore:{}\0{}", r, p),
         _ => p,
     }
 }
@@ -125,7 +127,7 @@ fn std_fn(p: Mut<Program>, path: &[&str]) -> Mut<Def> {
             .def
             .unwrap();
     }
-    panic("mir: no std crate")
+    panic!("mir: no std crate")
 }
 
 struct Harness {

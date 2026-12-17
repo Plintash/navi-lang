@@ -36,17 +36,14 @@
 //! fn main() -> Result<(), std::csv::Error> {
 //!     let data = "city,country,pop\nBoston,United States,4628910\nConcord,United States,42695\n";
 //!     let mut rdr = Reader::from_reader(data.as_bytes());
-//!     assert_eq(rdr.headers()?.get(2), Some("pop"));
+//!     assert_eq!(rdr.headers()?.get(2), Some("pop"));
 //!
 //!     let mut cities = Vec::new();
 //!     for result in rdr.records() {
 //!         let record = result?;
 //!         cities.push(record.get(0).unwrap().to_string());
 //!     }
-//!     assert_eq(
-//!         cities,
-//!         Vec::from([String::from("Boston"), String::from("Concord")]),
-//!     );
+//!     assert_eq!(cities, Vec::from([String::from("Boston"), String::from("Concord")]));
 //!     Ok(())
 //! }
 //! ```
@@ -72,20 +69,17 @@
 //!     for result in rdr.deserialize::<City>() {
 //!         cities.push(result?);
 //!     }
-//!     assert_eq(
-//!         &cities[1],
-//!         &City {
+//!     assert_eq!(&cities[1], &City {
 //!             name: "Atlantis".to_string(),
 //!             population: None,
-//!         },
-//!     );
+//!         });
 //!
 //!     let mut wtr = Writer::from_writer(Vec::new());
 //!     for city in cities.iter() {
 //!         wtr.serialize(city)?;
 //!     }
 //!     let out = String::from_utf8(wtr.into_inner()?).unwrap();
-//!     assert_eq(out, data);
+//!     assert_eq!(out, data);
 //!     Ok(())
 //! }
 //! ```
@@ -141,7 +135,7 @@ use crate::{
 ///     let pos = record.position().unwrap();
 ///     lines.push((pos.byte(), pos.line(), pos.record()));
 /// }
-/// assert_eq(lines, Vec::from([(4, 2, 1), (8, 3, 2)]));
+/// assert_eq!(lines, Vec::from([(4, 2, 1), (8, 3, 2)]));
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Position {
@@ -159,9 +153,9 @@ impl Position {
     /// use std::csv::Position;
     ///
     /// let pos = Position::new();
-    /// assert_eq(pos.byte(), 0);
-    /// assert_eq(pos.line(), 1);
-    /// assert_eq(pos.record(), 0);
+    /// assert_eq!(pos.byte(), 0);
+    /// assert_eq!(pos.line(), 1);
+    /// assert_eq!(pos.record(), 0);
     /// ```
     pub fn new() -> Position {
         Position {
@@ -195,9 +189,9 @@ impl Position {
     ///
     /// let mut pos = Position::new();
     /// pos.set_byte(10).set_line(3).set_record(2);
-    /// assert_eq(pos.byte(), 10);
-    /// assert_eq(pos.line(), 3);
-    /// assert_eq(pos.record(), 2);
+    /// assert_eq!(pos.byte(), 10);
+    /// assert_eq!(pos.line(), 3);
+    /// assert_eq!(pos.record(), 2);
     /// ```
     pub fn set_byte(&mut self, b: u64) -> &mut Position {
         self.byte = b;
@@ -238,8 +232,8 @@ impl Position {
 ///     .has_headers(false)
 ///     .from_reader(&data[..]);
 /// let record = rdr.byte_records().next().unwrap().unwrap();
-/// assert_eq(record.len(), 2);
-/// assert_eq(record.get(1), Some(&b"\xe9t\xe9"[..]));
+/// assert_eq!(record.len(), 2);
+/// assert_eq!(record.get(1), Some(&b"\xe9t\xe9"[..]));
 /// ```
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct ByteRecord {
@@ -259,7 +253,7 @@ impl ByteRecord {
     /// use std::csv::ByteRecord;
     ///
     /// let record = ByteRecord::new();
-    /// assert_eq(record.len(), 0);
+    /// assert_eq!(record.len(), 0);
     /// ```
     pub fn new() -> ByteRecord {
         ByteRecord::default()
@@ -275,7 +269,7 @@ impl ByteRecord {
     ///
     /// let mut record = ByteRecord::with_capacity(64, 4);
     /// record.push_field(b"a");
-    /// assert_eq(record.len(), 1);
+    /// assert_eq!(record.len(), 1);
     /// ```
     pub fn with_capacity(buffer: usize, fields: usize) -> ByteRecord {
         ByteRecord {
@@ -310,8 +304,8 @@ impl ByteRecord {
     /// let mut record = ByteRecord::new();
     /// record.push_field(b"a");
     /// record.push_field(b"b");
-    /// assert_eq(record.get(1), Some(&b"b"[..]));
-    /// assert_eq(record.get(2), None);
+    /// assert_eq!(record.get(1), Some(&b"b"[..]));
+    /// assert_eq!(record.get(2), None);
     /// ```
     pub fn get(&self, i: usize) -> Option<&[u8]> {
         if i < self.ends.len() {
@@ -331,8 +325,8 @@ impl ByteRecord {
     /// let mut record = ByteRecord::new();
     /// record.push_field(b"foo");
     /// record.push_field(b"");
-    /// assert_eq(record.len(), 2);
-    /// assert_eq(record.get(1), Some(&b""[..]));
+    /// assert_eq!(record.len(), 2);
+    /// assert_eq!(record.get(1), Some(&b""[..]));
     /// ```
     pub fn push_field(&mut self, f: &[u8]) {
         self.buf.extend_from_slice(f);
@@ -358,8 +352,8 @@ impl ByteRecord {
     /// record.push_field(b"a");
     /// record.push_field(b"b");
     /// record.truncate(1);
-    /// assert_eq(record.len(), 1);
-    /// assert_eq(record.as_slice(), b"a");
+    /// assert_eq!(record.len(), 1);
+    /// assert_eq!(record.as_slice(), b"a");
     /// ```
     pub fn truncate(&mut self, n: usize) {
         if n < self.ends.len() {
@@ -380,8 +374,8 @@ impl ByteRecord {
     /// record.push_field(b" a ");
     /// record.push_field(b"\tb");
     /// record.trim();
-    /// assert_eq(record.get(0), Some(&b"a"[..]));
-    /// assert_eq(record.get(1), Some(&b"b"[..]));
+    /// assert_eq!(record.get(0), Some(&b"a"[..]));
+    /// assert_eq!(record.get(1), Some(&b"b"[..]));
     /// ```
     pub fn trim(&mut self) {
         self.trim_fields(false);
@@ -447,8 +441,8 @@ impl ByteRecord {
     /// record.push_field(b"a");
     /// record.push_field(b"bc");
     /// let lens: Vec<usize> = record.iter().map(|f| f.len()).collect();
-    /// assert_eq(lens, Vec::from([1, 2]));
-    /// assert_eq(record.iter().next_back(), Some(&b"bc"[..]));
+    /// assert_eq!(lens, Vec::from([1, 2]));
+    /// assert_eq!(record.iter().next_back(), Some(&b"bc"[..]));
     /// ```
     pub fn iter(&self) -> ByteRecordIter<'_> {
         ByteRecordIter {
@@ -468,7 +462,7 @@ impl ByteRecord {
     /// let mut record = ByteRecord::new();
     /// record.push_field(b"ab");
     /// record.push_field(b"c");
-    /// assert_eq(record.as_slice(), b"abc");
+    /// assert_eq!(record.as_slice(), b"abc");
     /// ```
     pub fn as_slice(&self) -> &[u8] {
         self.buf.as_slice()
@@ -513,7 +507,7 @@ impl Debug for ByteRecord {
         for x in self.iter() {
             v.push(String::from_utf8_lossy(x).into_owned());
         }
-        f.write_fmt(`ByteRecord(${v:?})`)
+        f.write_fmt(crate::format_args!("ByteRecord({:?})", v))
     }
 }
 
@@ -602,13 +596,13 @@ impl<'a> ExactSizeIterator for ByteRecordIter<'a> {}
 /// use std::csv::StringRecord;
 ///
 /// let record = StringRecord::from(Vec::from(["a", "b", "c"]));
-/// assert_eq(record.len(), 3);
-/// assert_eq(record.get(0), Some("a"));
-/// assert_eq(&record[1], "b");
-/// assert_eq(record.get(3), None);
+/// assert_eq!(record.len(), 3);
+/// assert_eq!(record.get(0), Some("a"));
+/// assert_eq!(&record[1], "b");
+/// assert_eq!(record.get(3), None);
 ///
 /// let fields: Vec<&str> = record.iter().collect();
-/// assert_eq(fields, Vec::from(["a", "b", "c"]));
+/// assert_eq!(fields, Vec::from(["a", "b", "c"]));
 /// ```
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct StringRecord {
@@ -625,9 +619,9 @@ impl StringRecord {
     /// use std::csv::StringRecord;
     ///
     /// let mut record = StringRecord::new();
-    /// assert(record.is_empty());
+    /// assert!(record.is_empty());
     /// record.push_field("x");
-    /// assert_eq(record.len(), 1);
+    /// assert_eq!(record.len(), 1);
     /// ```
     pub fn new() -> StringRecord {
         StringRecord::default()
@@ -659,8 +653,8 @@ impl StringRecord {
     /// use std::csv::StringRecord;
     ///
     /// let record = StringRecord::from(Vec::from(["a", "b"]));
-    /// assert_eq(record.get(1), Some("b"));
-    /// assert_eq(record.get(2), None);
+    /// assert_eq!(record.get(1), Some("b"));
+    /// assert_eq!(record.get(2), None);
     /// ```
     pub fn get(&self, i: usize) -> Option<&str> {
         match self.rec.get(i) {
@@ -679,7 +673,7 @@ impl StringRecord {
     /// let mut record = StringRecord::new();
     /// record.push_field("foo");
     /// record.push_field("bar");
-    /// assert_eq(record, StringRecord::from(Vec::from(["foo", "bar"])));
+    /// assert_eq!(record, StringRecord::from(Vec::from(["foo", "bar"])));
     /// ```
     pub fn push_field(&mut self, f: &str) {
         self.rec.push_field(f.as_bytes());
@@ -701,7 +695,7 @@ impl StringRecord {
     ///
     /// let mut record = StringRecord::from(Vec::from(["a", "b", "c"]));
     /// record.truncate(1);
-    /// assert_eq(record, StringRecord::from(Vec::from(["a"])));
+    /// assert_eq!(record, StringRecord::from(Vec::from(["a"])));
     /// ```
     pub fn truncate(&mut self, n: usize) {
         self.rec.truncate(n);
@@ -718,9 +712,9 @@ impl StringRecord {
     /// let mut rdr = Reader::from_reader("h\nx\ny\n".as_bytes());
     /// let record = rdr.records().nth(1).unwrap().unwrap();
     /// let pos = record.position().unwrap();
-    /// assert_eq(pos.line(), 3);
-    /// assert_eq(pos.byte(), 4);
-    /// assert_eq(pos.record(), 2);
+    /// assert_eq!(pos.line(), 3);
+    /// assert_eq!(pos.byte(), 4);
+    /// assert_eq!(pos.record(), 2);
     /// ```
     pub fn position(&self) -> Option<&Position> {
         self.rec.position()
@@ -740,8 +734,8 @@ impl StringRecord {
     ///
     /// let record = StringRecord::from(Vec::from(["1", "2", "3"]));
     /// let sum: i32 = record.iter().map(|f| f.parse::<i32>().unwrap()).sum();
-    /// assert_eq(sum, 6);
-    /// assert_eq(record.iter().rev().next(), Some("3"));
+    /// assert_eq!(sum, 6);
+    /// assert_eq!(record.iter().rev().next(), Some("3"));
     /// ```
     pub fn iter(&self) -> StringRecordIter<'_> {
         StringRecordIter {
@@ -757,7 +751,7 @@ impl StringRecord {
     /// use std::csv::StringRecord;
     ///
     /// let record = StringRecord::from(Vec::from(["foo", "bar"]));
-    /// assert_eq(record.as_slice(), "foobar");
+    /// assert_eq!(record.as_slice(), "foobar");
     /// ```
     pub fn as_slice(&self) -> &str {
         unsafe { crate::str::from_utf8_unchecked(self.rec.as_slice()) }
@@ -774,7 +768,7 @@ impl StringRecord {
     ///
     /// let mut record = StringRecord::from(Vec::from([" a ", "\tb", "c"]));
     /// record.trim();
-    /// assert_eq(record, StringRecord::from(Vec::from(["a", "b", "c"])));
+    /// assert_eq!(record, StringRecord::from(Vec::from(["a", "b", "c"])));
     /// ```
     pub fn trim(&mut self) {
         self.rec.trim_fields(true);
@@ -789,7 +783,7 @@ impl StringRecord {
     ///
     /// let record = StringRecord::from(Vec::from(["a", "é"]));
     /// let bytes = record.as_byte_record();
-    /// assert_eq(bytes.get(1), Some("é".as_bytes()));
+    /// assert_eq!(bytes.get(1), Some("é".as_bytes()));
     /// ```
     pub fn as_byte_record(&self) -> &ByteRecord {
         &self.rec
@@ -803,7 +797,7 @@ impl StringRecord {
     /// use std::csv::StringRecord;
     ///
     /// let bytes = StringRecord::from(Vec::from(["a"])).into_byte_record();
-    /// assert_eq(bytes.get(0), Some(&b"a"[..]));
+    /// assert_eq!(bytes.get(0), Some(&b"a"[..]));
     /// ```
     pub fn into_byte_record(self) -> ByteRecord {
         self.rec
@@ -825,13 +819,13 @@ impl StringRecord {
     /// let mut bytes = ByteRecord::new();
     /// bytes.push_field(b"ok");
     /// let record = StringRecord::from_byte_record(bytes).unwrap();
-    /// assert_eq(record.get(0), Some("ok"));
+    /// assert_eq!(record.get(0), Some("ok"));
     ///
     /// let mut bad = ByteRecord::new();
     /// bad.push_field(b"ok");
     /// bad.push_field(b"\xff");
     /// let err = StringRecord::from_byte_record(bad).unwrap_err();
-    /// assert_eq(err.field(), 1);
+    /// assert_eq!(err.field(), 1);
     /// ```
     pub fn from_byte_record(b: ByteRecord) -> crate::result::Result<StringRecord, FromUtf8Error> {
         match utf8_field_error(&b) {
@@ -899,7 +893,7 @@ impl Index<usize> for StringRecord {
 impl Debug for StringRecord {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let v: Vec<&str> = self.iter().collect();
-        f.write_fmt(`StringRecord(${v:?})`)
+        f.write_fmt(crate::format_args!("StringRecord({:?})", v))
     }
 }
 
@@ -982,7 +976,7 @@ impl FromUtf8Error {
 
 impl Display for FromUtf8Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`invalid utf-8 in field ${self.field}`)
+        f.write_fmt(crate::format_args!("invalid utf-8 in field {}", self.field))
     }
 }
 
@@ -1029,18 +1023,18 @@ pub enum ErrorKind {
 ///
 /// let mut rdr = Reader::from_reader("a,b\n1,2\n3,4,5\n".as_bytes());
 /// let mut records = rdr.records();
-/// assert(records.next().unwrap().is_ok());
+/// assert!(records.next().unwrap().is_ok());
 /// let err = records.next().unwrap().unwrap_err();
 /// match err.kind() {
 ///     ErrorKind::UnequalLengths {
 ///         expected_len, len, ..
 ///     } => {
-///         assert_eq(*expected_len, 2);
-///         assert_eq(*len, 3);
+///         assert_eq!(*expected_len, 2);
+///         assert_eq!(*len, 3);
 ///     }
-///     _ => panic("unexpected error"),
+///     _ => panic!("unexpected error"),
 /// }
-/// assert_eq(err.position().unwrap().line(), 3);
+/// assert_eq!(err.position().unwrap().line(), 3);
 /// ```
 #[derive(Debug)]
 pub struct Error {
@@ -1089,8 +1083,8 @@ impl Error {
     ///     .unwrap()
     ///     .unwrap_err();
     /// let pos = err.position().unwrap();
-    /// assert_eq(pos.line(), 2);
-    /// assert_eq(pos.record(), 1);
+    /// assert_eq!(pos.line(), 2);
+    /// assert_eq!(pos.record(), 1);
     /// ```
     pub fn position(&self) -> Option<&Position> {
         match &self.kind {
@@ -1123,35 +1117,35 @@ impl Display for Error {
         match &self.kind {
             ErrorKind::Io(e) => Display::fmt(e, f),
             ErrorKind::Utf8 { pos: None, field } => {
-                f.write_fmt(`CSV parse error: field ${*field}: invalid utf-8 sequence`)
+                f.write_fmt(crate::format_args!("CSV parse error: field {}: invalid utf-8 sequence", *field))
             }
             ErrorKind::Utf8 {
                 pos: Some(p),
                 field,
             } => f.write_fmt(
-                `CSV parse error: record ${p.record} (line ${p.line}, field: ${*field}, byte: ${p.byte}): invalid utf-8 sequence`,
+                crate::format_args!("CSV parse error: record {} (line {}, field: {}, byte: {}): invalid utf-8 sequence", p.record, p.line, *field, p.byte),
             ),
             ErrorKind::UnequalLengths {
                 pos: None,
                 expected_len,
                 len,
             } => f.write_fmt(
-                `CSV error: found record with ${*len} fields, but the previous record has ${*expected_len} fields`,
+                crate::format_args!("CSV error: found record with {} fields, but the previous record has {} fields", *len, *expected_len),
             ),
             ErrorKind::UnequalLengths {
                 pos: Some(p),
                 expected_len,
                 len,
             } => f.write_fmt(
-                `CSV error: record ${p.record} (line: ${p.line}, byte: ${p.byte}): found record with ${*len} fields, but the previous record has ${*expected_len} fields`,
+                crate::format_args!("CSV error: record {} (line: {}, byte: {}): found record with {} fields, but the previous record has {} fields", p.record, p.line, p.byte, *len, *expected_len),
             ),
             ErrorKind::Deserialize { pos: None, err } => {
-                f.write_fmt(`CSV deserialize error: ${err}`)
+                f.write_fmt(crate::format_args!("CSV deserialize error: {}", err))
             }
             ErrorKind::Deserialize { pos: Some(p), err } => f.write_fmt(
-                `CSV deserialize error: record ${p.record} (line: ${p.line}, byte: ${p.byte}): ${err}`,
+                crate::format_args!("CSV deserialize error: record {} (line: {}, byte: {}): {}", p.record, p.line, p.byte, err),
             ),
-            ErrorKind::Serialize(m) => f.write_fmt(`CSV serialize error: ${m}`),
+            ErrorKind::Serialize(m) => f.write_fmt(crate::format_args!("CSV serialize error: {}", m)),
         }
     }
 }
@@ -1174,10 +1168,10 @@ impl Display for Error {
 ///     .unwrap_err();
 /// match err.kind() {
 ///     ErrorKind::Deserialize { err, .. } => {
-///         assert_eq(err.field(), Some(1));
-///         assert_eq(err.to_string(), "field 1: invalid digit found in string");
+///         assert_eq!(err.field(), Some(1));
+///         assert_eq!(err.to_string(), "field 1: invalid digit found in string");
 ///     }
-///     _ => panic("unexpected error"),
+///     _ => panic!("unexpected error"),
 /// }
 /// ```
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1196,7 +1190,7 @@ impl DeserializeError {
 impl Display for DeserializeError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self.field {
-            Some(i) => f.write_fmt(`field ${i}: ${self.msg}`),
+            Some(i) => f.write_fmt(crate::format_args!("field {}: {}", i, self.msg)),
             None => f.write_str(self.msg.as_str()),
         }
     }
@@ -1253,9 +1247,9 @@ fn is_term(t: Terminator, b: u8) -> bool {
 ///     .delimiter(b';')
 ///     .comment(Some(b'#'))
 ///     .from_reader(data.as_bytes());
-/// assert_eq(rdr.headers().unwrap().get(1), Some("y"));
+/// assert_eq!(rdr.headers().unwrap().get(1), Some("y"));
 /// let record = rdr.records().next().unwrap().unwrap();
-/// assert_eq(record.get(0), Some("1"));
+/// assert_eq!(record.get(0), Some("1"));
 /// ```
 #[derive(Clone, Debug)]
 pub struct ReaderBuilder {
@@ -1306,7 +1300,7 @@ impl ReaderBuilder {
     ///     .has_headers(false)
     ///     .from_reader("a\tb,c\n".as_bytes());
     /// let record = rdr.records().next().unwrap().unwrap();
-    /// assert_eq(record.get(1), Some("b,c"));
+    /// assert_eq!(record.get(1), Some("b,c"));
     /// ```
     pub fn delimiter(&mut self, d: u8) -> &mut ReaderBuilder {
         self.delimiter = d;
@@ -1328,7 +1322,7 @@ impl ReaderBuilder {
     /// let mut rdr = ReaderBuilder::new()
     ///     .has_headers(false)
     ///     .from_reader("a,b\n1,2\n".as_bytes());
-    /// assert_eq(rdr.records().count(), 2);
+    /// assert_eq!(rdr.records().count(), 2);
     /// ```
     pub fn has_headers(&mut self, yes: bool) -> &mut ReaderBuilder {
         self.has_headers = yes;
@@ -1351,7 +1345,7 @@ impl ReaderBuilder {
     ///     .flexible(true)
     ///     .from_reader(data.as_bytes());
     /// let lens: Vec<usize> = rdr.records().map(|r| r.unwrap().len()).collect();
-    /// assert_eq(lens, Vec::from([1, 3]));
+    /// assert_eq!(lens, Vec::from([1, 3]));
     /// ```
     pub fn flexible(&mut self, yes: bool) -> &mut ReaderBuilder {
         self.flexible = yes;
@@ -1372,8 +1366,8 @@ impl ReaderBuilder {
     ///     .has_headers(false)
     ///     .from_reader("\"a,b\"\n".as_bytes());
     /// let record = rdr.records().next().unwrap().unwrap();
-    /// assert_eq(record.get(0), Some("\"a"));
-    /// assert_eq(record.get(1), Some("b\""));
+    /// assert_eq!(record.get(0), Some("\"a"));
+    /// assert_eq!(record.get(1), Some("b\""));
     /// ```
     pub fn quoting(&mut self, yes: bool) -> &mut ReaderBuilder {
         self.quoting = yes;
@@ -1392,7 +1386,7 @@ impl ReaderBuilder {
     ///     .has_headers(false)
     ///     .from_reader("'a,b',c\n".as_bytes());
     /// let record = rdr.records().next().unwrap().unwrap();
-    /// assert_eq(record.get(0), Some("a,b"));
+    /// assert_eq!(record.get(0), Some("a,b"));
     /// ```
     pub fn quote(&mut self, q: u8) -> &mut ReaderBuilder {
         self.quote = q;
@@ -1415,7 +1409,7 @@ impl ReaderBuilder {
     ///     .has_headers(false)
     ///     .from_reader("\"say \\\"hi\\\"\",x\n".as_bytes());
     /// let record = rdr.records().next().unwrap().unwrap();
-    /// assert_eq(record.get(0), Some("say \"hi\""));
+    /// assert_eq!(record.get(0), Some("say \"hi\""));
     /// ```
     pub fn escape(&mut self, e: Option<u8>) -> &mut ReaderBuilder {
         self.escape = e;
@@ -1443,7 +1437,7 @@ impl ReaderBuilder {
     ///     .comment(Some(b'#'))
     ///     .from_reader(data.as_bytes());
     /// let record = rdr.records().next().unwrap().unwrap();
-    /// assert_eq(record.get(0), Some("3"));
+    /// assert_eq!(record.get(0), Some("3"));
     /// ```
     pub fn comment(&mut self, c: Option<u8>) -> &mut ReaderBuilder {
         self.comment = c;
@@ -1462,9 +1456,9 @@ impl ReaderBuilder {
     /// let mut rdr = ReaderBuilder::new()
     ///     .trim(Trim::All)
     ///     .from_reader(data.as_bytes());
-    /// assert_eq(rdr.headers().unwrap().get(0), Some("name"));
+    /// assert_eq!(rdr.headers().unwrap().get(0), Some("name"));
     /// let record = rdr.records().next().unwrap().unwrap();
-    /// assert_eq(record.get(1), Some("30"));
+    /// assert_eq!(record.get(1), Some("30"));
     /// ```
     pub fn trim(&mut self, t: Trim) -> &mut ReaderBuilder {
         self.trim = t;
@@ -1483,7 +1477,7 @@ impl ReaderBuilder {
     ///     .terminator(Terminator::Any(b';'))
     ///     .has_headers(false)
     ///     .from_reader("a,b;c,d;".as_bytes());
-    /// assert_eq(rdr.records().count(), 2);
+    /// assert_eq!(rdr.records().count(), 2);
     /// ```
     pub fn terminator(&mut self, t: Terminator) -> &mut ReaderBuilder {
         self.terminator = t;
@@ -1501,7 +1495,7 @@ impl ReaderBuilder {
     /// use std::csv::ReaderBuilder;
     ///
     /// let mut rdr = ReaderBuilder::new().from_reader("a\n1\n".as_bytes());
-    /// assert_eq(rdr.records().count(), 1);
+    /// assert_eq!(rdr.records().count(), 1);
     /// ```
     pub fn from_reader<R: Read>(&self, rdr: R) -> Reader<R> {
         let mut buf = Vec::new();
@@ -1541,7 +1535,7 @@ impl ReaderBuilder {
     ///     .from_path("data.csv")
     ///     .unwrap();
     /// for result in rdr.records() {
-    ///     println(`${result.unwrap():?}`);
+    ///     println!("{:?}", result.unwrap());
     /// }
     /// ```
     pub fn from_path<P: AsRef<crate::path::Path>>(
@@ -1575,7 +1569,7 @@ impl ReaderBuilder {
 ///     let record = result.unwrap();
 ///     total += record.get(1).unwrap().parse::<u32>().unwrap();
 /// }
-/// assert_eq(total, 70);
+/// assert_eq!(total, 70);
 /// ```
 pub struct Reader<R: Read> {
     cfg: ReaderBuilder,
@@ -1611,7 +1605,7 @@ impl Reader<crate::fs::File> {
     /// let mut rdr = Reader::from_path("people.csv").unwrap();
     /// for result in rdr.records() {
     ///     let record = result.unwrap();
-    ///     println(`${record:?}`);
+    ///     println!("{:?}", record);
     /// }
     /// ```
     pub fn from_path<P: AsRef<crate::path::Path>>(path: P) -> Result<Reader<crate::fs::File>> {
@@ -1638,7 +1632,7 @@ impl<R: Read> Reader<R> {
     ///
     /// let mut rdr = Reader::from_reader("a,b\n1,2\n".as_bytes());
     /// let record = rdr.records().next().unwrap().unwrap();
-    /// assert_eq(record.get(1), Some("2"));
+    /// assert_eq!(record.get(1), Some("2"));
     /// ```
     pub fn from_reader(rdr: R) -> Reader<R> {
         ReaderBuilder::new().from_reader(rdr)
@@ -1878,9 +1872,9 @@ impl<R: Read> Reader<R> {
     /// let mut rdr = Reader::from_reader("city,pop\nOslo,700000\n".as_bytes());
     /// let headers = rdr.headers().unwrap();
     /// let names: Vec<&str> = headers.iter().collect();
-    /// assert_eq(names, Vec::from(["city", "pop"]));
+    /// assert_eq!(names, Vec::from(["city", "pop"]));
     /// // Reading the headers does not take a record away.
-    /// assert_eq(rdr.records().count(), 1);
+    /// assert_eq!(rdr.records().count(), 1);
     /// ```
     pub fn headers(&mut self) -> Result<&StringRecord> {
         if !self.headers_read && !self.cfg.has_headers {
@@ -1928,7 +1922,7 @@ impl<R: Read> Reader<R> {
     ///     .from_reader("1,2\n".as_bytes());
     /// rdr.set_headers(StringRecord::from(Vec::from(["x", "y"])));
     /// let p = rdr.deserialize::<Point>().next().unwrap().unwrap();
-    /// assert_eq((p.x, p.y), (1, 2));
+    /// assert_eq!((p.x, p.y), (1, 2));
     /// ```
     pub fn set_headers(&mut self, h: StringRecord) {
         self.headers_read = true;
@@ -1964,7 +1958,7 @@ impl<R: Read> Reader<R> {
     /// while rdr.read_record(&mut record).unwrap() {
     ///     sum += record.get(0).unwrap().parse::<i32>().unwrap();
     /// }
-    /// assert_eq(sum, 3);
+    /// assert_eq!(sum, 3);
     /// ```
     pub fn read_record(&mut self, rec: &mut StringRecord) -> Result<bool> {
         self.ensure_headers()?;
@@ -1988,9 +1982,9 @@ impl<R: Read> Reader<R> {
     ///
     /// let mut rdr = Reader::from_reader("h\nabc\n".as_bytes());
     /// let mut record = ByteRecord::new();
-    /// assert(rdr.read_byte_record(&mut record).unwrap());
-    /// assert_eq(record.get(0), Some(&b"abc"[..]));
-    /// assert(!rdr.read_byte_record(&mut record).unwrap());
+    /// assert!(rdr.read_byte_record(&mut record).unwrap());
+    /// assert_eq!(record.get(0), Some(&b"abc"[..]));
+    /// assert!(!rdr.read_byte_record(&mut record).unwrap());
     /// ```
     pub fn read_byte_record(&mut self, rec: &mut ByteRecord) -> Result<bool> {
         self.ensure_headers()?;
@@ -2020,7 +2014,7 @@ impl<R: Read> Reader<R> {
     ///     .records()
     ///     .map(|r| r.unwrap().get(0).unwrap().to_string())
     ///     .collect();
-    /// assert_eq(firsts, Vec::from([String::from("1"), String::from("3")]));
+    /// assert_eq!(firsts, Vec::from([String::from("1"), String::from("3")]));
     /// ```
     pub fn records(&mut self) -> StringRecordsIter<'_, R> {
         StringRecordsIter { r: self }
@@ -2035,7 +2029,7 @@ impl<R: Read> Reader<R> {
     /// use std::csv::Reader;
     ///
     /// let records = Reader::from_reader("a\n1\n2\n".as_bytes()).into_records();
-    /// assert_eq(records.count(), 2);
+    /// assert_eq!(records.count(), 2);
     /// ```
     pub fn into_records(self) -> StringRecordsIntoIter<R> {
         StringRecordsIntoIter { r: self }
@@ -2051,7 +2045,7 @@ impl<R: Read> Reader<R> {
     ///
     /// let mut rdr = Reader::from_reader("a\nx\n".as_bytes());
     /// let record = rdr.byte_records().next().unwrap().unwrap();
-    /// assert_eq(record.get(0), Some(&b"x"[..]));
+    /// assert_eq!(record.get(0), Some(&b"x"[..]));
     /// ```
     pub fn byte_records(&mut self) -> ByteRecordsIter<'_, R> {
         ByteRecordsIter { r: self }
@@ -2098,18 +2092,15 @@ impl<R: Read> Reader<R> {
     /// let data = "pop,city,note\n700000,Oslo,\n";
     /// let mut rdr = Reader::from_reader(data.as_bytes());
     /// let r = rdr.deserialize::<Record>().next().unwrap().unwrap();
-    /// assert_eq(
-    ///     r,
-    ///     Record {
+    /// assert_eq!(r, Record {
     ///         city: "Oslo".to_string(),
     ///         pop: 700000,
     ///         note: None,
-    ///     },
-    /// );
+    ///     });
     ///
     /// let mut rdr = Reader::from_reader(data.as_bytes());
     /// let t = rdr.deserialize::<(u64, String)>().next().unwrap().unwrap();
-    /// assert_eq(t, (700000, "Oslo".to_string()));
+    /// assert_eq!(t, (700000, "Oslo".to_string()));
     /// ```
     pub fn deserialize<D: DeserializeOwned>(&mut self) -> DeserializeRecordsIter<'_, R, D> {
         DeserializeRecordsIter {
@@ -2138,11 +2129,11 @@ impl<R: Read> Reader<R> {
     /// use std::csv::{Reader, StringRecord};
     ///
     /// let mut rdr = Reader::from_reader("a,b\n1,2\n".as_bytes());
-    /// assert_eq(rdr.position().byte(), 0);
+    /// assert_eq!(rdr.position().byte(), 0);
     /// let mut record = StringRecord::new();
     /// rdr.read_record(&mut record).unwrap();
-    /// assert_eq(rdr.position().byte(), 8);
-    /// assert_eq(rdr.position().line(), 3);
+    /// assert_eq!(rdr.position().byte(), 8);
+    /// assert_eq!(rdr.position().line(), 3);
     /// ```
     pub fn position(&self) -> Position {
         Position {
@@ -2161,10 +2152,10 @@ impl<R: Read> Reader<R> {
     ///
     /// let mut rdr = Reader::from_reader("a\n1\n".as_bytes());
     /// let mut record = StringRecord::new();
-    /// assert(rdr.read_record(&mut record).unwrap());
-    /// assert(!rdr.is_done());
-    /// assert(!rdr.read_record(&mut record).unwrap());
-    /// assert(rdr.is_done());
+    /// assert!(rdr.read_record(&mut record).unwrap());
+    /// assert!(!rdr.is_done());
+    /// assert!(!rdr.read_record(&mut record).unwrap());
+    /// assert!(rdr.is_done());
     /// ```
     pub fn is_done(&self) -> bool {
         self.done
@@ -2975,8 +2966,7 @@ impl<'de> Deserializer<'de> for FieldReader<'de> {
         match (cs.next(), cs.next()) {
             (Some(c), None) => v.visit_char(c),
             _ => self.fail(
-                `expected single character but got ${s.chars().count()} characters in '${s}'`
-                    .to_string(),
+                crate::format!("expected single character but got {} characters in '{}'", s.chars().count(), s),
             ),
         }
     }
@@ -3027,7 +3017,7 @@ impl<'de> Deserializer<'de> for FieldReader<'de> {
             return v.visit_unit();
         }
         let s = String::from_utf8_lossy(self.b);
-        self.fail(`expected an empty field but got '${s}'`.to_string())
+        self.fail(crate::format!("expected an empty field but got '{}'", s))
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -3138,7 +3128,7 @@ impl<'de> VariantAccess<'de> for UnitOnly {
 ///     .from_writer(Vec::new());
 /// wtr.write_record(&["a", "1.5", "b c"]).unwrap();
 /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-/// assert_eq(out, "\"a\",1.5,\"b c\"\n");
+/// assert_eq!(out, "\"a\",1.5,\"b c\"\n");
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuoteStyle {
@@ -3174,7 +3164,7 @@ pub enum QuoteStyle {
 /// wtr.write_record(&["a", "b"]).unwrap();
 /// wtr.write_record(&["1", "2"]).unwrap();
 /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-/// assert_eq(out, "a\tb\r\n1\t2\r\n");
+/// assert_eq!(out, "a\tb\r\n1\t2\r\n");
 /// ```
 #[derive(Clone, Debug)]
 pub struct WriterBuilder {
@@ -3219,7 +3209,7 @@ impl WriterBuilder {
     /// let mut wtr = WriterBuilder::new().delimiter(b';').from_writer(Vec::new());
     /// wtr.write_record(&["a", "b;c"]).unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "a;\"b;c\"\n");
+    /// assert_eq!(out, "a;\"b;c\"\n");
     /// ```
     pub fn delimiter(&mut self, d: u8) -> &mut WriterBuilder {
         self.delimiter = d;
@@ -3248,7 +3238,7 @@ impl WriterBuilder {
     ///     .from_writer(Vec::new());
     /// wtr.serialize(&Point { x: 1, y: 2 }).unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "1,2\n");
+    /// assert_eq!(out, "1,2\n");
     /// ```
     pub fn has_headers(&mut self, yes: bool) -> &mut WriterBuilder {
         self.has_headers = yes;
@@ -3270,7 +3260,7 @@ impl WriterBuilder {
     /// wtr.write_record(&["a", "b"]).unwrap();
     /// wtr.write_record(&["c"]).unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "a,b\nc\n");
+    /// assert_eq!(out, "a,b\nc\n");
     /// ```
     pub fn flexible(&mut self, yes: bool) -> &mut WriterBuilder {
         self.flexible = yes;
@@ -3289,7 +3279,7 @@ impl WriterBuilder {
     ///     .from_writer(Vec::new());
     /// wtr.write_record(&["a", "1"]).unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "\"a\",\"1\"\n");
+    /// assert_eq!(out, "\"a\",\"1\"\n");
     /// ```
     pub fn quote_style(&mut self, s: QuoteStyle) -> &mut WriterBuilder {
         self.quote_style = s;
@@ -3306,7 +3296,7 @@ impl WriterBuilder {
     /// let mut wtr = WriterBuilder::new().quote(b'\'').from_writer(Vec::new());
     /// wtr.write_record(&["it's", "a,b"]).unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "'it''s','a,b'\n");
+    /// assert_eq!(out, "'it''s','a,b'\n");
     /// ```
     pub fn quote(&mut self, q: u8) -> &mut WriterBuilder {
         self.quote = q;
@@ -3335,7 +3325,7 @@ impl WriterBuilder {
     ///     .from_writer(Vec::new());
     /// wtr.write_record(&["say \"hi\""]).unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "\"say \\\"hi\\\"\"\n");
+    /// assert_eq!(out, "\"say \\\"hi\\\"\"\n");
     /// ```
     pub fn double_quote(&mut self, yes: bool) -> &mut WriterBuilder {
         self.double_quote = yes;
@@ -3363,7 +3353,7 @@ impl WriterBuilder {
     ///
     /// let mut wtr = WriterBuilder::new().from_writer(Vec::new());
     /// wtr.write_record(&["x"]).unwrap();
-    /// assert_eq(wtr.into_inner().unwrap(), b"x\n".to_vec());
+    /// assert_eq!(wtr.into_inner().unwrap(), b"x\n".to_vec());
     /// ```
     pub fn from_writer<W: Write>(&self, w: W) -> Writer<W> {
         Writer {
@@ -3427,7 +3417,7 @@ impl WriterBuilder {
 ///     wtr.write_record(&["city", "note"])?;
 ///     wtr.write_record(&["Boston", "big, old"])?;
 ///     let out = String::from_utf8(wtr.into_inner()?).unwrap();
-///     assert_eq(out, "city,note\nBoston,\"big, old\"\n");
+///     assert_eq!(out, "city,note\nBoston,\"big, old\"\n");
 ///     Ok(())
 /// }
 /// ```
@@ -3489,10 +3479,7 @@ impl<W: Write> Writer<W> {
     ///
     /// let mut wtr = Writer::from_writer(Vec::new());
     /// wtr.write_record(&["a", "b"]).unwrap();
-    /// assert_eq(
-    ///     String::from_utf8(wtr.into_inner().unwrap()).unwrap(),
-    ///     "a,b\n",
-    /// );
+    /// assert_eq!(String::from_utf8(wtr.into_inner().unwrap()).unwrap(), "a,b\n");
     /// ```
     pub fn from_writer(w: W) -> Writer<W> {
         WriterBuilder::new().from_writer(w)
@@ -3519,10 +3506,7 @@ impl<W: Write> Writer<W> {
     /// wtr.write_field("b").unwrap();
     /// let end: Vec<&str> = Vec::new();
     /// wtr.write_record(end).unwrap();
-    /// assert_eq(
-    ///     String::from_utf8(wtr.into_inner().unwrap()).unwrap(),
-    ///     "a,b\n",
-    /// );
+    /// assert_eq!(String::from_utf8(wtr.into_inner().unwrap()).unwrap(), "a,b\n");
     /// ```
     pub fn write_field<T: AsRef<[u8]>>(&mut self, field: T) -> Result<()> {
         self.field(field.as_ref(), false);
@@ -3619,7 +3603,7 @@ impl<W: Write> Writer<W> {
     /// wtr.write_record(Vec::from([String::from("1"), String::from("2")]))
     ///     .unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "a,b\n1,2\n");
+    /// assert_eq!(out, "a,b\n1,2\n");
     /// ```
     pub fn write_record<I, T>(&mut self, record: I) -> Result<()>
     where
@@ -3650,7 +3634,7 @@ impl<W: Write> Writer<W> {
     /// record.push_field(b"b c");
     /// let mut wtr = Writer::from_writer(Vec::new());
     /// wtr.write_byte_record(&record).unwrap();
-    /// assert_eq(wtr.into_inner().unwrap(), b"a,b c\n".to_vec());
+    /// assert_eq!(wtr.into_inner().unwrap(), b"a,b c\n".to_vec());
     /// ```
     pub fn write_byte_record(&mut self, record: &ByteRecord) -> Result<()> {
         let only = record.len() == 1 && self.fields_in_record == 0;
@@ -3700,12 +3684,12 @@ impl<W: Write> Writer<W> {
     /// })
     /// .unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "city,pop\nOslo,700000\nAtlantis,\n");
+    /// assert_eq!(out, "city,pop\nOslo,700000\nAtlantis,\n");
     ///
     /// let mut wtr = Writer::from_writer(Vec::new());
     /// wtr.serialize(&("a", 1, true)).unwrap();
     /// let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
-    /// assert_eq(out, "a,1,true\n");
+    /// assert_eq!(out, "a,1,true\n");
     /// ```
     pub fn serialize<T: Serialize + ?Sized>(&mut self, x: &T) -> Result<()> {
         let mut rec = RecordWriter {
@@ -3746,9 +3730,9 @@ impl<W: Write> Writer<W> {
     ///
     /// let mut wtr = Writer::from_writer(Vec::new());
     /// wtr.write_record(&["a"]).unwrap();
-    /// assert(wtr.get_ref().is_empty());
+    /// assert!(wtr.get_ref().is_empty());
     /// wtr.flush().unwrap();
-    /// assert_eq(wtr.get_ref().clone(), b"a\n".to_vec());
+    /// assert_eq!(wtr.get_ref().clone(), b"a\n".to_vec());
     /// ```
     pub fn flush(&mut self) -> Result<()> {
         self.flush_buf()?;
@@ -3770,7 +3754,7 @@ impl<W: Write> Writer<W> {
     /// let mut wtr = Writer::from_writer(Vec::new());
     /// wtr.write_record(&["a", "b"]).unwrap();
     /// let bytes: Vec<u8> = wtr.into_inner().unwrap();
-    /// assert_eq(bytes, b"a,b\n".to_vec());
+    /// assert_eq!(bytes, b"a,b\n".to_vec());
     /// ```
     pub fn into_inner(mut self) -> Result<W> {
         self.flush()?;
@@ -3800,7 +3784,7 @@ impl ser::Error for Error {
 
 fn not_field(what: &str) -> Error {
     Error {
-        kind: ErrorKind::Serialize(`cannot serialize ${what} as a field`.to_string()),
+        kind: ErrorKind::Serialize(crate::format!("cannot serialize {} as a field", what)),
     }
 }
 
@@ -4089,11 +4073,11 @@ impl Serializer for FieldWriter {
     }
 
     fn serialize_f32(self, v: f32) -> Result<String> {
-        Ok(`${v:?}`.to_string())
+        Ok(crate::format!("{:?}", v))
     }
 
     fn serialize_f64(self, v: f64) -> Result<String> {
-        Ok(`${v:?}`.to_string())
+        Ok(crate::format!("{:?}", v))
     }
 
     fn serialize_char(self, v: char) -> Result<String> {
@@ -4149,7 +4133,7 @@ impl Serializer for FieldWriter {
         _value: &T,
     ) -> Result<String> {
         Err(not_field(
-            `variant ${name}::${variant}`.to_string().as_str(),
+            crate::format!("variant {}::{}", name, variant).as_str(),
         ))
     }
 
@@ -4173,7 +4157,7 @@ impl Serializer for FieldWriter {
         _len: usize,
     ) -> Result<NoCompound> {
         Err(not_field(
-            `variant ${name}::${variant}`.to_string().as_str(),
+            crate::format!("variant {}::{}", name, variant).as_str(),
         ))
     }
 
@@ -4193,7 +4177,7 @@ impl Serializer for FieldWriter {
         _len: usize,
     ) -> Result<NoCompound> {
         Err(not_field(
-            `variant ${name}::${variant}`.to_string().as_str(),
+            crate::format!("variant {}::{}", name, variant).as_str(),
         ))
     }
 }

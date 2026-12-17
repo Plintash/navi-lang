@@ -16,7 +16,7 @@
 //! #[derive_macro(Describe)]
 //! pub fn describe(t: &TypeInfo) -> Result<Code, Error> {
 //!     let name = t.name().to_string();
-//!     let body = quote`fn describe(&self) -> &str { ${name} }`;
+//!     let body = quote! { fn describe(&self) -> &str { #name } };
 //!     Ok(t.impl_for("::mylib::Describe", body))
 //! }
 //! ```
@@ -45,15 +45,12 @@
 //!
 //! // Sums the fields.
 //! fn total(t: &TypeInfo) -> Result<Code, Error> {
-//!     let sum = t.each(|b: &Binding| quote`n = n + ${b} as i64;`);
-//!     Ok(t.impl_for("Total", quote`fn total(&self) -> i64 { let mut n = 0i64; ${sum} n }`))
+//!     let sum = t.each(|b: &Binding| quote! { n = n + #b as i64; });
+//!     Ok(t.impl_for("Total", quote! { fn total(&self) -> i64 { let mut n = 0i64; #sum n } }))
 //! }
 //!
 //! let code = total(&TypeInfo::of::<Point>()).unwrap();
-//! assert_eq(
-//!     code.text(),
-//!     "impl Total for Point { fn total(&self) -> i64 { let mut n = 0i64; { n = n + self.x as i64; n = n + self.y as i64; } n } }",
-//! );
+//! assert_eq!(code.text(), "impl Total for Point { fn total(&self) -> i64 { let mut n = 0i64; { n = n + self.x as i64; n = n + self.y as i64; } n } }");
 //! ```
 
 use crate::{
@@ -95,14 +92,11 @@ pub const NO_POS: i32 = -1;
 /// use std::macros::{Code, Ident, quote};
 ///
 /// let name = Ident::new("Point");
-/// let mut c = quote`impl Default for ${name}`;
-/// c.push(&quote`{ fn default() -> ${name} { ${name} { x: 0 } } }`);
-/// assert_eq(
-///     c.text(),
-///     "impl Default for Point { fn default() -> Point { Point { x: 0 } } }",
-/// );
-/// assert(!c.is_empty());
-/// assert(Code::new().is_empty());
+/// let mut c = quote! { impl Default for #name };
+/// c.push(&quote! { { fn default() -> #name { #name { x: 0 } } } });
+/// assert_eq!(c.text(), "impl Default for Point { fn default() -> Point { Point { x: 0 } } }");
+/// assert!(!c.is_empty());
+/// assert!(Code::new().is_empty());
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Code {
@@ -138,10 +132,7 @@ impl Code {
     /// ```
     /// use std::macros::Code;
     ///
-    /// assert_eq(
-    ///     Code::from_text("::std::fmt::Debug").text(),
-    ///     "::std::fmt::Debug",
-    /// );
+    /// assert_eq!(Code::from_text("::std::fmt::Debug").text(), "::std::fmt::Debug");
     /// ```
     pub fn from_text(text: &str) -> Code {
         Code {
@@ -192,7 +183,7 @@ impl Code {
     /// let mut c = Code::from_text("fn f()");
     /// c.push(&Code::from_text("{}"));
     /// c.push_str("fn g() {}");
-    /// assert_eq(c.text(), "fn f() {} fn g() {}");
+    /// assert_eq!(c.text(), "fn f() {} fn g() {}");
     /// ```
     pub fn push(&mut self, other: &Code) {
         let b = other.text.as_bytes();
@@ -271,7 +262,7 @@ impl Display for Code {
 
 impl Debug for Code {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`Code(${self.text:?})`)
+        f.write_fmt(crate::format_args!("Code({:?})", self.text))
     }
 }
 
@@ -353,22 +344,15 @@ fn spaced(a: &[u8], y: u8) -> bool {
 /// let name = Ident::new("Foo");
 /// let label = "a\"b";
 /// let n = 3usize;
-/// let c = quote`struct ${name}; const N: usize = ${n}; const S: &str = ${label};`;
-/// assert_eq(
-///     c.text(),
-///     "struct Foo; const N: usize = 3usize; const S: &str = \"a\\\"b\";",
-/// );
+/// let c = quote! { struct #name; const N: usize = #n; const S: &str = #label; };
+/// assert_eq!(c.text(), "struct Foo; const N: usize = 3usize; const S: &str = \"a\\\"b\";");
 ///
 /// let mut stmts: Vec<Code> = Vec::new();
-/// stmts.push(quote`a();`);
-/// stmts.push(quote`b();`);
+/// stmts.push(quote! { a(); });
+/// stmts.push(quote! { b(); });
 /// let none: Option<Code> = None;
-/// assert_eq(quote`{ ${stmts} ${none} }`.text(), "{ a(); b(); }");
+/// assert_eq!(quote! { { #stmts #none } }.text(), "{ a(); b(); }");
 /// ```
-pub fn quote(parts: &[&str], values: &[Code]) -> Code {
-    _quote(parts, values)
-}
-
 #[doc(hidden)]
 pub fn _quote(parts: &[&str], values: &[Code]) -> Code {
     let mut c = Code::new();
@@ -475,7 +459,7 @@ impl ToCode for bool {
 impl ToCode for char {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self:?}`.to_string(),
+            text: crate::format!("{:?}", self),
             spans: Vec::new(),
         }
     }
@@ -484,7 +468,7 @@ impl ToCode for char {
 impl ToCode for i8 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}i8`.to_string(),
+            text: crate::format!("{}i8", self),
             spans: Vec::new(),
         }
     }
@@ -493,7 +477,7 @@ impl ToCode for i8 {
 impl ToCode for i16 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}i16`.to_string(),
+            text: crate::format!("{}i16", self),
             spans: Vec::new(),
         }
     }
@@ -502,7 +486,7 @@ impl ToCode for i16 {
 impl ToCode for i32 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}i32`.to_string(),
+            text: crate::format!("{}i32", self),
             spans: Vec::new(),
         }
     }
@@ -511,7 +495,7 @@ impl ToCode for i32 {
 impl ToCode for i64 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}i64`.to_string(),
+            text: crate::format!("{}i64", self),
             spans: Vec::new(),
         }
     }
@@ -520,7 +504,7 @@ impl ToCode for i64 {
 impl ToCode for u8 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}u8`.to_string(),
+            text: crate::format!("{}u8", self),
             spans: Vec::new(),
         }
     }
@@ -529,7 +513,7 @@ impl ToCode for u8 {
 impl ToCode for u16 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}u16`.to_string(),
+            text: crate::format!("{}u16", self),
             spans: Vec::new(),
         }
     }
@@ -538,7 +522,7 @@ impl ToCode for u16 {
 impl ToCode for u32 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}u32`.to_string(),
+            text: crate::format!("{}u32", self),
             spans: Vec::new(),
         }
     }
@@ -547,7 +531,7 @@ impl ToCode for u32 {
 impl ToCode for u64 {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}u64`.to_string(),
+            text: crate::format!("{}u64", self),
             spans: Vec::new(),
         }
     }
@@ -556,7 +540,7 @@ impl ToCode for u64 {
 impl ToCode for usize {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}usize`.to_string(),
+            text: crate::format!("{}usize", self),
             spans: Vec::new(),
         }
     }
@@ -565,7 +549,7 @@ impl ToCode for usize {
 impl ToCode for isize {
     fn to_code(&self) -> Code {
         Code {
-            text: `${self}isize`.to_string(),
+            text: crate::format!("{}isize", self),
             spans: Vec::new(),
         }
     }
@@ -578,7 +562,7 @@ impl ToCode for isize {
 /// ```
 /// use std::macros::string_literal;
 ///
-/// assert_eq(string_literal("say \"hi\"\n"), "\"say \\\"hi\\\"\\n\"");
+/// assert_eq!(string_literal("say \"hi\"\n"), "\"say \\\"hi\\\"\\n\"");
 /// ```
 pub fn string_literal(s: &str) -> String {
     let mut out = String::new();
@@ -616,8 +600,8 @@ pub trait Spanned {
 /// use std::macros::{Ident, quote};
 ///
 /// let f = Ident::new("len");
-/// assert_eq(f.as_str(), "len");
-/// assert_eq(quote`self.${f}()`.text(), "self.len()");
+/// assert_eq!(f.as_str(), "len");
+/// assert_eq!(quote! { self.#f() }.text(), "self.len()");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ident {
@@ -681,15 +665,15 @@ impl Display for Ident {
 /// let info = TypeInfo::of::<S>();
 /// let fields = info.fields();
 /// let t = fields[0].ty();
-/// assert_eq(t.text(), "Vec<Option<String>>");
-/// assert_eq(t.last_name(), Some("Vec"));
-/// assert(t.args()[0].is("Option"));
+/// assert_eq!(t.text(), "Vec<Option<String>>");
+/// assert_eq!(t.last_name(), Some("Vec"));
+/// assert!(t.args()[0].is("Option"));
 /// match fields[1].ty().kind() {
 ///     TypeKind::Array(elem, len) => {
-///         assert_eq(elem.text(), "u8");
-///         assert_eq(len.as_str(), "4");
+///         assert_eq!(elem.text(), "u8");
+///         assert_eq!(len.as_str(), "4");
 ///     }
-///     _ => panic("not an array"),
+///     _ => panic!("not an array"),
 /// }
 /// ```
 #[derive(Clone, Debug)]
@@ -858,11 +842,11 @@ impl Spanned for AttrValue {
 ///
 /// let info = TypeInfo::of::<Pair>();
 /// let fields = info.fields();
-/// assert(fields[0].name().is_none());
-/// assert_eq(fields[1].ident().as_str(), "1");
-/// assert_eq(fields[1].index(), 1);
-/// assert_eq(fields[0].vis(), "pub");
-/// assert_eq(fields[1].ty().text(), "String");
+/// assert!(fields[0].name().is_none());
+/// assert_eq!(fields[1].ident().as_str(), "1");
+/// assert_eq!(fields[1].index(), 1);
+/// assert_eq!(fields[0].vis(), "pub");
+/// assert_eq!(fields[1].ty().text(), "String");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Field {
@@ -884,7 +868,7 @@ impl Field {
     pub fn ident(&self) -> Ident {
         match &self.name {
             Some(n) => n.clone(),
-            None => Ident::with_pos(`${self.index}`.to_string().as_str(), self.pos),
+            None => Ident::with_pos(crate::format!("{}", self.index).as_str(), self.pos),
         }
     }
 
@@ -970,17 +954,14 @@ pub enum Kind {
 ///
 /// let t = TypeInfo::of::<Shape>();
 /// let v = &t.variants()[1];
-/// assert_eq(v.name().as_str(), "Square");
-/// assert_eq(v.kind(), Kind::Tuple);
-/// assert_eq(v.index(), 1);
-/// assert_eq(v.path().text(), "Shape::Square");
-/// assert_eq(v.pattern().text(), "Shape::Square(__binding_0)");
-/// let zero: Vec<Code> = Vec::from([quote`0`]);
-/// assert_eq(v.construct(zero.as_slice()).text(), "Shape::Square(0)");
-/// assert_eq(
-///     t.variants()[0].pattern().text(),
-///     "Shape::Circle { r: __binding_0 }",
-/// );
+/// assert_eq!(v.name().as_str(), "Square");
+/// assert_eq!(v.kind(), Kind::Tuple);
+/// assert_eq!(v.index(), 1);
+/// assert_eq!(v.path().text(), "Shape::Square");
+/// assert_eq!(v.pattern().text(), "Shape::Square(__binding_0)");
+/// let zero: Vec<Code> = Vec::from([quote! { 0 }]);
+/// assert_eq!(v.construct(zero.as_slice()).text(), "Shape::Square(0)");
+/// assert_eq!(t.variants()[0].pattern().text(), "Shape::Circle { r: __binding_0 }");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Variant {
@@ -1074,7 +1055,7 @@ impl Variant {
         let mut out = Vec::new();
         for f in self.fields.iter() {
             out.push(Binding {
-                name: `${x}.${f.ident()}`.to_string(),
+                name: crate::format!("{}.{}", x, f.ident()),
                 field: f.clone(),
             });
         }
@@ -1085,7 +1066,7 @@ impl Variant {
         let mut out = Vec::new();
         for f in self.fields.iter() {
             out.push(Binding {
-                name: `${prefix}_${f.index}`.to_string(),
+                name: crate::format!("{}_{}", prefix, f.index),
                 field: f.clone(),
             });
         }
@@ -1387,12 +1368,12 @@ impl Generics {
 /// }
 ///
 /// let t = TypeInfo::of::<Point<i32>>();
-/// assert_eq(t.name().as_str(), "Point");
-/// assert(!t.is_enum());
-/// assert_eq(t.generics().params[0].name.as_str(), "T");
-/// assert_eq(t.generics().params[0].bounds.as_str(), "Clone");
-/// assert_eq(t.fields().len(), 2);
-/// assert_eq(t.self_type().text(), "Point<T>");
+/// assert_eq!(t.name().as_str(), "Point");
+/// assert!(!t.is_enum());
+/// assert_eq!(t.generics().params[0].name.as_str(), "T");
+/// assert_eq!(t.generics().params[0].bounds.as_str(), "Clone");
+/// assert_eq!(t.fields().len(), 2);
+/// assert_eq!(t.self_type().text(), "Point<T>");
 /// ```
 #[derive(Clone, Debug)]
 pub struct TypeInfo {
@@ -1535,7 +1516,7 @@ impl TypeInfo {
                 Kind::Tuple => c.push_str("(..)"),
                 Kind::Named => c.push_str("{ .. }"),
             }
-            c.push_str(`=> ${v.index}isize,`.to_string().as_str());
+            c.push_str(crate::format!("=> {}isize,", v.index).as_str());
         }
         c.push_str("}");
         c
@@ -1555,8 +1536,8 @@ impl TypeInfo {
     /// }
     ///
     /// let t = TypeInfo::of::<Wrapper<i32>>();
-    /// let code = t.impl_for("Tr", quote`fn f() {}`);
-    /// assert_eq(code.text(), "impl<T: Tr> Tr for Wrapper<T> { fn f() {} }");
+    /// let code = t.impl_for("Tr", quote! { fn f() {} });
+    /// assert_eq!(code.text(), "impl<T: Tr> Tr for Wrapper<T> { fn f() {} }");
     /// ```
     pub fn impl_for(&self, trait_path: &str, items: Code) -> Code {
         let mut bound = Code::new();
@@ -1649,8 +1630,8 @@ impl TypeInfo {
     ///     B { x: i32, y: i32 },
     /// }
     ///
-    /// let code = TypeInfo::of::<E>().each(|b: &Binding| quote`f(${b});`);
-    /// assert_eq(code.text(), "match *self { E::A(__binding_0) => { f(__binding_0); } E::B { x: __binding_0, y: __binding_1 } => { f(__binding_0); f(__binding_1); } }");
+    /// let code = TypeInfo::of::<E>().each(|b: &Binding| quote! { f(#b); });
+    /// assert_eq!(code.text(), "match *self { E::A(__binding_0) => { f(__binding_0); } E::B { x: __binding_0, y: __binding_1 } => { f(__binding_0); f(__binding_1); } }");
     /// ```
     pub fn each<F: FnMut(&Binding) -> Code>(&self, mut f: F) -> Code {
         if !self.is_enum {
@@ -1729,7 +1710,7 @@ impl TypeInfo {
         if !self.is_enum {
             let v = &self.variants[0];
             let a = v.fields_of("self");
-            let b = v.fields_of(`(${other.text.as_str()})`.to_string().as_str());
+            let b = v.fields_of(crate::format!("({})", other.text.as_str()).as_str());
             let mut body = Code::from_text("{");
             let mut i = 0;
             while i < a.len() {
@@ -1846,8 +1827,8 @@ fn doc_of(attrs: &[Attr]) -> Option<String> {
 ///
 /// let t = TypeInfo::of::<Unit>();
 /// let e = Error::at(&t, "Unit structs are not supported");
-/// assert_eq(e.to_string(), "Unit structs are not supported");
-/// assert_eq(Error::new("oops").pos, -1);
+/// assert_eq!(e.to_string(), "Unit structs are not supported");
+/// assert_eq!(Error::new("oops").pos, -1);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -1927,12 +1908,12 @@ pub fn from_attrs_derive(t: &TypeInfo) -> Result<Code, Error> {
         let name = f.ident();
         let key = name.to_string();
         let ty = f.ty();
-        inits.push(quote`${name}: __args.get::<${ty}>(${key})?,`);
+        inits.push(quote! { #name: __args.get::<#ty>(#key)?, });
     }
     let tn = t.name();
     Ok(t.impl_for(
         "::std::macros::FromAttrs",
-        quote`fn from_attrs(__args: &mut ::std::macros::AttrArgs) -> ::std::result::Result<Self, ::std::macros::Error> { ::std::result::Result::Ok(${tn} { ${inits} }) }`,
+        quote! { fn from_attrs(__args: &mut ::std::macros::AttrArgs) -> ::std::result::Result<Self, ::std::macros::Error> { ::std::result::Result::Ok(#tn { #inits }) } },
     ))
 }
 
@@ -1984,8 +1965,7 @@ impl AttrArgs {
                 if found.is_some() {
                     return Err(Error::at(
                         &self.args[i],
-                        `${key} is given more than once in #[${self.ns}]`
-                            .to_string()
+                        crate::format!("{} is given more than once in #[{}]", key, self.ns)
                             .as_str(),
                     ));
                 }
@@ -2005,7 +1985,7 @@ impl AttrArgs {
                 Some(x) => Ok(x),
                 None => Err(Error {
                     pos: self.pos,
-                    msg: `#[${self.ns}] needs ${key} = ...`.to_string(),
+                    msg: crate::format!("#[{}] needs {} = ...", self.ns, key),
                 }),
             },
             Some(a) => match &a.value {
@@ -2013,8 +1993,7 @@ impl AttrArgs {
                     Some(x) => Ok(x),
                     None => Err(Error::at(
                         &a,
-                        `${key} in #[${self.ns}] needs a value (${key} = ...)`
-                            .to_string()
+                        crate::format!("{} in #[{}] needs a value ({} = ...)", key, self.ns, key)
                             .as_str(),
                     )),
                 },
@@ -2022,8 +2001,7 @@ impl AttrArgs {
                     Some(x) => Ok(x),
                     None => Err(Error::at(
                         &a,
-                        `${key} in #[${self.ns}] must be ${T::expected()}`
-                            .to_string()
+                        crate::format!("{} in #[{}] must be {}", key, self.ns, T::expected())
                             .as_str(),
                     )),
                 },
@@ -2039,9 +2017,7 @@ impl AttrArgs {
                 let k = self.args[i].key.name.as_str();
                 return Err(Error::at(
                     &self.args[i],
-                    `unknown argument ${k} in #[${self.ns}]`
-                        .to_string()
-                        .as_str(),
+                    crate::format!("unknown argument {} in #[{}]", k, self.ns).as_str(),
                 ));
             }
             i += 1;
@@ -2209,8 +2185,7 @@ impl Attr {
         } else {
             Err(Error::at(
                 self,
-                `#[${self.name}] needs at least ${i + 1} argument${if i == 0 { "" } else { "s" }}`
-                    .to_string()
+                crate::format!("#[{}] needs at least {} argument{}", self.name, i + 1, if i == 0 { "" } else { "s" })
                     .as_str(),
             ))
         }
@@ -2227,8 +2202,8 @@ impl AttrArg {
                 s.push_str(" = ");
                 s.push_str(string_literal(t.as_str()).as_str());
             }
-            Some(AttrValue::Int(n, _)) => s.push_str(` = ${n}`.to_string().as_str()),
-            Some(AttrValue::Bool(b, _)) => s.push_str(` = ${b}`.to_string().as_str()),
+            Some(AttrValue::Int(n, _)) => s.push_str(crate::format!(" = {}", n).as_str()),
+            Some(AttrValue::Bool(b, _)) => s.push_str(crate::format!(" = {}", b).as_str()),
             Some(AttrValue::Other(t, _)) => {
                 // (key(...), a::b: the rest as written; key = x: after =.)
                 if !t.as_str().starts_with("(") && !t.as_str().starts_with("::") {
@@ -2335,7 +2310,7 @@ impl Param {
     pub fn ident(&self) -> Ident {
         match &self.name {
             Some(n) => n.clone(),
-            None => Ident::with_pos(`__arg${self.index}`.to_string().as_str(), self.pos),
+            None => Ident::with_pos(crate::format!("__arg{}", self.index).as_str(), self.pos),
         }
     }
 
@@ -2668,7 +2643,7 @@ fn read_requests(kind: &str) -> String {
         match crate::fs::read_to_string(args[1].as_str()) {
             Ok(s) => s,
             Err(e) => {
-                crate::io::eprintln(`${kind}: ${e}`);
+                crate::io::eprintln!("{}: {}", kind, e);
                 crate::process::exit(2);
             }
         }
@@ -2678,14 +2653,12 @@ fn read_requests(kind: &str) -> String {
         match r.read_to_string(&mut s) {
             Ok(_) => s,
             Err(e) => {
-                crate::io::eprintln(`${kind}: ${e}`);
+                crate::io::eprintln!("{}: {}", kind, e);
                 crate::process::exit(2);
             }
         }
     } else {
-        crate::io::eprintln(
-            "usage: a macro program takes a file of requests or reads stdin (navi runs it)",
-        );
+        crate::io::eprintln!("usage: a macro program takes a file of requests or reads stdin (navi runs it)");
         crate::process::exit(2);
     }
 }
@@ -2788,12 +2761,12 @@ struct Enc {
 
 impl Enc {
     fn str(&mut self, x: &str) {
-        self.s.push_str(`${x.len()}:`.to_string().as_str());
+        self.s.push_str(crate::format!("{}:", x.len()).as_str());
         self.s.push_str(x);
     }
 
     fn int(&mut self, n: i64) {
-        self.s.push_str(`i${n};`.to_string().as_str());
+        self.s.push_str(crate::format!("i{};", n).as_str());
     }
 }
 
@@ -2804,7 +2777,7 @@ struct Dec<'a> {
 
 impl<'a> Dec<'a> {
     fn fail(&self) -> ! {
-        crate::panic::panic(`derive: bad input at byte ${self.i}`)
+        crate::panic::panic!("derive: bad input at byte {}", self.i)
     }
 
     fn byte(&mut self, c: u8) {

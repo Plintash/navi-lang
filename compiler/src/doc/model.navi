@@ -43,9 +43,9 @@ impl Page {
     /// Its file from the documentation's root.
     pub fn url(&self) -> String {
         if self.kind == "mod" {
-            return `${self.dir}/index.html`.to_string();
+            return format!("{}/index.html", self.dir);
         }
-        `${self.dir}/${self.kind}.${self.name}.html`.to_string()
+        format!("{}/{}.{}.html", self.dir, self.kind, self.name)
     }
 }
 
@@ -288,8 +288,8 @@ impl Model {
                     if let Some(c) = child {
                         let cp = self.module_page(
                             c,
-                            `${dir}/${c.name}`.to_string(),
-                            `${path}::${c.name}`.to_string(),
+                            format!("{}/{}", dir, c.name),
+                            format!("{}::{}", path, c.name),
                             Some(p),
                             krate,
                         );
@@ -349,7 +349,7 @@ impl Model {
             kind,
             name: name.clone(),
             dir: p.dir.clone(),
-            path: `${p.path}::${name}`.to_string(),
+            path: format!("{}::{}", p.path, name),
             def,
             item: Some(it),
             module: Some(rm),
@@ -438,8 +438,8 @@ impl Model {
                 if let Some(m) = d.module {
                     let mut cp = self.module_page(
                         m,
-                        `${p.dir}/${name}`.to_string(),
-                        `${p.path}::${name}`.to_string(),
+                        format!("{}/{}", p.dir, name),
+                        format!("{}::{}", p.path, name),
                         Some(p),
                         p.r().krate.as_str(),
                     );
@@ -460,7 +460,7 @@ impl Model {
                 let mut pg = p.children[p.children.len() - 1];
                 if pg.kind != "derive" {
                     pg.name = name.clone();
-                    pg.path = `${p.path}::${name}`.to_string();
+                    pg.path = format!("{}::{}", p.path, name);
                 }
             }
         }
@@ -598,10 +598,10 @@ impl Model {
             None => return None,
         };
         let anchor = match d.kind {
-            resolve::DEF_VARIANT => `variant.${d.name}`.to_string(),
-            resolve::DEF_ASSOC_FN => `method.${d.name}`.to_string(),
-            resolve::DEF_ASSOC_CONST => `associatedconstant.${d.name}`.to_string(),
-            resolve::DEF_ASSOC_TYPE => `associatedtype.${d.name}`.to_string(),
+            resolve::DEF_VARIANT => format!("variant.{}", d.name),
+            resolve::DEF_ASSOC_FN => format!("method.{}", d.name),
+            resolve::DEF_ASSOC_CONST => format!("associatedconstant.{}", d.name),
+            resolve::DEF_ASSOC_TYPE => format!("associatedtype.{}", d.name),
             _ => return None,
         };
         // A variant's enum; an associated item's trait, or its impl's type.
@@ -617,7 +617,7 @@ impl Model {
             parent
         };
         match self.loc.get(&owner.id) {
-            Some(p) => Some(`${p.url()}#${anchor}`.to_string()),
+            Some(p) => Some(format!("{}#{}", p.url(), anchor)),
             None => None,
         }
     }
@@ -639,7 +639,7 @@ impl Model {
             if frag.len() == 0 || u.contains("#") {
                 return None;
             }
-            return Some(`${u}#${frag}`.to_string());
+            return Some(format!("{}#{}", u, frag));
         }
         let t = text.trim();
         if let Some(p) = t.strip_prefix("prim@").or(t.strip_prefix("primitive@")) {
@@ -669,14 +669,14 @@ impl Model {
         if dir.len() == 0 {
             return None;
         }
-        let page = `${dir}/primitive.${segs[0]}.html`.to_string();
+        let page = format!("{}/primitive.{}.html", dir, segs[0]);
         if segs.len() == 1 {
             return Some(page);
         }
         for r in rs.iter() {
             for x in r.decl.items.iter() {
                 if let Some(a) = member_kind_anchor(x, segs[1]) {
-                    return Some(`${page}#${a}`.to_string());
+                    return Some(format!("{}#{}", page, a));
                 }
             }
         }
@@ -751,7 +751,7 @@ impl Model {
             if i < segs.len() {
                 return None;
             }
-            return Some(`${page}#${anchor}`.to_string());
+            return Some(format!("{}#{}", page, anchor));
         }
         if let Some(d) = cur {
             return self.url_of(d);
@@ -779,7 +779,7 @@ impl Model {
                 Item::Enum(e) => {
                     for v in e.variants.iter() {
                         if v.name.value == name {
-                            return Some(`variant.${name}`.to_string());
+                            return Some(format!("variant.{}", name));
                         }
                     }
                 }
@@ -787,7 +787,7 @@ impl Model {
                     for f in s.fields.iter() {
                         if let Some(n) = f.name {
                             if n.value == name {
-                                return Some(`structfield.${name}`.to_string());
+                                return Some(format!("structfield.{}", name));
                             }
                         }
                     }
@@ -820,9 +820,9 @@ fn member_kind_anchor(x: &Item, name: &str) -> Option<String> {
         Item::Fn(f) => {
             if f.name.value == name {
                 Some(if f.body.is_none() {
-                    `tymethod.${name}`.to_string()
+                    format!("tymethod.{}", name)
                 } else {
-                    `method.${name}`.to_string()
+                    format!("method.{}", name)
                 })
             } else {
                 None
@@ -830,14 +830,14 @@ fn member_kind_anchor(x: &Item, name: &str) -> Option<String> {
         }
         Item::Const(c) => {
             if c.name.value == name {
-                Some(`associatedconstant.${name}`.to_string())
+                Some(format!("associatedconstant.{}", name))
             } else {
                 None
             }
         }
         Item::TypeAlias(t) => {
             if t.name.value == name {
-                Some(`associatedtype.${name}`.to_string())
+                Some(format!("associatedtype.{}", name))
             } else {
                 None
             }

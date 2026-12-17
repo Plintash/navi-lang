@@ -865,14 +865,14 @@ impl FnCtx {
             progress = false;
             rounds += 1;
             if debug && rounds > 50 && rounds < 56 {
-                eprintln(`solve round ${rounds}: ${self.pending.len()} pending`);
+                eprintln!("solve round {}: {} pending", rounds, self.pending.len());
                 for ob in self.pending.iter().take(12) {
                     let r = self.inf.resolve_trait_ref(ob.tr);
                     let st = match r.self_ty {
-                        Some(t) => `${t}`.to_string(),
+                        Some(t) => format!("{}", t),
                         None => String::new(),
                     };
-                    eprintln(`  ${st}: ${trait_ref_string(r)} proj=${ob.proj.is_some()}`);
+                    eprintln!("  {}: {} proj={}", st, trait_ref_string(r), ob.proj.is_some());
                 }
             }
             let cur = std::mem::replace(&mut self.pending, Vec::new());
@@ -890,7 +890,7 @@ impl FnCtx {
                         let b = self.inf.resolve(t);
                         self.errorf(
                             ob.pos,
-                            `type mismatch: expected ${a}, found ${b}`.to_string(),
+                            format!("type mismatch: expected {}, found {}", a, b),
                         );
                     }
                     progress = true;
@@ -964,7 +964,7 @@ impl FnCtx {
                 let d = self.describe_bound(ob.tr);
                 self.errorf(
                     ob.pos,
-                    `type annotations needed: cannot decide whether ${d} holds`.to_string(),
+                    format!("type annotations needed: cannot decide whether {} holds", d),
                 );
             }
             self.pending = Vec::new();
@@ -1017,8 +1017,7 @@ impl FnCtx {
                 let g = self.inf.resolve(got);
                 self.errorf(
                     pos,
-                    `type mismatch resolving ${s}::${b.name}: expected ${w}, found ${g}`
-                        .to_string(),
+                    format!("type mismatch resolving {}::{}: expected {}, found {}", s, b.name, w, g),
                 );
             }
         }
@@ -1034,21 +1033,19 @@ impl FnCtx {
             if t.kind == K_CLOSURE && t.int == 1 && (n == "Fn" || n == "FnMut") {
                 self.errorf(
                     ob.pos,
-                    `the trait bound ${d} is not satisfied: the closure moves out of a variable it captures, so it is FnOnce only`
-                        .to_string(),
+                    format!("the trait bound {} is not satisfied: the closure moves out of a variable it captures, so it is FnOnce only", d),
                 );
                 return;
             }
             if t.kind == K_CLOSURE && t.is_mut && n == "Fn" {
                 self.errorf(
                     ob.pos,
-                    `the trait bound ${d} is not satisfied: the closure assigns to a variable it captures, so it is FnMut only`
-                        .to_string(),
+                    format!("the trait bound {} is not satisfied: the closure assigns to a variable it captures, so it is FnMut only", d),
                 );
                 return;
             }
         }
-        self.errorf(ob.pos, `the trait bound ${d} is not satisfied`.to_string());
+        self.errorf(ob.pos, format!("the trait bound {} is not satisfied", d));
     }
 
     pub fn describe_bound(&mut self, tr: Ref<TraitRef>) -> String {
@@ -1057,7 +1054,7 @@ impl FnCtx {
             Some(x) => self.show(x),
             None => "?".to_string(),
         };
-        `${s}: ${trait_ref_string(r)}`.to_string()
+        format!("{}: {}", s, trait_ref_string(r))
     }
 
     /// Registers an obligation.
@@ -1248,7 +1245,7 @@ impl FnCtx {
             self.undo(snap);
             let d = self.describe_bound(tr);
             let pos = self.cur_pos;
-            self.errorf(pos, `the trait bound ${d} is not satisfied`.to_string());
+            self.errorf(pos, format!("the trait bound {} is not satisfied", d));
             return Some(self.ctx().err);
         }
         let sel = osel.unwrap();

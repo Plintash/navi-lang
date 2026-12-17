@@ -686,9 +686,9 @@ impl Builder {
                 let (bp, _) = self.autoderef_base(*base, is_mut);
                 let idx = match self.body.fields.get(&x.id) {
                     Some(i) => *i,
-                    None => panic(
-                        `internal error: no field for ${crate::syntax::print::expr(x)} in ${self.fn_.name}`,
-                    ),
+                    None => {
+                        panic!("internal error: no field for {} in {}", crate::syntax::print::expr(x), self.fn_.name)
+                    }
                 };
                 return bp.field(idx as usize);
             }
@@ -716,9 +716,7 @@ impl Builder {
                     if t.kind == types::K_REF || t.kind == types::K_PTR {
                         return self.place_or_temp(*inner).deref();
                     }
-                    panic(
-                        `internal error: *${crate::syntax::print::expr(*inner)} of type ${t} in ${self.fn_.name}`,
-                    );
+                    panic!("internal error: *{} of type {} in {}", crate::syntax::print::expr(*inner), t, self.fn_.name);
                 }
             }
             _ => {}
@@ -943,7 +941,6 @@ impl Builder {
                 self.assign(dest, Rvalue::Use(v));
             }
             ExprKind::Paren { x: inner, .. } => self.expr_into(*inner, dest),
-            ExprKind::Template { parts, pos } => self.own_template(parts, *pos, dest),
             ExprKind::FormatArgs { args, pieces, pos } => {
                 self.own_format_args(args, pieces, *pos, dest)
             }
@@ -1410,8 +1407,8 @@ impl Builder {
         let m = self
             .info
             .trait_item(
-                `${tn}Assign`.to_string().as_str(),
-                `${mn}_assign`.to_string().as_str(),
+                format!("{}Assign", tn).as_str(),
+                format!("{}_assign", mn).as_str(),
             )
             .unwrap();
         let mrt = self.ctx().reference(true, lt);
@@ -2197,7 +2194,7 @@ impl Builder {
             ExprKind::MethodCall {
                 recv, name, args, ..
             } => (*recv, *name, args.clone()),
-            _ => panic("not a method call"),
+            _ => panic!("not a method call"),
         };
         let cl = self.body.callees[&x.id];
         let adj = cl.recv;
@@ -2539,7 +2536,7 @@ impl Builder {
                 return v.def;
             }
         }
-        panic("no Some")
+        panic!("no Some")
     }
 
     fn break_expr(&mut self, x: Ref<Expr>, label: Option<Ref<Name>>, value: Option<Ref<Expr>>) {

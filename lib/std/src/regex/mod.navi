@@ -22,23 +22,20 @@
 //! use std::regex::Regex;
 //!
 //! let re = Regex::new(r"(?P<y>\d{4})-(?P<m>\d{2})").unwrap();
-//! assert(re.is_match("released on 2024-05"));
+//! assert!(re.is_match("released on 2024-05"));
 //!
 //! let caps = re.captures("released on 2024-05").unwrap();
-//! assert_eq(caps.name("y").unwrap().as_str(), "2024");
-//! assert_eq(caps.at(2), "05");
+//! assert_eq!(caps.name("y").unwrap().as_str(), "2024");
+//! assert_eq!(caps.at(2), "05");
 //!
-//! assert_eq(
-//!     re.replace_all("2024-05 and 2025-01", "$m/$y"),
-//!     "05/2024 and 01/2025",
-//! );
+//! assert_eq!(re.replace_all("2024-05 and 2025-01", "$m/$y"), "05/2024 and 01/2025");
 //!
 //! let words: Vec<&str> = Regex::new(r"\w+")
 //!     .unwrap()
 //!     .find_iter("a bc, def")
 //!     .map(|m| m.as_str())
 //!     .collect();
-//! assert_eq(words, Vec::from(["a", "bc", "def"]));
+//! assert_eq!(words, Vec::from(["a", "bc", "def"]));
 //! ```
 //!
 //! # Syntax
@@ -101,8 +98,8 @@ use crate::{
 /// use std::regex::{Error, Regex};
 ///
 /// match Regex::new("a(b") {
-///     Err(Error::Syntax(msg)) => assert(msg.contains("unclosed group")),
-///     _ => panic("expected a syntax error"),
+///     Err(Error::Syntax(msg)) => assert!(msg.contains("unclosed group")),
+///     _ => panic!("expected a syntax error"),
 /// }
 /// ```
 #[derive(Clone, PartialEq, Eq)]
@@ -117,9 +114,9 @@ impl Display for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             Error::Syntax(s) => f.write_str(s.as_str()),
-            Error::CompiledTooBig(n) => {
-                f.write_fmt(`Compiled regex exceeds size limit of ${n} bytes.`)
-            }
+            Error::CompiledTooBig(n) => f.write_fmt(
+                crate::format_args!("Compiled regex exceeds size limit of {} bytes.", n),
+            ),
         }
     }
 }
@@ -132,13 +129,13 @@ impl Debug for Error {
                 for _ in 0..79 {
                     f.write_str("~")?;
                 }
-                f.write_fmt(`\n${s}\n`)?;
+                f.write_fmt(crate::format_args!("\n{}\n", s))?;
                 for _ in 0..79 {
                     f.write_str("~")?;
                 }
                 f.write_str("\n)")
             }
-            Error::CompiledTooBig(n) => f.write_fmt(`CompiledTooBig(${n})`),
+            Error::CompiledTooBig(n) => f.write_fmt(crate::format_args!("CompiledTooBig({})", n)),
         }
     }
 }
@@ -169,8 +166,8 @@ struct RegexInner {
 /// use std::regex::Regex;
 ///
 /// let re = Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
-/// assert(re.is_match("2014-01-01"));
-/// assert(!re.is_match("2014-1-1"));
+/// assert!(re.is_match("2014-01-01"));
+/// assert!(!re.is_match("2014-1-1"));
 /// ```
 #[derive(Clone)]
 pub struct Regex {
@@ -185,10 +182,10 @@ pub struct Regex {
 /// ```
 /// use std::regex::{Regex, escape};
 ///
-/// assert_eq(escape("1.5*(x+y)"), r"1\.5\*\(x\+y\)");
+/// assert_eq!(escape("1.5*(x+y)"), r"1\.5\*\(x\+y\)");
 /// let re = Regex::new(escape("a.b").as_str()).unwrap();
-/// assert(re.is_match("a.b"));
-/// assert(!re.is_match("axb"));
+/// assert!(re.is_match("a.b"));
+/// assert!(!re.is_match("axb"));
 /// ```
 pub fn escape(text: &str) -> String {
     let mut s = String::with_capacity(text.len());
@@ -220,7 +217,7 @@ pub fn escape(text: &str) -> String {
 ///     .multi_line(true)
 ///     .build()
 ///     .unwrap();
-/// assert(re.is_match("first line\nHeLLo\nlast"));
+/// assert!(re.is_match("first line\nHeLLo\nlast"));
 /// ```
 #[derive(Clone)]
 pub struct RegexBuilder {
@@ -295,7 +292,7 @@ impl RegexBuilder {
     ///     .case_insensitive(true)
     ///     .build()
     ///     .unwrap();
-    /// assert(re.is_match("NAVI"));
+    /// assert!(re.is_match("NAVI"));
     /// ```
     pub fn case_insensitive(&mut self, yes: bool) -> &mut RegexBuilder {
         self.flags.i = yes;
@@ -367,8 +364,8 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"\bnavi\b").unwrap();
-    /// assert(re.is_match("hello navi"));
-    /// assert(Regex::new(r"\").is_err());
+    /// assert!(re.is_match("hello navi"));
+    /// assert!(Regex::new(r"\").is_err());
     /// ```
     pub fn new(pattern: &str) -> Result<Regex, Error> {
         RegexBuilder::new(pattern).build()
@@ -381,7 +378,7 @@ impl Regex {
     /// ```
     /// use std::regex::Regex;
     ///
-    /// assert_eq(Regex::new(r"a+b").unwrap().as_str(), r"a+b");
+    /// assert_eq!(Regex::new(r"a+b").unwrap().as_str(), r"a+b");
     /// ```
     pub fn as_str(&self) -> &str {
         self.inner.pattern.as_str()
@@ -395,7 +392,7 @@ impl Regex {
     /// ```
     /// use std::regex::Regex;
     ///
-    /// assert_eq(Regex::new(r"(a)(?:b)(?P<c>c)").unwrap().captures_len(), 3);
+    /// assert_eq!(Regex::new(r"(a)(?:b)(?P<c>c)").unwrap().captures_len(), 3);
     /// ```
     pub fn captures_len(&self) -> usize {
         self.inner.names.len()
@@ -411,7 +408,7 @@ impl Regex {
     ///
     /// let re = Regex::new(r"(?P<y>\d+)-(\d+)").unwrap();
     /// let names: Vec<Option<&str>> = re.capture_names().collect();
-    /// assert_eq(names, Vec::from([None, Some("y"), None]));
+    /// assert_eq!(names, Vec::from([None, Some("y"), None]));
     /// ```
     pub fn capture_names<'a>(&'a self) -> crate::vec::IntoIter<Option<&'a str>> {
         let mut v: Vec<Option<&'a str>> = Vec::new();
@@ -514,8 +511,8 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"\b\w{13}\b").unwrap();
-    /// assert(re.is_match("I categorically deny having triskaidekaphobia."));
-    /// assert(!re.is_match("short words only"));
+    /// assert!(re.is_match("I categorically deny having triskaidekaphobia."));
+    /// assert!(!re.is_match("short words only"));
     /// ```
     pub fn is_match(&self, haystack: &str) -> bool {
         self.is_match_at(haystack, 0)
@@ -535,9 +532,9 @@ impl Regex {
     /// let re = Regex::new(r"\bchew\b").unwrap();
     /// let h = "eschew";
     /// // Searching the slice from 2, "chew" is a word.
-    /// assert(re.is_match(&h[2..]));
+    /// assert!(re.is_match(&h[2..]));
     /// // But the \b before "chew" sees the "s" before it.
-    /// assert(!re.is_match_at(h, 2));
+    /// assert!(!re.is_match_at(h, 2));
     /// ```
     pub fn is_match_at(&self, haystack: &str, start: usize) -> bool {
         let b = haystack.as_bytes();
@@ -568,8 +565,8 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"a+").unwrap();
-    /// assert_eq(re.shortest_match("aaaaa"), Some(1));
-    /// assert_eq(re.shortest_match("bbb"), None);
+    /// assert_eq!(re.shortest_match("aaaaa"), Some(1));
+    /// assert_eq!(re.shortest_match("bbb"), None);
     /// ```
     pub fn shortest_match(&self, haystack: &str) -> Option<usize> {
         self.shortest_match_at(haystack, 0)
@@ -606,9 +603,9 @@ impl Regex {
     ///
     /// let re = Regex::new(r"\d+").unwrap();
     /// let m = re.find("order 66, row 7").unwrap();
-    /// assert_eq(m.as_str(), "66");
-    /// assert_eq(m.start(), 6);
-    /// assert_eq(m.end(), 8);
+    /// assert_eq!(m.as_str(), "66");
+    /// assert_eq!(m.start(), 6);
+    /// assert_eq!(m.end(), 8);
     /// ```
     pub fn find<'t>(&self, haystack: &'t str) -> Option<Match<'t>> {
         self.find_at(haystack, 0)
@@ -623,7 +620,7 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"\d+").unwrap();
-    /// assert_eq(re.find_at("order 66, row 7", 9).unwrap().as_str(), "7");
+    /// assert_eq!(re.find_at("order 66, row 7", 9).unwrap().as_str(), "7");
     /// ```
     pub fn find_at<'t>(&self, haystack: &'t str, start: usize) -> Option<Match<'t>> {
         match self.search(haystack.as_bytes(), start) {
@@ -649,12 +646,12 @@ impl Regex {
     ///     .find_iter("Retroactively relinquishing remunerations is reprehensible.")
     ///     .map(|m| m.as_str())
     ///     .collect();
-    /// assert_eq(found.len(), 0);
+    /// assert_eq!(found.len(), 0);
     /// let found: Vec<&str> = re
     ///     .find_iter("apple pie, lemon tarts")
     ///     .map(|m| m.as_str())
     ///     .collect();
-    /// assert_eq(found, Vec::from(["apple", "lemon", "tarts"]));
+    /// assert_eq!(found, Vec::from(["apple", "lemon", "tarts"]));
     /// ```
     pub fn find_iter<'r, 't>(&'r self, haystack: &'t str) -> Matches<'r, 't> {
         Matches {
@@ -677,9 +674,9 @@ impl Regex {
     /// let caps = re
     ///     .captures("Not my favorite movie: 'Citizen Kane' (1941).")
     ///     .unwrap();
-    /// assert_eq(caps.at(0), "'Citizen Kane' (1941)");
-    /// assert_eq(caps.at(1), "Citizen Kane");
-    /// assert_eq(caps.at(2), "1941");
+    /// assert_eq!(caps.at(0), "'Citizen Kane' (1941)");
+    /// assert_eq!(caps.at(1), "Citizen Kane");
+    /// assert_eq!(caps.at(2), "1941");
     /// ```
     pub fn captures<'t>(&self, haystack: &'t str) -> Option<Captures<'t>> {
         self.captures_at(haystack, 0)
@@ -710,10 +707,10 @@ impl Regex {
     /// let mut pairs = Vec::new();
     /// for caps in re.captures_iter("a=1, b=2") {
     ///     pairs.push(
-    ///         `${caps.name("k").unwrap().as_str()}:${caps.name("v").unwrap().as_str()}`.to_string(),
+    ///         format!("{}:{}", caps.name("k").unwrap().as_str(), caps.name("v").unwrap().as_str()),
     ///     );
     /// }
-    /// assert_eq(pairs, Vec::from(["a:1".to_string(), "b:2".to_string()]));
+    /// assert_eq!(pairs, Vec::from(["a:1".to_string(), "b:2".to_string()]));
     /// ```
     pub fn captures_iter<'r, 't>(&'r self, haystack: &'t str) -> CaptureMatches<'r, 't> {
         CaptureMatches {
@@ -734,7 +731,7 @@ impl Regex {
     ///
     /// let re = Regex::new(r"[ \t]+").unwrap();
     /// let fields: Vec<&str> = re.split("a b \t  c\td    e").collect();
-    /// assert_eq(fields, Vec::from(["a", "b", "c", "d", "e"]));
+    /// assert_eq!(fields, Vec::from(["a", "b", "c", "d", "e"]));
     /// ```
     pub fn split<'r, 't>(&'r self, haystack: &'t str) -> Split<'r, 't> {
         Split {
@@ -754,7 +751,7 @@ impl Regex {
     ///
     /// let re = Regex::new(r"\W+").unwrap();
     /// let fields: Vec<&str> = re.splitn("Hey! How are you?", 3).collect();
-    /// assert_eq(fields, Vec::from(["Hey", "How", "are you?"]));
+    /// assert_eq!(fields, Vec::from(["Hey", "How", "are you?"]));
     /// ```
     pub fn splitn<'r, 't>(&'r self, haystack: &'t str, limit: usize) -> SplitN<'r, 't> {
         SplitN {
@@ -778,11 +775,8 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"(?P<last>[^,\s]+),\s+(?P<first>\S+)").unwrap();
-    /// assert_eq(
-    ///     re.replace("Springsteen, Bruce", "$first $last"),
-    ///     "Bruce Springsteen",
-    /// );
-    /// assert_eq(re.replace("no match", "$first"), "no match");
+    /// assert_eq!(re.replace("Springsteen, Bruce", "$first $last"), "Bruce Springsteen");
+    /// assert_eq!(re.replace("no match", "$first"), "no match");
     /// ```
     pub fn replace<'t, R: Replacer>(&self, haystack: &'t str, rep: R) -> Cow<'t, str> {
         self.replacen(haystack, 1, rep)
@@ -797,10 +791,7 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"(\w+)@(\w+)\.com").unwrap();
-    /// assert_eq(
-    ///     re.replace_all("ann@a.com, bo@b.com", "${1} at $2"),
-    ///     "ann at a, bo at b",
-    /// );
+    /// assert_eq!(re.replace_all("ann@a.com, bo@b.com", "${1} at $2"), "ann at a, bo at b");
     /// ```
     pub fn replace_all<'t, R: Replacer>(&self, haystack: &'t str, rep: R) -> Cow<'t, str> {
         self.replacen(haystack, 0, rep)
@@ -816,7 +807,7 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"\d").unwrap();
-    /// assert_eq(re.replacen("1 2 3 4", 2, "#"), "# # 3 4");
+    /// assert_eq!(re.replacen("1 2 3 4", 2, "#"), "# # 3 4");
     /// ```
     pub fn replacen<'t, R: Replacer>(
         &self,
@@ -919,10 +910,11 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"\d+").unwrap();
-    /// let doubled = re.replace_all_with("3 apples, 10 pears", |c| {
-    ///     `${c.at(0).parse::<i32>().unwrap() * 2}`.to_string()
-    /// });
-    /// assert_eq(doubled, "6 apples, 20 pears");
+    /// let doubled = re.replace_all_with(
+    ///     "3 apples, 10 pears",
+    ///     |c| format!("{}", c.at(0).parse::<i32>().unwrap() * 2),
+    /// );
+    /// assert_eq!(doubled, "6 apples, 20 pears");
     /// ```
     pub fn replace_all_with<'t, F: FnMut(&Captures<'t>) -> String>(
         &self,
@@ -941,10 +933,7 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"(\w+) (\w+)").unwrap();
-    /// assert_eq(
-    ///     re.replace_with("hello world", |c| `${c.at(2)} ${c.at(1)}`.to_string()),
-    ///     "world hello",
-    /// );
+    /// assert_eq!(re.replace_with("hello world", |c| format!("{} {}", c.at(2), c.at(1))), "world hello");
     /// ```
     pub fn replace_with<'t, F: FnMut(&Captures<'t>) -> String>(
         &self,
@@ -963,10 +952,7 @@ impl Regex {
     /// use std::regex::Regex;
     ///
     /// let re = Regex::new(r"[a-z]+").unwrap();
-    /// assert_eq(
-    ///     re.replacen_with("ab cd ef", 2, |c| c.at(0).to_uppercase()),
-    ///     "AB CD ef",
-    /// );
+    /// assert_eq!(re.replacen_with("ab cd ef", 2, |c| c.at(0).to_uppercase()), "AB CD ef");
     /// ```
     pub fn replacen_with<'t, F: FnMut(&Captures<'t>) -> String>(
         &self,
@@ -1007,7 +993,7 @@ impl Display for Regex {
 
 impl Debug for Regex {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`Regex(${self.inner.pattern:?})`)
+        f.write_fmt(crate::format_args!("Regex({:?})", self.inner.pattern))
     }
 }
 
@@ -1027,12 +1013,12 @@ impl FromStr for Regex {
 /// use std::regex::Regex;
 ///
 /// let m = Regex::new(r"b+").unwrap().find("abbbc").unwrap();
-/// assert_eq(m.start(), 1);
-/// assert_eq(m.end(), 4);
-/// assert_eq(m.range(), 1..4);
-/// assert_eq(m.len(), 3);
-/// assert(!m.is_empty());
-/// assert_eq(m.as_str(), "bbb");
+/// assert_eq!(m.start(), 1);
+/// assert_eq!(m.end(), 4);
+/// assert_eq!(m.range(), 1..4);
+/// assert_eq!(m.len(), 3);
+/// assert!(!m.is_empty());
+/// assert_eq!(m.as_str(), "bbb");
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Match<'t> {
@@ -1075,7 +1061,7 @@ impl<'t> Match<'t> {
 
 impl<'t> Debug for Match<'t> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`Match { start: ${self.start}, end: ${self.end}, string: ${self.as_str():?} }`)
+        f.write_fmt(crate::format_args!("Match {{ start: {}, end: {}, string: {:?} }}", self.start, self.end, self.as_str()))
     }
 }
 
@@ -1094,11 +1080,11 @@ impl<'t> Debug for Match<'t> {
 ///
 /// let re = Regex::new(r"(?P<user>\w+)(?:@(?P<host>\w+))?").unwrap();
 /// let caps = re.captures("ann").unwrap();
-/// assert_eq(caps.len(), 3);
-/// assert_eq(caps.at(0), "ann");
-/// assert_eq(caps.name("user").unwrap().as_str(), "ann");
-/// assert(caps.name("host").is_none());
-/// assert_eq(caps.at(2), "");
+/// assert_eq!(caps.len(), 3);
+/// assert_eq!(caps.at(0), "ann");
+/// assert_eq!(caps.name("user").unwrap().as_str(), "ann");
+/// assert!(caps.name("host").is_none());
+/// assert_eq!(caps.at(2), "");
 /// ```
 #[derive(Clone)]
 pub struct Captures<'t> {
@@ -1188,7 +1174,7 @@ impl<'t> Captures<'t> {
     /// let caps = re.captures("12px").unwrap();
     /// let mut out = String::new();
     /// caps.expand("${d}$$ $2 [$nope]", &mut out);
-    /// assert_eq(out, "12$ p []");
+    /// assert_eq!(out, "12$ p []");
     /// ```
     pub fn expand(&self, replacement: &str, dst: &mut String) {
         let b = replacement.as_bytes();
@@ -1257,7 +1243,7 @@ impl<'t> Debug for Captures<'t> {
         let mut i = 0;
         while i < self.len() {
             let key = match &self.inner.names[i] {
-                Some(n) => `${i}/${n}`.to_string(),
+                Some(n) => crate::format!("{}/{}", i, n),
                 None => i.to_string(),
             };
             match self.get(i) {
@@ -1364,7 +1350,7 @@ impl<'a> Replacer for Cow<'a, str> {
 /// use std::regex::{NoExpand, Regex};
 ///
 /// let re = Regex::new(r"\d+").unwrap();
-/// assert_eq(re.replace_all("cost 10", NoExpand("$1")), "cost $1");
+/// assert_eq!(re.replace_all("cost 10", NoExpand("$1")), "cost $1");
 /// ```
 #[derive(Clone, Copy)]
 pub struct NoExpand<'t>(pub &'t str);
@@ -1540,8 +1526,8 @@ struct RegexSetInner {
 /// ])
 /// .unwrap();
 /// let matched: Vec<usize> = set.matches("foobar").into_iter().collect();
-/// assert_eq(matched, Vec::from([0, 2, 3, 4, 6]));
-/// assert(set.matches("foobar").matched(6));
+/// assert_eq!(matched, Vec::from([0, 2, 3, 4, 6]));
+/// assert!(set.matches("foobar").matched(6));
 /// ```
 #[derive(Clone)]
 pub struct RegexSet {
@@ -1610,8 +1596,8 @@ impl RegexSet {
     /// use std::regex::RegexSet;
     ///
     /// let set = RegexSet::new([r"^\d+$", r"^[a-z]+$"]).unwrap();
-    /// assert(set.is_match("abc"));
-    /// assert(!set.is_match("a1"));
+    /// assert!(set.is_match("abc"));
+    /// assert!(!set.is_match("a1"));
     /// ```
     pub fn is_match(&self, haystack: &str) -> bool {
         self.run(haystack, true).matched_any()
@@ -1654,7 +1640,7 @@ impl RegexSet {
 
 impl Debug for RegexSet {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`RegexSet(${self.inner.pats:?})`)
+        f.write_fmt(crate::format_args!("RegexSet({:?})", self.inner.pats))
     }
 }
 
@@ -1669,12 +1655,12 @@ impl Debug for RegexSet {
 /// use std::regex::RegexSet;
 ///
 /// let m = RegexSet::new(["a", "b", "c"]).unwrap().matches("cab?");
-/// assert(m.matched_all());
+/// assert!(m.matched_all());
 /// let m = RegexSet::new(["a", "x"]).unwrap().matches("cab");
-/// assert(m.matched_any());
-/// assert(!m.matched(1));
-/// assert_eq(m.len(), 2);
-/// assert_eq(m.iter().collect::<Vec<usize>>(), Vec::from([0]));
+/// assert!(m.matched_any());
+/// assert!(!m.matched(1));
+/// assert_eq!(m.len(), 2);
+/// assert_eq!(m.iter().collect::<Vec<usize>>(), Vec::from([0]));
 /// ```
 #[derive(Clone, Debug)]
 pub struct SetMatches {
@@ -1741,7 +1727,7 @@ impl IntoIterator for SetMatches {
 ///     .case_insensitive(true)
 ///     .build()
 ///     .unwrap();
-/// assert(set.matches("FOO BAR").matched_all());
+/// assert!(set.matches("FOO BAR").matched_all());
 /// ```
 #[derive(Clone)]
 pub struct RegexSetBuilder {

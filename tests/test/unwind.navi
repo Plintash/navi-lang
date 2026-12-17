@@ -21,13 +21,13 @@ fn push(log: &RefCell<Vec<String>>, s: String) {
 fn inner(log: &RefCell<Vec<String>>, n: i32) {
     let _g = OnDrop(|| push(log, String::from("inner cleanup")));
     if n > 1 {
-        panic("deep failure");
+        panic!("deep failure");
     }
 }
 
 fn middle(log: &RefCell<Vec<String>>) {
     let count = Cell::new(1);
-    let _first = OnDrop(|| push(log, `middle cleanup ${count.get()}`.to_string()));
+    let _first = OnDrop(|| push(log, format!("middle cleanup {}", count.get())));
     let _second = OnDrop(|| push(log, String::from("middle second guard")));
     count.set(count.get() + 1);
     inner(log, count.get());
@@ -43,10 +43,8 @@ fn outer(log: &RefCell<Vec<String>>) {
 fn drops_run_while_unwinding() {
     let log = RefCell::new(Vec::new());
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| outer(&log)));
-    assert_eq(r.unwrap_err().downcast_ref::<&str>(), Some(&"deep failure"));
-    assert_eq(
-        log.into_inner(),
-        Vec::from(
+    assert_eq!(r.unwrap_err().downcast_ref::<&str>(), Some(&"deep failure"));
+    assert_eq!(log.into_inner(), Vec::from(
             [
                 "inner cleanup",
                 "middle second guard",
@@ -54,13 +52,12 @@ fn drops_run_while_unwinding() {
                 "outer cleanup",
             ]
             .map(|s| s.to_string()),
-        ),
-    );
+        ));
 }
 
 #[test]
 fn drops_run_without_a_panic() {
     let log = RefCell::new(Vec::new());
     inner(&log, 1);
-    assert_eq(log.into_inner(), Vec::from(["inner cleanup".to_string()]));
+    assert_eq!(log.into_inner(), Vec::from(["inner cleanup".to_string()]));
 }

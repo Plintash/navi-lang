@@ -158,7 +158,7 @@ impl Gen {
                     let mut k = 0;
                     while k < sd.objs.len() {
                         let ob = sd.objs[k];
-                        let os = `${sym}.a${k}`.to_string();
+                        let os = format!("{}.a{}", sym, k);
                         let oat = self.o.define(os.as_str(), obj::DATA, 8, false);
                         let on = if ob.bytes.len() < 8 {
                             8
@@ -318,7 +318,7 @@ impl Gen {
             let c = ds[0].krate;
             // The file's path (its name is the crate's directory and the path
             // in the crate).
-            let prefix = `${c.dir}/`.to_string();
+            let prefix = format!("{}/", c.dir);
             let path = if name.starts_with("/") || c.fs_root.len() == 0 {
                 name.clone()
             } else if name.starts_with(prefix.as_str()) {
@@ -331,11 +331,11 @@ impl Gen {
             } else {
                 path.clone()
             };
-            let spath = `${stem}_${self.o.arch}.s`.to_string();
+            let spath = format!("{}_{}.s", stem, self.o.arch);
             let src = match crate::cache::read_source(spath.as_str()) {
                 Ok(s) => s,
                 Err(e) => {
-                    self.errorf(`${name}: #[asm] fn ${ds[0].name}: ${spath}: ${e}`.to_string());
+                    self.errorf(format!("{}: #[asm] fn {}: {}: {}", name, ds[0].name, spath, e));
                     continue;
                 }
             };
@@ -344,7 +344,7 @@ impl Gen {
                 Ok(f) => f,
                 Err(errs) => {
                     for e in errs.iter() {
-                        self.errorf(`${spath}:${e.line}: ${e.msg}`.to_string());
+                        self.errorf(format!("{}:{}: {}", spath, e.line, e.msg));
                     }
                     continue;
                 }
@@ -360,8 +360,7 @@ impl Gen {
                     Some(d) => d,
                     None => {
                         self.errorf(
-                            `${spath}:${f.line}: ${f.name} is not an #[asm] fn of ${name}`
-                                .to_string(),
+                            format!("{}:{}: {} is not an #[asm] fn of {}", spath, f.line, f.name, name),
                         );
                         continue;
                     }
@@ -390,7 +389,7 @@ impl Gen {
                     }
                 }
                 if !found {
-                    self.errorf(`${name}: #[asm] fn ${d.name} is not in ${spath}`.to_string());
+                    self.errorf(format!("{}: #[asm] fn {} is not in {}", name, d.name, spath));
                 }
             }
         }
@@ -416,7 +415,7 @@ impl Gen {
             }
             let t = d.ty;
             let l = self.lay_of(t);
-            let name = `${t}`.to_string();
+            let name = format!("{}", t);
             let mut buf = zeros(40);
             put_u64(&mut buf, 0, self.desc_kind(t));
             put_u64(&mut buf, 8, if l.unsized { 0 } else { l.size as u64 });
@@ -502,7 +501,7 @@ impl Gen {
         for r in relocs.iter() {
             let sym = match r.kind {
                 crate::staticdata::R_STATIC => self.statics[&r.key].clone(),
-                crate::staticdata::R_OBJ => `${self.statics[&r.key]}.a${r.obj}`.to_string(),
+                crate::staticdata::R_OBJ => format!("{}.a{}", self.statics[&r.key], r.obj),
                 crate::staticdata::R_STR => self.p.str_sym(&r.bytes),
                 crate::staticdata::R_VTABLE => r.vtable.unwrap().sym.clone(),
                 _ => {
@@ -548,9 +547,7 @@ impl Gen {
                     self.declare_externs();
                     self.o.reloc(obj::DATA_CONST, at, obj::ABS64, s.as_str());
                 } else if t.intrinsic != "unreachable" {
-                    self.errorf(
-                        `intrinsic ${t.intrinsic} cannot be called dynamically`.to_string(),
-                    );
+                    self.errorf(format!("intrinsic {} cannot be called dynamically", t.intrinsic));
                 }
             }
             _ => {

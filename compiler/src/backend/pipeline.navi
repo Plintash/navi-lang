@@ -19,7 +19,7 @@ impl FnGen {
             Ok(sf) => sf,
             Err(why) => {
                 self.g
-                    .errorf(`${self.f.name}: SSA form not built: ${why}`.to_string());
+                    .errorf(format!("{}: SSA form not built: {}", self.f.name, why));
                 return false;
             }
         };
@@ -28,14 +28,14 @@ impl FnGen {
         if (self.g.ssa_check > 0 && self.g.ssa_check != 3) || dump {
             let errs = crate::ssa::check::check(sf);
             if errs.len() > 0 {
-                eprintln(`ssa ${self.f.name}: invalid:\n${errs}${sf.to_string()}`);
+                eprintln!("ssa {}: invalid:\n{}{}", self.f.name, errs, sf.to_string());
             } else if dump {
-                eprintln(sf.to_string());
+                eprintln!("{}", sf.to_string());
             }
         }
         if let Err(why) = self.ssa_supported(sf) {
             if self.g.ssa_check == 2 {
-                eprintln(`ssa ${self.f.name}: not generated: ${why}`);
+                eprintln!("ssa {}: not generated: {}", self.f.name, why);
             }
             crate::backend::ssagen::count(false);
             crate::ssa::recycle(sf);
@@ -152,12 +152,12 @@ impl FnGen {
         }
         if let Some(w) = crate::dflags::value("radump") {
             if sf.name == w {
-                eprintln(crate::ssa::greedy::dump(sf, self.g.ssa_ra));
+                eprintln!("{}", crate::ssa::greedy::dump(sf, self.g.ssa_ra));
             }
         }
         if crate::dflags::on("racheck") {
             for e in crate::ssa::greedy::check(sf, &cfg, self.g.ssa_ra).iter() {
-                eprintln(`racheck: ${e}`);
+                eprintln!("racheck: {}", e);
             }
         }
         // (Values the allocation made are not fused compares.)
@@ -200,13 +200,11 @@ impl Gen {
     pub(crate) fn report_ssa(&mut self) {
         if self.ssa_check > 0 {
             let (ok, not) = crate::backend::ssagen::counts();
-            eprintln(`ssa: ${ok} functions built, ${not} not`);
+            eprintln!("ssa: {} functions built, {} not", ok, not);
         }
         if self.ssa_time {
             let ms = |i: usize| crate::backend::ssagen::time(i) / 1000000;
-            eprintln(
-                `ssa: build ${ms(0)} ms, optimize ${ms(1)} ms, allocate ${ms(2)} ms, emit ${ms(3)} ms (cpu, all threads)`,
-            );
+            eprintln!("ssa: build {} ms, optimize {} ms, allocate {} ms, emit {} ms (cpu, all threads)", ms(0), ms(1), ms(2), ms(3));
         }
     }
 }

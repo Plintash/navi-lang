@@ -599,8 +599,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
     fn heading(&mut self, level: usize, text: &str) -> String {
         let h = std::cmp::min(level + self.o.shift, 6);
         let id = slug(text);
-        `<h${h} id="${id}"><a class="anchor" href="#${id}">§</a>${self.inlines(text)}</h${h}>\n`
-            .to_string()
+        format!("<h{} id=\"{}\"><a class=\"anchor\" href=\"#{}\">§</a>{}</h{}>\n", h, id, id, self.inlines(text), h)
     }
 
     // A list from lines[i]; the index after it.
@@ -686,7 +685,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         }
         if ordered {
             if num != 1 {
-                out.push_str(`<ol start="${num}">\n`.to_string().as_str());
+                out.push_str(format!("<ol start=\"{}\">\n", num).as_str());
             } else {
                 out.push_str("<ol>\n");
             }
@@ -715,9 +714,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         out.push_str("<table>\n<thead><tr>");
         for (k, c) in split_row(lines[start]).iter().enumerate() {
             out.push_str(
-                `<th${align_style(&al, k)}>${self.inlines(c.as_str())}</th>`
-                    .to_string()
-                    .as_str(),
+                format!("<th{}>{}</th>", align_style(&al, k), self.inlines(c.as_str())).as_str(),
             );
         }
         out.push_str("</tr></thead>\n<tbody>\n");
@@ -733,8 +730,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     String::new()
                 };
                 out.push_str(
-                    `<td${align_style(&al, k)}>${self.inlines(c.as_str())}</td>`
-                        .to_string()
+                    format!("<td{}>{}</td>", align_style(&al, k), self.inlines(c.as_str()))
                         .as_str(),
                 );
                 k += 1;
@@ -811,13 +807,12 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     if is_url || is_mail {
                         out.push_str(escape(&s[text_start..i]).as_str());
                         let href = if is_mail {
-                            `mailto:${inner}`.to_string()
+                            format!("mailto:{}", inner)
                         } else {
                             inner.to_string()
                         };
                         out.push_str(
-                            `<a href="${escape(href.as_str())}">${escape(inner)}</a>`
-                                .to_string()
+                            format!("<a href=\"{}\">{}</a>", escape(href.as_str()), escape(inner))
                                 .as_str(),
                         );
                         i = i + end + 1;
@@ -966,14 +961,14 @@ impl<'a, 'b> Renderer<'a, 'b> {
 
     fn anchor(&mut self, text: &str, href: &str, title: &str, img: bool) -> String {
         if img {
-            return `<img src="${escape(href)}" alt="${escape(text)}">`.to_string();
+            return format!("<img src=\"{}\" alt=\"{}\">", escape(href), escape(text));
         }
         let t = if title.len() > 0 {
-            ` title="${escape(title)}"`.to_string()
+            format!(" title=\"{}\"", escape(title))
         } else {
             String::new()
         };
-        `<a href="${escape(href)}"${t}>${self.inlines(text)}</a>`.to_string()
+        format!("<a href=\"{}\"{}>{}</a>", escape(href), t, self.inlines(text))
     }
 
     // Emphasis, strong or strikethrough opening at s[i].
@@ -1031,13 +1026,13 @@ impl<'a, 'b> Renderer<'a, 'b> {
                     let inner = &s[open_end..j];
                     let html = self.inlines(inner);
                     let wrapped = if c == b'~' {
-                        `<del>${html}</del>`.to_string()
+                        format!("<del>{}</del>", html)
                     } else if n == 1 {
-                        `<em>${html}</em>`.to_string()
+                        format!("<em>{}</em>", html)
                     } else if n == 2 {
-                        `<strong>${html}</strong>`.to_string()
+                        format!("<strong>{}</strong>", html)
                     } else {
-                        `<em><strong>${html}</strong></em>`.to_string()
+                        format!("<em><strong>{}</strong></em>", html)
                     };
                     return Some((wrapped, j + n));
                 }
@@ -1209,10 +1204,9 @@ fn code_block(info: &str, code: &str) -> String {
         if info.contains("compile_fail") {
             cls.push_str(" compile-fail");
         }
-        return `<pre class="${cls}"><code>${highlight(shown.join("\n").as_str())}</code></pre>\n`
-            .to_string();
+        return format!("<pre class=\"{}\"><code>{}</code></pre>\n", cls, highlight(shown.join("\n").as_str()));
     }
-    `<pre><code>${escape(code)}</code></pre>\n`.to_string()
+    format!("<pre><code>{}</code></pre>\n", escape(code))
 }
 
 const KEYWORDS: [&'static str; 45] = [
@@ -1230,11 +1224,7 @@ pub fn highlight(code: &str) -> String {
     let mut out = String::with_capacity(code.len() * 2);
     let mut i = 0;
     let span = |out: &mut String, cls: &str, text: &str| {
-        out.push_str(
-            `<span class="${cls}">${escape(text)}</span>`
-                .to_string()
-                .as_str(),
-        );
+        out.push_str(format!("<span class=\"{}\">{}</span>", cls, escape(text)).as_str());
     };
     while i < b.len() {
         let c = b[i];
@@ -1490,110 +1480,62 @@ mod tests {
 
     #[test]
     fn blocks() {
-        assert_eq(
-            md("hello\nworld\n\nnext"),
-            "<p>hello\nworld</p>\n<p>next</p>\n".to_string(),
-        );
-        assert_eq(md("# Title #\n## Sub"), "<h1 id=\"title\"><a class=\"anchor\" href=\"#title\">§</a>Title</h1>\n<h2 id=\"sub\"><a class=\"anchor\" href=\"#sub\">§</a>Sub</h2>\n".to_string());
-        assert_eq(
-            md("Setext\n---"),
-            "<h2 id=\"setext\"><a class=\"anchor\" href=\"#setext\">§</a>Setext</h2>\n".to_string(),
-        );
-        assert_eq(
-            md("a\n\n---\n\nb"),
-            "<p>a</p>\n<hr>\n<p>b</p>\n".to_string(),
-        );
-        assert_eq(
-            md("```text\n<x>\n  y\n```"),
-            "<pre><code>&lt;x&gt;\n  y</code></pre>\n".to_string(),
-        );
-        assert_eq(
-            md("text\n\n    code\n      more\n"),
-            "<p>text</p>\n<pre class=\"navi\"><code>code\n  more</code></pre>\n".to_string(),
-        );
-        assert_eq(
-            md("> quoted\n> *on*\n\nafter"),
-            "<blockquote>\n<p>quoted\n<em>on</em></p>\n</blockquote>\n<p>after</p>\n".to_string(),
-        );
-        assert_eq(
-            md("- a\n- b\n  - c\n- d"),
-            "<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>c</li>\n</ul></li>\n<li>d</li>\n</ul>\n"
-                .to_string(),
-        );
-        assert_eq(
-            md("1. one\n\n2. two"),
-            "<ol>\n<li><p>one</p></li>\n<li><p>two</p></li>\n</ol>\n".to_string(),
-        );
-        assert_eq(
-            md("3) x\n4) y"),
-            "<ol start=\"3\">\n<li>x</li>\n<li>y</li>\n</ol>\n".to_string(),
-        );
-        assert_eq(md("| a | b |\n|:--|--:|\n| 1 | `|` |"), "<table>\n<thead><tr><th style=\"text-align:left\">a</th><th style=\"text-align:right\">b</th></tr></thead>\n<tbody>\n<tr><td style=\"text-align:left\">1</td><td style=\"text-align:right\"><code>|</code></td></tr>\n</tbody></table>\n".to_string());
+        assert_eq!(md("hello\nworld\n\nnext"), "<p>hello\nworld</p>\n<p>next</p>\n".to_string());
+        assert_eq!(md("# Title #\n## Sub"), "<h1 id=\"title\"><a class=\"anchor\" href=\"#title\">§</a>Title</h1>\n<h2 id=\"sub\"><a class=\"anchor\" href=\"#sub\">§</a>Sub</h2>\n".to_string());
+        assert_eq!(md("Setext\n---"), "<h2 id=\"setext\"><a class=\"anchor\" href=\"#setext\">§</a>Setext</h2>\n".to_string());
+        assert_eq!(md("a\n\n---\n\nb"), "<p>a</p>\n<hr>\n<p>b</p>\n".to_string());
+        assert_eq!(md("```text\n<x>\n  y\n```"), "<pre><code>&lt;x&gt;\n  y</code></pre>\n".to_string());
+        assert_eq!(md("text\n\n    code\n      more\n"), "<p>text</p>\n<pre class=\"navi\"><code>code\n  more</code></pre>\n".to_string());
+        assert_eq!(md("> quoted\n> *on*\n\nafter"), "<blockquote>\n<p>quoted\n<em>on</em></p>\n</blockquote>\n<p>after</p>\n".to_string());
+        assert_eq!(md("- a\n- b\n  - c\n- d"), "<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>c</li>\n</ul></li>\n<li>d</li>\n</ul>\n"
+                .to_string());
+        assert_eq!(md("1. one\n\n2. two"), "<ol>\n<li><p>one</p></li>\n<li><p>two</p></li>\n</ol>\n".to_string());
+        assert_eq!(md("3) x\n4) y"), "<ol start=\"3\">\n<li>x</li>\n<li>y</li>\n</ol>\n".to_string());
+        assert_eq!(md("| a | b |\n|:--|--:|\n| 1 | `|` |"), "<table>\n<thead><tr><th style=\"text-align:left\">a</th><th style=\"text-align:right\">b</th></tr></thead>\n<tbody>\n<tr><td style=\"text-align:left\">1</td><td style=\"text-align:right\"><code>|</code></td></tr>\n</tbody></table>\n".to_string());
         // (# lines are hidden in navi code.)
-        assert_eq(md("```\n# use x;\nlet a = 1;\n```"), "<pre class=\"navi\"><code><span class=\"kw\">let</span> a = <span class=\"number\">1</span>;</code></pre>\n".to_string());
+        assert_eq!(md("```\n# use x;\nlet a = 1;\n```"), "<pre class=\"navi\"><code><span class=\"kw\">let</span> a = <span class=\"number\">1</span>;</code></pre>\n".to_string());
     }
 
     #[test]
     fn inlines() {
-        assert_eq(md("a `b <c>` *d* **e** _f_ ~~g~~ snake_case_name"), "<p>a <code>b &lt;c&gt;</code> <em>d</em> <strong>e</strong> <em>f</em> <del>g</del> snake_case_name</p>\n".to_string());
-        assert_eq(md("``a ` b``"), "<p><code>a ` b</code></p>\n".to_string());
-        assert_eq(
-            md("\\*not\\* 2 * 3 a*b"),
-            "<p>*not* 2 * 3 a*b</p>\n".to_string(),
-        );
-        assert_eq(md("[x](http://a.b \"T\") <https://c.d> ![i](p.png)"), "<p><a href=\"http://a.b\" title=\"T\">x</a> <a href=\"https://c.d\">https://c.d</a> <img src=\"p.png\" alt=\"i\"></p>\n".to_string());
-        assert_eq(
-            md("[r][1] and [r2]\n\n[1]: http://one\n[r2]: http://two"),
-            "<p><a href=\"http://one\">r</a> and <a href=\"http://two\">r2</a></p>\n".to_string(),
-        );
-        assert_eq(
-            md("line  \nnext\\\nlast"),
-            "<p>line<br>\nnext<br>\nlast</p>\n".to_string(),
-        );
-        assert_eq(
-            md("<b>raw</b> & co"),
-            "<p>&lt;b&gt;raw&lt;/b&gt; &amp; co</p>\n".to_string(),
-        );
+        assert_eq!(md("a `b <c>` *d* **e** _f_ ~~g~~ snake_case_name"), "<p>a <code>b &lt;c&gt;</code> <em>d</em> <strong>e</strong> <em>f</em> <del>g</del> snake_case_name</p>\n".to_string());
+        assert_eq!(md("``a ` b``"), "<p><code>a ` b</code></p>\n".to_string());
+        assert_eq!(md("\\*not\\* 2 * 3 a*b"), "<p>*not* 2 * 3 a*b</p>\n".to_string());
+        assert_eq!(md("[x](http://a.b \"T\") <https://c.d> ![i](p.png)"), "<p><a href=\"http://a.b\" title=\"T\">x</a> <a href=\"https://c.d\">https://c.d</a> <img src=\"p.png\" alt=\"i\"></p>\n".to_string());
+        assert_eq!(md("[r][1] and [r2]\n\n[1]: http://one\n[r2]: http://two"), "<p><a href=\"http://one\">r</a> and <a href=\"http://two\">r2</a></p>\n".to_string());
+        assert_eq!(md("line  \nnext\\\nlast"), "<p>line<br>\nnext<br>\nlast</p>\n".to_string());
+        assert_eq!(md("<b>raw</b> & co"), "<p>&lt;b&gt;raw&lt;/b&gt; &amp; co</p>\n".to_string());
     }
 
     #[test]
     fn intra_doc_links() {
-        assert_eq(md("See [`Vec`], [Vec::new] and [b](crate::a::B)."), "<p>See <a href=\"std/vec/struct.Vec.html\"><code>Vec</code></a>, <a href=\"std/vec/struct.Vec.html#method.new\">Vec::new</a> and <a href=\"me/a/struct.B.html\">b</a>.</p>\n".to_string());
+        assert_eq!(md("See [`Vec`], [Vec::new] and [b](crate::a::B)."), "<p>See <a href=\"std/vec/struct.Vec.html\"><code>Vec</code></a>, <a href=\"std/vec/struct.Vec.html#method.new\">Vec::new</a> and <a href=\"me/a/struct.B.html\">b</a>.</p>\n".to_string());
         // (Naming nothing: the text stays.)
-        assert_eq(
-            md("[`Nope`] [x]"),
-            "<p>[<code>Nope</code>] [x]</p>\n".to_string(),
-        );
+        assert_eq!(md("[`Nope`] [x]"), "<p>[<code>Nope</code>] [x]</p>\n".to_string());
     }
 
     #[test]
     fn summaries_and_blocks() {
         let f = |x: &str| -> Option<String> { link(x) };
         let o = Opts { link: &f, shift: 0 };
-        assert_eq(
-            summary("First *line*\ngoes on.\n\nSecond.", &o),
-            "First <em>line</em>\ngoes on.".to_string(),
-        );
+        assert_eq!(summary("First *line*\ngoes on.\n\nSecond.", &o), "First <em>line</em>\ngoes on.".to_string());
         let bs =
             code_blocks("Text\n\n```\nlet x = 1;\n```\n\n```text\nno\n```\n\n    indented();\n");
-        assert_eq(bs.len(), 3);
-        assert_eq(bs[0].code.as_str(), "let x = 1;");
-        assert_eq(bs[0].line, 3);
-        assert_eq(bs[1].info.as_str(), "text");
-        assert_eq(bs[2].code.as_str(), "indented();");
-        assert(
-            is_navi("")
+        assert_eq!(bs.len(), 3);
+        assert_eq!(bs[0].code.as_str(), "let x = 1;");
+        assert_eq!(bs[0].line, 3);
+        assert_eq!(bs[1].info.as_str(), "text");
+        assert_eq!(bs[2].code.as_str(), "indented();");
+        assert!(is_navi("")
                 && is_navi("no_run")
                 && is_navi("rust,should_panic")
                 && !is_navi("text")
-                && !is_navi("toml"),
-        );
+                && !is_navi("toml"));
     }
 
     #[test]
     fn highlighting() {
-        assert_eq(highlight("fn f(s: &str) -> u8 { // c\n    'a' as u8 + r#\"x\"# .len() }"),
-            "<span class=\"kw\">fn</span> f(s: &amp;str) -&gt; u8 { <span class=\"comment\">// c</span>\n    <span class=\"string\">'a'</span> <span class=\"kw\">as</span> u8 + <span class=\"string\">r#&quot;x&quot;#</span> .len() }".to_string());
-        assert_eq(highlight("#[test] 'outer: `t ${x}` 0x1f"), "<span class=\"attr\">#[test]</span> <span class=\"lifetime\">'outer</span>: <span class=\"string\">`t ${x}`</span> <span class=\"number\">0x1f</span>".to_string());
+        assert_eq!(highlight("fn f(s: &str) -> u8 { // c\n    'a' as u8 + r#\"x\"# .len() }"), "<span class=\"kw\">fn</span> f(s: &amp;str) -&gt; u8 { <span class=\"comment\">// c</span>\n    <span class=\"string\">'a'</span> <span class=\"kw\">as</span> u8 + <span class=\"string\">r#&quot;x&quot;#</span> .len() }".to_string());
+        assert_eq!(highlight("#[test] 'outer: `t ${x}` 0x1f"), "<span class=\"attr\">#[test]</span> <span class=\"lifetime\">'outer</span>: <span class=\"string\">`t ${x}`</span> <span class=\"number\">0x1f</span>".to_string());
     }
 }

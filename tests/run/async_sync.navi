@@ -29,16 +29,16 @@ fn main() {
         for h in hs {
             h.await.unwrap();
         }
-        println(`mutex: ${*m.lock().await}`);
+        println!("mutex: {}", *m.lock().await);
         // RwLock.
         let rw = RwLock::new(Vec::from([1]));
         {
             let a = rw.read().await;
             let b = rw.read().await;
-            println(`readers: ${a.len() + b.len()} ${rw.try_write().is_err()}`);
+            println!("readers: {} {}", a.len() + b.len(), rw.try_write().is_err());
         }
         rw.write().await.push(2);
-        println(`rw: ${*rw.read().await:?}`);
+        println!("rw: {:?}", *rw.read().await);
         // Semaphore: at most 3 at once.
         let sem = Arc::new(Semaphore::new(3));
         let now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -57,7 +57,7 @@ fn main() {
         for h in hs {
             h.await.unwrap();
         }
-        println(`semaphore: most ${most.load(std::sync::atomic::Ordering::SeqCst)}`);
+        println!("semaphore: most {}", most.load(std::sync::atomic::Ordering::SeqCst));
         // Notify.
         let n = Arc::new(Notify::new());
         let n2 = n.clone();
@@ -67,19 +67,19 @@ fn main() {
         });
         time::sleep(Duration::from_millis(5)).await;
         n.notify_one();
-        println(`notify: ${w.await.unwrap()}`);
+        println!("notify: {}", w.await.unwrap());
         n.notify_one();
         n.notified().await;
-        println("permit taken");
+        println!("permit taken");
         // oneshot.
         let (tx, rx) = oneshot::channel::<String>();
         task::spawn(async move {
             tx.send(String::from("one")).unwrap();
         });
-        println(`oneshot: ${rx.await.unwrap()}`);
+        println!("oneshot: {}", rx.await.unwrap());
         let (tx, rx) = oneshot::channel::<u8>();
         drop(tx);
-        println(`oneshot dropped: ${rx.await.is_err()}`);
+        println!("oneshot dropped: {}", rx.await.is_err());
         // mpsc bounded: producers wait for room.
         let (tx, mut rx) = mpsc::channel::<u32>(4);
         for p in 0..3u32 {
@@ -97,13 +97,13 @@ fn main() {
             count += 1;
             sum += v as u64;
         }
-        println(`mpsc: ${count} ${sum}`);
+        println!("mpsc: {} {}", count, sum);
         // unbounded, and a closed receiver.
         let (utx, mut urx) = mpsc::unbounded_channel::<&str>();
         utx.send("a").unwrap();
         utx.send("b").unwrap();
-        println(`unbounded: ${urx.recv().await:?} ${urx.try_recv():?}`);
+        println!("unbounded: {:?} {:?}", urx.recv().await, urx.try_recv());
         drop(urx);
-        println(`closed: ${utx.send("c").is_err()}`);
+        println!("closed: {}", utx.send("c").is_err());
     });
 }

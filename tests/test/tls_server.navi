@@ -66,7 +66,7 @@ async fn server(acceptor: TlsAcceptor) -> u16 {
                     Some(c) => c.subject().common_name().to_string(),
                     None => "-".to_string(),
                 };
-                let head = `${tls.server_name().unwrap_or("-")} ${alpn} ${peer}\n`.to_string();
+                let head = format!("{} {} {}\n", tls.server_name().unwrap_or("-"), alpn, peer);
                 let _ = tls.write_all(head.as_bytes()).await;
                 let mut data: Vec<u8> = Vec::new();
                 let mut i = 0;
@@ -96,7 +96,7 @@ async fn fetch(
         Ok(t) => t,
         Err(e) => return Err(e.to_string()),
     };
-    if let Err(e) = tls.write_all(`${n}\n`.to_string().as_bytes()).await {
+    if let Err(e) = tls.write_all(format!("{}\n", n).as_bytes()).await {
         return Err(e.to_string());
     }
     let mut out: Vec<u8> = Vec::new();
@@ -108,10 +108,10 @@ async fn fetch(
     let text_end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
     let head = String::from_utf8_lossy(&out[..text_end]).into_owned();
     let data = &out[text_end + 1..];
-    assert_eq(data.len(), n);
+    assert_eq!(data.len(), n);
     let mut i = 0;
     while i < n {
-        assert_eq(data[i], (i % 251) as u8);
+        assert_eq!(data[i], (i % 251) as u8);
         i += 1;
     }
     Ok(head)
@@ -132,10 +132,7 @@ fn versions_and_suites() {
                 let mut b = TlsConnector::builder();
                 b.min_protocol_version(Some(Protocol::Tlsv13))
                     .test_cipher_suites(&[*suite]);
-                assert_eq(
-                    fetch(&mut b, port, "localhost", 40000).await.unwrap(),
-                    "localhost - -".to_string(),
-                );
+                assert_eq!(fetch(&mut b, port, "localhost", 40000).await.unwrap(), "localhost - -".to_string());
             }
             // TLS 1.2, each suite of the key's kind.
             let suites: [u16; 5] = if *ecdsa {
@@ -147,25 +144,17 @@ fn versions_and_suites() {
                 let mut b = TlsConnector::builder();
                 b.max_protocol_version(Some(Protocol::Tlsv12))
                     .test_cipher_suites(&[*suite]);
-                assert_eq(
-                    fetch(&mut b, port, "localhost", 40000).await.unwrap(),
-                    "localhost - -".to_string(),
-                );
+                assert_eq!(fetch(&mut b, port, "localhost", 40000).await.unwrap(), "localhost - -".to_string());
             }
             // By IP address: no SNI.
-            assert_eq(
-                fetch(&mut TlsConnector::builder(), port, "127.0.0.1", 10)
+            assert_eq!(fetch(&mut TlsConnector::builder(), port, "127.0.0.1", 10)
                     .await
-                    .unwrap(),
-                "- - -".to_string(),
-            );
+                    .unwrap(), "- - -".to_string());
             // Another name.
-            assert(
-                fetch(&mut TlsConnector::builder(), port, "example.com", 10)
+            assert!(fetch(&mut TlsConnector::builder(), port, "example.com", 10)
                     .await
                     .unwrap_err()
-                    .contains("not example.com"),
-            );
+                    .contains("not example.com"));
         }
     });
 }
@@ -186,7 +175,7 @@ fn stream_split_shares_the_connection() {
         w.flush().await.unwrap();
         let mut out: Vec<u8> = Vec::new();
         r.read_to_end(&mut out).await.unwrap();
-        assert_eq(out.len(), "localhost - -\n".len() + 10);
+        assert_eq!(out.len(), "localhost - -\n".len() + 10);
         let tls2 = r.unsplit(w);
         let _tcp = tls2.into_inner();
     });
@@ -201,36 +190,27 @@ fn alpn_and_limits() {
         let mut b = TlsConnector::builder();
         b.request_alpns(&["http/1.1", "h2"]);
         // (The server's preference.)
-        assert_eq(
-            fetch(&mut b, port, "localhost", 10).await.unwrap(),
-            "localhost h2 -".to_string(),
-        );
+        assert_eq!(fetch(&mut b, port, "localhost", 10).await.unwrap(), "localhost h2 -".to_string());
         let mut b12 = TlsConnector::builder();
         b12.request_alpns(&["http/1.1"])
             .max_protocol_version(Some(Protocol::Tlsv12));
-        assert_eq(
-            fetch(&mut b12, port, "localhost", 10).await.unwrap(),
-            "localhost http/1.1 -".to_string(),
-        );
+        assert_eq!(fetch(&mut b12, port, "localhost", 10).await.unwrap(), "localhost http/1.1 -".to_string());
         // No protocol in common: refused.
         let mut bx = TlsConnector::builder();
         bx.request_alpns(&["spdy/3"]);
-        assert(fetch(&mut bx, port, "localhost", 10).await.is_err());
+        assert!(fetch(&mut bx, port, "localhost", 10).await.is_err());
         // A TLS 1.2-only server and a TLS 1.3-only client.
         let mut a12 = TlsAcceptor::builder(identity(RSA_PEM, RSA_KEY));
         a12.max_protocol_version(Some(Protocol::Tlsv12));
         let p12 = server(a12.build().unwrap()).await;
-        assert_eq(
-            fetch(&mut TlsConnector::builder(), p12, "localhost", 10)
+        assert_eq!(fetch(&mut TlsConnector::builder(), p12, "localhost", 10)
                 .await
-                .unwrap(),
-            "localhost - -".to_string(),
-        );
+                .unwrap(), "localhost - -".to_string());
         let mut c13 = TlsConnector::builder();
         c13.min_protocol_version(Some(Protocol::Tlsv13));
-        assert(fetch(&mut c13, p12, "localhost", 10).await.is_err());
+        assert!(fetch(&mut c13, p12, "localhost", 10).await.is_err());
         // A key that is not the certificate's.
-        assert(Identity::from_pkcs8(EC256_PEM.as_bytes(), EC384_KEY.as_bytes()).is_err());
+        assert!(Identity::from_pkcs8(EC256_PEM.as_bytes(), EC384_KEY.as_bytes()).is_err());
     });
 }
 
@@ -253,58 +233,43 @@ fn client_certificates() {
                 if *v12 {
                     b.max_protocol_version(Some(Protocol::Tlsv12));
                 }
-                assert_eq(
-                    fetch(&mut b, verify, "localhost", 1000).await.unwrap(),
-                    `localhost - ${cn}`.to_string(),
-                );
+                assert_eq!(fetch(&mut b, verify, "localhost", 1000).await.unwrap(), format!("localhost - {}", cn));
             }
             // None: refused.
             let mut none = TlsConnector::builder();
             if *v12 {
                 none.max_protocol_version(Some(Protocol::Tlsv12));
             }
-            assert(fetch(&mut none, verify, "localhost", 10).await.is_err());
+            assert!(fetch(&mut none, verify, "localhost", 10).await.is_err());
             // One the client CAs did not issue (a server certificate).
             let mut other = TlsConnector::builder();
             other.identity(identity(EC384_PEM, EC384_KEY));
             if *v12 {
                 other.max_protocol_version(Some(Protocol::Tlsv12));
             }
-            assert(fetch(&mut other, verify, "localhost", 10).await.is_err());
+            assert!(fetch(&mut other, verify, "localhost", 10).await.is_err());
         }
         // Asked but optional: none is fine, one sent is checked (and named).
         let request = server(acceptor(ClientAuth::RequestClientCert)).await;
-        assert_eq(
-            fetch(&mut TlsConnector::builder(), request, "localhost", 10)
+        assert_eq!(fetch(&mut TlsConnector::builder(), request, "localhost", 10)
                 .await
-                .unwrap(),
-            "localhost - -".to_string(),
-        );
+                .unwrap(), "localhost - -".to_string());
         let if_given = server(acceptor(ClientAuth::VerifyClientCertIfGiven)).await;
-        assert_eq(
-            fetch(&mut TlsConnector::builder(), if_given, "localhost", 10)
+        assert_eq!(fetch(&mut TlsConnector::builder(), if_given, "localhost", 10)
                 .await
-                .unwrap(),
-            "localhost - -".to_string(),
-        );
+                .unwrap(), "localhost - -".to_string());
         let mut with = TlsConnector::builder();
         with.identity(rsa.clone());
-        assert_eq(
-            fetch(&mut with, if_given, "localhost", 10).await.unwrap(),
-            "localhost - client_rsa".to_string(),
-        );
+        assert_eq!(fetch(&mut with, if_given, "localhost", 10).await.unwrap(), "localhost - client_rsa".to_string());
         let mut bad = TlsConnector::builder();
         bad.identity(identity(EC384_PEM, EC384_KEY));
-        assert(fetch(&mut bad, if_given, "localhost", 10).await.is_err());
+        assert!(fetch(&mut bad, if_given, "localhost", 10).await.is_err());
         // Required, any: an unverifiable one is taken.
         let any = server(acceptor(ClientAuth::RequireAnyClientCert)).await;
         let mut b2 = TlsConnector::builder();
         b2.identity(identity(EC384_PEM, EC384_KEY));
-        assert_eq(
-            fetch(&mut b2, any, "localhost", 10).await.unwrap(),
-            "localhost - localhost".to_string(),
-        );
-        assert(fetch(&mut TlsConnector::builder(), any, "localhost", 10).await.is_err());
+        assert_eq!(fetch(&mut b2, any, "localhost", 10).await.unwrap(), "localhost - localhost".to_string());
+        assert!(fetch(&mut TlsConnector::builder(), any, "localhost", 10).await.is_err());
     });
 }
 
@@ -324,26 +289,20 @@ fn ed25519() {
             if *v12 {
                 b.max_protocol_version(Some(Protocol::Tlsv12));
             }
-            assert_eq(
-                fetch(&mut b, port, "localhost", 1000).await.unwrap(),
-                "localhost - -".to_string(),
-            );
+            assert_eq!(fetch(&mut b, port, "localhost", 1000).await.unwrap(), "localhost - -".to_string());
             let mut c = TlsConnector::builder();
             c.add_root_certificate(ca.clone())
                 .identity(identity(ED_CLIENT_PEM, ED_CLIENT_KEY));
             if *v12 {
                 c.max_protocol_version(Some(Protocol::Tlsv12));
             }
-            assert_eq(
-                fetch(&mut c, port, "localhost", 10).await.unwrap(),
-                "localhost - client_ed25519".to_string(),
-            );
+            assert_eq!(fetch(&mut c, port, "localhost", 10).await.unwrap(), "localhost - client_ed25519".to_string());
             // Not trusting the Ed25519 root: refused.
             let mut d = TlsConnector::builder();
             if *v12 {
                 d.max_protocol_version(Some(Protocol::Tlsv12));
             }
-            assert(fetch(&mut d, port, "localhost", 10).await.is_err());
+            assert!(fetch(&mut d, port, "localhost", 10).await.is_err());
         }
     });
 }
@@ -386,27 +345,27 @@ fn resumption() {
                 b.max_protocol_version(Some(Protocol::Tlsv12));
             }
             let (r1, h1, n1) = fetch_resumed(&mut b, port).await;
-            assert(!r1);
-            assert_eq(h1, "localhost - client_ec".to_string());
+            assert!(!r1);
+            assert_eq!(h1, "localhost - client_ec".to_string());
             let (r2, h2, n2) = fetch_resumed(&mut b, port).await;
-            assert(r2);
-            assert_eq(h2, "localhost - client_ec".to_string());
-            assert_eq(n2, n1);
+            assert!(r2);
+            assert_eq!(h2, "localhost - client_ec".to_string());
+            assert_eq!(n2, n1);
             let (r3, _, _) = fetch_resumed(&mut b, port).await;
-            assert(r3);
+            assert!(r3);
             // The other acceptor cannot open the ticket: a full handshake (and
             // its ticket replaces the cached one, which this one cannot open).
             let (r4, _, _) = fetch_resumed(&mut b, other).await;
-            assert(!r4);
+            assert!(!r4);
             let (r5, _, _) = fetch_resumed(&mut b, port).await;
-            assert(!r5);
+            assert!(!r5);
             let mut plain = TlsConnector::builder();
             if *v12 {
                 plain.max_protocol_version(Some(Protocol::Tlsv12));
             }
             let (r6, _, _) = fetch_resumed(&mut plain, port).await;
             let (r7, _, _) = fetch_resumed(&mut plain, port).await;
-            assert(!r6 && !r7);
+            assert!(!r6 && !r7);
         }
     });
 }
@@ -484,7 +443,7 @@ fn read_timeout_inside_record_resumes_cleanly() {
         }
         let mut buf = [0u8; 64];
         let r = time::timeout(Duration::from_millis(80), tls.read(&mut buf)).await;
-        assert(r.is_err());
+        assert!(r.is_err());
         // The stream is still intact: reading again finishes the record cleanly.
         let mut out: Vec<u8> = Vec::new();
         time::timeout(Duration::from_secs(5), tls.read_to_end(&mut out))
@@ -492,11 +451,8 @@ fn read_timeout_inside_record_resumes_cleanly() {
             .unwrap()
             .unwrap();
         let text_end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
-        assert_eq(
-            String::from_utf8_lossy(&out[..text_end]).into_owned(),
-            "localhost - -".to_string(),
-        );
-        assert_eq(out.len() - text_end - 1, 100);
+        assert_eq!(String::from_utf8_lossy(&out[..text_end]).into_owned(), "localhost - -".to_string());
+        assert_eq!(out.len() - text_end - 1, 100);
     });
 }
 

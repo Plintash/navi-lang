@@ -121,7 +121,7 @@ impl JoinError {
     pub fn into_panic(self) -> Box<dyn Any + Send> {
         match self.try_into_panic() {
             Ok(p) => p,
-            Err(_) => crate::panic::panic("`JoinError` reason is not a panic."),
+            Err(_) => crate::panic::panic!("`JoinError` reason is not a panic."),
         }
     }
 
@@ -156,10 +156,12 @@ fn payload_text(p: &Box<dyn Any + Send>) -> Option<&str> {
 impl fmt::Display for JoinError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match &self.panic {
-            None => f.write_fmt(`task ${self.id} was cancelled`),
+            None => f.write_fmt(crate::format_args!("task {} was cancelled", self.id)),
             Some(p) => match payload_text(p) {
-                Some(m) => f.write_fmt(`task ${self.id} panicked with message ${m:?}`),
-                None => f.write_fmt(`task ${self.id} panicked`),
+                Some(m) => f.write_fmt(
+                    crate::format_args!("task {} panicked with message {:?}", self.id, m),
+                ),
+                None => f.write_fmt(crate::format_args!("task {} panicked", self.id)),
             },
         }
     }
@@ -168,10 +170,12 @@ impl fmt::Display for JoinError {
 impl fmt::Debug for JoinError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match &self.panic {
-            None => f.write_fmt(`JoinError::Cancelled(Id(${self.id}))`),
+            None => f.write_fmt(crate::format_args!("JoinError::Cancelled(Id({}))", self.id)),
             Some(p) => match payload_text(p) {
-                Some(m) => f.write_fmt(`JoinError::Panic(Id(${self.id}), ${m:?}, ...)`),
-                None => f.write_fmt(`JoinError::Panic(Id(${self.id}), ...)`),
+                Some(m) => f.write_fmt(
+                    crate::format_args!("JoinError::Panic(Id({}), {:?}, ...)", self.id, m),
+                ),
+                None => f.write_fmt(crate::format_args!("JoinError::Panic(Id({}), ...)", self.id)),
             },
         }
     }
@@ -308,14 +312,14 @@ impl<T> Future for JoinHandle<T> {
         }
         match this.join.result.lock().unwrap().take() {
             Some(r) => Poll::Ready(r),
-            None => crate::panic::panic("`JoinHandle` polled after completion"),
+            None => crate::panic::panic!("`JoinHandle` polled after completion"),
         }
     }
 }
 
 impl<T> fmt::Debug for JoinHandle<T> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_fmt(`JoinHandle { id: ${self.id} }`)
+        f.write_fmt(crate::format_args!("JoinHandle {{ id: {} }}", self.id))
     }
 }
 
@@ -350,7 +354,7 @@ impl AbortHandle {
 
 impl fmt::Debug for AbortHandle {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_fmt(`AbortHandle { id: ${self.id} }`)
+        f.write_fmt(crate::format_args!("AbortHandle {{ id: {} }}", self.id))
     }
 }
 
@@ -504,7 +508,7 @@ pub(crate) fn runtime() -> &'static Runtime {
                 .name(String::from("async-worker"))
                 .spawn(move || worker(rt, k));
             if let Err(e) = r {
-                crate::panic::panic(`failed to start an async worker thread: ${e}`);
+                crate::panic::panic!("failed to start an async worker thread: {}", e);
             }
             i += 1;
         }
@@ -593,7 +597,7 @@ impl Runtime {
         }
         let poller = match Poller::new() {
             Ok(p) => p,
-            Err(e) => crate::panic::panic(`failed to make the async runtime's poller: ${e}`),
+            Err(e) => crate::panic::panic!("failed to make the async runtime's poller: {}", e),
         };
         Runtime {
             inject: Mutex::new(VecDeque::new()),
@@ -758,7 +762,7 @@ impl Runtime {
             drop(g);
             let timeout = self.timer_timeout();
             if let Err(e) = self.poller.wait(events, timeout) {
-                crate::panic::panic(`the async runtime's poller failed: ${e}`);
+                crate::panic::panic!("the async runtime's poller failed: {}", e);
             }
             self.poll_until.store(u64::MAX, Ordering::Release);
             if events.len() > 0 {
@@ -989,7 +993,7 @@ impl Blocking {
                 .name(String::from("async-blocking"))
                 .spawn(move || self.thread());
             if let Err(e) = r {
-                crate::panic::panic(`failed to start a blocking pool thread: ${e}`);
+                crate::panic::panic!("failed to start a blocking pool thread: {}", e);
             }
         }
     }

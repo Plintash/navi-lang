@@ -26,14 +26,14 @@ use crate::{
 /// use std::chrono::{DateTime, FixedOffset, TimeDelta, TimeZone, Timelike, Utc};
 ///
 /// let t: DateTime<Utc> = Utc.with_ymd_and_hms(2001, 9, 9, 1, 46, 40).unwrap();
-/// assert_eq(t.timestamp(), 1_000_000_000);
-/// assert_eq(t.to_string(), "2001-09-09 01:46:40 UTC");
+/// assert_eq!(t.timestamp(), 1_000_000_000);
+/// assert_eq!(t.to_string(), "2001-09-09 01:46:40 UTC");
 ///
 /// let east = FixedOffset::east_opt(2 * 3600).unwrap();
 /// let local = t.with_timezone(&east);
-/// assert_eq(local.hour(), 3);
-/// assert_eq(local, t);
-/// assert_eq((t + TimeDelta::minutes(30)).minute(), 16);
+/// assert_eq!(local.hour(), 3);
+/// assert_eq!(local, t);
+/// assert_eq!((t + TimeDelta::minutes(30)).minute(), 16);
 /// ```
 pub struct DateTime<Tz: TimeZone> {
     utc: NaiveDateTime,
@@ -109,11 +109,11 @@ impl<Tz: TimeZone> DateTime<Tz> {
     /// use std::chrono::{TimeZone, Utc};
     ///
     /// let t = Utc.timestamp_millis_opt(1_700_000_000_123).unwrap();
-    /// assert_eq(t.timestamp(), 1_700_000_000);
-    /// assert_eq(t.timestamp_millis(), 1_700_000_000_123);
-    /// assert_eq(t.timestamp_micros(), 1_700_000_000_123_000);
-    /// assert_eq(t.timestamp_subsec_millis(), 123);
-    /// assert_eq(t.timestamp_subsec_nanos(), 123_000_000);
+    /// assert_eq!(t.timestamp(), 1_700_000_000);
+    /// assert_eq!(t.timestamp_millis(), 1_700_000_000_123);
+    /// assert_eq!(t.timestamp_micros(), 1_700_000_000_123_000);
+    /// assert_eq!(t.timestamp_subsec_millis(), 123);
+    /// assert_eq!(t.timestamp_subsec_nanos(), 123_000_000);
     /// ```
     pub fn timestamp(&self) -> i64 {
         self.utc.unix_secs()
@@ -216,10 +216,7 @@ impl<Tz: TimeZone> DateTime<Tz> {
     /// use std::chrono::{Months, TimeZone, Utc};
     ///
     /// let t = Utc.with_ymd_and_hms(2024, 1, 31, 12, 0, 0).unwrap();
-    /// assert_eq(
-    ///     t.checked_add_months(Months::new(1)),
-    ///     Utc.with_ymd_and_hms(2024, 2, 29, 12, 0, 0).single(),
-    /// );
+    /// assert_eq!(t.checked_add_months(Months::new(1)), Utc.with_ymd_and_hms(2024, 2, 29, 12, 0, 0).single());
     /// ```
     pub fn checked_add_months(&self, m: Months) -> Option<DateTime<Tz>> {
         self.map_local(self.local().checked_add_months(m)?)
@@ -258,7 +255,7 @@ impl<Tz: TimeZone> DateTime<Tz> {
     ///
     /// let a = Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap();
     /// let b = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
-    /// assert_eq(a.signed_duration_since(&b), TimeDelta::hours(12));
+    /// assert_eq!(a.signed_duration_since(&b), TimeDelta::hours(12));
     /// ```
     pub fn signed_duration_since<Tz2: TimeZone>(&self, rhs: &DateTime<Tz2>) -> TimeDelta {
         self.utc.signed_duration_since(rhs.utc)
@@ -274,7 +271,7 @@ impl<Tz: TimeZone> DateTime<Tz> {
     ///
     /// let born = Utc.with_ymd_and_hms(1990, 6, 15, 0, 0, 0).unwrap();
     /// let now = Utc.with_ymd_and_hms(2024, 6, 14, 0, 0, 0).unwrap();
-    /// assert_eq(now.years_since(born), Some(33));
+    /// assert_eq!(now.years_since(born), Some(33));
     /// ```
     pub fn years_since(&self, base: DateTime<Tz>) -> Option<u32> {
         let a = self.local();
@@ -297,13 +294,13 @@ impl<Tz: TimeZone> DateTime<Tz> {
     /// use std::chrono::{TimeZone, Utc};
     ///
     /// let t = Utc.with_ymd_and_hms(2024, 5, 6, 7, 8, 9).unwrap();
-    /// assert_eq(t.to_rfc2822(), "Mon, 6 May 2024 07:08:09 +0000");
+    /// assert_eq!(t.to_rfc2822(), "Mon, 6 May 2024 07:08:09 +0000");
     /// ```
     pub fn to_rfc2822(&self) -> String {
         let l = self.local();
         let off = format::offset_string(self.offset.fix().local_minus_utc(), false, false);
         let month = &crate::chrono::naive::MONTH_NAMES[l.month() as usize - 1][0..3];
-        `${l.weekday()}, ${l.day()} ${month} ${l.year():04} ${l.hour():02}:${l.minute():02}:${l.second():02} ${off}`.to_string()
+        crate::format!("{}, {} {} {:04} {:02}:{:02}:{:02} {}", l.weekday(), l.day(), month, l.year(), l.hour(), l.minute(), l.second(), off)
     }
 
     /// Returns the date and time in the RFC 3339 (ISO 8601) format, such
@@ -317,7 +314,7 @@ impl<Tz: TimeZone> DateTime<Tz> {
     ///
     /// let tz = FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
     /// let t = tz.with_ymd_and_hms(2024, 5, 6, 7, 8, 9).unwrap();
-    /// assert_eq(t.to_rfc3339(), "2024-05-06T07:08:09+05:30");
+    /// assert_eq!(t.to_rfc3339(), "2024-05-06T07:08:09+05:30");
     /// ```
     pub fn to_rfc3339(&self) -> String {
         self.to_rfc3339_opts(SecondsFormat::AutoSi, false)
@@ -332,23 +329,17 @@ impl<Tz: TimeZone> DateTime<Tz> {
     /// use std::chrono::{SecondsFormat, TimeZone, Utc};
     ///
     /// let t = Utc.timestamp_millis_opt(1_700_000_000_123).unwrap();
-    /// assert_eq(
-    ///     t.to_rfc3339_opts(SecondsFormat::Millis, true),
-    ///     "2023-11-14T22:13:20.123Z",
-    /// );
-    /// assert_eq(
-    ///     t.to_rfc3339_opts(SecondsFormat::Secs, false),
-    ///     "2023-11-14T22:13:20+00:00",
-    /// );
+    /// assert_eq!(t.to_rfc3339_opts(SecondsFormat::Millis, true), "2023-11-14T22:13:20.123Z");
+    /// assert_eq!(t.to_rfc3339_opts(SecondsFormat::Secs, false), "2023-11-14T22:13:20+00:00");
     /// ```
     pub fn to_rfc3339_opts(&self, secform: SecondsFormat, use_z: bool) -> String {
         let l = self.local();
         let mut s = String::new();
         let y = l.year();
         if y >= 0 && y <= 9999 {
-            s.push_str(`${y:04}`.to_string().as_str());
+            s.push_str(crate::format!("{:04}", y).as_str());
         } else {
-            s.push_str(`${y}`.to_string().as_str());
+            s.push_str(crate::format!("{}", y).as_str());
         }
         let nano = l.nanosecond() % 1_000_000_000;
         let sec = if l.nanosecond() >= 1_000_000_000 {
@@ -357,15 +348,16 @@ impl<Tz: TimeZone> DateTime<Tz> {
             l.second()
         };
         s.push_str(
-            `-${l.month():02}-${l.day():02}T${l.hour():02}:${l.minute():02}:${sec:02}`
-                .to_string()
+            crate::format!("-{:02}-{:02}T{:02}:{:02}:{:02}", l.month(), l.day(), l.hour(), l.minute(), sec)
                 .as_str(),
         );
         match secform {
             SecondsFormat::Secs => {}
-            SecondsFormat::Millis => s.push_str(`.${nano / 1_000_000:03}`.to_string().as_str()),
-            SecondsFormat::Micros => s.push_str(`.${nano / 1000:06}`.to_string().as_str()),
-            SecondsFormat::Nanos => s.push_str(`.${nano:09}`.to_string().as_str()),
+            SecondsFormat::Millis => {
+                s.push_str(crate::format!(".{:03}", nano / 1_000_000).as_str())
+            }
+            SecondsFormat::Micros => s.push_str(crate::format!(".{:06}", nano / 1000).as_str()),
+            SecondsFormat::Nanos => s.push_str(crate::format!(".{:09}", nano).as_str()),
             SecondsFormat::AutoSi => s.push_str(format::frac_auto(nano).as_str()),
         }
         let off = self.offset.fix().local_minus_utc();
@@ -390,14 +382,8 @@ impl<Tz: TimeZone> DateTime<Tz> {
     /// use std::chrono::{TimeZone, Utc};
     ///
     /// let t = Utc.with_ymd_and_hms(2024, 5, 6, 7, 8, 9).unwrap();
-    /// assert_eq(
-    ///     t.format("%a %b %e %T %Y").to_string(),
-    ///     "Mon May  6 07:08:09 2024",
-    /// );
-    /// assert_eq(
-    ///     t.format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
-    ///     "2024-05-06T07:08:09+00:00",
-    /// );
+    /// assert_eq!(t.format("%a %b %e %T %Y").to_string(), "Mon May  6 07:08:09 2024");
+    /// assert_eq!(t.format("%Y-%m-%dT%H:%M:%S%:z").to_string(), "2024-05-06T07:08:09+00:00");
     /// ```
     pub fn format<'a>(&self, fmt: &'a str) -> DelayedFormat<'a> {
         let l = self.local();
@@ -433,8 +419,8 @@ impl DateTime<Utc> {
     /// use std::chrono::DateTime;
     ///
     /// let t = DateTime::from_timestamp(1_000_000_000, 0).unwrap();
-    /// assert_eq(t.to_rfc3339(), "2001-09-09T01:46:40+00:00");
-    /// assert(DateTime::from_timestamp(i64::MAX, 0).is_none());
+    /// assert_eq!(t.to_rfc3339(), "2001-09-09T01:46:40+00:00");
+    /// assert!(DateTime::from_timestamp(i64::MAX, 0).is_none());
     /// ```
     pub fn from_timestamp(secs: i64, nsecs: u32) -> Option<DateTime<Utc>> {
         let utc = NaiveDateTime::from_unix(secs, nsecs)?;
@@ -486,9 +472,9 @@ impl DateTime<FixedOffset> {
     /// use std::chrono::{DateTime, Timelike};
     ///
     /// let t = DateTime::parse_from_rfc3339("1996-12-19T16:39:57-08:00").unwrap();
-    /// assert_eq(t.hour(), 16);
-    /// assert_eq(t.offset().local_minus_utc(), -8 * 3600);
-    /// assert(DateTime::parse_from_rfc3339("1996-12-19 16:39").is_err());
+    /// assert_eq!(t.hour(), 16);
+    /// assert_eq!(t.offset().local_minus_utc(), -8 * 3600);
+    /// assert!(DateTime::parse_from_rfc3339("1996-12-19 16:39").is_err());
     /// ```
     pub fn parse_from_rfc3339(s: &str) -> ParseResult<DateTime<FixedOffset>> {
         format::parse_rfc3339(s)
@@ -509,7 +495,7 @@ impl DateTime<FixedOffset> {
     /// use std::chrono::DateTime;
     ///
     /// let t = DateTime::parse_from_rfc2822("Tue, 1 Jul 2003 10:52:37 +0200").unwrap();
-    /// assert_eq(t.to_rfc3339(), "2003-07-01T10:52:37+02:00");
+    /// assert_eq!(t.to_rfc3339(), "2003-07-01T10:52:37+02:00");
     /// ```
     pub fn parse_from_rfc2822(s: &str) -> ParseResult<DateTime<FixedOffset>> {
         format::parse_rfc2822(s)
@@ -529,7 +515,7 @@ impl DateTime<FixedOffset> {
     /// use std::chrono::DateTime;
     ///
     /// let t = DateTime::parse_from_str("2024-05-06 07:08:09 +0900", "%Y-%m-%d %H:%M:%S %z").unwrap();
-    /// assert_eq(t.to_rfc3339(), "2024-05-06T07:08:09+09:00");
+    /// assert_eq!(t.to_rfc3339(), "2024-05-06T07:08:09+09:00");
     /// ```
     pub fn parse_from_str(s: &str, fmt: &str) -> ParseResult<DateTime<FixedOffset>> {
         let p = format::parse(s, fmt)?;

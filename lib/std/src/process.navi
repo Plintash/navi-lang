@@ -59,7 +59,7 @@ impl<T: Termination, E: crate::fmt::Debug> Termination for crate::result::Result
         match self {
             crate::result::Result::Ok(v) => v.report(),
             crate::result::Result::Err(e) => {
-                crate::io::eprintln(`Error: ${e:?}`);
+                crate::io::eprintln!("Error: {:?}", e);
                 ExitCode::FAILURE
             }
         }
@@ -129,7 +129,7 @@ impl crate::fmt::Display for ExitStatus {
     #[cfg(not(target_os = "windows"))]
     fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
         if let Some(c) = self.code() {
-            return f.write_fmt(`exit status: ${c}`);
+            return f.write_fmt(crate::format_args!("exit status: {}", c));
         }
         let s = self.raw & 0x7f;
         let core = if self.raw & 0x80 != 0 {
@@ -138,17 +138,17 @@ impl crate::fmt::Display for ExitStatus {
             ""
         };
         match signal_name(s) {
-            Some(n) => f.write_fmt(`signal: ${s} (${n})${core}`),
-            None => f.write_fmt(`signal: ${s}${core}`),
+            Some(n) => f.write_fmt(crate::format_args!("signal: {} ({}){}", s, n, core)),
+            None => f.write_fmt(crate::format_args!("signal: {}{}", s, core)),
         }
     }
 
     #[cfg(target_os = "windows")]
     fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
         if (self.raw as u32) & 0x8000_0000 != 0 {
-            f.write_fmt(`exit code: ${self.raw as u32:#x}`)
+            f.write_fmt(crate::format_args!("exit code: {:#x}", self.raw as u32))
         } else {
-            f.write_fmt(`exit code: ${self.raw}`)
+            f.write_fmt(crate::format_args!("exit code: {}", self.raw))
         }
     }
 }
@@ -635,7 +635,7 @@ impl Child {
             Ok(Err(e)) => Poll::Ready(Err(e)),
             Err(e) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Other,
-                crate::fmt::format(`${e}`),
+                crate::format!("{}", e),
             ))),
         }
     }

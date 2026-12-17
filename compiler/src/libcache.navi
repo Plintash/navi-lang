@@ -49,7 +49,7 @@ pub fn key(
         let mut all: Vec<String> = Vec::new();
         source_files(src.as_str(), &mut all);
         let main = util::path_join(src.as_str(), "main.navi");
-        let bins = `${util::path_join(src.as_str(), "bin")}/`.to_string();
+        let bins = format!("{}/", util::path_join(src.as_str(), "bin"));
         for p in all.into_iter() {
             if root_file == "src/lib.navi" && (p == main || p.starts_with(bins.as_str())) {
                 continue;
@@ -60,11 +60,11 @@ pub fn key(
         source_files(root, &mut paths);
     }
     paths.sort();
-    let mut text = `${MAGIC} ${id}\ncrate ${name}\ntarget ${target}\n`.to_string();
+    let mut text = format!("{} {}\ncrate {}\ntarget {}\n", MAGIC, id, name, target);
     // The compiler's switches that change the code it makes.
     text.push_str(crate::dflags::key().as_str());
     for d in deps.iter() {
-        text.push_str(`dep ${d}\n`.to_string().as_str());
+        text.push_str(format!("dep {}\n", d).as_str());
     }
     let mut uses_build = false;
     // Fast path: stat index cache (Cargo/Go-style). When every file's
@@ -101,7 +101,7 @@ pub fn key(
         };
         let rel = p[root.len()..].to_string();
         let digest = cache::hex(&sha256::sum(src.as_bytes()));
-        let line = `${digest} ${rel}\n`.to_string();
+        let line = format!("{} {}\n", digest, rel);
         let ub = !is_std && names_build(src.as_str());
         let mods =
             crate::resolve::load::module_paths(p.as_str(), src.as_str(), *p == root_path, false);
@@ -119,7 +119,7 @@ pub fn key(
                 Err(_) => ("missing".to_string(), false),
             };
             inc_entries.push((ip, h.clone(), exists));
-            inc_lines.push(`include ${h} ${inc} from ${rel}\n`.to_string());
+            inc_lines.push(format!("include {} {} from {}\n", h, inc, rel));
         }
         parts.m()[i] = Some(KeyPart {
             digest,
@@ -180,7 +180,7 @@ pub fn key(
             Err(_) => ("missing".to_string(), false),
         };
         stat_files.push((e.clone(), h.clone(), exists));
-        src_text.push_str(`module ${h} ${e}\n`.to_string().as_str());
+        src_text.push_str(format!("module {} {}\n", h, e).as_str());
     }
     if !cache::has_overlay() {
         stat_cache_save(
@@ -218,11 +218,11 @@ const KSTAT_MAGIC: &str = "kstat1\n";
 
 fn stat_cache_path(name: &str, root: &str, root_file: &str) -> Option<String> {
     let d = cache::dir()?;
-    let id = `${name}\n${root}\n${root_file}`.to_string();
+    let id = format!("{}\n{}\n{}", name, root, root_file);
     let h = cache::hex(&sha256::sum(id.as_bytes()));
     Some(util::path_join(
         d.as_str(),
-        `kstat-${h}.idx`.to_string().as_str(),
+        format!("kstat-{}.idx", h).as_str(),
     ))
 }
 
@@ -402,10 +402,7 @@ fn source_files(dir: &str, out: &mut Vec<String>) {
 
 fn path(key: &str) -> Option<String> {
     let d = cache::dir()?;
-    Some(util::path_join(
-        d.as_str(),
-        `${key}.lib`.to_string().as_str(),
-    ))
+    Some(util::path_join(d.as_str(), format!("{}.lib", key).as_str()))
 }
 
 /// Whether a crate is stored under key.
@@ -504,7 +501,7 @@ pub fn store(key: &str, o: &Object) {
 // Writes data to p whole, then renames it there: a reader sees the old
 // entry or the new.
 fn write_whole(p: &str, data: &Vec<u8>) -> bool {
-    let tmp = `${p}.${std::process::id()}`.to_string();
+    let tmp = format!("{}.{}", p, std::process::id());
     if std::fs::write(tmp.as_str(), data.as_slice()).is_err() {
         return false;
     }

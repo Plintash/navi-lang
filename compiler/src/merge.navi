@@ -273,7 +273,7 @@ fn cut(p: Mut<Object>, pi: usize, g: &mut Names) -> Mut<Part> {
     let mut gid: Vec<u32> = Vec::with_capacity(p.names.len());
     for n in p.names.iter() {
         if part_local(n.as_str()) {
-            gid.push(g.id(`${n}.p${pi}`.to_string()));
+            gid.push(g.id(format!("{}.p{}", n, pi)));
         } else {
             gid.push(g.id_of(n));
         }
@@ -381,7 +381,7 @@ fn is_used(g: &Names, used: &Vec<bool>, n: &String) -> bool {
 // wasm: calls name an import with its signature (name#sig,
 // crate::backend::wasm), whose library is name's.
 fn wasm_import_used(g: &Names, used: &Vec<bool>, n: &String) -> bool {
-    let prefix = `${n}#`.to_string();
+    let prefix = format!("{}#", n);
     for (name, i) in g.ids.iter() {
         if (*i as usize) < used.len() && used[*i as usize] && name.starts_with(prefix.as_str()) {
             return true;
@@ -520,7 +520,7 @@ impl MergeState {
             } else {
                 (-1, 0, 0)
             };
-            let id = self.alloc_name(`${raw_name}.p${pi}`.to_string(), def, -1);
+            let id = self.alloc_name(format!("{}.p{}", raw_name, pi), def, -1);
             let mut cp = cuts[pi];
             cp.gid[lid as usize] = id;
             return id;

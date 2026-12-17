@@ -19,9 +19,9 @@
 //!
 //! let mut d = Decoder::new(4096);
 //! let fields = d.decode_full(block.as_slice()).unwrap();
-//! assert_eq(fields.len(), 2);
-//! assert_eq(&fields[0], &HeaderField::new(":method", "GET"));
-//! assert_eq(fields[1].value.as_str(), "navi");
+//! assert_eq!(fields.len(), 2);
+//! assert_eq!(&fields[0], &HeaderField::new(":method", "GET"));
+//! assert_eq!(fields[1].value.as_str(), "navi");
 //! ```
 
 mod huffman;
@@ -40,9 +40,9 @@ use crate::fmt::{self, Debug, Display, Formatter};
 /// use std::http::hpack::HeaderField;
 ///
 /// let f = HeaderField::new(":path", "/index.html");
-/// assert(f.is_pseudo());
-/// assert_eq(f.size(), 5 + 11 + 32);
-/// assert(!f.sensitive);
+/// assert!(f.is_pseudo());
+/// assert_eq!(f.size(), 5 + 11 + 32);
+/// assert!(!f.sensitive);
 /// ```
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct HeaderField {
@@ -78,9 +78,11 @@ impl HeaderField {
 impl Debug for HeaderField {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         if self.sensitive {
-            f.write_fmt(`header field ${self.name:?} = ${self.value:?} (sensitive)`)
+            f.write_fmt(
+                crate::format_args!("header field {:?} = {:?} (sensitive)", self.name, self.value),
+            )
         } else {
-            f.write_fmt(`header field ${self.name:?} = ${self.value:?}`)
+            f.write_fmt(crate::format_args!("header field {:?} = {:?}", self.name, self.value))
         }
     }
 }
@@ -95,7 +97,7 @@ impl Debug for HeaderField {
 /// use std::http::hpack::Decoder;
 ///
 /// // An index of the static table that does not exist.
-/// assert(Decoder::new(4096).decode_full(&[0xFF, 0x7F]).is_err());
+/// assert!(Decoder::new(4096).decode_full(&[0xFF, 0x7F]).is_err());
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DecodingError {
@@ -104,7 +106,7 @@ pub struct DecodingError {
 
 impl Display for DecodingError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(`hpack: ${self.msg}`)
+        f.write_fmt(crate::format_args!("hpack: {}", self.msg))
     }
 }
 
@@ -307,8 +309,8 @@ fn put_string(out: &mut Vec<u8>, s: &str) {
 /// e.write_field(&mut first, &f);
 /// let mut again: Vec<u8> = Vec::new();
 /// e.write_field(&mut again, &f);
-/// assert(first.len() > 1);
-/// assert_eq(again.len(), 1);
+/// assert!(first.len() > 1);
+/// assert_eq!(again.len(), 1);
 /// ```
 #[derive(Clone)]
 pub struct Encoder {
@@ -497,7 +499,7 @@ impl Decoder {
     ///
     /// // Index 2 of the static table: ":method: GET".
     /// let fields = Decoder::new(4096).decode_full(&[0x82]).unwrap();
-    /// assert_eq(fields, Vec::from([HeaderField::new(":method", "GET")]));
+    /// assert_eq!(fields, Vec::from([HeaderField::new(":method", "GET")]));
     /// ```
     pub fn decode_full(&mut self, b: &[u8]) -> Result<Vec<HeaderField>, DecodingError> {
         let mut out: Vec<HeaderField> = Vec::new();

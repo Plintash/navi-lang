@@ -50,7 +50,7 @@ impl Shape for T {
     }
 
     fn name(&self) -> String {
-        `t${self.n}`.to_string()
+        format!("t{}", self.n)
     }
 }
 
@@ -63,7 +63,7 @@ fn total<X: Shape>(x: &X) -> i32 {
 }
 
 fn show<X: Shape>(x: &X) -> String {
-    `${x.name()}`.to_string()
+    format!("{}", x.name())
 }
 
 #[test]
@@ -77,21 +77,21 @@ fn impl_trait_from_functions() {
     for s in repeat("ab", 6) {
         b += s.len();
     }
-    assert_eq(a, 3);
-    assert_eq(sevens, Vec::from([7, 7, 7]));
-    assert_eq(b, 12);
+    assert_eq!(a, 3);
+    assert_eq!(sevens, Vec::from([7, 7, 7]));
+    assert_eq!(b, 12);
     let owned: Vec<String> = repeat(String::from("xyz"), 2).collect();
-    assert_eq(owned.len(), 2);
+    assert_eq!(owned.len(), 2);
     let ls: Vec<usize> = lengths(&owned).collect();
-    assert_eq(ls, Vec::from([3, 3]));
+    assert_eq!(ls, Vec::from([3, 3]));
 }
 
 #[test]
 fn impl_trait_from_trait_methods_in_generics() {
-    assert_eq(total(&S), 3);
-    assert_eq(total(&T { n: 5 }), 15);
-    assert_eq(show(&S).as_str(), "square");
-    assert_eq(show(&T { n: 7 }).as_str(), "t7");
+    assert_eq!(total(&S), 3);
+    assert_eq!(total(&T { n: 5 }), 15);
+    assert_eq!(show(&S).as_str(), "square");
+    assert_eq!(show(&T { n: 7 }).as_str(), "t7");
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn impl_trait_from_trait_methods_direct() {
     for p in (T { n: 5 }).parts() {
         c += p;
     }
-    assert_eq(c, 18);
+    assert_eq!(c, 18);
 }
 
 // impl Trait nested in a return type (an array, a tuple, a generic
@@ -134,14 +134,14 @@ fn shown_iter() -> std::vec::IntoIter<impl std::fmt::Display> {
 #[test]
 fn nested_impl_trait() {
     let a = two_shown();
-    assert_eq(`${a[0]}${a[1]}`.to_string(), "12");
+    assert_eq!(format!("{}{}", a[0], a[1]), "12");
     let (x, v) = shown_pair();
-    assert_eq(`${x}${v[0]}`.to_string(), "1a");
-    assert_eq(`${maybe_shown().unwrap()}`.to_string(), "5");
-    assert_eq(count_shown(Vec::from(["p", "q"])), 2);
+    assert_eq!(format!("{}{}", x, v[0]), "1a");
+    assert_eq!(format!("{}", maybe_shown().unwrap()), "5");
+    assert_eq!(count_shown(Vec::from(["p", "q"])), 2);
     let mut s = String::new();
     for x in shown_iter() {
-        s.push_str(`${x}`.to_string().as_str());
+        s.push_str(format!("{}", x).as_str());
     }
-    assert_eq(s.as_str(), "78");
+    assert_eq!(s.as_str(), "78");
 }

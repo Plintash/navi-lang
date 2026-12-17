@@ -319,7 +319,7 @@ struct Asm {
 impl Asm {
     fn key(&self, l: &str) -> String {
         if is_local(l) {
-            `${self.func}${l}`.to_string()
+            format!("{}{}", self.func, l)
         } else {
             l.to_string()
         }
@@ -330,11 +330,11 @@ impl Asm {
             return Ok(0);
         }
         if !is_local(l) && l != self.func {
-            return Err(`${l}: labels are local (.name) to the function`.to_string());
+            return Err(format!("{}: labels are local (.name) to the function", l));
         }
         match self.labels.get(&self.key(l)) {
             Some(o) => Ok(*o),
-            None => Err(`no label ${l}`.to_string()),
+            None => Err(format!("no label {}", l)),
         }
     }
 }
@@ -362,7 +362,7 @@ pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
             if a.labels.contains_key(&k) {
                 errs.push(Error {
                     line: s.line,
-                    msg: `label ${s.label} defined twice`.to_string(),
+                    msg: format!("label {} defined twice", s.label),
                 });
             }
             a.labels.insert(k, pc);
@@ -372,7 +372,7 @@ pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
             Ok(b) => pc += b.len() as i64,
             Err(m) => errs.push(Error {
                 line: s.line,
-                msg: `${s.op}: ${m}`.to_string(),
+                msg: format!("{}: {}", s.op, m),
             }),
         }
     }
@@ -400,7 +400,7 @@ pub fn assemble(stmts: &Vec<Stmt>) -> Result<Vec<Func>, Vec<Error>> {
             Err(m) => {
                 errs.push(Error {
                     line: s.line,
-                    msg: `${s.op}: ${m}`.to_string(),
+                    msg: format!("{}: {}", s.op, m),
                 });
                 code.push(Vec::new());
             }
@@ -442,7 +442,7 @@ fn stmt_bytes(a: &mut Asm, s: &Stmt, pc: i64) -> Result<Vec<u8>, String> {
     for x in s.args.iter() {
         match opnd(x.as_str()) {
             Some(o) => ops.push(o),
-            None => return Err(`bad operand ${x}`.to_string()),
+            None => return Err(format!("bad operand {}", x)),
         }
     }
     let mut e = inst(a, s.op.as_str(), &ops, pc)?;
@@ -451,7 +451,7 @@ fn stmt_bytes(a: &mut Asm, s: &Stmt, pc: i64) -> Result<Vec<u8>, String> {
 
 fn want(ops: &Vec<Opnd>, n: usize) -> Result<(), String> {
     if ops.len() != n {
-        return Err(`expected ${n} operands, found ${ops.len()}`.to_string());
+        return Err(format!("expected {} operands, found {}", n, ops.len()));
     }
     Ok(())
 }

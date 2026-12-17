@@ -12,7 +12,7 @@ fn main() {
         let v: Vec<i32> = (1..=10).collect();
         v.iter().sum::<i32>()
     });
-    println(`sum ${h.join().unwrap()}`);
+    println!("sum {}", h.join().unwrap());
     let counter = Arc::new(AtomicUsize::new(0));
     let mut hs = Vec::new();
     let mut i = 0;
@@ -30,15 +30,15 @@ fn main() {
     for h in hs {
         h.join().unwrap();
     }
-    println(`count ${counter.load(Ordering::SeqCst)} ${Arc::strong_count(&counter)}`);
+    println!("count {} {}", counter.load(Ordering::SeqCst), Arc::strong_count(&counter));
     let p = thread::Builder::new()
         .name(String::from("worker"))
         .spawn(|| {
-            panic("boom");
+            panic!("boom");
         })
         .unwrap();
     let r = p.join();
-    println(`panicked ${r.is_err()} ${r.unwrap_err().downcast_ref::<&str>():?}`);
+    println!("panicked {} {:?}", r.is_err(), r.unwrap_err().downcast_ref::<&str>());
     let mut data = std::vec::from_array([1, 2, 3]);
     let total = AtomicUsize::new(0);
     thread::scope(|s| {
@@ -50,14 +50,14 @@ fn main() {
         });
     });
     data.push(4);
-    println(`scoped ${total.load(Ordering::SeqCst)} ${data:?}`);
+    println!("scoped {} {:?}", total.load(Ordering::SeqCst), data);
     let main = thread::current();
-    println(`main ${main.name():?}`);
+    println!("main {:?}", main.name());
     let t = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
         main.unpark();
         thread::current().name().is_none()
     });
     thread::park();
-    println(`unparked ${t.join().unwrap()}`);
+    println!("unparked {}", t.join().unwrap());
 }

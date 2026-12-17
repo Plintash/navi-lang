@@ -13,11 +13,7 @@ impl Resolver {
     pub fn cfg_enabled(&mut self, file: Ref<File>, attrs: &Vec<Ref<Attr>>) -> bool {
         let (ok, bad, err) = eval_cfg(&self.cfg, attrs);
         if err.len() > 0 {
-            self.errorf(
-                Some(file),
-                bad,
-                `malformed cfg predicate: ${err}`.to_string(),
-            );
+            self.errorf(Some(file), bad, format!("malformed cfg predicate: {}", err));
         }
         ok
     }
@@ -63,7 +59,7 @@ fn eval_cfg(cfg: &Config, attrs: &Vec<Ref<Attr>>) -> (bool, i32, String) {
         };
         let ok = p.pred(cfg);
         if p.err.len() == 0 && p.i != p.toks.len() {
-            p.err = `unexpected ${tok_text(&p.toks[p.i])}`.to_string();
+            p.err = format!("unexpected {}", tok_text(&p.toks[p.i]));
         }
         if p.err.len() > 0 {
             return (false, a.hash, p.err);
@@ -110,7 +106,7 @@ impl<'a> CfgParser<'a> {
         };
         if combinator {
             if self.i >= self.toks.len() || self.toks[self.i].kind != L_PAREN {
-                return self.fail(`expected '(' after ${name}`.to_string());
+                return self.fail(format!("expected '(' after {}", name));
             }
             self.i += 1;
             let mut vals: Vec<bool> = Vec::new();
@@ -142,7 +138,7 @@ impl<'a> CfgParser<'a> {
         if self.i < self.toks.len() && self.toks[self.i].kind == EQ {
             self.i += 1;
             if self.i >= self.toks.len() || self.toks[self.i].kind != STRING {
-                return self.fail(`expected a string after ${name} =`.to_string());
+                return self.fail(format!("expected a string after {} =", name));
             }
             let val = self.toks[self.i].text.trim_matches('"');
             self.i += 1;
@@ -151,14 +147,14 @@ impl<'a> CfgParser<'a> {
                 "target_arch" => cfg.target_arch == val,
                 // No features are defined.
                 "feature" => false,
-                _ => self.fail(`unknown cfg option ${util::quote(name)}`.to_string()),
+                _ => self.fail(format!("unknown cfg option {}", util::quote(name))),
             };
         }
         match name {
             "test" => cfg.test,
             // One build mode (as Go): no debug-only code.
             "debug_assertions" => self.fail("unknown cfg option \"debug_assertions\" (navi has one build mode: overflow and assertions are always checked)".to_string()),
-            _ => self.fail(`unknown cfg option ${util::quote(name)}`.to_string()),
+            _ => self.fail(format!("unknown cfg option {}", util::quote(name))),
         }
     }
 }

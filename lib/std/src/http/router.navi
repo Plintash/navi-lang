@@ -126,9 +126,7 @@ impl Router {
                 && same_segs(&x.segs, &r.segs)
                 && x.exact == r.exact
             {
-                crate::panic::panic(
-                    `http::Router: pattern ${pattern:?} conflicts with ${x.pattern:?}`,
-                );
+                crate::panic::panic!("http::Router: pattern {:?} conflicts with {:?}", pattern, x.pattern);
             }
         }
         self.routes.push(r);
@@ -217,9 +215,9 @@ impl Router {
             None => true,
         };
         if subtree && !path.ends_with("/") && self.would_match_dir(path.as_str(), host.as_str()) {
-            let mut to = `${path}/`.to_string();
+            let mut to = crate::format!("{}/", path);
             if let Some(q) = req.query() {
-                to = `${to}?${q}`.to_string();
+                to = crate::format!("{}?{}", to, q);
             }
             return Response::redirect(to.as_str(), StatusCode::MOVED_PERMANENTLY);
         }
@@ -246,7 +244,7 @@ impl Router {
 
     // Whether path + "/" matches a pattern ending in a slash.
     fn would_match_dir(&self, path: &str, host: &str) -> bool {
-        let p = `${path}/`.to_string();
+        let p = crate::format!("{}/", path);
         let segs = split_path(p.as_str());
         for r in self.routes.iter() {
             if let Some(h) = &r.host {
@@ -288,7 +286,7 @@ fn same_segs(a: &[Seg], b: &[Seg]) -> bool {
 
 fn parse_pattern(pattern: &str, handler: BoxHandler) -> Route {
     let fail = |why: &str| -> ! {
-        crate::panic::panic(`http::Router: invalid pattern ${pattern:?}: ${why}`)
+        crate::panic::panic!("http::Router: invalid pattern {:?}: {}", pattern, why)
     };
     let mut rest = pattern.trim();
     let mut method: Option<String> = None;

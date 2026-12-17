@@ -63,7 +63,7 @@ fn server_and_client_over_localhost() {
     block_on(async {
         let server = Server::bind("127.0.0.1:0").await.unwrap();
         let port = server.local_addr().port();
-        let base = `http://127.0.0.1:${port}`.to_string();
+        let base = format!("http://127.0.0.1:{}", port);
         let ports: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
         let mut r = Router::new();
         // Mix both `async |req| { ... }` and `|req| async move { ... }` styles.
@@ -71,16 +71,16 @@ fn server_and_client_over_localhost() {
             Response::from_string("hello navi")
         });
         r.route("GET /users/{id}", async |req: Request| {
-            Response::from_string(`user ${req.path_value("id").unwrap()} ${req.method()}`.to_string())
+            Response::from_string(format!("user {} {}", req.path_value("id").unwrap(), req.method()))
         });
         r.route("/files/{path...}", async |req: Request| {
-            Response::from_string(`files ${req.path_value("path").unwrap()}`.to_string())
+            Response::from_string(format!("files {}", req.path_value("path").unwrap()))
         });
         r.route("POST /only-post", async |_req: Request| {
             Response::from_string("posted")
         });
         r.route("/dir/", async |req: Request| {
-            Response::from_string(`dir index after redirect: ${req.url()}`.to_string())
+            Response::from_string(format!("dir index after redirect: {}", req.url()))
         });
         r.route("POST /echo", |mut req: Request| async move {
             let b = req.bytes().await.unwrap();
@@ -89,19 +89,19 @@ fn server_and_client_over_localhost() {
         r.route("POST /form", |mut req: Request| async move {
             let mut s = String::new();
             for (k, v) in req.form().await.unwrap() {
-                s.push_str(`${k}=${v} `.to_string().as_str());
+                s.push_str(format!("{}={} ", k, v).as_str());
             }
             Response::from_string(s.trim_end().to_string())
         });
         r.route("POST /norm", |mut req: Request| async move {
             let p: Point = req.json().await.unwrap();
             let n = ((p.x * p.x + p.y * p.y) as f64).sqrt();
-            Response::from_string(`json ${p:?} -> ${n}`.to_string())
+            Response::from_string(format!("json {:?} -> {}", p, n))
         });
         r.route("/q", async |req: Request| {
             let mut s = String::new();
             for (k, v) in req.query_pairs() {
-                s.push_str(`${k}=${v}`.to_string().as_str());
+                s.push_str(format!("{}={}", k, v).as_str());
             }
             Response::from_string(s)
         });
@@ -117,7 +117,7 @@ fn server_and_client_over_localhost() {
             let ports = ports_conns.clone();
             async move {
                 let n = ports.lock().unwrap().len();
-                Response::from_string(`connections ${n}`.to_string())
+                Response::from_string(format!("connections {}", n))
             }
         });
 
@@ -146,88 +146,78 @@ fn server_and_client_over_localhost() {
         });
 
         let c = Client::new();
-        let resp = c.get(`${base}/hello`.to_string()).send().await.unwrap();
+        let resp = c.get(format!("{}/hello", base)).send().await.unwrap();
         let ct = resp.headers().get("content-type").unwrap_or("").to_string();
-        assert_eq(`${resp.status()}`.to_string(), "200 OK");
-        assert_eq(resp.text().await.unwrap().as_str(), "hello navi");
-        assert_eq(ct.as_str(), "text/plain; charset=utf-8");
+        assert_eq!(format!("{}", resp.status()), "200 OK");
+        assert_eq!(resp.text().await.unwrap().as_str(), "hello navi");
+        assert_eq!(ct.as_str(), "text/plain; charset=utf-8");
 
-        assert_eq(
-            c.get(`${base}/users/42`.to_string())
+        assert_eq!(c.get(format!("{}/users/42", base))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
                 .unwrap()
-                .as_str(),
-            "user 42 GET",
-        );
-        assert_eq(
-            c.get(`${base}/files/a/b/c.txt`.to_string())
+                .as_str(), "user 42 GET");
+        assert_eq!(c.get(format!("{}/files/a/b/c.txt", base))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
                 .unwrap()
-                .as_str(),
-            "files a/b/c.txt",
-        );
+                .as_str(), "files a/b/c.txt");
 
-        let nf = c.get(`${base}/nope`.to_string()).send().await.unwrap();
-        assert_eq(nf.status().as_u16(), 404);
-        assert_eq(nf.text().await.unwrap().trim(), "404 page not found");
+        let nf = c.get(format!("{}/nope", base)).send().await.unwrap();
+        assert_eq!(nf.status().as_u16(), 404);
+        assert_eq!(nf.text().await.unwrap().trim(), "404 page not found");
 
-        let na = c.get(`${base}/only-post`.to_string()).send().await.unwrap();
-        assert_eq(na.status().as_u16(), 405);
-        assert_eq(na.headers().get("allow").unwrap_or(""), "POST");
+        let na = c.get(format!("{}/only-post", base)).send().await.unwrap();
+        assert_eq!(na.status().as_u16(), 405);
+        assert_eq!(na.headers().get("allow").unwrap_or(""), "POST");
         let _ = na.text().await.unwrap();
 
         let nr = Client::builder().max_redirects(0).build().unwrap();
-        let rd = nr.get(`${base}/dir`.to_string()).send().await.unwrap();
-        assert_eq(rd.status().as_u16(), 301);
-        assert_eq(rd.headers().get("location").unwrap_or(""), "/dir/");
+        let rd = nr.get(format!("{}/dir", base)).send().await.unwrap();
+        assert_eq!(rd.status().as_u16(), 301);
+        assert_eq!(rd.headers().get("location").unwrap_or(""), "/dir/");
         let _ = rd.text().await.unwrap();
 
-        assert_eq(
-            c.get(`${base}/dir`.to_string())
+        assert_eq!(c.get(format!("{}/dir", base))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
                 .unwrap()
-                .replace(`127.0.0.1:${port}`.to_string().as_str(), "HOST"),
-            "dir index after redirect: http://HOST/dir/",
-        );
+                .replace(format!("127.0.0.1:{}", port).as_str(), "HOST"), "dir index after redirect: http://HOST/dir/");
 
         let e = c
-            .post(`${base}/echo`.to_string())
+            .post(format!("{}/echo", base))
             .body("hello world")
             .send()
             .await
             .unwrap();
         let et = e.text().await.unwrap();
-        assert_eq(et.len(), 11);
-        assert_eq(et.as_str(), "hello world");
+        assert_eq!(et.len(), 11);
+        assert_eq!(et.as_str(), "hello world");
 
         let mut big: Vec<u8> = Vec::new();
         for i in 0..30000 {
             big.push((i % 251) as u8);
         }
         let ce = c
-            .post(`${base}/echo`.to_string())
+            .post(format!("{}/echo", base))
             .body(Body::from_reader(MemReader::new(big.clone())))
             .send()
             .await
             .unwrap();
         let got = ce.bytes().await.unwrap();
-        assert_eq(got.len(), 30000);
-        assert(got == big);
+        assert_eq!(got.len(), 30000);
+        assert!(got == big);
 
-        assert_eq(
-            c.post(`${base}/form`.to_string())
+        assert_eq!(c.post(format!("{}/form", base))
                 .form(&[("a", "1"), ("b", "x y")])
                 .send()
                 .await
@@ -235,11 +225,8 @@ fn server_and_client_over_localhost() {
                 .text()
                 .await
                 .unwrap()
-                .as_str(),
-            "a=1 b=x y",
-        );
-        assert_eq(
-            c.post(`${base}/norm`.to_string())
+                .as_str(), "a=1 b=x y");
+        assert_eq!(c.post(format!("{}/norm", base))
                 .json(&Point { x: 3, y: -4 })
                 .send()
                 .await
@@ -247,18 +234,15 @@ fn server_and_client_over_localhost() {
                 .text()
                 .await
                 .unwrap()
-                .as_str(),
-            "json Point { x: 3, y: -4 } -> 5",
-        );
+                .as_str(), "json Point { x: 3, y: -4 } -> 5");
 
-        let hd = c.head(`${base}/hello`.to_string()).send().await.unwrap();
-        assert_eq(hd.status().as_u16(), 200);
-        assert_eq(hd.content_length(), Some(10));
+        let hd = c.head(format!("{}/hello", base)).send().await.unwrap();
+        assert_eq!(hd.status().as_u16(), 200);
+        assert_eq!(hd.content_length(), Some(10));
         let hb = hd.bytes().await.unwrap();
-        assert_eq(hb.len(), 0);
+        assert_eq!(hb.len(), 0);
 
-        assert_eq(
-            c.get(`${base}/q`.to_string())
+        assert_eq!(c.get(format!("{}/q", base))
                 .query(&[("q", "a b&c")])
                 .send()
                 .await
@@ -266,57 +250,47 @@ fn server_and_client_over_localhost() {
                 .text()
                 .await
                 .unwrap()
-                .as_str(),
-            "q=a b&c",
-        );
+                .as_str(), "q=a b&c");
 
-        let f = c.get(`${base}/fail`.to_string()).send().await.unwrap();
-        assert_eq(f.status().as_u16(), 500);
-        assert(f.error_for_status_ref().is_err());
+        let f = c.get(format!("{}/fail", base)).send().await.unwrap();
+        assert_eq!(f.status().as_u16(), 500);
+        assert!(f.error_for_status_ref().is_err());
         let _ = f.text().await.unwrap();
 
-        assert_eq(
-            c.get(`${base}/stream`.to_string())
+        assert_eq!(c.get(format!("{}/stream", base))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
                 .unwrap()
-                .as_str(),
-            "1|2|3|",
-        );
+                .as_str(), "1|2|3|");
 
         // Every request of c on one kept-alive connection (each body read to
         // the end gives it back), and one of nr.
-        assert_eq(
-            c.get(`${base}/conns`.to_string())
+        assert_eq!(c.get(format!("{}/conns", base))
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
                 .unwrap()
-                .as_str(),
-            "connections 2",
-        );
+                .as_str(), "connections 2");
 
         // Consuming error_for_status() on a 500 response.
-        let f2 = c.get(`${base}/fail`.to_string()).send().await.unwrap();
-        assert(f2.error_for_status().is_err());
+        let f2 = c.get(format!("{}/fail", base)).send().await.unwrap();
+        assert!(f2.error_for_status().is_err());
 
         // https to a plain HTTP server: the handshake fails.
         let e = http::get(base.replace("http://", "https://").as_str())
             .await
             .unwrap_err();
-        assert(
-            e.to_string()
-                .contains("tls: first record does not look like a TLS handshake"),
-        );
+        assert!(e.to_string()
+                .contains("tls: first record does not look like a TLS handshake"));
 
         server.close();
         h.await.unwrap();
-        assert(closed.load(Ordering::SeqCst));
+        assert!(closed.load(Ordering::SeqCst));
     });
 }
 
@@ -329,34 +303,34 @@ fn handler_styles_and_router_unit() {
         let mut router = Router::new();
         router
             .route("GET /users/{id}", async |req: Request| {
-                Response::from_string(`id=${req.path_value("id").unwrap()}`.to_string())
+                Response::from_string(format!("id={}", req.path_value("id").unwrap()))
             })
             .route("GET /users/new", |_req: Request| async move {
                 Response::from_string("new-user")
             })
             .not_found(async |req: Request| {
-                Response::error(StatusCode::NOT_FOUND, `missing ${req.path()}`.to_string().as_str())
+                Response::error(StatusCode::NOT_FOUND, format!("missing {}", req.path()).as_str())
             });
 
         let req1 = Request::new(
             Method::GET,
             Url::parse("http://example.com/users/new").unwrap(),
         );
-        assert_eq(router.handle(req1).await.text().await.unwrap(), "new-user");
+        assert_eq!(router.handle(req1).await.text().await.unwrap(), "new-user");
 
         let req2 = Request::new(
             Method::GET,
             Url::parse("http://example.com/users/99").unwrap(),
         );
-        assert_eq(router.handle(req2).await.text().await.unwrap(), "id=99");
+        assert_eq!(router.handle(req2).await.text().await.unwrap(), "id=99");
 
         let req3 = Request::new(
             Method::GET,
             Url::parse("http://example.com/missing").unwrap(),
         );
         let resp3 = router.handle(req3).await;
-        assert_eq(resp3.status(), StatusCode::NOT_FOUND);
-        assert_eq(resp3.text().await.unwrap(), "missing /missing\n");
+        assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp3.text().await.unwrap(), "missing /missing\n");
 
         // 2. Server with `async |req| { ... }` closure + http::get / http::post.
         let srv1 = Server::bind("127.0.0.1:0").await.unwrap();
@@ -366,29 +340,23 @@ fn handler_styles_and_router_unit() {
             s1.serve(async |req: Request| {
                 let mut req = req;
                 let body = req.text().await.unwrap();
-                Response::from_string(`async-closure:${req.method()}:${req.path()}:${body}`.to_string())
+                Response::from_string(format!("async-closure:{}:{}:{}", req.method(), req.path(), body))
             })
             .await
             .unwrap();
         });
-        assert_eq(
-            http::get(`http://${addr1}/ping`.to_string())
+        assert_eq!(http::get(format!("http://{}/ping", addr1))
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "async-closure:GET:/ping:",
-        );
-        assert_eq(
-            http::post(`http://${addr1}/send`.to_string(), "hi")
+                .unwrap(), "async-closure:GET:/ping:");
+        assert_eq!(http::post(format!("http://{}/send", addr1), "hi")
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "async-closure:POST:/send:hi",
-        );
+                .unwrap(), "async-closure:POST:/send:hi");
         srv1.close();
         h1.await.unwrap();
 
@@ -399,34 +367,28 @@ fn handler_styles_and_router_unit() {
         let h2 = task::spawn(async move {
             s2.serve(|req: Request| async move {
                 // Intentionally ignore req's body to exercise keep-alive draining.
-                Response::from_string(`block:${req.path()}`.to_string())
+                Response::from_string(format!("block:{}", req.path()))
             })
             .await
             .unwrap();
         });
         let c = Client::new();
-        assert_eq(
-            c.post(`http://${addr2}/one`.to_string())
+        assert_eq!(c.post(format!("http://{}/one", addr2))
                 .body("unread payload 1")
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "block:/one",
-        );
-        assert_eq(
-            c.post(`http://${addr2}/two`.to_string())
+                .unwrap(), "block:/one");
+        assert_eq!(c.post(format!("http://{}/two", addr2))
                 .body("unread payload 2")
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "block:/two",
-        );
+                .unwrap(), "block:/two");
         srv2.close();
         h2.await.unwrap();
     });
@@ -447,7 +409,7 @@ fn https() {
         let h = task::spawn(async move {
             let _ = s2
                 .serve(async |req: Request| {
-                    Response::from_string(`${req.url().scheme()} ${req.url().path()}`.to_string())
+                    Response::from_string(format!("{} {}", req.url().scheme(), req.url().path()))
                 })
                 .await;
         });
@@ -456,30 +418,24 @@ fn https() {
             .tls_built_in_root_certs(false)
             .build()
             .unwrap();
-        let url = `https://localhost:${port}/hello`.to_string();
-        assert_eq(
-            c.get(url.as_str())
+        let url = format!("https://localhost:{}/hello", port);
+        assert_eq!(c.get(url.as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "https /hello".to_string(),
-        );
+                .unwrap(), "https /hello".to_string());
         // Again: the pooled connection.
-        assert_eq(
-            c.get(url.as_str())
+        assert_eq!(c.get(url.as_str())
                 .send()
                 .await
                 .unwrap()
                 .text()
                 .await
-                .unwrap(),
-            "https /hello".to_string(),
-        );
+                .unwrap(), "https /hello".to_string());
         // Without the root: refused.
-        assert(http::get(url.as_str()).await.is_err());
+        assert!(http::get(url.as_str()).await.is_err());
         server.close();
         h.await.unwrap();
     });

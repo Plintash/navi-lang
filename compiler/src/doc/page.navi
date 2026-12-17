@@ -117,26 +117,26 @@ fn in_warned_crate(m: Ref<Model>, f: Ref<File>) -> bool {
 /// index under out; the number of pages.
 pub fn write_all(m: Ref<Model>, out: &str) -> Result<usize, String> {
     mkdirs(out)?;
-    mkdirs(`${out}/static`.to_string().as_str())?;
-    write(`${out}/static/style.css`.to_string().as_str(), CSS)?;
-    write(`${out}/static/main.js`.to_string().as_str(), JS)?;
+    mkdirs(format!("{}/static", out).as_str())?;
+    write(format!("{}/static/style.css", out).as_str(), CSS)?;
+    write(format!("{}/static/main.js", out).as_str(), JS)?;
     let mut n = 0;
     let mut dirs: HashMap<String, bool> = HashMap::new();
     for p in m.pages.iter() {
         if !dirs.contains_key(&p.dir) {
-            mkdirs(`${out}/${p.dir}`.to_string().as_str())?;
+            mkdirs(format!("{}/{}", out, p.dir).as_str())?;
             dirs.insert(p.dir.clone(), true);
         }
         let html = page_html(m, *p);
-        write(`${out}/${p.url()}`.to_string().as_str(), html.as_str())?;
+        write(format!("{}/{}", out, p.url()).as_str(), html.as_str())?;
         n += 1;
     }
     write(
-        `${out}/search-index.js`.to_string().as_str(),
+        format!("{}/search-index.js", out).as_str(),
         search_index(m).as_str(),
     )?;
     write(
-        `${out}/index.html`.to_string().as_str(),
+        format!("{}/index.html", out).as_str(),
         root_index(m).as_str(),
     )?;
     Ok(n)
@@ -145,36 +145,19 @@ pub fn write_all(m: Ref<Model>, out: &str) -> Result<usize, String> {
 fn mkdirs(d: &str) -> Result<(), String> {
     match std::fs::create_dir_all(d) {
         Ok(_) => Ok(()),
-        Err(e) => Err(`${d}: ${e}`.to_string()),
+        Err(e) => Err(format!("{}: {}", d, e)),
     }
 }
 
 fn write(path: &str, s: &str) -> Result<(), String> {
     match std::fs::write(path, s.as_bytes()) {
         Ok(_) => Ok(()),
-        Err(e) => Err(`${path}: ${e}`.to_string()),
+        Err(e) => Err(format!("{}: {}", path, e)),
     }
 }
 
 fn shell(root: &str, title: &str, krate: &str, sidebar: &str, body: &str) -> String {
-    `<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escape(title)}</title>
-<link rel="stylesheet" href="${root}/static/style.css">
-<script>var ROOT = "${root}";</script>
-<script defer src="${root}/search-index.js"></script>
-<script defer src="${root}/static/main.js"></script>
-</head><body>
-<nav class="sidebar"><h2 class="crate"><a href="${root}/${krate}/index.html">${escape(krate)}</a></h2>
-${sidebar}</nav>
-<main>
-<form class="search" onsubmit="return false"><input id="search" type="search" placeholder="Search (press S or /)" autocomplete="off" spellcheck="false"></form>
-<section id="results" hidden></section>
-<section id="content">
-${body}</section>
-</main>
-</body></html>
-`.to_string()
+    format!("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<link rel=\"stylesheet\" href=\"{}/static/style.css\">\n<script>var ROOT = \"{}\";</script>\n<script defer src=\"{}/search-index.js\"></script>\n<script defer src=\"{}/static/main.js\"></script>\n</head><body>\n<nav class=\"sidebar\"><h2 class=\"crate\"><a href=\"{}/{}/index.html\">{}</a></h2>\n{}</nav>\n<main>\n<form class=\"search\" onsubmit=\"return false\"><input id=\"search\" type=\"search\" placeholder=\"Search (press S or /)\" autocomplete=\"off\" spellcheck=\"false\"></form>\n<section id=\"results\" hidden></section>\n<section id=\"content\">\n{}</section>\n</main>\n</body></html>\n", escape(title), root, root, root, root, root, krate, escape(krate), sidebar, body)
 }
 
 // The title's path, each module in it a link.
@@ -182,7 +165,7 @@ fn breadcrumbs(m: Ref<Model>, p: Mut<Page>, root: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut x = p.parent;
     while let Some(q) = x {
-        parts.push(`<a href="${root}/${q.url()}">${escape(q.name.as_str())}</a>`.to_string());
+        parts.push(format!("<a href=\"{}/{}\">{}</a>", root, q.url(), escape(q.name.as_str())));
         x = q.parent;
     }
     parts.reverse();
@@ -191,11 +174,7 @@ fn breadcrumbs(m: Ref<Model>, p: Mut<Page>, root: &str) -> String {
     if s.len() > 0 {
         s.push_str("::");
     }
-    s.push_str(
-        `<span class="${p.kind}">${escape(p.name.as_str())}</span>`
-            .to_string()
-            .as_str(),
-    );
+    s.push_str(format!("<span class=\"{}\">{}</span>", p.kind, escape(p.name.as_str())).as_str());
     s
 }
 
@@ -212,7 +191,7 @@ fn page_html(m: Ref<Model>, p: Mut<Page>) -> String {
         kind_title(p.kind.as_str())
     };
     let mut body =
-        `<h1 class="title">${title_kind} ${breadcrumbs(m, p, root.as_str())}</h1>\n`.to_string();
+        format!("<h1 class=\"title\">{} {}</h1>\n", title_kind, breadcrumbs(m, p, root.as_str()));
     let (b, side) = if p.kind == "mod" {
         module_body(m, &r, p)
     } else {
@@ -220,9 +199,9 @@ fn page_html(m: Ref<Model>, p: Mut<Page>) -> String {
     };
     body.push_str(b.as_str());
     let title = if p.kind == "mod" {
-        `${p.path} - navi`.to_string()
+        format!("{} - navi", p.path)
     } else {
-        `${p.name} in ${parent_path(p)} - navi`.to_string()
+        format!("{} in {} - navi", p.name, parent_path(p))
     };
     shell(
         root.as_str(),
@@ -261,14 +240,12 @@ fn module_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
         false,
     );
     if d.len() > 0 {
-        body.push_str(`<div class="docblock">${d}</div>\n`.to_string().as_str());
+        body.push_str(format!("<div class=\"docblock\">{}</div>\n", d).as_str());
     }
     let mut side = String::new();
     if p.parent.is_some() {
         side.push_str(
-            `<h3 class="location">Module ${escape(p.name.as_str())}</h3>\n`
-                .to_string()
-                .as_str(),
+            format!("<h3 class=\"location\">Module {}</h3>\n", escape(p.name.as_str())).as_str(),
         );
     }
     side.push_str("<ul class=\"block\">\n");
@@ -300,18 +277,17 @@ fn module_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
             };
             let last = r.def_link(d, d.name.as_str());
             let alias = if *name != d.name {
-                ` <span class="kw">as</span> ${escape(name.as_str())}`.to_string()
+                format!(" <span class=\"kw\">as</span> {}", escape(name.as_str()))
             } else {
                 String::new()
             };
             let pre = if shown.len() > 0 {
-                `${escape(shown.as_str())}::`.to_string()
+                format!("{}::", escape(shown.as_str()))
             } else {
                 String::new()
             };
             body.push_str(
-                `<li><code><span class="kw">pub use</span> ${pre}${last}${alias};</code></li>\n`
-                    .to_string()
+                format!("<li><code><span class=\"kw\">pub use</span> {}{}{};</code></li>\n", pre, last, alias)
                     .as_str(),
             );
         }
@@ -329,26 +305,21 @@ fn module_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
         }
         items.sort_by(|a: &Mut<Page>, b: &Mut<Page>| -> std::cmp::Ordering { a.name.cmp(&b.name) });
         body.push_str(
-            `<h2 id="${id}" class="section">${title}</h2>\n<dl class="items">\n`
-                .to_string()
+            format!("<h2 id=\"{}\" class=\"section\">{}</h2>\n<dl class=\"items\">\n", id, title)
                 .as_str(),
         );
-        side.push_str(
-            `<li><a href="#${id}">${title}</a></li>\n`
-                .to_string()
-                .as_str(),
-        );
+        side.push_str(format!("<li><a href=\"#{}\">{}</a></li>\n", id, title).as_str());
         for c in items.iter() {
             let href = relative_child(p, *c);
             let sum = page_summary(m, *c, p.dir.as_str());
-            body.push_str(`<dt><a class="${c.kind}" href="${href}">${escape(c.name.as_str())}</a></dt><dd>${sum}</dd>\n`.to_string().as_str());
+            body.push_str(format!("<dt><a class=\"{}\" href=\"{}\">{}</a></dt><dd>{}</dd>\n", c.kind, href, escape(c.name.as_str()), sum).as_str());
         }
         body.push_str("</dl>\n");
     }
     side.push_str("</ul>\n");
     // The crate's other modules (the parent's list, as rustdoc's sidebar).
     if let Some(q) = p.parent {
-        side.push_str(`<h3><a href="${up(p.dir.as_str())}/${q.url()}">In ${escape(q.path.as_str())}</a></h3>\n`.to_string().as_str());
+        side.push_str(format!("<h3><a href=\"{}/{}\">In {}</a></h3>\n", up(p.dir.as_str()), q.url(), escape(q.path.as_str())).as_str());
     }
     (body, side)
 }
@@ -357,9 +328,9 @@ fn module_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
 fn relative_child(p: Mut<Page>, c: Mut<Page>) -> String {
     let _ = p;
     if c.kind == "mod" {
-        return `${last_dir(c.dir.as_str())}/index.html`.to_string();
+        return format!("{}/index.html", last_dir(c.dir.as_str()));
     }
-    `${c.kind}.${c.name}.html`.to_string()
+    format!("{}.{}.html", c.kind, c.name)
 }
 
 fn last_dir(d: &str) -> String {
@@ -388,8 +359,7 @@ fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
     let rm = p.module;
     if let Some(it) = p.item {
         body.push_str(
-            `<pre class="navi item-decl"><code>${r.decl(&it, p.name.as_str())}</code></pre>\n`
-                .to_string()
+            format!("<pre class=\"navi item-decl\"><code>{}</code></pre>\n", r.decl(&it, p.name.as_str()))
                 .as_str(),
         );
         let text = match p.def {
@@ -410,7 +380,7 @@ fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
             false,
         );
         if d.len() > 0 {
-            body.push_str(`<div class="docblock">${d}</div>\n`.to_string().as_str());
+            body.push_str(format!("<div class=\"docblock\">{}</div>\n", d).as_str());
         }
         match it {
             Item::Struct(s) => {
@@ -446,19 +416,18 @@ fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
                     } else {
                         fd
                     };
-                    fields.push_str(`<span id="structfield.${n}" class="structfield"><a href="#structfield.${n}" class="anchor">§</a><code>${escape(n.as_str())}: ${r.ty(f.ty)}</code></span>\n`.to_string().as_str());
+                    fields.push_str(format!("<span id=\"structfield.{}\" class=\"structfield\"><a href=\"#structfield.{}\" class=\"anchor\">§</a><code>{}: {}</code></span>\n", n, n, escape(n.as_str()), r.ty(f.ty)).as_str());
                     if fd.len() > 0 {
-                        fields.push_str(`<div class="docblock">${fd}</div>\n`.to_string().as_str());
+                        fields.push_str(format!("<div class=\"docblock\">{}</div>\n", fd).as_str());
                     }
                     names.push(n);
                 }
                 if fields.len() > 0 && s.kind != StructKind::Unit {
                     body.push_str(
-                        `<h2 id="fields" class="section">Fields</h2>\n${fields}`
-                            .to_string()
+                        format!("<h2 id=\"fields\" class=\"section\">Fields</h2>\n{}", fields)
                             .as_str(),
                     );
-                    side.push_str(`<h3><a href="#fields">Fields</a></h3>\n<ul class="block">${links(&names, "structfield")}</ul>\n`.to_string().as_str());
+                    side.push_str(format!("<h3><a href=\"#fields\">Fields</a></h3>\n<ul class=\"block\">{}</ul>\n", links(&names, "structfield")).as_str());
                 }
             }
             Item::Enum(e) => {
@@ -469,7 +438,7 @@ fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
                         continue;
                     }
                     let n = v.name.value.clone();
-                    body.push_str(`<section id="variant.${n}" class="variant"><a href="#variant.${n}" class="anchor">§</a><h3 class="code-header">${r.variant(*v)}</h3></section>\n`.to_string().as_str());
+                    body.push_str(format!("<section id=\"variant.{}\" class=\"variant\"><a href=\"#variant.{}\" class=\"anchor\">§</a><h3 class=\"code-header\">{}</h3></section>\n", n, n, r.variant(*v)).as_str());
                     let vd = docs_html(
                         m,
                         docs_at(file, v.name.pos).as_str(),
@@ -480,11 +449,11 @@ fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
                         false,
                     );
                     if vd.len() > 0 {
-                        body.push_str(`<div class="docblock">${vd}</div>\n`.to_string().as_str());
+                        body.push_str(format!("<div class=\"docblock\">{}</div>\n", vd).as_str());
                     }
                     names.push(n);
                 }
-                side.push_str(`<h3><a href="#variants">Variants</a></h3>\n<ul class="block">${links(&names, "variant")}</ul>\n`.to_string().as_str());
+                side.push_str(format!("<h3><a href=\"#variants\">Variants</a></h3>\n<ul class=\"block\">{}</ul>\n", links(&names, "variant")).as_str());
             }
             Item::Trait(t) => {
                 let (b, s) = trait_items(m, r, p, t, file);
@@ -532,11 +501,7 @@ fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
                 });
                 hs.dedup();
                 for h in hs.iter() {
-                    body.push_str(
-                        `<h3 class="code-header impl">${h}</h3>\n`
-                            .to_string()
-                            .as_str(),
-                    );
+                    body.push_str(format!("<h3 class=\"code-header impl\">{}</h3>\n", h).as_str());
                 }
                 body.push_str("</div>\n");
                 side.push_str("<h3><a href=\"#implementors\">Implementors</a></h3>\n");
@@ -545,8 +510,7 @@ fn item_body(m: Ref<Model>, r: &R, p: Mut<Page>) -> (String, String) {
     }
     if let Some(q) = p.parent {
         side.push_str(
-            `<h3><a href="${r.rel(q.url().as_str())}">In ${escape(q.path.as_str())}</a></h3>\n`
-                .to_string()
+            format!("<h3><a href=\"{}\">In {}</a></h3>\n", r.rel(q.url().as_str()), escape(q.path.as_str()))
                 .as_str(),
         );
     }
@@ -557,9 +521,7 @@ fn links(names: &Vec<String>, prefix: &str) -> String {
     let mut s = String::new();
     for n in names.iter() {
         s.push_str(
-            `<li><a href="#${prefix}.${n}">${escape(n.as_str())}</a></li>`
-                .to_string()
-                .as_str(),
+            format!("<li><a href=\"#{}.{}\">{}</a></li>", prefix, n, escape(n.as_str())).as_str(),
         );
     }
     s
@@ -590,16 +552,36 @@ fn trait_items(
                 continue;
             }
             let (anchor, head, name) = match (*g, *x) {
-                (0, Item::TypeAlias(a)) => (`associatedtype.${a.name.value}`.to_string(), {
-                    let b = if a.bounds.len() > 0 { `: ${r.bounds(&a.bounds)}`.to_string() } else { String::new() };
-                    `<span class="kw">type</span> <a class="associatedtype" href="#associatedtype.${a.name.value}">${escape(a.name.value.as_str())}</a>${b}`.to_string()
-                }, a.name.value.clone()),
-                (1, Item::Const(c)) => (`associatedconstant.${c.name.value}`.to_string(), `<span class="kw">const</span> <a class="constant" href="#associatedconstant.${c.name.value}">${escape(c.name.value.as_str())}</a>: ${r.ty(c.ty)}`.to_string(), c.name.value.clone()),
-                (2, Item::Fn(f)) if f.body.is_none() => (`tymethod.${f.name.value}`.to_string(), r.fn_sig(f, "", Some(`#tymethod.${f.name.value}`.to_string()), ""), f.name.value.clone()),
-                (3, Item::Fn(f)) if f.body.is_some() => (`method.${f.name.value}`.to_string(), r.fn_sig(f, "", Some(`#method.${f.name.value}`.to_string()), ""), f.name.value.clone()),
+                (0, Item::TypeAlias(a)) => (
+                    format!("associatedtype.{}", a.name.value),
+                    {
+                        let b = if a.bounds.len() > 0 {
+                            format!(": {}", r.bounds(&a.bounds))
+                        } else {
+                            String::new()
+                        };
+                        format!("<span class=\"kw\">type</span> <a class=\"associatedtype\" href=\"#associatedtype.{}\">{}</a>{}", a.name.value, escape(a.name.value.as_str()), b)
+                    },
+                    a.name.value.clone(),
+                ),
+                (1, Item::Const(c)) => (
+                    format!("associatedconstant.{}", c.name.value),
+                    format!("<span class=\"kw\">const</span> <a class=\"constant\" href=\"#associatedconstant.{}\">{}</a>: {}", c.name.value, escape(c.name.value.as_str()), r.ty(c.ty)),
+                    c.name.value.clone(),
+                ),
+                (2, Item::Fn(f)) if f.body.is_none() => (
+                    format!("tymethod.{}", f.name.value),
+                    r.fn_sig(f, "", Some(format!("#tymethod.{}", f.name.value)), ""),
+                    f.name.value.clone(),
+                ),
+                (3, Item::Fn(f)) if f.body.is_some() => (
+                    format!("method.{}", f.name.value),
+                    r.fn_sig(f, "", Some(format!("#method.{}", f.name.value)), ""),
+                    f.name.value.clone(),
+                ),
                 _ => continue,
             };
-            part.push_str(`<section id="${anchor}" class="method"><a href="#${anchor}" class="anchor">§</a><h4 class="code-header">${head}</h4></section>\n`.to_string().as_str());
+            part.push_str(format!("<section id=\"{}\" class=\"method\"><a href=\"#{}\" class=\"anchor\">§</a><h4 class=\"code-header\">{}</h4></section>\n", anchor, anchor, head).as_str());
             let dd = docs_html(
                 m,
                 docs_at(file, x.pos()).as_str(),
@@ -610,7 +592,7 @@ fn trait_items(
                 false,
             );
             if dd.len() > 0 {
-                part.push_str(`<div class="docblock">${dd}</div>\n`.to_string().as_str());
+                part.push_str(format!("<div class=\"docblock\">{}</div>\n", dd).as_str());
             }
             names.push(name);
         }
@@ -618,8 +600,7 @@ fn trait_items(
             continue;
         }
         body.push_str(
-            `<h2 id="${id}" class="section">${title}</h2>\n<div class="methods">${part}</div>\n`
-                .to_string()
+            format!("<h2 id=\"{}\" class=\"section\">{}</h2>\n<div class=\"methods\">{}</div>\n", id, title, part)
                 .as_str(),
         );
         let pre = if *g == 0 {
@@ -631,7 +612,7 @@ fn trait_items(
         } else {
             "method"
         };
-        side.push_str(`<h3><a href="#${id}">${title}</a></h3>\n<ul class="block">${links(&names, pre)}</ul>\n`.to_string().as_str());
+        side.push_str(format!("<h3><a href=\"#{}\">{}</a></h3>\n<ul class=\"block\">{}</ul>\n", id, title, links(&names, pre)).as_str());
     }
     (body, side)
 }
@@ -669,9 +650,30 @@ fn impls_html(m: Ref<Model>, r: &R, p: Mut<Page>, impls: &Vec<ImplRef>) -> (Stri
                 continue;
             }
             let (anchor, head, name) = match *x {
-                Item::Fn(f) => (`method.${f.name.value}`.to_string(), r.fn_sig(f, if is_trait { "" } else { "<span class=\"kw\">pub</span> " }, lk.href("method", f.name.value.as_str()), ""), f.name.value.clone()),
-                Item::Const(c) => (`associatedconstant.${c.name.value}`.to_string(), `${if is_trait { "" } else { "<span class=\"kw\">pub</span> " }}<span class="kw">const</span> ${lk.link("constant", "associatedconstant", c.name.value.as_str())}: ${r.ty(c.ty)}`.to_string(), c.name.value.clone()),
-                Item::TypeAlias(a) => (`associatedtype.${a.name.value}`.to_string(), `<span class="kw">type</span> ${lk.link("associatedtype", "associatedtype", a.name.value.as_str())}${match a.ty { Some(t) => ` = ${r.ty(t)}`.to_string(), None => String::new() }}`.to_string(), a.name.value.clone()),
+                Item::Fn(f) => (
+                    format!("method.{}", f.name.value),
+                    r.fn_sig(
+                        f,
+                        if is_trait {
+                            ""
+                        } else {
+                            "<span class=\"kw\">pub</span> "
+                        },
+                        lk.href("method", f.name.value.as_str()),
+                        "",
+                    ),
+                    f.name.value.clone(),
+                ),
+                Item::Const(c) => (
+                    format!("associatedconstant.{}", c.name.value),
+                    format!("{}<span class=\"kw\">const</span> {}: {}", if is_trait { "" } else { "<span class=\"kw\">pub</span> " }, lk.link("constant", "associatedconstant", c.name.value.as_str()), r.ty(c.ty)),
+                    c.name.value.clone(),
+                ),
+                Item::TypeAlias(a) => (
+                    format!("associatedtype.{}", a.name.value),
+                    format!("<span class=\"kw\">type</span> {}{}", lk.link("associatedtype", "associatedtype", a.name.value.as_str()), match a.ty { Some(t) => format!(" = {}", r.ty(t)), None => String::new() }),
+                    a.name.value.clone(),
+                ),
                 _ => continue,
             };
             let is_fn = match x {
@@ -682,11 +684,10 @@ fn impls_html(m: Ref<Model>, r: &R, p: Mut<Page>, impls: &Vec<ImplRef>) -> (Stri
             let id = if is_trait {
                 String::new()
             } else {
-                ` id="${anchor}"`.to_string()
+                format!(" id=\"{}\"", anchor)
             };
             items.push_str(
-                `<section${id} class="method"><h4 class="code-header">${head}</h4></section>\n`
-                    .to_string()
+                format!("<section{} class=\"method\"><h4 class=\"code-header\">{}</h4></section>\n", id, head)
                     .as_str(),
             );
             let mut text = docs_at(Some(ir.file), x.pos());
@@ -705,7 +706,7 @@ fn impls_html(m: Ref<Model>, r: &R, p: Mut<Page>, impls: &Vec<ImplRef>) -> (Stri
                 is_trait,
             );
             if dd.len() > 0 {
-                items.push_str(`<div class="docblock">${dd}</div>\n`.to_string().as_str());
+                items.push_str(format!("<div class=\"docblock\">{}</div>\n", dd).as_str());
             }
             if !is_trait && is_fn {
                 methods.push(name);
@@ -717,7 +718,7 @@ fn impls_html(m: Ref<Model>, r: &R, p: Mut<Page>, impls: &Vec<ImplRef>) -> (Stri
                 None => "?".to_string(),
             };
             trait_names.push(tn.clone());
-            traits.push((strip_tags(header.as_str()), `<details class="impl"><summary><h3 class="code-header">${header}</h3></summary>\n<div class="impl-items">${items}</div></details>\n`.to_string()));
+            traits.push((strip_tags(header.as_str()), format!("<details class=\"impl\"><summary><h3 class=\"code-header\">{}</h3></summary>\n<div class=\"impl-items\">{}</div></details>\n", header, items)));
         } else {
             let docs = docs_html(
                 m,
@@ -729,22 +730,21 @@ fn impls_html(m: Ref<Model>, r: &R, p: Mut<Page>, impls: &Vec<ImplRef>) -> (Stri
                 false,
             );
             let docs = if docs.len() > 0 {
-                `<div class="docblock">${docs}</div>`.to_string()
+                format!("<div class=\"docblock\">{}</div>", docs)
             } else {
                 String::new()
             };
-            inherent.push_str(`<details class="impl" open><summary><h3 class="code-header">${header}</h3></summary>\n${docs}<div class="impl-items">${items}</div></details>\n`.to_string().as_str());
+            inherent.push_str(format!("<details class=\"impl\" open><summary><h3 class=\"code-header\">{}</h3></summary>\n{}<div class=\"impl-items\">{}</div></details>\n", header, docs, items).as_str());
         }
     }
     if inherent.len() > 0 {
         body.push_str(
-            `<h2 id="implementations" class="section">Implementations</h2>\n${inherent}`
-                .to_string()
+            format!("<h2 id=\"implementations\" class=\"section\">Implementations</h2>\n{}", inherent)
                 .as_str(),
         );
         methods.sort();
         methods.dedup();
-        side.push_str(`<h3><a href="#implementations">Methods</a></h3>\n<ul class="block">${links(&methods, "method")}</ul>\n`.to_string().as_str());
+        side.push_str(format!("<h3><a href=\"#implementations\">Methods</a></h3>\n<ul class=\"block\">{}</ul>\n", links(&methods, "method")).as_str());
     }
     if traits.len() > 0 {
         traits.sort_by(
@@ -760,9 +760,9 @@ fn impls_html(m: Ref<Model>, r: &R, p: Mut<Page>, impls: &Vec<ImplRef>) -> (Stri
         trait_names.dedup();
         let mut s = String::new();
         for n in trait_names.iter() {
-            s.push_str(`<li>${escape(n.as_str())}</li>`.to_string().as_str());
+            s.push_str(format!("<li>{}</li>", escape(n.as_str())).as_str());
         }
-        side.push_str(`<h3><a href="#trait-implementations">Trait Implementations</a></h3>\n<ul class="block">${s}</ul>\n`.to_string().as_str());
+        side.push_str(format!("<h3><a href=\"#trait-implementations\">Trait Implementations</a></h3>\n<ul class=\"block\">{}</ul>\n", s).as_str());
     }
     (body, side)
 }
@@ -816,7 +816,7 @@ fn search_index(m: Ref<Model>) -> String {
     for p in m.pages.iter() {
         let sum = plain_summary(m, *p);
         let parent = parent_path(*p);
-        out.push_str(`[${json_str(p.name.as_str())},${json_str(p.kind.as_str())},${json_str(if p.parent.is_none() { "" } else { parent.as_str() })},${json_str(sum.as_str())},${json_str(p.url().as_str())}],\n`.to_string().as_str());
+        out.push_str(format!("[{},{},{},{},{}],\n", json_str(p.name.as_str()), json_str(p.kind.as_str()), json_str(if p.parent.is_none() { "" } else { parent.as_str() }), json_str(sum.as_str()), json_str(p.url().as_str())).as_str());
         let empty: Vec<ImplRef> = Vec::new();
         let impls = match p.def {
             Some(d) => match m.r().impls.get(&d.id) {
@@ -852,7 +852,7 @@ fn search_index(m: Ref<Model>) -> String {
                     }
                     seen.insert(f.name.value.clone(), true);
                     let s = first_sentence(docs_at(Some(ir.file), x.pos()).as_str());
-                    out.push_str(`[${json_str(f.name.value.as_str())},"method",${json_str(p.path.as_str())},${json_str(s.as_str())},${json_str(`${p.url()}#method.${f.name.value}`.to_string().as_str())}],\n`.to_string().as_str());
+                    out.push_str(format!("[{},\"method\",{},{},{}],\n", json_str(f.name.value.as_str()), json_str(p.path.as_str()), json_str(s.as_str()), json_str(format!("{}#method.{}", p.url(), f.name.value).as_str())).as_str());
                 }
             }
         }
@@ -877,7 +877,7 @@ fn search_index(m: Ref<Model>) -> String {
                         )
                         .as_str(),
                     );
-                    out.push_str(`[${json_str(f.name.value.as_str())},"method",${json_str(p.path.as_str())},${json_str(s.as_str())},${json_str(`${p.url()}#${a}.${f.name.value}`.to_string().as_str())}],\n`.to_string().as_str());
+                    out.push_str(format!("[{},\"method\",{},{},{}],\n", json_str(f.name.value.as_str()), json_str(p.path.as_str()), json_str(s.as_str()), json_str(format!("{}#{}.{}", p.url(), a, f.name.value).as_str())).as_str());
                 }
             }
         }
@@ -943,8 +943,7 @@ fn root_index(m: Ref<Model>) -> String {
     names.sort();
     for n in names.iter() {
         body.push_str(
-            `<dt><a class="mod" href="${n}/index.html">${escape(n.as_str())}</a></dt><dd></dd>\n`
-                .to_string()
+            format!("<dt><a class=\"mod\" href=\"{}/index.html\">{}</a></dt><dd></dd>\n", n, escape(n.as_str()))
                 .as_str(),
         );
     }
@@ -1074,7 +1073,7 @@ struct ItemLinks {
 impl ItemLinks {
     fn href(&self, kind: &str, name: &str) -> Option<String> {
         if !self.is_trait {
-            return Some(`#${kind}.${name}`.to_string());
+            return Some(format!("#{}.{}", kind, name));
         }
         match &self.trait_page {
             Some((u, td)) => {
@@ -1083,7 +1082,7 @@ impl ItemLinks {
                 } else {
                     kind
                 };
-                Some(`${u}#${k}.${name}`.to_string())
+                Some(format!("{}#{}.{}", u, k, name))
             }
             None => None,
         }
@@ -1091,7 +1090,7 @@ impl ItemLinks {
 
     fn link(&self, cls: &str, kind: &str, name: &str) -> String {
         match self.href(kind, name) {
-            Some(h) => `<a class="${cls}" href="${h}">${escape(name)}</a>`.to_string(),
+            Some(h) => format!("<a class=\"{}\" href=\"{}\">{}</a>", cls, h, escape(name)),
             None => escape(name),
         }
     }

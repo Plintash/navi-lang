@@ -106,7 +106,7 @@ pub struct Position {
 
 impl std::fmt::Display for Position {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_fmt(`${self.file}:${self.line}:${self.col}`)
+        f.write_fmt(format_args!("{}:{}:{}", self.file, self.line, self.col))
     }
 }
 
@@ -285,9 +285,9 @@ impl File {
             while z < end - start && !self.src.is_char_boundary(start + z) {
                 z += 1;
             }
-            line = `...${self.src[start + a..start + z].trim()}...`.to_string();
+            line = format!("...{}...", self.src[start + a..start + z].trim());
         }
-        `\n  note: in the code ${o.what} generated: ${line}`.to_string()
+        format!("\n  note: in the code {} generated: {}", o.what, line)
     }
 
     fn own_position(&self, pos: Pos) -> Position {
@@ -349,7 +349,7 @@ impl Errors {
                 out.push('\n');
             }
             let d = self.diags[i].clone();
-            out.push_str(&`${self.file.position(d.pos)}: ${d.msg}`.to_string());
+            out.push_str(&format!("{}: {}", self.file.position(d.pos), d.msg));
             i += 1;
         }
         out
@@ -362,7 +362,7 @@ mod tests {
 
     // The position of the line of src starting with s.
     fn at(f: Ref<File>, src: &str, s: &str) -> String {
-        let k = src.find(`\n${s}`.to_string().as_str()).unwrap() + 1;
+        let k = src.find(format!("\n{}", s).as_str()).unwrap() + 1;
         f.position(k as Pos).to_string()
     }
 
@@ -370,16 +370,16 @@ mod tests {
     fn line_directives() {
         let src = "\na\n//line src/x.navi:10:5\nb c\nd\n//line C:\\w\\y.navi:3\n e\n//line bad\nf";
         let f = File::new("gen.navi", src.to_string());
-        assert_eq(at(f, src, "a"), "gen.navi:2:1".to_string());
-        assert_eq(at(f, src, "b"), "src/x.navi:10:5".to_string());
+        assert_eq!(at(f, src, "a"), "gen.navi:2:1".to_string());
+        assert_eq!(at(f, src, "b"), "src/x.navi:10:5".to_string());
         let c = f
             .position((src.find("b c").unwrap() + 2) as Pos)
             .to_string();
-        assert_eq(c, "src/x.navi:10:7".to_string());
-        assert_eq(at(f, src, "d"), "src/x.navi:11:5".to_string());
+        assert_eq!(c, "src/x.navi:10:7".to_string());
+        assert_eq!(at(f, src, "d"), "src/x.navi:11:5".to_string());
         // Without a column, columns are the line's own.
-        assert_eq(at(f, src, " e"), "C:\\w\\y.navi:3:1".to_string());
+        assert_eq!(at(f, src, " e"), "C:\\w\\y.navi:3:1".to_string());
         // Not a directive: the one above holds.
-        assert_eq(at(f, src, "f"), "C:\\w\\y.navi:5:1".to_string());
+        assert_eq!(at(f, src, "f"), "C:\\w\\y.navi:5:1".to_string());
     }
 }

@@ -140,7 +140,7 @@ pub fn without_verbatim(p: &str) -> String {
 /// -d keeptemps: kept, its path printed, to run one of them again alone).
 pub fn remove_temp_dir(dir: &str) {
     if crate::dflags::on("keeptemps") {
-        eprintln(`navi: kept ${dir}`);
+        eprintln!("navi: kept {}", dir);
         return;
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -149,7 +149,7 @@ pub fn remove_temp_dir(dir: &str) {
 /// The same for a file.
 pub fn remove_temp_file(file: &str) {
     if crate::dflags::on("keeptemps") {
-        eprintln(`navi: kept ${file}`);
+        eprintln!("navi: kept {}", file);
         return;
     }
     let _ = std::fs::remove_file(file);
@@ -163,7 +163,7 @@ pub fn path_join(a: &str, b: &str) -> String {
     if b.len() == 0 {
         return path_clean(a);
     }
-    path_clean(`${a}/${b}`.to_string().as_str())
+    path_clean(format!("{}/{}", a, b).as_str())
 }
 
 /// A path given on the command line as the compiler spells paths
@@ -218,7 +218,7 @@ pub fn path_clean(p0: &str) -> String {
     }
     let body = parts.join("/");
     if rooted {
-        return `/${body}`.to_string();
+        return format!("/{}", body);
     }
     if body.len() == 0 {
         return ".".to_string();
@@ -281,7 +281,7 @@ pub fn format_g(f: f64) -> String {
     if f == f64::NEG_INFINITY {
         return "-Inf".to_string();
     }
-    let s = `${f}`.to_string();
+    let s = format!("{}", f);
     let neg = s.starts_with("-");
     let a = if neg { &s[1..] } else { s.as_str() };
     let (ip, fp) = match a.split_once('.') {
@@ -326,7 +326,7 @@ pub fn format_g(f: f64) -> String {
         if e < 10 {
             out.push('0');
         }
-        out.push_str(&`${e}`.to_string());
+        out.push_str(&format!("{}", e));
         return out;
     }
     if dp <= 0 {
@@ -458,14 +458,12 @@ pub fn display_root() -> String {
 pub fn set_display_dirs(root: &str, crates: &Vec<(String, String)>) {
     let mut v: Vec<(String, String)> = Vec::new();
     for (name, dir) in crates.iter() {
-        if dir.len() > 0
-            && dir.as_str() != root
-            && !dir.starts_with(`${root}/`.to_string().as_str())
+        if dir.len() > 0 && dir.as_str() != root && !dir.starts_with(format!("{}/", root).as_str())
         {
-            v.push((`${dir}/`.to_string(), `${name}/`.to_string()));
+            v.push((format!("{}/", dir), format!("{}/", name)));
         }
     }
-    v.push((`${root}/`.to_string(), String::new()));
+    v.push((format!("{}/", root), String::new()));
     DISPLAY_ROOT = root.to_string();
     v.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     DISPLAY_DIRS = v;
@@ -485,7 +483,7 @@ pub fn set_display_state(root: &str, dirs: &Vec<(String, String)>) {
 pub fn display_path(name: &str) -> String {
     for (dir, to) in DISPLAY_DIRS.iter() {
         if let Some(rest) = name.strip_prefix(dir.as_str()) {
-            return `${to}${rest}`.to_string();
+            return format!("{}{}", to, rest);
         }
     }
     name.to_string()

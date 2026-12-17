@@ -19,56 +19,56 @@
 //! ```
 //! use std::crypto::x509::{CertPool, Certificate, Error, VerifyOptions};
 //!
-//! # fn pem(lines: &[&str]) -> String {
-//! #     let mut s = String::from("-----BEGIN CERTIFICATE-----\n");
-//! #     for l in lines.iter() {
-//! #         s.push_str(*l);
-//! #         s.push_str("\n");
-//! #     }
-//! #     s.push_str("-----END CERTIFICATE-----\n");
-//! #     s
-//! # }
-//! # fn main() -> Result<(), Error> {
-//! # let leaf_pem = pem(&[
-//! #     "MIIBvzCCAWWgAwIBAgIBBTAKBggqhkjOPQQDAjAkMRIwEAYDVQQKEwlOYXZpIFRl",
-//! #     "c3QxDjAMBgNVBAMTBWludGVyMB4XDTI1MDEwMTAwMDAwMFoXDTI2MDEwMTAwMDAw",
-//! #     "MFowIzESMBAGA1UEChMJTmF2aSBUZXN0MQ0wCwYDVQQDEwRsZWFmMFkwEwYHKoZI",
-//! #     "zj0CAQYIKoZIzj0DAQcDQgAERb/+5XVMgcsoNV6MwrgCLKhGfski7p4c7+T0d7ev",
-//! #     "GidfXKUGRZs5GrmYRgfnUqLKoPfox+w/1y+oAjX5BC71xaOBiDCBhTAOBgNVHQ8B",
-//! #     "Af8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAUBfrn9wAD",
-//! #     "DpGwd3LIlYyWKwPgJEQwPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDSouZXhhbXBs",
-//! #     "ZS5vcmeHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEwCgYIKoZIzj0EAwIDSAAwRQIh",
-//! #     "AIzdk4P82x/qZ3Qnb5pR2AJibMDM81I1hKNhZnJ+D4V8AiBHjFIpQN4bZ3yS3KGY",
-//! #     "vXSsU8TKhVBuwBt6p9zN8PkS3A==",
-//! # ]);
-//! # let inter_pem = pem(&[
-//! #     "MIIBuDCCAUCgAwIBAgIBITAKBggqhkjOPQQDAzAkMRIwEAYDVQQKEwlOYXZpIFRl",
-//! #     "c3QxDjAMBgNVBAMTBXJvb3QyMB4XDTIxMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAw",
-//! #     "MFowJDESMBAGA1UEChMJTmF2aSBUZXN0MQ4wDAYDVQQDEwVpbnRlcjBZMBMGByqG",
-//! #     "SM49AgEGCCqGSM49AwEHA0IABK3pil1spNQELziVldimY5TVB9p220zUJd0AqZRd",
-//! #     "6rdNpnXLg7x5bx6vhMrdaf0Xmo4AHuJ9BGnR+Qx8jjTti0ejYzBhMA4GA1UdDwEB",
-//! #     "/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBQF+uf3AAMOkbB3csiV",
-//! #     "jJYrA+AkRDAfBgNVHSMEGDAWgBQdebtctboYW3gHW5Yb32RFLLgFJzAKBggqhkjO",
-//! #     "PQQDAwNmADBjAjA1teid45gdozzr/YBTMUZiLvz4pwUthbxHeZ01gg/MM0gqMA2E",
-//! #     "E7BAC8mouW+CjPcCL2P5Tl9DlvddzMShyAGl7cXkS3vOW83j0YoErgE/yeAXlABF",
-//! #     "HwIpMf3Yi1ekT1XK",
-//! # ]);
-//! # let root_pem = pem(&[
-//! #     "MIIBtjCCATygAwIBAgIBAzAKBggqhkjOPQQDAzAkMRIwEAYDVQQKEwlOYXZpIFRl",
-//! #     "c3QxDjAMBgNVBAMTBXJvb3QyMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAw",
-//! #     "MFowJDESMBAGA1UEChMJTmF2aSBUZXN0MQ4wDAYDVQQDEwVyb290MjB2MBAGByqG",
-//! #     "SM49AgEGBSuBBAAiA2IABDO02OESPQ8hFPCRxv7+J6eiQFKSnLsbngSyKG6yoGTv",
-//! #     "c1QkkxpRFQ+nCMxVCw9P7Sql0GC6P4yYdhXG97x3BmXoriH0nCD1I4CTQ3ocedvb",
-//! #     "hDGU3+m7BVhWhs1Qloc/pqNCMEAwDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQF",
-//! #     "MAMBAf8wHQYDVR0OBBYEFB15u1y1uhhbeAdblhvfZEUsuAUnMAoGCCqGSM49BAMD",
-//! #     "A2gAMGUCMFT27ql4QgavWBshQATPSd8qq0XlViG9xPii61eGgF6E6E3bY2Gfzr91",
-//! #     "nwENiyEs7QIxALiyk3otAsuHlixhF9R+HcCvkKas7a43Tl8TP47uF2JQNlzM4PoA",
-//! #     "6KwLTZD97UjYWg==",
-//! # ]);
+//! fn pem(lines: &[&str]) -> String {
+//!     let mut s = String::from("-----BEGIN CERTIFICATE-----\n");
+//!     for l in lines.iter() {
+//!         s.push_str(*l);
+//!         s.push_str("\n");
+//!     }
+//!     s.push_str("-----END CERTIFICATE-----\n");
+//!     s
+//! }
+//! fn main() -> Result<(), Error> {
+//! let leaf_pem = pem(&[
+//!     "MIIBvzCCAWWgAwIBAgIBBTAKBggqhkjOPQQDAjAkMRIwEAYDVQQKEwlOYXZpIFRl",
+//!     "c3QxDjAMBgNVBAMTBWludGVyMB4XDTI1MDEwMTAwMDAwMFoXDTI2MDEwMTAwMDAw",
+//!     "MFowIzESMBAGA1UEChMJTmF2aSBUZXN0MQ0wCwYDVQQDEwRsZWFmMFkwEwYHKoZI",
+//!     "zj0CAQYIKoZIzj0DAQcDQgAERb/+5XVMgcsoNV6MwrgCLKhGfski7p4c7+T0d7ev",
+//!     "GidfXKUGRZs5GrmYRgfnUqLKoPfox+w/1y+oAjX5BC71xaOBiDCBhTAOBgNVHQ8B",
+//!     "Af8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAUBfrn9wAD",
+//!     "DpGwd3LIlYyWKwPgJEQwPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDSouZXhhbXBs",
+//!     "ZS5vcmeHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEwCgYIKoZIzj0EAwIDSAAwRQIh",
+//!     "AIzdk4P82x/qZ3Qnb5pR2AJibMDM81I1hKNhZnJ+D4V8AiBHjFIpQN4bZ3yS3KGY",
+//!     "vXSsU8TKhVBuwBt6p9zN8PkS3A==",
+//! ]);
+//! let inter_pem = pem(&[
+//!     "MIIBuDCCAUCgAwIBAgIBITAKBggqhkjOPQQDAzAkMRIwEAYDVQQKEwlOYXZpIFRl",
+//!     "c3QxDjAMBgNVBAMTBXJvb3QyMB4XDTIxMDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAw",
+//!     "MFowJDESMBAGA1UEChMJTmF2aSBUZXN0MQ4wDAYDVQQDEwVpbnRlcjBZMBMGByqG",
+//!     "SM49AgEGCCqGSM49AwEHA0IABK3pil1spNQELziVldimY5TVB9p220zUJd0AqZRd",
+//!     "6rdNpnXLg7x5bx6vhMrdaf0Xmo4AHuJ9BGnR+Qx8jjTti0ejYzBhMA4GA1UdDwEB",
+//!     "/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBQF+uf3AAMOkbB3csiV",
+//!     "jJYrA+AkRDAfBgNVHSMEGDAWgBQdebtctboYW3gHW5Yb32RFLLgFJzAKBggqhkjO",
+//!     "PQQDAwNmADBjAjA1teid45gdozzr/YBTMUZiLvz4pwUthbxHeZ01gg/MM0gqMA2E",
+//!     "E7BAC8mouW+CjPcCL2P5Tl9DlvddzMShyAGl7cXkS3vOW83j0YoErgE/yeAXlABF",
+//!     "HwIpMf3Yi1ekT1XK",
+//! ]);
+//! let root_pem = pem(&[
+//!     "MIIBtjCCATygAwIBAgIBAzAKBggqhkjOPQQDAzAkMRIwEAYDVQQKEwlOYXZpIFRl",
+//!     "c3QxDjAMBgNVBAMTBXJvb3QyMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAw",
+//!     "MFowJDESMBAGA1UEChMJTmF2aSBUZXN0MQ4wDAYDVQQDEwVyb290MjB2MBAGByqG",
+//!     "SM49AgEGBSuBBAAiA2IABDO02OESPQ8hFPCRxv7+J6eiQFKSnLsbngSyKG6yoGTv",
+//!     "c1QkkxpRFQ+nCMxVCw9P7Sql0GC6P4yYdhXG97x3BmXoriH0nCD1I4CTQ3ocedvb",
+//!     "hDGU3+m7BVhWhs1Qloc/pqNCMEAwDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQF",
+//!     "MAMBAf8wHQYDVR0OBBYEFB15u1y1uhhbeAdblhvfZEUsuAUnMAoGCCqGSM49BAMD",
+//!     "A2gAMGUCMFT27ql4QgavWBshQATPSd8qq0XlViG9xPii61eGgF6E6E3bY2Gfzr91",
+//!     "nwENiyEs7QIxALiyk3otAsuHlixhF9R+HcCvkKas7a43Tl8TP47uF2JQNlzM4PoA",
+//!     "6KwLTZD97UjYWg==",
+//! ]);
 //! // A server's certificate, the intermediate it sent along, and our root.
 //! let leaf = Certificate::from_pem(leaf_pem.as_bytes())?;
 //! let mut roots = CertPool::new();
-//! assert(roots.append_certs_from_pem(root_pem.as_bytes()));
+//! assert!(roots.append_certs_from_pem(root_pem.as_bytes()));
 //!
 //! let mut opts = VerifyOptions::default();
 //! opts.roots = Some(roots);
@@ -78,20 +78,17 @@
 //! opts.current_time = Some(1748736000); // 2025-06-01T00:00:00Z
 //!
 //! let chains = leaf.verify(&opts)?;
-//! assert_eq(chains.len(), 1);
-//! assert_eq(chains[0].len(), 3);
-//! assert_eq(chains[0][1].subject().common_name(), "inter");
-//! assert_eq(chains[0][2].subject().common_name(), "root2");
+//! assert_eq!(chains.len(), 1);
+//! assert_eq!(chains[0].len(), 3);
+//! assert_eq!(chains[0][1].subject().common_name(), "inter");
+//! assert_eq!(chains[0][2].subject().common_name(), "root2");
 //!
 //! // The leaf is not for another host.
 //! opts.dns_name = Some("example.net".to_string());
 //! let err = leaf.verify(&opts).unwrap_err();
-//! assert_eq(
-//!     err.to_string(),
-//!     "x509: certificate is valid for example.com, *.example.org, not example.net",
-//! );
-//! # Ok(())
-//! # }
+//! assert_eq!(err.to_string(), "x509: certificate is valid for example.com, *.example.org, not example.net");
+//! Ok(())
+//! }
 //! ```
 //!
 //! # What is checked
@@ -159,14 +156,14 @@ use crate::{
 /// let cert = Certificate::from_pem(pem.as_bytes()).unwrap();
 /// match cert.verify_hostname("example.net") {
 ///     Err(Error::Hostname { host, valid }) => {
-///         assert_eq(host, "example.net");
-///         assert_eq(valid.len(), 2);
+///         assert_eq!(host, "example.net");
+///         assert_eq!(valid.len(), 2);
 ///     }
-///     _ => panic("expected a host name error"),
+///     _ => panic!("expected a host name error"),
 /// }
 ///
 /// let err = Certificate::from_der(b"\x30\x00").unwrap_err();
-/// assert_eq(err.to_string(), "x509: malformed tbs certificate");
+/// assert_eq!(err.to_string(), "x509: malformed tbs certificate");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -208,9 +205,9 @@ pub enum Error {
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            Error::Parse(s) => f.write_fmt(`x509: ${s}`),
+            Error::Parse(s) => f.write_fmt(crate::format_args!("x509: {}", s)),
             Error::Expired(s) => {
-                f.write_fmt(`x509: certificate has expired or is not yet valid: ${s}`)
+                f.write_fmt(crate::format_args!("x509: certificate has expired or is not yet valid: {}", s))
             }
             Error::NotAuthorizedToSign => {
                 f.write_str("x509: certificate is not authorized to sign other certificates")
@@ -222,32 +219,32 @@ impl Display for Error {
                 f.write_str("x509: certificate specifies an incompatible key usage")
             }
             Error::CANotAuthorizedForThisName(s) => f.write_fmt(
-                `x509: a root or intermediate certificate is not authorized to sign for this name: ${s}`,
+                crate::format_args!("x509: a root or intermediate certificate is not authorized to sign for this name: {}", s),
             ),
             Error::Hostname { host, valid } => {
                 if valid.len() == 0 {
                     if host.parse::<IpAddr>().is_ok() {
                         return f.write_fmt(
-                            `x509: cannot validate certificate for ${host} because it doesn't contain any IP SANs`,
+                            crate::format_args!("x509: cannot validate certificate for {} because it doesn't contain any IP SANs", host),
                         );
                     }
                     return f.write_fmt(
-                        `x509: certificate is not valid for any names, but wanted to match ${host}`,
+                        crate::format_args!("x509: certificate is not valid for any names, but wanted to match {}", host),
                     );
                 }
-                f.write_fmt(`x509: certificate is valid for ${valid.join(", ")}, not ${host}`)
+                f.write_fmt(crate::format_args!("x509: certificate is valid for {}, not {}", valid.join(", "), host))
             }
             Error::UnknownAuthority { hint, candidate } => {
                 if hint.len() == 0 {
                     return f.write_str("x509: certificate signed by unknown authority");
                 }
                 f.write_fmt(
-                    `x509: certificate signed by unknown authority (possibly because of ${hint:?} while trying to verify candidate authority certificate ${candidate:?})`,
+                    crate::format_args!("x509: certificate signed by unknown authority (possibly because of {:?} while trying to verify candidate authority certificate {:?})", hint, candidate),
                 )
             }
             Error::UnhandledCriticalExtension => f.write_str("x509: unhandled critical extension"),
             Error::InsecureAlgorithm(a) => {
-                f.write_fmt(`x509: cannot verify signature: insecure algorithm ${a}`)
+                f.write_fmt(crate::format_args!("x509: cannot verify signature: insecure algorithm {}", a))
             }
             Error::UnsupportedAlgorithm => {
                 f.write_str("x509: cannot verify signature: algorithm unimplemented")
@@ -256,8 +253,8 @@ impl Display for Error {
                 "x509: invalid signature: parent certificate cannot sign this kind of certificate",
             ),
             Error::Signature(s) => f.write_str(s.as_str()),
-            Error::SystemRoots(s) => f.write_fmt(`x509: failed to load system roots: ${s}`),
-            Error::Platform(s) => f.write_fmt(`x509: ${s}`),
+            Error::SystemRoots(s) => f.write_fmt(crate::format_args!("x509: failed to load system roots: {}", s)),
+            Error::Platform(s) => f.write_fmt(crate::format_args!("x509: {}", s)),
         }
     }
 }
@@ -277,26 +274,23 @@ fn bad(what: &str) -> Error {
 /// ```
 /// use std::crypto::x509::{Certificate, SignatureAlgorithm};
 ///
-/// # let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
-/// # pem.push_str("MIIBvzCCAWWgAwIBAgIBBTAKBggqhkjOPQQDAjAkMRIwEAYDVQQKEwlOYXZpIFRl\n");
-/// # pem.push_str("c3QxDjAMBgNVBAMTBWludGVyMB4XDTI1MDEwMTAwMDAwMFoXDTI2MDEwMTAwMDAw\n");
-/// # pem.push_str("MFowIzESMBAGA1UEChMJTmF2aSBUZXN0MQ0wCwYDVQQDEwRsZWFmMFkwEwYHKoZI\n");
-/// # pem.push_str("zj0CAQYIKoZIzj0DAQcDQgAERb/+5XVMgcsoNV6MwrgCLKhGfski7p4c7+T0d7ev\n");
-/// # pem.push_str("GidfXKUGRZs5GrmYRgfnUqLKoPfox+w/1y+oAjX5BC71xaOBiDCBhTAOBgNVHQ8B\n");
-/// # pem.push_str("Af8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAUBfrn9wAD\n");
-/// # pem.push_str("DpGwd3LIlYyWKwPgJEQwPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDSouZXhhbXBs\n");
-/// # pem.push_str("ZS5vcmeHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEwCgYIKoZIzj0EAwIDSAAwRQIh\n");
-/// # pem.push_str("AIzdk4P82x/qZ3Qnb5pR2AJibMDM81I1hKNhZnJ+D4V8AiBHjFIpQN4bZ3yS3KGY\n");
-/// # pem.push_str("vXSsU8TKhVBuwBt6p9zN8PkS3A==\n");
-/// # pem.push_str("-----END CERTIFICATE-----\n");
+/// let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+/// pem.push_str("MIIBvzCCAWWgAwIBAgIBBTAKBggqhkjOPQQDAjAkMRIwEAYDVQQKEwlOYXZpIFRl\n");
+/// pem.push_str("c3QxDjAMBgNVBAMTBWludGVyMB4XDTI1MDEwMTAwMDAwMFoXDTI2MDEwMTAwMDAw\n");
+/// pem.push_str("MFowIzESMBAGA1UEChMJTmF2aSBUZXN0MQ0wCwYDVQQDEwRsZWFmMFkwEwYHKoZI\n");
+/// pem.push_str("zj0CAQYIKoZIzj0DAQcDQgAERb/+5XVMgcsoNV6MwrgCLKhGfski7p4c7+T0d7ev\n");
+/// pem.push_str("GidfXKUGRZs5GrmYRgfnUqLKoPfox+w/1y+oAjX5BC71xaOBiDCBhTAOBgNVHQ8B\n");
+/// pem.push_str("Af8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAUBfrn9wAD\n");
+/// pem.push_str("DpGwd3LIlYyWKwPgJEQwPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDSouZXhhbXBs\n");
+/// pem.push_str("ZS5vcmeHBH8AAAGHEAAAAAAAAAAAAAAAAAAAAAEwCgYIKoZIzj0EAwIDSAAwRQIh\n");
+/// pem.push_str("AIzdk4P82x/qZ3Qnb5pR2AJibMDM81I1hKNhZnJ+D4V8AiBHjFIpQN4bZ3yS3KGY\n");
+/// pem.push_str("vXSsU8TKhVBuwBt6p9zN8PkS3A==\n");
+/// pem.push_str("-----END CERTIFICATE-----\n");
 /// // `pem`: a test leaf certificate for example.com, *.example.org,
 /// // 127.0.0.1 and ::1, valid in 2025.
 /// let cert = Certificate::from_pem(pem.as_bytes()).unwrap();
-/// assert_eq(
-///     cert.signature_algorithm(),
-///     SignatureAlgorithm::EcdsaWithSha256,
-/// );
-/// assert_eq(cert.signature_algorithm().to_string(), "ECDSA-SHA256");
+/// assert_eq!(cert.signature_algorithm(), SignatureAlgorithm::EcdsaWithSha256);
+/// assert_eq!(cert.signature_algorithm().to_string(), "ECDSA-SHA256");
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
@@ -448,10 +442,10 @@ pub const KEY_USAGE_DECIPHER_ONLY: u16 = 256;
 /// // 127.0.0.1 and ::1, valid in 2025.
 /// let cert = Certificate::from_pem(pem.as_bytes()).unwrap();
 /// let subject = cert.subject();
-/// assert_eq(subject.common_name(), "leaf");
-/// assert_eq(subject.organization(), Vec::from(["Navi Test"]));
-/// assert_eq(subject.get("2.5.4.3"), Vec::from(["leaf"]));
-/// assert_eq(subject.to_string(), "CN=leaf,O=Navi Test");
+/// assert_eq!(subject.common_name(), "leaf");
+/// assert_eq!(subject.organization(), Vec::from(["Navi Test"]));
+/// assert_eq!(subject.get("2.5.4.3"), Vec::from(["leaf"]));
+/// assert_eq!(subject.to_string(), "CN=leaf,O=Navi Test");
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -546,7 +540,7 @@ impl Display for Name {
             if i + 1 < self.attrs.len() {
                 f.write_str(",")?;
             }
-            f.write_fmt(`${key}=${esc}`)?;
+            f.write_fmt(crate::format_args!("{}={}", key, esc))?;
         }
         Ok(())
     }
@@ -575,16 +569,16 @@ impl Display for Name {
 /// // `pem`: a test leaf certificate for example.com, *.example.org,
 /// // 127.0.0.1 and ::1, valid in 2025.
 /// let cert = Certificate::from_pem(pem.as_bytes()).unwrap();
-/// assert_eq(cert.version(), 3);
-/// assert_eq(cert.subject().common_name(), "leaf");
-/// assert_eq(cert.issuer().common_name(), "inter");
-/// assert_eq(cert.not_before(), 1735689600); // 2025-01-01T00:00:00Z
-/// assert_eq(cert.dns_names().len(), 2);
-/// assert_eq(cert.dns_names()[1].as_str(), "*.example.org");
-/// assert_eq(cert.ip_addresses().len(), 2);
-/// assert_eq(&cert.ext_key_usage()[0], &ExtKeyUsage::ServerAuth);
-/// assert(!cert.is_ca());
-/// assert(cert.verify_hostname("www.example.org").is_ok());
+/// assert_eq!(cert.version(), 3);
+/// assert_eq!(cert.subject().common_name(), "leaf");
+/// assert_eq!(cert.issuer().common_name(), "inter");
+/// assert_eq!(cert.not_before(), 1735689600); // 2025-01-01T00:00:00Z
+/// assert_eq!(cert.dns_names().len(), 2);
+/// assert_eq!(cert.dns_names()[1].as_str(), "*.example.org");
+/// assert_eq!(cert.ip_addresses().len(), 2);
+/// assert_eq!(&cert.ext_key_usage()[0], &ExtKeyUsage::ServerAuth);
+/// assert!(!cert.is_ca());
+/// assert!(cert.verify_hostname("www.example.org").is_ok());
 /// ```
 #[derive(Clone)]
 pub struct Certificate {
@@ -1122,7 +1116,7 @@ pub fn parse_pkcs8_private_key(der_bytes: &[u8]) -> Result<PrivateKey, Error> {
             .ok_or(key_err("x509: invalid Ed25519 private key: malformed"))?;
         if seed.len() != 32 {
             return Err(Error::Parse(
-                `x509: invalid Ed25519 private key length: ${seed.len()}`.to_string(),
+                crate::format!("x509: invalid Ed25519 private key length: {}", seed.len()),
             ));
         }
         let mut b: [u8; 32] = [0; 32];
@@ -1130,7 +1124,7 @@ pub fn parse_pkcs8_private_key(der_bytes: &[u8]) -> Result<PrivateKey, Error> {
         return Ok(PrivateKey::Ed25519(ed25519::SigningKey::from_bytes(&b)));
     }
     Err(Error::Parse(
-        `PKCS#8 wrapping contained private key with unknown algorithm: ${oid}`.to_string(),
+        crate::format!("PKCS#8 wrapping contained private key with unknown algorithm: {}", oid),
     ))
 }
 
@@ -1140,7 +1134,7 @@ pub fn parse_pkcs1_private_key(
 ) -> Result<crate::crypto::rsa::RsaPrivateKey, Error> {
     crate::crypto::rsa::RsaPrivateKey::from_pkcs1_der(der_bytes).map_err(
         |e: crate::crypto::rsa::Error| -> Error {
-            Error::Parse(`invalid RSA private key: ${e}`.to_string())
+            Error::Parse(crate::format!("invalid RSA private key: {}", e))
         },
     )
 }
@@ -1179,7 +1173,9 @@ fn ec_key(der_bytes: &[u8], curve: &str) -> Result<PrivateKey, Error> {
             )?,
         ));
     }
-    Err(Error::Parse(`unsupported elliptic curve ${c}`.to_string()))
+    Err(Error::Parse(
+        crate::format!("unsupported elliptic curve {}", c),
+    ))
 }
 
 /// The key of the first "PRIVATE KEY" (PKCS#8), "RSA PRIVATE KEY"
@@ -1403,7 +1399,7 @@ fn parse_spki(raw: &[u8]) -> Option<(KeyAlg, Vec<u8>)> {
         } else if curve == "1.3.132.0.34" {
             KeyAlg::P384
         } else {
-            KeyAlg::Other(`${oid} ${curve}`.to_string())
+            KeyAlg::Other(crate::format!("{} {}", oid, curve))
         }
     } else if oid == "1.3.101.112" && alg.is_empty() {
         // (RFC 8410: no parameters.)
@@ -1584,7 +1580,7 @@ fn parse_extensions<'a>(c: &mut Certificate, mut exts: Reader<'a>) -> Result<(),
         }
         if seen.contains(&oid) {
             return Err(Error::Parse(
-                `certificate contains duplicate extensions: ${oid}`.to_string(),
+                crate::format!("certificate contains duplicate extensions: {}", oid),
             ));
         }
         seen.insert(oid.clone());
@@ -2005,18 +2001,18 @@ fn format_time(t: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 });
-    `${y:04}-${m:02}-${d:02}T${secs / 3600:02}:${(secs / 60) % 60:02}:${secs % 60:02}Z`.to_string()
+    crate::format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, secs / 3600, (secs / 60) % 60, secs % 60)
 }
 
 fn check_validity(c: &Certificate, now: i64) -> Result<(), Error> {
     if now < c.not_before {
         return Err(Error::Expired(
-            `current time ${format_time(now)} is before ${format_time(c.not_before)}`.to_string(),
+            crate::format!("current time {} is before {}", format_time(now), format_time(c.not_before)),
         ));
     }
     if now > c.not_after {
         return Err(Error::Expired(
-            `current time ${format_time(now)} is after ${format_time(c.not_after)}`.to_string(),
+            crate::format!("current time {} is after {}", format_time(now), format_time(c.not_after)),
         ));
     }
     Ok(())
@@ -2127,16 +2123,14 @@ fn check_constraints(nc: &NameConstraints, c: &Certificate) -> Result<(), String
             }
             if !ok {
                 return Err(
-                    `IP address ${ip_string(b.as_slice()):?} is not permitted by any constraint`
-                        .to_string(),
+                    crate::format!("IP address {:?} is not permitted by any constraint", ip_string(b.as_slice())),
                 );
             }
         }
         for e in nc.excluded_ips.iter() {
             if ip_in(b.as_slice(), e) {
                 return Err(
-                    `IP address ${ip_string(b.as_slice()):?} is excluded by constraint ${ip_net_string(e):?}`
-                        .to_string(),
+                    crate::format!("IP address {:?} is excluded by constraint {:?}", ip_string(b.as_slice()), ip_net_string(e)),
                 );
             }
         }
@@ -2144,10 +2138,10 @@ fn check_constraints(nc: &NameConstraints, c: &Certificate) -> Result<(), String
     for name in c.dns_names.iter() {
         let n = name.as_str();
         if nc.permitted_dns.len() > 0 && dns_query(nc.permitted_dns.as_slice(), n, true).is_none() {
-            return Err(`DNS name ${n:?} is not permitted by any constraint`.to_string());
+            return Err(crate::format!("DNS name {:?} is not permitted by any constraint", n));
         }
         if let Some(e) = dns_query(nc.excluded_dns.as_slice(), n, false) {
-            return Err(`DNS name ${n:?} is excluded by constraint ${e:?}`.to_string());
+            return Err(crate::format!("DNS name {:?} is excluded by constraint {:?}", n, e));
         }
     }
     if nc.other && (c.emails.len() > 0 || c.uris.len() > 0) {
@@ -2162,7 +2156,7 @@ fn ip_net_string(n: &(Vec<u8>, Vec<u8>)) -> String {
     for b in n.1.iter() {
         ones += b.count_ones();
     }
-    `${ip_string(n.0.as_slice())}/${ones}`.to_string()
+    crate::format!("{}/{}", ip_string(n.0.as_slice()), ones)
 }
 
 // Go's checkChainConstraints: each certificate's names (if it has the
@@ -2230,7 +2224,7 @@ fn candidate_name(c: &Certificate) -> String {
     if o.len() > 0 {
         return o[0].to_string();
     }
-    `serial:${crate::hex::encode(c.serial.as_slice())}`.to_string()
+    crate::format!("serial:{}", crate::hex::encode(c.serial.as_slice()))
 }
 
 // At most this many signature checks a verification (Go's
@@ -2385,13 +2379,13 @@ impl<'a> Builder<'a> {
 /// // `pem`: a test leaf certificate for example.com, *.example.org,
 /// // 127.0.0.1 and ::1, valid in 2025.
 /// let mut pool = CertPool::new();
-/// assert(pool.is_empty());
-/// assert(pool.append_certs_from_pem(pem.as_bytes()));
+/// assert!(pool.is_empty());
+/// assert!(pool.append_certs_from_pem(pem.as_bytes()));
 /// let cert = Certificate::from_pem(pem.as_bytes()).unwrap();
 /// pool.add_cert(cert.clone()); // already there
-/// assert_eq(pool.len(), 1);
-/// assert(pool.contains(&cert));
-/// assert(!pool.append_certs_from_pem(b"not PEM"));
+/// assert_eq!(pool.len(), 1);
+/// assert!(pool.contains(&cert));
+/// assert!(!pool.append_certs_from_pem(b"not PEM"));
 /// ```
 #[derive(Clone, Default)]
 pub struct CertPool {
@@ -2597,7 +2591,7 @@ fn load_system_roots() -> Result<CertPool, String> {
             }
             Err(e) => {
                 if first_err.len() == 0 {
-                    first_err = `${f}: ${e}`.to_string();
+                    first_err = crate::format!("{}: {}", f, e);
                 }
             }
         }
@@ -2820,7 +2814,7 @@ fn platform_verify_in(
     let st = unsafe { SecTrustCreateWithCertificates(certs, policies, &mut trust as *mut usize) };
     if st != 0 {
         return Err(Error::Platform(
-            `SecTrustCreateWithCertificates: OSStatus ${st}`.to_string(),
+            crate::format!("SecTrustCreateWithCertificates: OSStatus {}", st),
         ));
     }
     cf.keep(trust);

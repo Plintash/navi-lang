@@ -60,7 +60,7 @@ impl Builder {
     pub fn own_async(&mut self, x: Ref<Expr>, dest: Place) {
         let (body, at) = match &x.kind {
             ExprKind::Async { body, pos, .. } => (*body, *pos),
-            _ => panic("not an async block"),
+            _ => panic!("not an async block"),
         };
         // (An async fn's block is where the function is: resolve::expand.)
         let is_fn = match self.fn_.def {
@@ -89,7 +89,7 @@ impl Builder {
         let value_ty = self.ctx().tuple(parts.clone());
         self.info.closure_envs.m().insert(x.id, value_ty, par);
         let name =
-            `${self.fn_.name}::{async#${self.p.closure_base + self.p.closures.len()}}`.to_string();
+            format!("{}::{{async#{}}}", self.fn_.name, self.p.closure_base + self.p.closures.len());
         let mut f = new_func(name, None, self.fn_.owner, self.fn_.file);
         f.closure = true;
         f.coroutine = Some((vt, at, is_fn));
@@ -959,7 +959,7 @@ fn poll_variant(info: Mut<Info>, name: &str) -> usize {
         }
         i += 1;
     }
-    panic(`Poll has no ${name}`)
+    panic!("Poll has no {}", name)
 }
 
 // The index of Option's variant name.
@@ -972,7 +972,7 @@ fn option_variant(info: Mut<Info>, name: &str) -> usize {
         }
         i += 1;
     }
-    panic(`Option has no ${name}`)
+    panic!("Option has no {}", name)
 }
 
 // --- What lives across suspensions -------------------------------------------
@@ -1723,36 +1723,31 @@ pub fn transform(p: Mut<Program>, mut f: Mut<Func>) {
     let value_ty = ctx.tuple_overlap(tys.clone(), yields.len() as i64);
     if let Some(w) = crate::dflags::value("asyncdump") {
         if f.name.contains(w.as_str()) {
-            let mut s =
-                `${f.name} (expression ${f.closure_id}): ${yields.len()} suspensions; keeps state, env: ${tys[1]}`.to_string();
+            let mut s = format!("{} (expression {}): {} suspensions; keeps state, env: {}", f.name, f.closure_id, yields.len(), tys[1]);
             l = 3;
             while l < n {
                 if slot[l] >= 0 && var[l] < 0 {
                     s.push_str(
-                        `, _${l} ${f.locals[l].name}: ${f.locals[l].ty}`
-                            .to_string()
-                            .as_str(),
+                        format!(", _{} {}: {}", l, f.locals[l].name, f.locals[l].ty).as_str(),
                     );
                 }
                 l += 1;
             }
             k = 0;
             while k < yields.len() {
-                s.push_str(`; at ${k}:`.to_string().as_str());
+                s.push_str(format!("; at {}:", k).as_str());
                 l = 3;
                 while l < n {
                     if var[l] == k as i64 {
                         s.push_str(
-                            ` _${l} ${f.locals[l].name}: ${f.locals[l].ty}`
-                                .to_string()
-                                .as_str(),
+                            format!(" _{} {}: {}", l, f.locals[l].name, f.locals[l].ty).as_str(),
                         );
                     }
                     l += 1;
                 }
                 k += 1;
             }
-            eprintln(s);
+            eprintln!("{}", s);
         }
     }
     info.closure_envs
@@ -1860,7 +1855,7 @@ pub fn transform(p: Mut<Program>, mut f: Mut<Func>) {
     vals.push(STATE_RETURNED);
     targets.push(panic_block(
         f,
-        `${what} resumed after completion`.to_string().as_str(),
+        format!("{} resumed after completion", what).as_str(),
         at,
         bool_,
     ));
@@ -1872,7 +1867,7 @@ pub fn transform(p: Mut<Program>, mut f: Mut<Func>) {
     }
     let els = panic_block(
         f,
-        `${what} resumed after panicking`.to_string().as_str(),
+        format!("{} resumed after panicking", what).as_str(),
         at,
         bool_,
     );
@@ -1989,7 +1984,7 @@ fn drop_func(
     let mut ctx = p.info.ctx;
     let st_ty = state_type(ctx, pads.len());
     let bool_ = ctx.bool_;
-    let mut d = new_func(`${f.name}::{drop}`.to_string(), None, f.owner, f.file);
+    let mut d = new_func(format!("{}::{{drop}}", f.name), None, f.owner, f.file);
     d.closure = true;
     d.closure_id = f.closure_id;
     d.add_local(ctx.unit, "", 0);

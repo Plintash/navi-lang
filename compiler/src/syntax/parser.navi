@@ -18,7 +18,7 @@ pub fn parse_file(f: Ref<File>) -> (Ref<SourceFile>, Mut<Errors>) {
     let mut ids = IdGen { next: base };
     let r = parse_file_ids(f, &mut ids);
     if ids.next > base + bound {
-        panic("parse: more nodes than ids reserved for the file");
+        panic!("parse: more nodes than ids reserved for the file");
     }
     r
 }
@@ -209,7 +209,7 @@ impl<'a> Parser<'a> {
             return name(t.pos, t.text);
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected lifetime, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected lifetime, found {}", d));
         name(t.pos, "_")
     }
 
@@ -229,18 +229,18 @@ impl<'a> Parser<'a> {
 
     fn describe(&self, t: &Token) -> String {
         if t.kind == IDENT {
-            return `identifier ${t.text}`.to_string();
+            return format!("identifier {}", t.text);
         }
         if t.kind == LIFETIME {
-            return `lifetime '${t.text}`.to_string();
+            return format!("lifetime '{}", t.text);
         }
         if t.kind == EOF {
             return "end of file".to_string();
         }
         if t.text.len() > 0 {
-            return `${kind_name(t.kind)} ${t.text}`.to_string();
+            return format!("{} {}", kind_name(t.kind), t.text);
         }
-        `'${kind_name(t.kind)}'`.to_string()
+        format!("'{}'", kind_name(t.kind))
     }
 
     fn expect(&mut self, k: Kind) -> Pos {
@@ -248,7 +248,7 @@ impl<'a> Parser<'a> {
         if !self.got(k) {
             let t = self.tok();
             let d = self.describe(&t);
-            self.errorf(pos, `expected '${kind_name(k)}', found ${d}`.to_string());
+            self.errorf(pos, format!("expected '{}', found {}", kind_name(k), d));
         }
         pos
     }
@@ -281,7 +281,7 @@ impl<'a> Parser<'a> {
             let t = self.tok();
             let d = self.describe(&t);
             let p = self.pos();
-            self.errorf(p, `expected '>', found ${d}`.to_string());
+            self.errorf(p, format!("expected '>', found {}", d));
         }
     }
 
@@ -304,7 +304,7 @@ impl<'a> Parser<'a> {
             return name(t.pos, t.text);
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected identifier, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected identifier, found {}", d));
         name(t.pos, "_")
     }
 
@@ -396,7 +396,7 @@ impl<'a> Parser<'a> {
                 let t = self.tok();
                 let d = self.describe(&t);
                 let p = self.pos();
-                self.errorf(p, `expected item, found ${d}`.to_string());
+                self.errorf(p, format!("expected item, found {}", d));
                 self.sync_item();
                 if self.i == start {
                     self.next();
@@ -558,7 +558,7 @@ impl<'a> Parser<'a> {
                 let p = self.pos();
                 self.errorf(
                     p,
-                    `expected 'fn' or '{' after extern, found ${d}`.to_string(),
+                    format!("expected 'fn' or '{{' after extern, found {}", d),
                 );
                 return None;
             }
@@ -590,7 +590,7 @@ impl<'a> Parser<'a> {
             let p = self.pos();
             self.errorf(
                 p,
-                `expected item after attributes or visibility, found ${d}`.to_string(),
+                format!("expected item after attributes or visibility, found {}", d),
             );
         }
         None
@@ -667,7 +667,7 @@ impl<'a> Parser<'a> {
             _ => {
                 let t = self.tok();
                 let d = self.describe(&t);
-                self.errorf(t.pos, `expected '(', '[' or '{', found ${d}`.to_string());
+                self.errorf(t.pos, format!("expected '(', '[' or '{{', found {}", d));
                 return (0, Vec::new());
             }
         };
@@ -695,7 +695,7 @@ impl<'a> Parser<'a> {
                     if tk.kind != want {
                         self.errorf(
                             tk.pos,
-                            `mismatched closing delimiter '${kind_name(tk.kind)}'`.to_string(),
+                            format!("mismatched closing delimiter '{}'", kind_name(tk.kind)),
                         );
                     }
                     if stack.len() == 0 {
@@ -708,7 +708,7 @@ impl<'a> Parser<'a> {
         }
         self.errorf(
             start_pos,
-            `unclosed delimiter '${kind_name(open)}'`.to_string(),
+            format!("unclosed delimiter '{}'", kind_name(open)),
         );
         (delim, toks)
     }
@@ -727,8 +727,7 @@ impl<'a> Parser<'a> {
                 let d = self.describe(&t);
                 self.errorf(
                     t.pos,
-                    `expected '{', '(' or '[' after macro_rules! ${nm.value}, found ${d}`
-                        .to_string(),
+                    format!("expected '{{', '(' or '[' after macro_rules! {}, found {}", nm.value, d),
                 );
                 return alloc_mut(MacroDef {
                     base,
@@ -820,7 +819,7 @@ impl<'a> Parser<'a> {
         } else if abi != "C" && abi != "js" {
             self.errorf(
                 t.pos,
-                `unsupported ABI ${util::quote(abi.as_str())} (only "C" is supported)`.to_string(),
+                format!("unsupported ABI {} (only \"C\" is supported)", util::quote(abi.as_str())),
             );
         }
         abi
@@ -1521,9 +1520,9 @@ impl<'a> Parser<'a> {
                     self.errorf(
                         p,
                         if abi == "js" {
-                            `expected 'fn' or 'type' in extern "js" block, found ${d}`.to_string()
+                            format!("expected 'fn' or 'type' in extern \"js\" block, found {}", d)
                         } else {
-                            `expected 'fn' or 'static' in extern block, found ${d}`.to_string()
+                            format!("expected 'fn' or 'static' in extern block, found {}", d)
                         },
                     );
                     // (At an item's keyword sync_item stays: past it, or
@@ -1574,7 +1573,7 @@ impl<'a> Parser<'a> {
             return name(t.pos, kind_name(t.kind));
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected identifier, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected identifier, found {}", d));
         name(t.pos, "_")
     }
 
@@ -1968,7 +1967,7 @@ impl<'a> Parser<'a> {
             return self.mk_ty(TypeKind::Path(p));
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected type, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected type, found {}", d));
         self.next();
         self.mk_ty(TypeKind::Infer(t.pos))
     }
@@ -2019,7 +2018,7 @@ impl<'a> Parser<'a> {
                 let t = self.tok();
                 let d = self.describe(&t);
                 let p = self.pos();
-                self.errorf(p, `expected statement, found ${d}`.to_string());
+                self.errorf(p, format!("expected statement, found {}", d));
                 self.sync_stmt();
                 if self.i == start {
                     self.next();
@@ -2096,7 +2095,7 @@ impl<'a> Parser<'a> {
             let p = self.pos();
             self.errorf(
                 p,
-                `expected ';' or '}' after expression, found ${d}`.to_string(),
+                format!("expected ';' or '}}' after expression, found {}", d),
             );
             self.sync_stmt();
         }
@@ -2225,7 +2224,7 @@ impl<'a> Parser<'a> {
         }))));
         let mut i = 0;
         while i < places.len() {
-            let path = self.mk_simple_path(name(t.pos, `$d${i}`.to_string().as_str()));
+            let path = self.mk_simple_path(name(t.pos, format!("$d{}", i).as_str()));
             let v = self.mk_expr(ExprKind::Path(path));
             let a = self.mk_expr(ExprKind::Assign {
                 op: EQ,
@@ -2319,7 +2318,7 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        let n = name(x.pos(), `$d${places.len()}`.to_string().as_str());
+        let n = name(x.pos(), format!("$d{}", places.len()).as_str());
         places.push(x);
         self.mk_pat(PatKind::Ident {
             by_ref: false,
@@ -2370,7 +2369,6 @@ impl<'a> Parser<'a> {
             || k == STRING
             || k == RAW_STRING
             || k == BYTE_STRING
-            || k == TEMPLATE
             || k == KW_TRUE
             || k == KW_FALSE
             || k == KW_SELF_VALUE
@@ -2495,10 +2493,7 @@ impl<'a> Parser<'a> {
                         self.next();
                     } else {
                         let d = self.describe(&t);
-                        self.errorf(
-                            t.pos,
-                            `expected field or method name, found ${d}`.to_string(),
-                        );
+                        self.errorf(t.pos, format!("expected field or method name, found {}", d));
                         return x;
                     }
                     let nm = name(t.pos, t.text);
@@ -2603,10 +2598,6 @@ impl<'a> Parser<'a> {
                 value: kind_name(k).to_string(),
             });
         }
-        if k == TEMPLATE {
-            self.next();
-            return self.template(&t);
-        }
         if k == UNDERSCORE {
             // Only an assignee (see assign_expr); elsewhere resolve reports it.
             self.next();
@@ -2632,7 +2623,7 @@ impl<'a> Parser<'a> {
                     let d = self.describe(&tt);
                     self.errorf(
                         tt.pos,
-                        `expected '{' or '|' after async, found ${d}`.to_string(),
+                        format!("expected '{{' or '|' after async, found {}", d),
                     );
                     return self.mk_expr(ExprKind::Bad(t.pos));
                 }
@@ -2687,22 +2678,6 @@ impl<'a> Parser<'a> {
         }
         if is_path_begin(k) {
             let path = self.expr_path();
-            // quote`...` (std::macros::quote): a tagged template.
-            if self.kind() == TEMPLATE
-                && self.toks[self.i - 1].end == self.pos()
-                && path.segments.len() == 1
-                && path.qself.is_none()
-            {
-                let tt = self.next();
-                if path.segments[0].name.value == "quote" {
-                    return self.quote(path, &tt);
-                }
-                self.errorf(
-                    tt.pos,
-                    "only quote can tag a template string (std::macros::quote)".to_string(),
-                );
-                return self.template(&tt);
-            }
             if self.kind() == NOT
                 && (self.peek(1).kind == L_PAREN
                     || self.peek(1).kind == L_BRACKET
@@ -2717,7 +2692,7 @@ impl<'a> Parser<'a> {
             return self.mk_expr(ExprKind::Path(path));
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected expression, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected expression, found {}", d));
         if k != EOF && k != R_BRACE && k != R_PAREN && k != R_BRACKET && k != SEMI {
             self.next();
         }
@@ -2796,7 +2771,7 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected loop after label, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected loop after label, found {}", d));
         self.mk_expr(ExprKind::Bad(t.pos))
     }
 
@@ -2884,7 +2859,7 @@ impl<'a> Parser<'a> {
                 let t = self.tok();
                 let d = self.describe(&t);
                 let p = self.pos();
-                self.errorf(p, `expected ',' after match arm, found ${d}`.to_string());
+                self.errorf(p, format!("expected ',' after match arm, found {}", d));
                 break;
             }
         }
@@ -2948,10 +2923,7 @@ impl<'a> Parser<'a> {
                     let t = self.tok();
                     let d = self.describe(&t);
                     let p = self.pos();
-                    self.errorf(
-                        p,
-                        `expected ',' after select branch, found ${d}`.to_string(),
-                    );
+                    self.errorf(p, format!("expected ',' after select branch, found {}", d));
                     break;
                 }
                 continue;
@@ -2985,10 +2957,7 @@ impl<'a> Parser<'a> {
                 let t = self.tok();
                 let d = self.describe(&t);
                 let p = self.pos();
-                self.errorf(
-                    p,
-                    `expected ',' after select branch, found ${d}`.to_string(),
-                );
+                self.errorf(p, format!("expected ',' after select branch, found {}", d));
                 break;
             }
         }
@@ -3155,386 +3124,6 @@ impl<'a> Parser<'a> {
             result: None,
             body,
         })
-    }
-
-    // --- Template strings ----------------------------------------------------
-
-    fn template(&mut self, t: &Token) -> Ref<Expr> {
-        let mut parts = Vec::new();
-        let src = if t.text.len() > 0 {
-            t.text
-        } else {
-            &self.file.r().src.as_str()[t.pos as usize..t.end as usize]
-        };
-        let b = src.as_bytes();
-        let mut end = b.len();
-        if end > 1 && b[end - 1] == b'`' {
-            end -= 1;
-        }
-        let mut text: Vec<u8> = Vec::new();
-        let mut i = if end > 0 && b[0] == b'`' { 1 } else { 0 };
-        while i < end {
-            let c = b[i];
-            if c == b'\\' && i + 1 < end {
-                text.push(c);
-                text.push(b[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == b'$' && i + 1 < end && b[i + 1] == b'{' {
-                if text.len() > 0 {
-                    parts.push(alloc(TemplatePart {
-                        text: String::from_utf8_lossy(text.as_slice()).into_owned(),
-                        x: None,
-                        spec: String::new(),
-                    }));
-                    text.clear();
-                }
-                let (part, next) = self.template_hole_in(src, t.pos, i);
-                parts.push(part);
-                i = next;
-                continue;
-            }
-            text.push(c);
-            i += 1;
-        }
-        if text.len() > 0 {
-            parts.push(alloc(TemplatePart {
-                text: String::from_utf8_lossy(text.as_slice()).into_owned(),
-                x: None,
-                spec: String::new(),
-            }));
-        }
-        self.mk_expr(ExprKind::Template { pos: t.pos, parts })
-    }
-
-    // quote`text ${x} text`: the call quote(&["text", "text"],
-    // &[std::macros::ToCode::to_code(&(x))]). The text is code: its
-    // escapes stay as written (but \` and \$), and its brackets must match.
-    fn quote(&mut self, tag: Ref<Path>, t: &Token) -> Ref<Expr> {
-        let tpl = self.template(t);
-        let parts = match &tpl.kind {
-            ExprKind::Template { parts, .. } => parts.clone(),
-            _ => Vec::new(),
-        };
-        let mut texts: Vec<String> = Vec::new();
-        let mut values: Vec<Ref<Expr>> = Vec::new();
-        let mut cur = String::new();
-        for p in parts.iter() {
-            match p.x {
-                None => cur.push_str(quote_text(p.text.as_str()).as_str()),
-                Some(x) => {
-                    if p.spec.len() > 0 {
-                        self.errorf(x.pos(), "a quote hole takes no format spec".to_string());
-                    }
-                    texts.push(cur);
-                    cur = String::new();
-                    values.push(x);
-                }
-            }
-        }
-        texts.push(cur);
-        // The template's tokens, with a name for each hole.
-        let mut joined = String::new();
-        let mut i = 0;
-        while i < texts.len() {
-            if i > 0 {
-                joined.push_str(" __hole ");
-            }
-            joined.push_str(texts[i].as_str());
-            i += 1;
-        }
-        self.check_quote(t.pos, joined);
-        let pos = t.pos;
-        let mut lits: Vec<Ref<Expr>> = Vec::new();
-        for x in texts.iter() {
-            lits.push(self.mk_expr(ExprKind::Lit {
-                pos,
-                kind: LitKind::Str,
-                value: util::quote(x.as_str()),
-            }));
-        }
-        let mut codes: Vec<Ref<Expr>> = Vec::new();
-        for x in values.iter() {
-            let mut segs: Vec<Ref<PathSegment>> = Vec::new();
-            for n in ["std", "macros", "ToCode", "to_code"].iter() {
-                segs.push(alloc(PathSegment {
-                    name: name(x.pos(), *n),
-                    args: None,
-                }));
-            }
-            let pid = self.id();
-            let f = self.mk_expr(ExprKind::Path(alloc(Path {
-                id: pid,
-                segments: segs,
-                qself: None,
-            })));
-            let r = self.mk_expr(ExprKind::Ref {
-                amp: x.pos(),
-                is_mut: false,
-                x: *x,
-            });
-            let mut args = Vec::new();
-            args.push(r);
-            codes.push(self.mk_expr(ExprKind::Call {
-                fun: f,
-                lparen: x.pos(),
-                args,
-            }));
-        }
-        let a = self.mk_expr(ExprKind::Array {
-            lbrack: pos,
-            elems: lits,
-        });
-        let b = self.mk_expr(ExprKind::Array {
-            lbrack: pos,
-            elems: codes,
-        });
-        let mut args = Vec::new();
-        args.push(self.mk_expr(ExprKind::Ref {
-            amp: pos,
-            is_mut: false,
-            x: a,
-        }));
-        args.push(self.mk_expr(ExprKind::Ref {
-            amp: pos,
-            is_mut: false,
-            x: b,
-        }));
-        let fun = self.mk_expr(ExprKind::Path(tag));
-        self.mk_expr(ExprKind::Call {
-            fun,
-            lparen: pos,
-            args,
-        })
-    }
-
-    // check_quote reports a quote template whose tokens do not lex or whose
-    // brackets do not match.
-    fn check_quote(&mut self, pos: Pos, text: String) {
-        let f = File::new("quote", text);
-        let sub = Errors::new(f);
-        let mut l = Lexer::new(f.r().src.as_str(), 0, sub);
-        let mut stack: Vec<Kind> = Vec::new();
-        loop {
-            let tk = l.next();
-            if tk.kind == EOF {
-                break;
-            }
-            match tk.kind {
-                L_PAREN | L_BRACKET | L_BRACE => stack.push(tk.kind),
-                R_PAREN | R_BRACKET | R_BRACE => {
-                    let open = if tk.kind == R_PAREN {
-                        L_PAREN
-                    } else if tk.kind == R_BRACKET {
-                        L_BRACKET
-                    } else {
-                        L_BRACE
-                    };
-                    if stack.len() == 0 || stack[stack.len() - 1] != open {
-                        let c = if tk.kind == R_PAREN {
-                            ")"
-                        } else if tk.kind == R_BRACKET {
-                            "]"
-                        } else {
-                            "}"
-                        };
-                        self.errorf(pos, `unmatched ${c} in quote template`.to_string());
-                        return;
-                    }
-                    stack.pop();
-                }
-                _ => {}
-            }
-        }
-        if sub.len() > 0 {
-            self.errorf(pos, `in quote template: ${sub.diags[0].msg}`.to_string());
-            return;
-        }
-        if stack.len() > 0 {
-            self.errorf(pos, "unclosed bracket in quote template".to_string());
-        }
-    }
-
-    fn template_hole_in(
-        &mut self,
-        src: &'static str,
-        base: Pos,
-        start: usize,
-    ) -> (Ref<TemplatePart>, usize) {
-        let sub = Errors::new(self.file);
-        let mut l = Lexer::new(src, base, sub);
-        l.off = start + 2;
-        let mut toks: Vec<Token> = Vec::new();
-        let mut depth = 0;
-        let mut colon: i64 = -1;
-        loop {
-            let tk = l.next();
-            if tk.kind == EOF {
-                self.errorf(
-                    base + start as Pos,
-                    "unterminated ${ in template string".to_string(),
-                );
-                return (
-                    alloc(TemplatePart {
-                        text: String::new(),
-                        x: Some(self.mk_expr(ExprKind::Bad(base + start as Pos))),
-                        spec: String::new(),
-                    }),
-                    src.len(),
-                );
-            }
-            let k = tk.kind;
-            match k {
-                L_PAREN | L_BRACKET | L_BRACE => {
-                    depth += 1;
-                }
-                R_PAREN | R_BRACKET => {
-                    depth -= 1;
-                }
-                R_BRACE => {
-                    if depth == 0 {
-                        let mut spec = String::new();
-                        let mut expr_toks = toks.clone();
-                        if colon >= 0 {
-                            let c = colon as usize;
-                            expr_toks.truncate(c);
-                            let lo = (toks[c].end - base) as usize;
-                            let hi = (tk.pos - base) as usize;
-                            spec = src[lo..hi].trim().to_string();
-                            self.check_spec(toks[c].end, spec.as_str());
-                        }
-                        let x = self.sub_expr(base + start as Pos, expr_toks, tk.pos);
-                        return (
-                            alloc(TemplatePart {
-                                text: String::new(),
-                                x: Some(x),
-                                spec,
-                            }),
-                            (tk.end - base) as usize,
-                        );
-                    }
-                    depth -= 1;
-                }
-                COLON => {
-                    if depth == 0 && colon < 0 {
-                        // The format spec is text up to the closing brace
-                        // (08x is not a number with a suffix).
-                        let sb = src.as_bytes();
-                        let mut j = (tk.end - base) as usize;
-                        while j < sb.len() && sb[j] != b'}' && sb[j] != b'`' {
-                            j += 1;
-                        }
-                        if j >= sb.len() || sb[j] != b'}' {
-                            self.errorf(
-                                base + start as Pos,
-                                "unterminated ${ in template string".to_string(),
-                            );
-                            return (
-                                alloc(TemplatePart {
-                                    text: String::new(),
-                                    x: Some(self.mk_expr(ExprKind::Bad(base + start as Pos))),
-                                    spec: String::new(),
-                                }),
-                                j,
-                            );
-                        }
-                        let spec = src[(tk.end - base) as usize..j].trim().to_string();
-                        self.check_spec(tk.end, spec.as_str());
-                        let x = self.sub_expr(base + start as Pos, toks, tk.pos);
-                        return (
-                            alloc(TemplatePart {
-                                text: String::new(),
-                                x: Some(x),
-                                spec,
-                            }),
-                            j + 1,
-                        );
-                    }
-                }
-                _ => {}
-            }
-            toks.push(tk);
-        }
-    }
-
-    fn sub_expr(&mut self, start: Pos, toks: Vec<Token>, end: Pos) -> Ref<Expr> {
-        if toks.len() == 0 {
-            self.errorf(start, "empty ${} in template string".to_string());
-            return self.mk_expr(ExprKind::Bad(start));
-        }
-        let mut all = toks;
-        all.push(Token {
-            kind: EOF,
-            pos: end,
-            end,
-            text: "",
-        });
-        let mut sp = Parser {
-            file: self.file,
-            toks: all,
-            i: 0,
-            errs: self.errs,
-            no_struct_lit: false,
-            last_err_pos: 0,
-            ids: &mut *self.ids,
-        };
-        let x = sp.expr();
-        let err = if sp.kind() != EOF {
-            let t = sp.tok();
-            let d = sp.describe(&t);
-            let p = sp.pos();
-            Some((p, `unexpected ${d} in \${...}`.to_string()))
-        } else {
-            None
-        };
-        if let Some((p, msg)) = err {
-            self.errorf(p, msg);
-        }
-        x
-    }
-
-    fn check_spec(&mut self, pos: Pos, spec: &str) {
-        let b = spec.as_bytes();
-        let mut i = 0;
-        let is_align = |c: u8| c == b'<' || c == b'^' || c == b'>';
-        if b.len() >= 2 && is_align(b[1]) {
-            i = 2;
-        } else if b.len() >= 1 && is_align(b[0]) {
-            i = 1;
-        }
-        if i < b.len() && b[i] == b'+' {
-            i += 1;
-        }
-        if i < b.len() && b[i] == b'#' {
-            i += 1;
-        }
-        if i < b.len() && b[i] == b'0' {
-            i += 1;
-        }
-        while i < b.len() && is_digit(b[i]) {
-            i += 1;
-        }
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            let mut n = 0;
-            while i < b.len() && is_digit(b[i]) {
-                i += 1;
-                n += 1;
-            }
-            if n == 0 {
-                self.errorf(
-                    pos,
-                    `format spec ${util::quote(spec)}: missing precision after '.'`.to_string(),
-                );
-                return;
-            }
-        }
-        let rest = &spec[i..];
-        match rest {
-            "" | "?" | "x" | "X" | "o" | "b" | "e" | "E" => {}
-            _ => self.errorf(pos, `invalid format spec ${util::quote(spec)}`.to_string()),
-        }
     }
 
     // --- Patterns ------------------------------------------------------------
@@ -3715,7 +3304,7 @@ impl<'a> Parser<'a> {
             return self.mk_pat(PatKind::Path(path));
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected pattern, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected pattern, found {}", d));
         if k != EOF && k != R_BRACE {
             self.next();
         }
@@ -3747,7 +3336,7 @@ impl<'a> Parser<'a> {
             return self.primary();
         }
         let d = self.describe(&t);
-        self.errorf(t.pos, `expected literal, found ${d}`.to_string());
+        self.errorf(t.pos, format!("expected literal, found {}", d));
         self.mk_expr(ExprKind::Bad(t.pos))
     }
 
@@ -3862,24 +3451,6 @@ fn is_underscore(p: Ref<Path>) -> bool {
     p.qself.is_none() && p.segments.len() == 1 && p.segments[0].name.value == "_"
 }
 
-// The code a quote template's text stands for: \` and \$ are ` and $;
-// other escapes are the code's own (in its string literals).
-fn quote_text(raw: &str) -> String {
-    let b = raw.as_bytes();
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() && (b[i + 1] == b'`' || b[i + 1] == b'$') {
-            out.push(b[i + 1]);
-            i += 2;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(out.as_slice()).into_owned()
-}
-
 // --- Token-stream parsing for macro_rules! -----------------------------------
 
 fn with_eof(toks: &Vec<Token>, end_pos: Pos) -> Vec<Token> {
@@ -3981,7 +3552,7 @@ pub fn parse_tokens_stmts(
             let d = p.describe(&t);
             p.errorf(
                 t.pos,
-                `expected ';' or end of macro expansion, found ${d}`.to_string(),
+                format!("expected ';' or end of macro expansion, found {}", d),
             );
             break;
         }
@@ -4017,7 +3588,7 @@ pub fn parse_tokens_expr(
         let d = p.describe(&t);
         p.errorf(
             t.pos,
-            `unexpected token ${d} after macro expression`.to_string(),
+            format!("unexpected token {} after macro expression", d),
         );
     }
     (x, errs)
@@ -4091,7 +3662,7 @@ pub fn parse_format_args_tokens(
         let d = p.describe(&t);
         p.errorf(
             t.pos,
-            `expected ',' or end of format_args!, found ${d}`.to_string(),
+            format!("expected ',' or end of format_args!, found {}", d),
         );
     }
     (fmt_tok, args, errs)
@@ -4120,7 +3691,7 @@ pub fn parse_tokens_type(
     if p.kind() != EOF {
         let t = p.tok();
         let d = p.describe(&t);
-        p.errorf(t.pos, `unexpected token ${d} after macro type`.to_string());
+        p.errorf(t.pos, format!("unexpected token {} after macro type", d));
     }
     (ty, errs)
 }
@@ -4144,10 +3715,7 @@ pub fn parse_tokens_pat(f: Ref<File>, toks: &Vec<Token>, end_pos: Pos) -> (Ref<P
     if p.kind() != EOF {
         let t = p.tok();
         let d = p.describe(&t);
-        p.errorf(
-            t.pos,
-            `unexpected token ${d} after macro pattern`.to_string(),
-        );
+        p.errorf(t.pos, format!("unexpected token {} after macro pattern", d));
     }
     (pat, errs)
 }

@@ -674,9 +674,9 @@ impl Module {
             None => self.krate.display.clone(),
             Some(p) => {
                 if self.anonymous {
-                    `${p.path()}::{block}`.to_string()
+                    format!("{}::{{block}}", p.path())
                 } else {
-                    `${p.path()}::${self.name}`.to_string()
+                    format!("{}::{}", p.path(), self.name)
                 }
             }
         }
@@ -1283,7 +1283,7 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
                     c.deps.insert(alias, dc);
                 }
                 None => {
-                    r.errorf(None, 0, `crate ${spec.name}: unknown dependency ${crate::util::quote(name.as_str())}`.to_string());
+                    r.errorf(None, 0, format!("crate {}: unknown dependency {}", spec.name, crate::util::quote(name.as_str())));
                 }
             }
         }
@@ -1304,13 +1304,13 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
         }
         for h in r.hydrated.iter() {
             if !crate::navih_res::hydrate_bindings(*h, &crate_defs, &crate_mods) {
-                panic(`navih_res: failed to hydrate bindings for ${h.krate.name}`);
+                panic!("navih_res: failed to hydrate bindings for {}", h.krate.name);
             }
         }
         let hydrated = std::mem::take(&mut r.hydrated);
         for h in hydrated.iter() {
             if !crate::navih_res::hydrate_tables(&mut r, *h, &crate_defs) {
-                panic(`navih_res: failed to hydrate tables for ${h.krate.name}`);
+                panic!("navih_res: failed to hydrate tables for {}", h.krate.name);
             }
         }
     }

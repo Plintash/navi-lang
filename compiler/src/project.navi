@@ -149,9 +149,9 @@ pub fn canonical(p: &str) -> Result<String, String> {
     match std::fs::canonicalize(p) {
         Ok(c) => match c.to_str() {
             Some(s) => Ok(util::path_clean(util::without_verbatim(s).as_str())),
-            None => Err(`${p}: not a UTF-8 path`.to_string()),
+            None => Err(format!("{}: not a UTF-8 path", p)),
         },
-        Err(e) => Err(`${p}: ${e}`.to_string()),
+        Err(e) => Err(format!("{}: {}", p, e)),
     }
 }
 
@@ -165,7 +165,9 @@ pub fn find(dir: &str) -> Result<Ref<Project>, String> {
         }
         let up = util::path_dir(d.as_str());
         if up == d {
-            return Err(`could not find navi.toml in ${start} or any directory above it (navi new or navi init makes one)`.to_string());
+            return Err(
+                format!("could not find navi.toml in {} or any directory above it (navi new or navi init makes one)", start),
+            );
         }
         d = up;
     };
@@ -174,7 +176,7 @@ pub fn find(dir: &str) -> Result<Ref<Project>, String> {
         // Below the root: the member the directory is in, if any.
         for mem in members.iter() {
             if mem.dir != d
-                && (start == mem.dir || start.starts_with(`${mem.dir}/`.to_string().as_str()))
+                && (start == mem.dir || start.starts_with(format!("{}/", mem.dir).as_str()))
             {
                 let mut sel: Vec<Ref<Member>> = Vec::new();
                 sel.push(*mem);
@@ -228,7 +230,7 @@ pub fn workspace_of(dir: &str) -> Result<Option<(String, Ref<Manifest>, Ref<Work
             if let Some(w) = m.workspace {
                 for e in w.exclude.iter() {
                     let x = util::path_join(d.as_str(), e.as_str());
-                    if dir == x || dir.starts_with(`${x}/`.to_string().as_str()) {
+                    if dir == x || dir.starts_with(format!("{}/", x).as_str()) {
                         return Ok(None);
                     }
                 }
@@ -237,7 +239,9 @@ pub fn workspace_of(dir: &str) -> Result<Option<(String, Ref<Manifest>, Ref<Work
                         return Ok(Some((d, m, w)));
                     }
                 }
-                return Err(`${dir}: the crate is below the workspace at ${d} but not one of its members (add it to members or exclude in ${m.file})`.to_string());
+                return Err(
+                    format!("{}: the crate is below the workspace at {} but not one of its members (add it to members or exclude in {})", dir, d, m.file),
+                );
             }
         }
         let up = util::path_dir(d.as_str());
@@ -253,7 +257,7 @@ pub fn workspace_of(dir: &str) -> Result<Option<(String, Ref<Manifest>, Ref<Work
 pub fn crate_at(dir: &str) -> Result<Ref<Member>, String> {
     match manifest::load(dir)? {
         Some(m) => member(dir, m),
-        None => Err(`${dir}: no navi.toml`.to_string()),
+        None => Err(format!("{}: no navi.toml", dir)),
     }
 }
 
@@ -263,7 +267,7 @@ pub fn crate_at(dir: &str) -> Result<Ref<Member>, String> {
 pub fn package_in(dir: &str, name: &str) -> Result<String, String> {
     let m = match manifest::load(dir)? {
         Some(m) => m,
-        None => return Err(`${dir}: no navi.toml`.to_string()),
+        None => return Err(format!("{}: no navi.toml", dir)),
     };
     let want = name.replace("-", "_");
     if m.name.len() > 0 && (m.workspace.is_none() || m.name.replace("-", "_") == want) {
@@ -275,16 +279,16 @@ pub fn package_in(dir: &str, name: &str) -> Result<String, String> {
                 return Ok(mem.dir.clone());
             }
         }
-        return Err(`${dir}: the workspace has no member called ${name}`.to_string());
+        return Err(format!("{}: the workspace has no member called {}", dir, name));
     }
-    Err(`${m.file}: no [package]`.to_string())
+    Err(format!("{}: no [package]", m.file))
 }
 
 // The package in dir (its navi.toml m has [package]): its library and
 // programs, found as Cargo finds them.
 fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
     if m.name.len() == 0 {
-        return Err(`${m.file}: no [package] (a crate needs [package] name = "...")`.to_string());
+        return Err(format!("{}: no [package] (a crate needs [package] name = \"...\")", m.file));
     }
     let name = m.name.replace("-", "_");
     let exists =
@@ -299,12 +303,12 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
     if std::path::Path::new(bin_dir.as_str()).is_dir() {
         let rd = match std::fs::read_dir(bin_dir.as_str()) {
             Ok(r) => r,
-            Err(e) => return Err(`${bin_dir}: ${e}`.to_string()),
+            Err(e) => return Err(format!("{}: {}", bin_dir, e)),
         };
         for e in rd {
             let e = match e {
                 Ok(e) => e,
-                Err(e) => return Err(`${bin_dir}: ${e}`.to_string()),
+                Err(e) => return Err(format!("{}: {}", bin_dir, e)),
             };
             let f = e.file_name().to_string_lossy().into_owned();
             let p = util::path_join(bin_dir.as_str(), f.as_str());
@@ -313,19 +317,21 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
                 {
                     continue;
                 }
-                (f.clone(), `src/bin/${f}/main.navi`.to_string())
+                (f.clone(), format!("src/bin/{}/main.navi", f))
             } else if f.ends_with(".navi") {
-                (f[..f.len() - 5].to_string(), `src/bin/${f}`.to_string())
+                (f[..f.len() - 5].to_string(), format!("src/bin/{}", f))
             } else {
                 continue;
             };
             if !manifest::valid_name(bn.as_str()) {
-                return Err(`${dir}/${root}: ${bn} is no program name (letters, digits, _ and -, not first a digit)`.to_string());
+                return Err(
+                    format!("{}/{}: {} is no program name (letters, digits, _ and -, not first a digit)", dir, root, bn),
+                );
             }
             for (o, oroot) in found.iter() {
                 if *o == bn {
                     return Err(
-                        `${dir}: two programs called ${bn} (${oroot} and ${root})`.to_string()
+                        format!("{}: two programs called {} ({} and {})", dir, bn, oroot, root),
                     );
                 }
             }
@@ -338,12 +344,12 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
     let mut bins: Vec<Bin> = Vec::new();
     let has_lib = lib.len() > 0;
     let name_ref = name.as_str();
-    let krate_of = |bn: &str| -> String { `${name_ref}__bin__${bn.replace("-", "_")}`.to_string() };
+    let krate_of = |bn: &str| -> String { format!("{}__bin__{}", name_ref, bn.replace("-", "_")) };
     if exists("src/main.navi") {
         for (o, oroot) in found.iter() {
             if *o == m.name {
                 return Err(
-                    `${dir}: two programs called ${o} (src/main.navi and ${oroot})`.to_string(),
+                    format!("{}: two programs called {} (src/main.navi and {})", dir, o, oroot),
                 );
             }
         }
@@ -365,13 +371,13 @@ fn member(dir: &str, m: Ref<Manifest>) -> Result<Ref<Member>, String> {
         });
     }
     if !has_lib && bins.len() == 0 {
-        return Err(`${dir}: no src/main.navi, src/lib.navi or src/bin/`.to_string());
+        return Err(format!("{}: no src/main.navi, src/lib.navi or src/bin/", dir));
     }
     let info = package_info(dir, m)?;
     let build = exists("build.navi");
     if !build && m.build_deps.len() > 0 {
         return Err(
-            `${m.file}: [build-dependencies] without a build script (build.navi)`.to_string(),
+            format!("{}: [build-dependencies] without a build script (build.navi)", m.file),
         );
     }
     Ok(alloc(Member {
@@ -398,13 +404,17 @@ fn package_info(dir: &str, m: Ref<Manifest>) -> Result<manifest::PackageInfo, St
         None => match workspace_of(dir)? {
             Some((_, rm, w)) => (rm.file.clone(), w),
             None => {
-                return Err(`${m.file}: [package] ${m.inherits[0]}.workspace = true, but the package is in no workspace`.to_string());
+                return Err(
+                    format!("{}: [package] {}.workspace = true, but the package is in no workspace", m.file, m.inherits[0]),
+                );
             }
         },
     };
     for k in m.inherits.iter() {
         if !w.package_keys.contains(k) {
-            return Err(`${m.file}: [package] ${k}.workspace = true, but ${wfile} has no ${k} in [workspace.package]`.to_string());
+            return Err(
+                format!("{}: [package] {}.workspace = true, but {} has no {} in [workspace.package]", m.file, k, wfile, k),
+            );
         }
         info.take(k.as_str(), &w.package);
     }
@@ -425,7 +435,7 @@ fn default_members(
     for pat in w.default_members.iter() {
         let dirs = expand(root, pat.as_str())?;
         if dirs.len() == 0 {
-            return Err(`${root}/navi.toml: default-members: no directory ${pat}`.to_string());
+            return Err(format!("{}/navi.toml: default-members: no directory {}", root, pat));
         }
         for d0 in dirs.iter() {
             let d = canonical(d0.as_str())?;
@@ -440,7 +450,7 @@ fn default_members(
                 }
                 None => {
                     return Err(
-                        `${root}/navi.toml: default-members: ${pat} is not a member`.to_string()
+                        format!("{}/navi.toml: default-members: {} is not a member", root, pat),
                     );
                 }
             }
@@ -466,12 +476,14 @@ fn members_of(
         }
         let m = match manifest::load(d.as_str())? {
             Some(m) => m,
-            None => return Err(`${rm.file}: member ${d} has no navi.toml`.to_string()),
+            None => return Err(format!("{}: member {} has no navi.toml", rm.file, d)),
         };
         let mem = member(d.as_str(), m)?;
         for o in out.iter() {
             if o.name == mem.name {
-                return Err(`${rm.file}: two members are called ${mem.manifest.name} (${o.dir} and ${mem.dir})`.to_string());
+                return Err(
+                    format!("{}: two members are called {} ({} and {})", rm.file, mem.manifest.name, o.dir, mem.dir),
+                );
             }
         }
         out.push(mem);
@@ -487,14 +499,14 @@ fn member_dirs(root: &str, w: Ref<Workspace>) -> Result<Vec<String>, String> {
         let mut found = expand(root, pat.as_str())?;
         found.sort();
         if found.len() == 0 && !pat.contains("*") {
-            return Err(`${root}/navi.toml: member ${pat} does not exist`.to_string());
+            return Err(format!("{}/navi.toml: member {} does not exist", root, pat));
         }
         for d in found.iter() {
             let c = canonical(d.as_str())?;
             let mut excluded = false;
             for e in w.exclude.iter() {
                 let x = util::path_join(root, e.as_str());
-                if c == x || c.starts_with(`${x}/`.to_string().as_str()) {
+                if c == x || c.starts_with(format!("{}/", x).as_str()) {
                     excluded = true;
                 }
             }
@@ -584,13 +596,13 @@ mod tests {
 
     #[test]
     fn globs() {
-        assert(glob("*", "abc"));
-        assert(glob("a*", "abc"));
-        assert(glob("*c", "abc"));
-        assert(glob("a*c", "abc"));
-        assert(glob("a*b*c", "aXbYc"));
-        assert(!glob("a*b*c", "aXc"));
-        assert(!glob("ab*", "a"));
-        assert(glob("abc", "abc"));
+        assert!(glob("*", "abc"));
+        assert!(glob("a*", "abc"));
+        assert!(glob("*c", "abc"));
+        assert!(glob("a*c", "abc"));
+        assert!(glob("a*b*c", "aXbYc"));
+        assert!(!glob("a*b*c", "aXc"));
+        assert!(!glob("ab*", "a"));
+        assert!(glob("abc", "abc"));
     }
 }

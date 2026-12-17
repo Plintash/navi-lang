@@ -21,17 +21,17 @@ fn main() {
     for h in hs {
         h.join().unwrap();
     }
-    println(`mutex ${*m.lock().unwrap()} ${m:?}`);
+    println!("mutex {} {:?}", *m.lock().unwrap(), m);
     let p = Arc::new(Mutex::new(5));
     let p2 = p.clone();
     let _ = thread::spawn(move || {
         let _g = p2.lock().unwrap();
-        panic("while holding");
+        panic!("while holding");
     })
     .join();
     let poisoned = p.lock().is_err();
     let v = *p.lock().unwrap_or_else(|e| e.into_inner());
-    println(`poisoned ${p.is_poisoned()} ${poisoned} ${v}`);
+    println!("poisoned {} {} {}", p.is_poisoned(), poisoned, v);
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair2 = pair.clone();
     thread::spawn(move || {
@@ -43,33 +43,31 @@ fn main() {
     let g = c
         .wait_while(l.lock().unwrap(), |ready: &mut bool| !*ready)
         .unwrap();
-    println(`condvar ${*g}`);
+    println!("condvar {}", *g);
     drop(g);
     let rw = Arc::new(RwLock::new(std::vec::from_array([1])));
     {
         let r1 = rw.read().unwrap();
         let r2 = rw.read().unwrap();
-        println(`readers ${r1.len()} ${r2.len()} ${rw.try_write().is_err()}`);
+        println!("readers {} {} {}", r1.len(), r2.len(), rw.try_write().is_err());
     }
     rw.write().unwrap().push(2);
-    println(`rw ${rw.read().unwrap():?}`);
+    println!("rw {:?}", rw.read().unwrap());
     let mut n = 0;
     INIT.call_once(|| n += 1);
     INIT.call_once(|| n += 1);
-    println(`once ${n} ${INIT.is_completed()}`);
+    println!("once {} {}", n, INIT.is_completed());
     let hs: Vec<thread::JoinHandle<usize>> = (0..4)
         .map(|i: usize| {
-            thread::spawn(move || CONFIG.get_or_init(|| `config${i}`.to_string()).len())
+            thread::spawn(move || CONFIG.get_or_init(|| format!("config{}", i)).len())
         })
         .collect();
     let lens: Vec<usize> = hs
         .into_iter()
         .map(|h: thread::JoinHandle<usize>| h.join().unwrap())
         .collect();
-    println(
-        `oncelock ${lens:?} ${CONFIG.get().is_some()} ${CONFIG.set(String::from("x")).is_err()}`,
-    );
-    println(`lazy ${*TABLE:?} ${TABLE.len()}`);
+    println!("oncelock {:?} {} {}", lens, CONFIG.get().is_some(), CONFIG.set(String::from("x")).is_err());
+    println!("lazy {:?} {}", *TABLE, TABLE.len());
     let b = Arc::new(Barrier::new(3));
     let leaders = Arc::new(Mutex::new(0));
     let hs: Vec<thread::JoinHandle<()>> = (0..3)
@@ -86,5 +84,5 @@ fn main() {
     for h in hs {
         h.join().unwrap();
     }
-    println(`barrier ${*leaders.lock().unwrap()}`);
+    println!("barrier {}", *leaders.lock().unwrap());
 }

@@ -12,7 +12,7 @@ struct Noisy(String);
 
 impl Drop for Noisy {
     fn drop(&mut self) {
-        println(`drop ${self.0}`);
+        println!("drop {}", self.0);
     }
 }
 
@@ -65,16 +65,16 @@ async fn boom(flag: bool) -> i32 {
     Yield(1).await;
     let _b = Noisy(String::from("boom-b"));
     if flag {
-        panic("boom");
+        panic!("boom");
     }
     1
 }
 
 fn main() {
-    println(`${run(generic(String::from("x"), 3)):?}`);
-    println(`${run(generic(7u8, 2)):?}`);
+    println!("{:?}", run(generic(String::from("x"), 3)));
+    println!("{:?}", run(generic(7u8, 2)));
     let mut v = Vec::from([1, 2, 3]);
-    println(`${run(borrow_across(&mut v))} ${v:?}`);
+    println!("{} {:?}", run(borrow_across(&mut v)), v);
     // Panic in poll: what lives then dropped, polled again panics.
     let mut f = Box::pin(boom(true));
     let mut cx = Context::from_waker(Waker::noop());
@@ -82,11 +82,11 @@ fn main() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = f.as_mut().poll(&mut cx);
     }));
-    println(`panicked: ${r.is_err()}`);
+    println!("panicked: {}", r.is_err());
     let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = f.as_mut().poll(&mut cx);
     }));
-    println(`again: ${r2.is_err()}`);
+    println!("again: {}", r2.is_err());
     drop(f);
     // Completed, polled again.
     let mut g = Box::pin(async { 5 });
@@ -94,7 +94,7 @@ fn main() {
     let r3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = g.as_mut().poll(&mut cx);
     }));
-    println(`after completion: ${r3.is_err()}`);
+    println!("after completion: {}", r3.is_err());
     // Nested blocks, by reference.
     let name = String::from("n");
     let outer = async {
@@ -102,6 +102,6 @@ fn main() {
         Yield(1).await;
         inner.await + 1
     };
-    println(`${run(outer)}`);
-    println("end");
+    println!("{}", run(outer));
+    println!("end");
 }

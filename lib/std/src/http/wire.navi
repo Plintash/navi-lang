@@ -1185,7 +1185,7 @@ pub(crate) async fn write_body<W: AsyncWrite + Unpin>(
             return Ok(());
         }
         if chunked {
-            let hdr = `${b.len():x}\r\n`.to_string();
+            let hdr = crate::format!("{:x}\r\n", b.len());
             w.write_all(hdr.as_bytes()).await?;
             w.write_all(b).await?;
             w.write_all(b"\r\n0\r\n\r\n").await?;
@@ -1201,7 +1201,7 @@ pub(crate) async fn write_body<W: AsyncWrite + Unpin>(
             break;
         }
         if chunked {
-            let hdr = `${n:x}\r\n`.to_string();
+            let hdr = crate::format!("{:x}\r\n", n);
             w.write_all(hdr.as_bytes()).await?;
             w.write_all(&buf[0..n]).await?;
             w.write_all(b"\r\n").await?;
@@ -1257,7 +1257,7 @@ pub(crate) fn http_date(secs: u64) -> String {
     let mon = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ][(m - 1) as usize];
-    `${wd}, ${d:02} ${mon} ${y} ${rem / 3600:02}:${rem / 60 % 60:02}:${rem % 60:02} GMT`.to_string()
+    crate::format!("{}, {:02} {} {} {:02}:{:02}:{:02} GMT", wd, d, mon, y, rem / 3600, rem / 60 % 60, rem % 60)
 }
 
 pub(crate) fn now_date() -> String {

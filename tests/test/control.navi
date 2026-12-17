@@ -59,9 +59,9 @@ fn break_out_of_for() {
             out.push_str("found 3");
             break;
         }
-        out.push_str(&`${i} `.to_string());
+        out.push_str(&format!("{} ", i));
     }
-    assert_eq(out, String::from("0 1 2 found 3"));
+    assert_eq!(out, String::from("0 1 2 found 3"));
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn break_with_value() {
     let v = loop {
         break 42;
     };
-    assert_eq(v, 42);
+    assert_eq!(v, 42);
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn labeled_break() {
             }
         }
     }
-    assert_eq(n, 1);
+    assert_eq!(n, 1);
 }
 
 #[test]
@@ -91,45 +91,36 @@ fn if_expression_in_closure() {
     let words: Vec<&str> = (0..3)
         .map(|i| if i % 2 == 0 { "even" } else { "odd" })
         .collect();
-    assert_eq(words, Vec::from(["even", "odd", "even"]));
+    assert_eq!(words, Vec::from(["even", "odd", "even"]));
 }
 
 #[test]
 fn question_mark() {
-    assert_eq(twice("5"), Ok(5));
-    assert_eq(twice("x"), Err(String::from("bad")));
-    assert_eq(
-        `${twice("5"):?} ${twice("x"):?}`.to_string(),
-        "Ok(5) Err(\"bad\")",
-    );
+    assert_eq!(twice("5"), Ok(5));
+    assert_eq!(twice("x"), Err(String::from("bad")));
+    assert_eq!(format!("{:?} {:?}", twice("5"), twice("x")), "Ok(5) Err(\"bad\")");
 }
 
 #[test]
 fn drops_run_in_reverse_at_return() {
     let log = RefCell::new(Vec::new());
     f(&log);
-    assert_eq(
-        log.into_inner(),
-        Vec::from([
+    assert_eq!(log.into_inner(), Vec::from([
             String::from("end of f"),
             String::from("dropped 2"),
             String::from("dropped 1"),
-        ]),
-    );
+        ]));
 }
 
 #[test]
 fn drops_run_at_an_early_return() {
     let log = RefCell::new(Vec::new());
-    assert_eq(early(&log, true), 1);
-    assert_eq(early(&log, false), 2);
-    assert_eq(
-        log.into_inner(),
-        Vec::from([
+    assert_eq!(early(&log, true), 1);
+    assert_eq!(early(&log, false), 2);
+    assert_eq!(log.into_inner(), Vec::from([
             String::from("inner"),
             String::from("outer"),
             String::from("not stopped"),
             String::from("outer"),
-        ]),
-    );
+        ]));
 }

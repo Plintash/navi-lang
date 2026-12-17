@@ -42,7 +42,7 @@ fn main() {
             yield_now().await;
             x + 1
         };
-        println(`basic=${inc(41).await}`);
+        println!("basic={}", inc(41).await);
 
         // 2. Shared-ref capturing async closure (concurrent calls ok).
         let tag = String::from("hello");
@@ -51,7 +51,7 @@ fn main() {
             tag.len() as i32 + x
         };
         let (r1, r2) = future::join(with_tag(1), with_tag(2)).await;
-        println(`ref_cap=${r1},${r2}`);
+        println!("ref_cap={},{}", r1, r2);
 
         // 3. Lending AsyncFnMut closure: owns Vec, mutates across .await.
         let mut v: Vec<i32> = Vec::new();
@@ -62,7 +62,7 @@ fn main() {
         };
         let n1 = pusher(1).await;
         let n2 = pusher(2).await;
-        println(`lending_mut=${n1},${n2}`);
+        println!("lending_mut={},{}", n1, n2);
 
         // 4. Lending AsyncFn closure: owns String, lends &self across .await,
         //    concurrent calls via &f allowed!
@@ -72,7 +72,7 @@ fn main() {
             owned.len() as i32 + x
         };
         let (c1, c2) = future::join(reader(10), reader(20)).await;
-        println(`lending_ref=${c1},${c2}`);
+        println!("lending_ref={},{}", c1, c2);
 
         // 5. Consuming AsyncFnOnce closure.
         let bye = String::from("gone");
@@ -82,7 +82,7 @@ fn main() {
             drop(bye);
             n
         };
-        println(`once=${run_async_fn_once(consume).await}`);
+        println!("once={}", run_async_fn_once(consume).await);
 
         // 6. Generic AsyncFn with: async closure, lending async closure,
         //    regular |x| async move {..}, and top-level async fn.
@@ -94,7 +94,7 @@ fn main() {
         };
         let g3 = run_async_fn(&reg, 3, 4).await;
         let g4 = run_async_fn(&add10, 5, 6).await;
-        println(`generic_fn=${g1},${g2},${g3},${g4}`);
+        println!("generic_fn={},{},{},{}", g1, g2, g3, g4);
 
         // 7. Generic AsyncFnMut with lending async closure.
         let mut acc: Vec<i32> = Vec::new();
@@ -104,13 +104,13 @@ fn main() {
             acc.len()
         };
         let gmut = run_async_fn_mut(&mut push2).await;
-        println(`generic_mut=${gmut}`);
+        println!("generic_mut={}", gmut);
 
         // 8. Non-lending async closure passed where Fn(i32) -> Fut is expected.
         let h = run_fn_fut(async |x: i32| {
             yield_now().await;
             x * 3
         }, 7).await;
-        println(`fn_fut=${h}`);
+        println!("fn_fut={}", h);
     });
 }

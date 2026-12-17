@@ -76,7 +76,7 @@ fn reloc_type(arch: &str, k: obj::RelocKind) -> Result<(u32, i64), String> {
             return Ok((257, 0));
         } // R_AARCH64_ABS64
     }
-    Err(`elf: relocation kind ${k} not supported on ${arch}`.to_string())
+    Err(format!("elf: relocation kind {} not supported on {}", k, arch))
 }
 
 /// Encodes o as an ELF64 relocatable object.
@@ -173,7 +173,7 @@ pub fn write(o: &Object) -> Result<Vec<u8>, String> {
         let name = o.names[r.sym as usize].clone();
         let idx = match sym_index.get(&name) {
             Some(x) => *x,
-            None => return Err(`elf: relocation against unknown symbol ${name}`.to_string()),
+            None => return Err(format!("elf: relocation against unknown symbol {}", name)),
         };
         let (typ, addend) = reloc_type(o.arch.as_str(), r.kind)?;
         let b = &mut rela[r.sec];
@@ -185,7 +185,7 @@ pub fn write(o: &Object) -> Result<Vec<u8>, String> {
     while s < obj::NUM_SECTIONS {
         if rela[s].len() > 0 {
             let mut rs = sec(
-                `.rela${SECT_NAMES[s]}`.to_string().as_str(),
+                format!(".rela{}", SECT_NAMES[s]).as_str(),
                 SHT_RELA,
                 SHF_INFO_LINK,
                 rela[s].clone(),

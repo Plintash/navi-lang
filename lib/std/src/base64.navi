@@ -24,10 +24,10 @@
 //! ```
 //! use std::base64::prelude::*;
 //!
-//! assert_eq(BASE64_STANDARD.encode(b"hello"), "aGVsbG8=");
-//! assert_eq(BASE64_STANDARD.decode("aGVsbG8=").unwrap(), b"hello");
-//! assert_eq(BASE64_STANDARD.encode(b"\xfb\xff"), "+/8=");
-//! assert_eq(BASE64_URL_SAFE_NO_PAD.encode(b"\xfb\xff"), "-_8");
+//! assert_eq!(BASE64_STANDARD.encode(b"hello"), "aGVsbG8=");
+//! assert_eq!(BASE64_STANDARD.decode("aGVsbG8=").unwrap(), b"hello");
+//! assert_eq!(BASE64_STANDARD.encode(b"\xfb\xff"), "+/8=");
+//! assert_eq!(BASE64_URL_SAFE_NO_PAD.encode(b"\xfb\xff"), "-_8");
 //! ```
 //!
 //! Custom engines combine an [`alphabet`](crate::base64::alphabet) and a
@@ -40,8 +40,8 @@
 //! };
 //!
 //! let e = engine::GeneralPurpose::new(&alphabet::CRYPT, general_purpose::NO_PAD);
-//! assert_eq(e.encode(b"hello"), "O4JgP4w");
-//! assert_eq(e.decode("O4JgP4w").unwrap(), b"hello");
+//! assert_eq!(e.encode(b"hello"), "O4JgP4w");
+//! assert_eq!(e.decode("O4JgP4w").unwrap(), b"hello");
 //! ```
 
 pub use self::engine::Engine;
@@ -61,26 +61,11 @@ use crate::{
 /// ```
 /// use std::base64::{DecodeError, prelude::*};
 ///
-/// assert_eq(
-///     BASE64_STANDARD.decode("aGVsbG8*"),
-///     Err(DecodeError::InvalidByte(7, b'*')),
-/// );
-/// assert_eq(
-///     BASE64_STANDARD.decode("aGVsbG8"),
-///     Err(DecodeError::InvalidPadding),
-/// );
-/// assert_eq(
-///     BASE64_STANDARD_NO_PAD.decode("aGVsbG8="),
-///     Err(DecodeError::InvalidPadding),
-/// );
-/// assert_eq(
-///     BASE64_STANDARD.decode("aGVsbG9="),
-///     Err(DecodeError::InvalidLastSymbol(6, b'9')),
-/// );
-/// assert_eq(
-///     BASE64_STANDARD.decode("aGVsbG8*").unwrap_err().to_string(),
-///     "Invalid symbol 42, offset 7.",
-/// );
+/// assert_eq!(BASE64_STANDARD.decode("aGVsbG8*"), Err(DecodeError::InvalidByte(7, b'*')));
+/// assert_eq!(BASE64_STANDARD.decode("aGVsbG8"), Err(DecodeError::InvalidPadding));
+/// assert_eq!(BASE64_STANDARD_NO_PAD.decode("aGVsbG8="), Err(DecodeError::InvalidPadding));
+/// assert_eq!(BASE64_STANDARD.decode("aGVsbG9="), Err(DecodeError::InvalidLastSymbol(6, b'9')));
+/// assert_eq!(BASE64_STANDARD.decode("aGVsbG8*").unwrap_err().to_string(), "Invalid symbol 42, offset 7.");
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -101,10 +86,14 @@ pub enum DecodeError {
 impl Display for DecodeError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            DecodeError::InvalidByte(i, b) => f.write_fmt(`Invalid symbol ${*b}, offset ${*i}.`),
-            DecodeError::InvalidLength(n) => f.write_fmt(`Invalid input length: ${*n}`),
+            DecodeError::InvalidByte(i, b) => {
+                f.write_fmt(crate::format_args!("Invalid symbol {}, offset {}.", *b, *i))
+            }
+            DecodeError::InvalidLength(n) => {
+                f.write_fmt(crate::format_args!("Invalid input length: {}", *n))
+            }
             DecodeError::InvalidLastSymbol(i, b) => {
-                f.write_fmt(`Invalid last symbol ${*b}, offset ${*i}.`)
+                f.write_fmt(crate::format_args!("Invalid last symbol {}, offset {}.", *b, *i))
             }
             DecodeError::InvalidPadding => f.write_str("Invalid padding"),
         }
@@ -158,9 +147,9 @@ impl Display for EncodeSliceError {
 /// ```
 /// use std::base64::encoded_len;
 ///
-/// assert_eq(encoded_len(5, true), Some(8));
-/// assert_eq(encoded_len(5, false), Some(7));
-/// assert_eq(encoded_len(usize::MAX, true), None);
+/// assert_eq!(encoded_len(5, true), Some(8));
+/// assert_eq!(encoded_len(5, false), Some(7));
+/// assert_eq!(encoded_len(usize::MAX, true), None);
 /// ```
 pub fn encoded_len(bytes_len: usize, padding: bool) -> Option<usize> {
     let quads = bytes_len / 3;
@@ -184,8 +173,8 @@ pub fn encoded_len(bytes_len: usize, padding: bool) -> Option<usize> {
 /// ```
 /// use std::base64::decoded_len_estimate;
 ///
-/// assert_eq(decoded_len_estimate(8), 6); // "aGVsbG8=" is 5 bytes
-/// assert_eq(decoded_len_estimate(7), 6);
+/// assert_eq!(decoded_len_estimate(8), 6); // "aGVsbG8=" is 5 bytes
+/// assert_eq!(decoded_len_estimate(7), 6);
 /// ```
 pub fn decoded_len_estimate(encoded_len: usize) -> usize {
     (encoded_len + 3) / 4 * 3
@@ -229,9 +218,15 @@ pub mod alphabet {
                 ParseAlphabetError::InvalidLength => {
                     f.write_str("Invalid length - must be 64 bytes")
                 }
-                ParseAlphabetError::DuplicatedByte(b) => f.write_fmt(`Duplicated byte: ${*b:#x}`),
-                ParseAlphabetError::UnprintableByte(b) => f.write_fmt(`Unprintable byte: ${*b:#x}`),
-                ParseAlphabetError::ReservedByte(b) => f.write_fmt(`Reserved byte: ${*b:#x}`),
+                ParseAlphabetError::DuplicatedByte(b) => {
+                    f.write_fmt(crate::format_args!("Duplicated byte: {:#x}", *b))
+                }
+                ParseAlphabetError::UnprintableByte(b) => {
+                    f.write_fmt(crate::format_args!("Unprintable byte: {:#x}", *b))
+                }
+                ParseAlphabetError::ReservedByte(b) => {
+                    f.write_fmt(crate::format_args!("Reserved byte: {:#x}", *b))
+                }
             }
         }
     }
@@ -264,8 +259,8 @@ pub mod alphabet {
         ///
         /// let a =
         ///     Alphabet::new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_").unwrap();
-        /// assert_eq(a, alphabet::URL_SAFE);
-        /// assert_eq(Alphabet::new("abc"), Err(ParseAlphabetError::InvalidLength));
+        /// assert_eq!(a, alphabet::URL_SAFE);
+        /// assert_eq!(Alphabet::new("abc"), Err(ParseAlphabetError::InvalidLength));
         /// ```
         pub fn new(alphabet: &str) -> Result<Alphabet, ParseAlphabetError> {
             let b = alphabet.as_bytes();
@@ -300,8 +295,8 @@ pub mod alphabet {
         /// ```
         /// use std::base64::alphabet;
         ///
-        /// assert(alphabet::STANDARD.as_str().starts_with("ABC"));
-        /// assert(alphabet::STANDARD.as_str().ends_with("+/"));
+        /// assert!(alphabet::STANDARD.as_str().starts_with("ABC"));
+        /// assert!(alphabet::STANDARD.as_str().ends_with("+/"));
         /// ```
         pub fn as_str(&self) -> &str {
             unsafe { crate::str::from_utf8_unchecked(&self.symbols) }
@@ -369,9 +364,9 @@ pub mod engine {
     ///     .with_encode_padding(false)
     ///     .with_decode_padding_mode(DecodePaddingMode::Indifferent);
     /// let e = GeneralPurpose::new(&alphabet::STANDARD, config);
-    /// assert_eq(e.encode(b"hello"), "aGVsbG8");
-    /// assert_eq(e.decode("aGVsbG8=").unwrap(), b"hello");
-    /// assert_eq(e.decode("aGVsbG8").unwrap(), b"hello");
+    /// assert_eq!(e.encode(b"hello"), "aGVsbG8");
+    /// assert_eq!(e.decode("aGVsbG8=").unwrap(), b"hello");
+    /// assert_eq!(e.decode("aGVsbG8").unwrap(), b"hello");
     /// ```
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct GeneralPurposeConfig {
@@ -455,11 +450,8 @@ pub mod engine {
         /// ```
         /// use std::base64::prelude::*;
         ///
-        /// assert_eq(BASE64_STANDARD.encode(b"hello world"), "aGVsbG8gd29ybGQ=");
-        /// assert_eq(
-        ///     BASE64_STANDARD_NO_PAD.encode("hello world"),
-        ///     "aGVsbG8gd29ybGQ",
-        /// );
+        /// assert_eq!(BASE64_STANDARD.encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+        /// assert_eq!(BASE64_STANDARD_NO_PAD.encode("hello world"), "aGVsbG8gd29ybGQ");
         /// ```
         fn encode<T: AsRef<[u8]>>(&self, input: T) -> String {
             let mut v = Vec::new();
@@ -476,7 +468,7 @@ pub mod engine {
         ///
         /// let mut s = String::from("data:");
         /// BASE64_STANDARD.encode_string(b"hi", &mut s);
-        /// assert_eq(s, "data:aGk=");
+        /// assert_eq!(s, "data:aGk=");
         /// ```
         fn encode_string<T: AsRef<[u8]>>(&self, input: T, output_buf: &mut String) {
             let mut v = Vec::new();
@@ -499,12 +491,10 @@ pub mod engine {
         ///
         /// let mut buf = [0u8; 16];
         /// let n = BASE64_STANDARD.encode_slice(b"hello", &mut buf).unwrap();
-        /// assert_eq(&buf[..n], b"aGVsbG8=");
-        /// assert(
-        ///     BASE64_STANDARD
+        /// assert_eq!(&buf[..n], b"aGVsbG8=");
+        /// assert!(BASE64_STANDARD
         ///         .encode_slice(b"hello", &mut buf[..4])
-        ///         .is_err(),
-        /// );
+        ///         .is_err());
         /// ```
         fn encode_slice<T: AsRef<[u8]>>(
             &self,
@@ -534,12 +524,9 @@ pub mod engine {
         /// ```
         /// use std::base64::prelude::*;
         ///
-        /// assert_eq(
-        ///     BASE64_STANDARD.decode("SGVsbG8sIHdvcmxkIQ==").unwrap(),
-        ///     b"Hello, world!",
-        /// );
-        /// assert_eq(BASE64_URL_SAFE.decode("-_8=").unwrap(), b"\xfb\xff");
-        /// assert(BASE64_STANDARD.decode("-_8=").is_err());
+        /// assert_eq!(BASE64_STANDARD.decode("SGVsbG8sIHdvcmxkIQ==").unwrap(), b"Hello, world!");
+        /// assert_eq!(BASE64_URL_SAFE.decode("-_8=").unwrap(), b"\xfb\xff");
+        /// assert!(BASE64_STANDARD.decode("-_8=").is_err());
         /// ```
         fn decode<T: AsRef<[u8]>>(&self, input: T) -> Result<Vec<u8>, DecodeError> {
             let mut v = Vec::new();
@@ -560,7 +547,7 @@ pub mod engine {
         ///
         /// let mut buf = Vec::from(b"Hello, ");
         /// BASE64_STANDARD.decode_vec("d29ybGQ=", &mut buf).unwrap();
-        /// assert_eq(buf, b"Hello, world");
+        /// assert_eq!(buf, b"Hello, world");
         /// ```
         fn decode_vec<T: AsRef<[u8]>>(
             &self,
@@ -586,9 +573,9 @@ pub mod engine {
         ///
         /// let mut buf = [0u8; 8];
         /// let n = BASE64_STANDARD.decode_slice("aGVsbG8=", &mut buf).unwrap();
-        /// assert_eq(&buf[..n], b"hello");
+        /// assert_eq!(&buf[..n], b"hello");
         /// let e = BASE64_STANDARD.decode_slice("aGVsbG8=", &mut buf[..2]);
-        /// assert_eq(e, Err(DecodeSliceError::OutputSliceTooSmall));
+        /// assert_eq!(e, Err(DecodeSliceError::OutputSliceTooSmall));
         /// ```
         fn decode_slice<T: AsRef<[u8]>>(
             &self,
@@ -620,7 +607,7 @@ pub mod engine {
     /// };
     ///
     /// let e = GeneralPurpose::new(&alphabet::URL_SAFE, general_purpose::NO_PAD);
-    /// assert_eq(e.encode(b"\xfb\xff"), "-_8");
+    /// assert_eq!(e.encode(b"\xfb\xff"), "-_8");
     /// ```
     #[derive(Clone, Debug)]
     pub struct GeneralPurpose {
@@ -657,7 +644,7 @@ pub mod engine {
             let start = output.len();
             let len = match super::encoded_len(n, self.config.encode_padding) {
                 Some(l) => l,
-                None => panic("base64: input too long"),
+                None => crate::panic!("base64: input too long"),
             };
             output.resize(start + len, 0u8);
             let out = &mut output.as_mut_slice()[start..];

@@ -583,10 +583,6 @@ pub enum ExprKind {
         kind: LitKind,
         value: String,
     },
-    Template {
-        pos: Pos,
-        parts: Vec<Ref<TemplatePart>>,
-    },
     FormatArgs {
         pos: Pos,
         args: Vec<Ref<Expr>>,
@@ -766,7 +762,6 @@ impl Expr {
     pub fn pos(&self) -> Pos {
         match &self.kind {
             ExprKind::Lit { pos, .. } => *pos,
-            ExprKind::Template { pos, .. } => *pos,
             ExprKind::FormatArgs { pos, .. } => *pos,
             ExprKind::Path(p) => p.pos(),
             ExprKind::Unary { op_pos, .. } => *op_pos,
@@ -820,17 +815,9 @@ impl Expr {
     pub fn block(&self) -> Mut<Block> {
         match &self.kind {
             ExprKind::Block(b) => *b,
-            _ => panic("not a block expression"),
+            _ => panic!("not a block expression"),
         }
     }
-}
-
-/// Literal text or an interpolated expression of a template string.
-#[derive(Codec)]
-pub struct TemplatePart {
-    pub text: String,
-    pub x: Option<Ref<Expr>>,
-    pub spec: String,
 }
 
 /// One piece of a `format_args!` / `format_args_nl!` expansion.

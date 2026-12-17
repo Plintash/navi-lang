@@ -382,7 +382,7 @@ impl Server {
             .unwrap_or("")
             .to_string();
         if !is_ident(name.as_str()) {
-            return Err((-32602, `${name} is not an identifier`.to_string()));
+            return Err((-32602, format!("{} is not an identifier", name)));
         }
         let mut at = match self.at(p) {
             Some(a) => a,
@@ -410,7 +410,7 @@ impl Server {
                 _ => false,
             };
             if shorthand_other {
-                new_text = `${&src[x.lo as usize..x.hi as usize]}: ${name}`.to_string();
+                new_text = format!("{}: {}", &src[x.lo as usize..x.hi as usize], name);
             }
             let e = obj()
                 .set("range", fd.lines.range(src, x.lo as usize, x.hi as usize))
@@ -451,8 +451,7 @@ impl Server {
                     Ok(t) => t,
                     Err(_) => u.code.clone(),
                 };
-                let md = `\`${u.what}\` expands to:\n\n\`\`\`navi\n${code.trim_end()}\n\`\`\``
-                    .to_string();
+                let md = format!("`{}` expands to:\n\n```navi\n{}\n```", u.what, code.trim_end());
                 return Ok(obj()
                     .set(
                         "contents",
@@ -472,7 +471,7 @@ impl Server {
         match &r.target {
             Target::Prim(n) => {
                 code.push_str(n.as_str());
-                docs = `The primitive type \`${n}\`.`.to_string();
+                docs = format!("The primitive type `{}`.", n);
             }
             Target::Local(l) => {
                 code.push_str("let ");
@@ -504,7 +503,7 @@ impl Server {
                         let pos = if d.pos >= 0 { d.pos as usize } else { 0 };
                         if let Some(parent) = d.parent {
                             if parent.kind != DEF_MOD && parent.kind != DEF_IMPL {
-                                code.push_str(`${parent.name}\n`.to_string().as_str());
+                                code.push_str(format!("{}\n", parent.name).as_str());
                             }
                         }
                         code.push_str(header(src, pos, d.kind).as_str());
@@ -520,7 +519,7 @@ impl Server {
                 if d.kind == DEF_CONST || d.kind == DEF_STATIC || d.kind == DEF_ASSOC_CONST {
                     if let Some(t) = r.ty {
                         if !code.contains(":") {
-                            code.push_str(`: ${type_string(t)}`.to_string().as_str());
+                            code.push_str(format!(": {}", type_string(t)).as_str());
                         }
                     }
                 }
@@ -690,7 +689,7 @@ impl Server {
             out = out.push(
                 obj()
                     .set("position", at.fd.lines.pos(src, r.hi as usize))
-                    .set("label", str(`: ${ts}`.to_string().as_str()))
+                    .set("label", str(format!(": {}", ts).as_str()))
                     .set("kind", int(1)),
             );
         }
@@ -811,13 +810,7 @@ impl Server {
                 break;
             }
             let (lo, hi) = (t.pos as usize, t.end as usize);
-            if k == STRING
-                || k == RAW_STRING
-                || k == BYTE_STRING
-                || k == TEMPLATE
-                || k == CHAR
-                || k == BYTE
-            {
+            if k == STRING || k == RAW_STRING || k == BYTE_STRING || k == CHAR || k == BYTE {
                 spans.push((lo, hi, T_STRING, 0));
             } else if k == INT || k == FLOAT {
                 spans.push((lo, hi, T_NUMBER, 0));

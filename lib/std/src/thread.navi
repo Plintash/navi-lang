@@ -196,7 +196,7 @@ impl<T> JoinHandle<T> {
         let r = unsafe { (*packet.result.get()).take() };
         match r {
             Some(x) => x,
-            None => crate::panic::panic("the thread left no result"),
+            None => crate::panic::panic!("the thread left no result"),
         }
     }
 
@@ -368,7 +368,7 @@ unsafe fn run<F: FnOnce() -> T, T>(arg: *mut u8) {
 pub fn spawn<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(f: F) -> JoinHandle<T> {
     match Builder::new().spawn(f) {
         crate::result::Result::Ok(h) => h,
-        crate::result::Result::Err(e) => crate::panic::panic(`failed to spawn thread: ${e:?}`),
+        crate::result::Result::Err(e) => crate::panic::panic!("failed to spawn thread: {:?}", e),
     }
 }
 
@@ -419,7 +419,9 @@ impl<'scope, 'env> Scope<'scope, 'env> {
                 inner: h,
                 _scope: PhantomData,
             },
-            crate::result::Result::Err(e) => crate::panic::panic(`failed to spawn thread: ${e:?}`),
+            crate::result::Result::Err(e) => {
+                crate::panic::panic!("failed to spawn thread: {:?}", e)
+            }
         }
     }
 }
@@ -458,7 +460,7 @@ pub fn scope<'env, F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T, T>(f
     match r {
         crate::result::Result::Err(e) => crate::panic::resume_unwind(e),
         crate::result::Result::Ok(_) if s.data.panicked.load(Ordering::Relaxed) => {
-            crate::panic::panic("a scoped thread panicked")
+            crate::panic::panic!("a scoped thread panicked")
         }
         crate::result::Result::Ok(x) => x,
     }

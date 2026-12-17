@@ -539,7 +539,7 @@ impl Builder {
                 x.op = ssa::OP_CONST;
                 x.aux_int = 0;
                 if x.ty == ssa::T_MEM {
-                    self.failf(`${self.mf.name}: memory read before the entry`.to_string());
+                    self.failf(format!("{}: memory read before the entry", self.mf.name));
                 }
                 continue;
             }
@@ -644,7 +644,7 @@ impl Builder {
             // variable(s).
             let k = field_deref(pl);
             if k == 0 {
-                self.failf(`${self.mf.name}: address of split local _${pl.local}`.to_string());
+                self.failf(format!("{}: address of split local _{}", self.mf.name, pl.local));
                 return (self.cnst(ssa::T_PTR, 0), ty, None);
             }
             let fpl = Place {
@@ -667,7 +667,7 @@ impl Builder {
             start = k + 1;
         } else if v >= 0 {
             if pl.proj.len() == 0 || pl.proj[0].kind != mir::P_DEREF {
-                self.failf(`${self.mf.name}: address of variable _${pl.local}`.to_string());
+                self.failf(format!("{}: address of variable _{}", self.mf.name, pl.local));
                 return (self.cnst(ssa::T_PTR, 0), ty, None);
             }
             base = self.get_var(v as usize);
@@ -1184,7 +1184,7 @@ impl Builder {
                     if k == mir::C_ZERO || k == mir::C_UNIT {
                         self.mem_op1(ssa::OP_ZERO, size, p);
                     } else {
-                        self.failf(`${self.mf.name}: constant of ${t} in memory`.to_string());
+                        self.failf(format!("{}: constant of {} in memory", self.mf.name, t));
                     }
                 }
             }
@@ -1351,8 +1351,7 @@ impl Builder {
                         None => {
                             // An array behind the pointer: its length.
                             self.failf(
-                                `${self.mf.name}: reference to an unsized place without metadata`
-                                    .to_string(),
+                                format!("{}: reference to an unsized place without metadata", self.mf.name),
                             );
                         }
                     }
@@ -1406,7 +1405,7 @@ impl Builder {
             } => {
                 let kind = self.agg_kind(*kind);
                 if c.kind != C_MEM {
-                    self.failf(`${self.mf.name}: aggregate in a variable`.to_string());
+                    self.failf(format!("{}: aggregate in a variable", self.mf.name));
                     return;
                 }
                 let (p, _, _) = self.addr(place);
@@ -1507,7 +1506,7 @@ impl Builder {
                 let (_, _, meta) = self.addr(p);
                 match meta {
                     Some(m) => self.assign_words(place, &c, m, None),
-                    None => self.failf(`${self.mf.name}: length without metadata`.to_string()),
+                    None => self.failf(format!("{}: length without metadata", self.mf.name)),
                 }
             }
             Rvalue::Unsize { x, len, .. } => {
@@ -1599,7 +1598,7 @@ impl Builder {
                     i += 1;
                 }
             }
-            _ => self.failf(`${self.mf.name}: assignment to split local _${l}`.to_string()),
+            _ => self.failf(format!("{}: assignment to split local _{}", self.mf.name, l)),
         }
     }
 
@@ -1633,7 +1632,7 @@ impl Builder {
             return self.value2(ssa::OP_INDEXPTR, ssa::T_PTR, es, p, n);
         }
         if t.kind == types::K_INT && layout::int_size(t.int) == 16 {
-            self.failf(`${self.mf.name}: 128-bit operation`.to_string());
+            self.failf(format!("{}: 128-bit operation", self.mf.name));
             return self.cnst(dc.t0, 0);
         }
         let xc = self.class(t);
@@ -1705,7 +1704,7 @@ impl Builder {
                     match w1 {
                         Some(m) => self.assign_words(place, dc, w0, Some(m)),
                         None => self.failf(
-                            `${self.mf.name}: cast of a thin pointer to a fat one`.to_string(),
+                            format!("{}: cast of a thin pointer to a fat one", self.mf.name),
                         ),
                     }
                 } else {
@@ -1723,7 +1722,7 @@ impl Builder {
                         self.assign_words(place, dc, t, None)
                     }
                     None => self.failf(
-                        `${self.mf.name}: the environment of a thin function value`.to_string(),
+                        format!("{}: the environment of a thin function value", self.mf.name),
                     ),
                 }
                 return;
@@ -1923,7 +1922,7 @@ impl Builder {
                 self.cur.unwrap().m().add(p);
                 self.finish_exit(ssa::B_EXIT, p);
             }
-            Term::None => self.failf(`${self.mf.name}: block without terminator`.to_string()),
+            Term::None => self.failf(format!("{}: block without terminator", self.mf.name)),
             Term::Drop { place, target, .. } => {
                 // (A type parameter's value of a type with nothing to drop,
                 // once concrete.)
@@ -1932,8 +1931,7 @@ impl Builder {
                     self.finish_plain(self.blocks[*target]);
                 } else {
                     self.failf(
-                        `${self.mf.name}: drop of ${t} (drop glue: docs/codegen-own.md, D2)`
-                            .to_string(),
+                        format!("{}: drop of {} (drop glue: docs/codegen-own.md, D2)", self.mf.name, t),
                     );
                 }
             }
@@ -1976,8 +1974,7 @@ impl Builder {
                     self.c_call(site, fn_op, args, dest, dt, &dc, target, pos);
                 } else if !self.intrinsic(tg, args, dest, dt, &dc, target, pos) {
                     self.failf(
-                        `${self.mf.name}: intrinsic ${tg.intrinsic} has no native implementation`
-                            .to_string(),
+                        format!("{}: intrinsic {} has no native implementation", self.mf.name, tg.intrinsic),
                     );
                 }
                 return;
@@ -2072,7 +2069,7 @@ impl Builder {
         pos: crate::syntax::source::Pos,
     ) {
         if self.fg.size(dt) > 8 {
-            self.failf(`${self.mf.name}: a C function's result of ${dt}`.to_string());
+            self.failf(format!("{}: a C function's result of {}", self.mf.name, dt));
             return;
         }
         let d = abi::c_call(self.fg.m(), fn_op, args, site, dt);
@@ -2517,7 +2514,7 @@ impl Builder {
                 return self.cnst(ssa::T_I64, 0);
             }
         }
-        self.failf(`${self.mf.name}: unsupported C argument type ${at}`.to_string());
+        self.failf(format!("{}: unsupported C argument type {}", self.mf.name, at));
         self.cnst(ssa::T_I64, 0)
     }
 

@@ -74,7 +74,7 @@ fn basic_non_unpin_select() {
             c = slow_val(3, 30) => c + 3,
         }
     });
-    assert_eq(r, 22);
+    assert_eq!(r, 22);
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn omitted_pattern_shorthand() {
             slow_val(1, 2) => "second",
         }
     });
-    assert_eq(r, "second");
+    assert_eq!(r, "second");
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn loser_dropped_before_arm_body_and_borrow_released() {
             } =>
             {
                 // Both futures must already be dropped before arm body runs.
-                assert_eq(drops.load(Ordering::SeqCst), 2);
+                assert_eq!(drops.load(Ordering::SeqCst), 2);
                 state += v;
                 state
             }
@@ -113,15 +113,15 @@ fn loser_dropped_before_arm_body_and_borrow_released() {
                 val: 2,
             } =>
             {
-                assert_eq(drops.load(Ordering::SeqCst), 2);
+                assert_eq!(drops.load(Ordering::SeqCst), 2);
                 state += v;
                 state
             }
         }
     });
-    assert_eq(res, 102);
-    assert_eq(state, 102);
-    assert_eq(drops.load(Ordering::SeqCst), 2);
+    assert_eq!(res, 102);
+    assert_eq!(state, 102);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -141,8 +141,8 @@ fn guard_disables_without_evaluating_future() {
             v = slow_val(1, 42), if !enabled => v,
         }
     });
-    assert_eq(r, 42);
-    assert(!evaluated.load(Ordering::SeqCst));
+    assert_eq!(r, 42);
+    assert!(!evaluated.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -158,8 +158,8 @@ fn guards_evaluated_before_futures_borrowing_state() {
             _ = future::pending::<()>(), if x == 99 => 0,
         }
     });
-    assert_eq(r, 6);
-    assert_eq(x, 6);
+    assert_eq!(r, 6);
+    assert_eq!(x, 6);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn refutable_pattern_disables_arm_and_falls_through_to_else() {
             else => "else".to_string(),
         }
     });
-    assert_eq(r, "winner");
+    assert_eq!(r, "winner");
 
     let r2 = block_on(async {
         select {
@@ -180,7 +180,7 @@ fn refutable_pattern_disables_arm_and_falls_through_to_else() {
             else => "all_closed".to_string(),
         }
     });
-    assert_eq(r2, "all_closed");
+    assert_eq!(r2, "all_closed");
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn refutable_or_and_ref_patterns() {
             else => -1,
         }
     });
-    assert_eq(r, 77);
+    assert_eq!(r, 77);
 
     let r2 = block_on(async {
         select {
@@ -207,7 +207,7 @@ fn refutable_or_and_ref_patterns() {
             else => 0,
         }
     });
-    assert_eq(r2, 5);
+    assert_eq!(r2, 5);
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn all_disabled_without_else_panics() {
             }
         })
     });
-    assert(res.is_err());
+    assert!(res.is_err());
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn reuse_future_across_loop_with_mut_ref_and_pin() {
             }
         }
     });
-    assert(n >= 1);
+    assert!(n >= 1);
 
     // 2. Non-Unpin async block reused with stack std::pin::pin + &mut.
     let (ticks, result) = block_on(async {
@@ -255,8 +255,8 @@ fn reuse_future_across_loop_with_mut_ref_and_pin() {
         };
         (ticks, res)
     });
-    assert_eq(result, 99);
-    assert(ticks >= 1);
+    assert_eq!(result, 99);
+    assert!(ticks >= 1);
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn multi_channel_event_loop() {
         h2.await.unwrap();
         total
     });
-    assert_eq(sum, 36);
+    assert_eq!(sum, 36);
 }
 
 #[test]
@@ -313,10 +313,10 @@ fn random_fairness_no_starvation() {
         }
         (c0, c1, c2)
     });
-    assert_eq(c0 + c1 + c2, 300);
-    assert(c0 > 20);
-    assert(c1 > 20);
-    assert(c2 > 20);
+    assert_eq!(c0 + c1 + c2, 300);
+    assert!(c0 > 20);
+    assert!(c1 > 20);
+    assert!(c2 > 20);
 }
 
 #[test]
@@ -340,20 +340,20 @@ fn cancellation_drops_all_active_branches() {
             }
         };
         select {
-            _ = inner => panic("should not finish"),
+            _ = inner => panic!("should not finish"),
             _ = Yield(1, 0) => {}
         }
     });
-    assert_eq(drops.load(Ordering::SeqCst), 2);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn select_still_usable_as_identifier() {
     let select = 123;
-    assert_eq(select, 123);
+    assert_eq!(select, 123);
     let r = block_on(future::select(future::ready(7), future::pending::<i32>()));
     match r {
-        future::Either::Left((v, _)) => assert_eq(v, 7),
-        future::Either::Right(_) => panic("unexpected"),
+        future::Either::Left((v, _)) => assert_eq!(v, 7),
+        future::Either::Right(_) => panic!("unexpected"),
     }
 }

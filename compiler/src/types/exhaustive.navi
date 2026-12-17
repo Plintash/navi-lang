@@ -321,11 +321,11 @@ impl FnCtx {
         if ok {
             let ws = self.show_witness(&w, t);
             if d.pat.is_some() {
-                self.errorf(d.pos, `refutable pattern in ${d.what} binding: ${ws} not covered; use if let or let-else`.to_string());
+                self.errorf(d.pos, format!("refutable pattern in {} binding: {} not covered; use if let or let-else", d.what, ws));
             } else {
                 self.errorf(
                     d.pos,
-                    `non-exhaustive patterns: ${ws} not covered`.to_string(),
+                    format!("non-exhaustive patterns: {} not covered", ws),
                 );
             }
         }
@@ -1134,12 +1134,12 @@ impl FnCtx {
                 let mut l = show_value(d.lo, is_char);
                 let mut h = show_value(d.hi, is_char);
                 if tt.kind == K_INT && d.lo == lo {
-                    l = `${tt}::MIN`.to_string();
+                    l = format!("{}::MIN", tt);
                 }
                 if tt.kind == K_INT && d.hi == hi {
-                    h = `${tt}::MAX`.to_string();
+                    h = format!("{}::MAX", tt);
                 }
-                return `${l}..=${h}`.to_string();
+                return format!("{}..={}", l, h);
             }
             C_SLICE => {
                 let tt = t.unwrap();
@@ -1148,12 +1148,12 @@ impl FnCtx {
                 if d.var_len {
                     fs.push("..".to_string());
                 }
-                return `[${fs.join(", ")}]`.to_string();
+                return format!("[{}]", fs.join(", "));
             }
             C_VARIANT => {
                 let tt = t.unwrap();
                 let v = self.c.adt(tt.d()).variants[d.index as usize];
-                let mut name = `${tt.d().name}::${v.def.name}`.to_string();
+                let mut name = format!("{}::{}", tt.d().name, v.def.name);
                 let lang = self.lang_name(tt.d());
                 if lang == "Option" || lang == "Result" {
                     name = v.def.name.clone();
@@ -1162,8 +1162,8 @@ impl FnCtx {
                 let fs = self.show_fields(d, &ar);
                 return match v.kind {
                     StructKind::Unit => name,
-                    StructKind::Tuple => `${name}(${fs.join(", ")})`.to_string(),
-                    StructKind::Named => `${name} { .. }`.to_string(),
+                    StructKind::Tuple => format!("{}({})", name, fs.join(", ")),
+                    StructKind::Named => format!("{} {{ .. }}", name),
                 };
             }
             C_SINGLE => {
@@ -1171,16 +1171,16 @@ impl FnCtx {
                 let ar = self.arity(&c, tt);
                 let fs = self.show_fields(d, &ar);
                 match tt.kind {
-                    K_REF => return `&${fs[0]}`.to_string(),
-                    K_TUPLE => return `(${fs.join(", ")})`.to_string(),
-                    K_ARRAY => return `[${fs.join(", ")}]`.to_string(),
+                    K_REF => return format!("&{}", fs[0]),
+                    K_TUPLE => return format!("({})", fs.join(", ")),
+                    K_ARRAY => return format!("[{}]", fs.join(", ")),
                     _ => {}
                 }
                 if tt.kind == K_ADT {
                     if self.c.adt(tt.d()).kind == StructKind::Tuple {
-                        return `${tt.d().name}(${fs.join(", ")})`.to_string();
+                        return format!("{}({})", tt.d().name, fs.join(", "));
                     }
-                    return `${tt.d().name} { .. }`.to_string();
+                    return format!("{} {{ .. }}", tt.d().name);
                 }
             }
             _ => {}
@@ -1207,5 +1207,5 @@ fn show_value(v: i64, is_char: bool) -> String {
             None => "'\\ufffd'".to_string(),
         };
     }
-    `${v}`.to_string()
+    format!("{}", v)
 }

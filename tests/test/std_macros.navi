@@ -71,12 +71,12 @@ fn std_json_macro() {
 
 #[test]
 fn std_pin_macro() {
-    let x = pin!(42);
+    let x = pin(42);
     assert_eq!(*x, 42);
 
     // Works with async futures on the stack.
     let res = task::block_on(async {
-        let mut fut = pin!(async { 10 + 32 });
+        let mut fut = pin(async { 10 + 32 });
         let mut waker = task::Waker::noop();
         let mut cx = task::Context::from_waker(&mut waker);
         match std::future::Future::poll(fut.as_mut(), &mut cx) {
@@ -116,17 +116,17 @@ fn std_assert_and_panic_macros_lazy() {
         "should not run"
     };
 
-    assert!(true, side_effect());
-    assert_eq!(1 + 1, 2, side_effect());
-    assert_ne!(1, 2, side_effect());
-    debug_assert!(true, side_effect());
-    debug_assert_eq!(2 * 3, 6, side_effect());
-    debug_assert_ne!(2, 3, side_effect());
+    assert!(true, "{}", side_effect());
+    assert_eq!(1 + 1, 2, "{}", side_effect());
+    assert_ne!(1, 2, "{}", side_effect());
+    debug_assert!(true, "{}", side_effect());
+    debug_assert_eq!(2 * 3, 6, "{}", side_effect());
+    debug_assert_ne!(2, 3, "{}", side_effect());
     assert!(!evaluated);
 
     // Failure paths panic with the custom message.
     assert!(catch_unwind(|| assert!(false, "boom")).is_err());
-    assert!(catch_unwind(|| assert_eq!(1, 2, `bad ${1}`)).is_err());
+    assert!(catch_unwind(|| assert_eq!(1, 2, "bad {}", 1)).is_err());
     assert!(catch_unwind(|| assert_ne!(5, 5, "same")).is_err());
     assert!(catch_unwind(|| panic!()).is_err());
     assert!(catch_unwind(|| panic!("custom")).is_err());
@@ -139,11 +139,42 @@ fn std_assert_and_panic_macros_lazy() {
 #[test]
 fn std_fmt_and_log_macros() {
     let n = 42;
-    assert_eq!(fmt::format!(`n=${n}`), "n=42");
+    assert_eq!(fmt::format!("n={}", n), "n=42");
+    assert_eq!(format!("n={n}, hex={n:#x}, bin={n:#b}, oct={n:#o}"), "n=42, hex=0x2a, bin=0b101010, oct=0o52");
+    assert_eq!(format!("{1} {0} {0} {{}}", "a", "b"), "b a a {}");
+
+    // Single evaluation for repeated positional arguments.
+    let mut calls = 0;
+    let mut next_id = || -> i32 {
+        calls += 1;
+        calls
+    };
+    assert_eq!(format!("{0}-{0}", next_id()), "1-1");
+    assert_eq!(calls, 1);
+
+    // Alignment, fill, sign, zero-pad, dynamic width & precision, debug-hex, pointer.
+    let w = 6usize;
+    let p = 2usize;
+    assert_eq!(format!("{:<5}|{:>5}|{:^5}|{:*^6}", "hi", "hi", "hi", "hi"), "hi   |   hi| hi  |**hi**");
+    assert_eq!(format!("{:05}|{:<05}|{:+}|{:-}", 42, 42, 42, 42), "00042|42   |+42|42");
+    assert_eq!(format!("{:.2}|{:.*}|{:>w$.p$}", 3.14159, 2, 3.14159, "hello"), "3.14|3.14|    he");
+    assert_eq!(format!("{0:1$}", "a", 4), "a   ");
+    assert_eq!(format!("{:0$}", 5), "    5");
+    assert_eq!(format!("{:00$}", 5), "00005");
+    assert_eq!(format!("{:x?}|{:X?}|{:#x?}", [15, 255], [15, 255], [15]), "[f, ff]|[F, FF]|[\n    0xf,\n]");
+    let null_p: *const i32 = 0 as *const i32;
+    assert_eq!(format!("{:p}", null_p), "0x0");
+    assert!(format!("{:p}", &n).starts_with("0x"));
+    assert!(format!("{:p}", Box::new(n)).starts_with("0x"));
+
+    // quote! macro with #ident and #[attr].
+    let id = std::macros::Ident::new("Foo");
+    let q = std::macros::quote! { #[allow(dead_code)] struct #id { x: i32 } };
+    assert_eq!(q.text(), "#[allow(dead_code)] struct Foo { x: i32 }");
 
     let mut buf = String::new();
-    fmt::write!(&mut buf, `a=${1}`).unwrap();
-    fmt::writeln!(&mut buf, `,b=${2}`).unwrap();
+    fmt::write!(&mut buf, "a={}", 1).unwrap();
+    fmt::writeln!(&mut buf, ",b={}", 2).unwrap();
     fmt::writeln!(&mut buf).unwrap();
     assert_eq!(buf.as_str(), "a=1,b=2\n\n");
 
@@ -157,9 +188,9 @@ fn std_fmt_and_log_macros() {
     // disabled.
     assert!(!log::log_enabled!(Level::Debug));
     assert!(!log::log_enabled!(target: "net", Level::Trace));
-    log::debug!(`state: ${expensive()}`);
-    log::trace!(target: "net", `pkt: ${expensive()}`);
-    log::log!(Level::Info, `msg: ${expensive()}`);
+    log::debug!("state: {}", expensive());
+    log::trace!(target: "net", "pkt: {}", expensive());
+    log::log!(Level::Info, "msg: {}", expensive());
     assert!(!ran);
 }
 

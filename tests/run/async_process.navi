@@ -11,8 +11,8 @@ use std::{
 fn child(mode: &str) {
     match mode {
         "fail" => {
-            println("out");
-            eprintln("err");
+            println!("out");
+            eprintln!("err");
             std::process::exit(3);
         }
         "cat" => {
@@ -21,12 +21,12 @@ fn child(mode: &str) {
                 std::io::stdin().read_to_end(&mut input).await.unwrap();
                 input
             });
-            print(String::from_utf8(n).unwrap());
+            print!("{}", String::from_utf8(n).unwrap());
         }
         "env" => {
             let v = std::env::var("NAVI_X").unwrap_or_default();
             let d = std::env::current_dir().unwrap();
-            println(`${v} ${d.file_name().unwrap().to_string_lossy()}`);
+            println!("{} {}", v, d.file_name().unwrap().to_string_lossy());
         }
         "wait" => {
             std::thread::sleep(std::time::Duration::from_secs(30));
@@ -44,9 +44,7 @@ fn main() {
     let me = std::env::current_exe().unwrap();
     block_on(async {
         let out = Command::new(&me).arg("fail").output().await.unwrap();
-        println(
-            `${out.status.code():?} ${out.status.success()} ${String::from_utf8(out.stdout).unwrap().trim()} ${String::from_utf8(out.stderr).unwrap().trim()}`,
-        );
+        println!("{:?} {} {} {}", out.status.code(), out.status.success(), String::from_utf8(out.stdout).unwrap().trim(), String::from_utf8(out.stderr).unwrap().trim());
         // A pipeline through the child: stdin written, stdout read by lines.
         let mut c = Command::new(&me)
             .arg("cat")
@@ -58,7 +56,7 @@ fn main() {
         let r = c.stdout.take().unwrap();
         let writer = std::task::spawn(async move {
             for i in 0..1000 {
-                let line = `line ${i}\n`.to_string();
+                let line = format!("line {}\n", i);
                 w.write_all(line.as_bytes()).await.unwrap();
             }
         });
@@ -71,11 +69,11 @@ fn main() {
         }
         writer.await.unwrap();
         let st = c.wait().await.unwrap();
-        println(`cat: ${n} ${last} ${st.success()}`);
+        println!("cat: {} {} {}", n, last, st.success());
         // Killed.
         let mut s = Command::new(&me).arg("wait").spawn().unwrap();
         s.kill().await.unwrap();
-        println(`killed: ${s.wait().await.unwrap().success()}`);
+        println!("killed: {}", s.wait().await.unwrap().success());
         // Environment and directory.
         let dir = std::env::temp_dir();
         let o = Command::new(&me)
@@ -86,14 +84,14 @@ fn main() {
             .await
             .unwrap();
         let got = String::from_utf8(o.stdout).unwrap();
-        let want = `x1 ${dir.file_name().unwrap().to_string_lossy()}`.to_string();
-        println(`env and dir: ${got.trim() == want.as_str()}`);
+        let want = format!("x1 {}", dir.file_name().unwrap().to_string_lossy());
+        println!("env and dir: {}", got.trim() == want.as_str());
         // Not found.
         let e = Command::new("no-such-program-xyz").spawn();
-        println(`missing: ${e.unwrap_err().kind():?}`);
+        println!("missing: {:?}", e.unwrap_err().kind());
         // This process's stdin (the test's .in file).
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).await.unwrap();
-        println(`stdin: ${input.lines().count()} lines`);
+        println!("stdin: {} lines", input.lines().count());
     });
 }

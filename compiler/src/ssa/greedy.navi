@@ -329,9 +329,7 @@ pub fn allocate(f: Mut<Func>, cfg: &Config, fused: &Vec<bool>, a: Mut<Alloc>) {
         if b.preds.len() > 1 || has_phis(*b) {
             for p in b.preds.iter() {
                 if p.kind != B_PLAIN {
-                    panic(
-                        `ssa: ${f.name}: an edge into b${b.id} from a b${p.id} that is not plain`,
-                    );
+                    panic!("ssa: {}: an edge into b{} from a b{} that is not plain", f.name, b.id, p.id);
                 }
             }
         }
@@ -1366,8 +1364,7 @@ fn check_arg(
     }
     if st[l as usize] != o as i32 && last {
         errs.push(
-            `${f.name}: b${b.id} v${v.id} (${op_name(v.op)}) reads v${o} from ${if l < 64 { "r" } else { "s" }}${if l < 64 { l } else { l - 64 }}, which holds ${st[l as usize]}`
-                .to_string(),
+            format!("{}: b{} v{} ({}) reads v{} from {}{}, which holds {}", f.name, b.id, v.id, op_name(v.op), o, if l < 64 { "r" } else { "s" }, if l < 64 { l } else { l - 64 }, st[l as usize]),
         );
     }
 }
@@ -1439,8 +1436,7 @@ pub fn check(f: Mut<Func>, cfg: &Config, a: Mut<Alloc>) -> Vec<String> {
                     let o = orig_of(f, *v);
                     if l >= 0 && st[l as usize] != o as i32 {
                         errs.push(
-                            `${f.name}: b${b.id} v${v.id} LoadReg of v${o} from s${l - 64}, which holds ${st[l as usize]}`
-                                .to_string(),
+                            format!("{}: b{} v{} LoadReg of v{} from s{}, which holds {}", f.name, b.id, v.id, o, l - 64, st[l as usize]),
                         );
                     }
                 }
@@ -1471,8 +1467,7 @@ pub fn check(f: Mut<Func>, cfg: &Config, a: Mut<Alloc>) -> Vec<String> {
                 let l = loc_of(a, c);
                 if l >= 0 && !remat(f.values[o as usize]) && st[l as usize] != o as i32 {
                     errs.push(
-                        `${f.name}: b${b.id} control v${o} not in its place (holds ${st[l as usize]})`
-                            .to_string(),
+                        format!("{}: b{} control v{} not in its place (holds {})", f.name, b.id, o, st[l as usize]),
                     );
                 }
             }
@@ -1490,7 +1485,7 @@ pub fn check(f: Mut<Func>, cfg: &Config, a: Mut<Alloc>) -> Vec<String> {
                     };
                     if x != m.val as i32 {
                         errs.push(
-                            `${f.name}: b${b.id} edge move of v${m.val} reads ${x}`.to_string(),
+                            format!("{}: b{} edge move of v{} reads {}", f.name, b.id, m.val, x),
                         );
                     }
                     vals.push(x);
@@ -1524,8 +1519,7 @@ pub fn check(f: Mut<Func>, cfg: &Config, a: Mut<Alloc>) -> Vec<String> {
                     let x = v.args[pi];
                     if !remat(x) && t[l as usize] != x.id as i32 {
                         errs.push(
-                            `${f.name}: b${b.id} -> b${s.id}: phi v${v.id} gets ${t[l as usize]}, not v${x.id}`
-                                .to_string(),
+                            format!("{}: b{} -> b{}: phi v{} gets {}, not v{}", f.name, b.id, s.id, v.id, t[l as usize], x.id),
                         );
                     }
                     t[l as usize] = v.id as i32;
@@ -1557,28 +1551,27 @@ pub fn check(f: Mut<Func>, cfg: &Config, a: Mut<Alloc>) -> Vec<String> {
 
 /// The allocated function, for debugging (-d radump=name).
 pub fn dump(f: Mut<Func>, a: Mut<Alloc>) -> String {
-    let mut out = `${f.name}\n`.to_string();
+    let mut out = format!("{}\n", f.name);
     for b in f.blocks.iter() {
-        out.push_str(&`b${b.id} ${b.kind} preds`.to_string());
+        out.push_str(&format!("b{} {} preds", b.id, b.kind));
         for p in b.preds.iter() {
-            out.push_str(&` b${p.id}`.to_string());
+            out.push_str(&format!(" b{}", p.id));
         }
         out.push_str("\n");
         for v in b.values.iter() {
             let id = v.id as usize;
-            out.push_str(&`  v${v.id} = ${op_name(v.op)}`.to_string());
+            out.push_str(&format!("  v{} = {}", v.id, op_name(v.op)));
             for x in v.args.iter() {
-                out.push_str(&` v${x.id}`.to_string());
+                out.push_str(&format!(" v{}", x.id));
             }
-            out.push_str(&` : r${a.reg[id]} s${a.slot[id]}\n`.to_string());
+            out.push_str(&format!(" : r{} s{}\n", a.reg[id], a.slot[id]));
         }
         if b.id as usize >= a.edge_moves.len() {
             continue;
         }
         for m in a.edge_moves[b.id as usize].iter() {
             out.push_str(
-                &`  move v${m.val}: r${m.src_reg} s${m.src_slot} -> r${m.dst_reg} s${m.dst_slot}\n`
-                    .to_string(),
+                &format!("  move v{}: r{} s{} -> r{} s{}\n", m.val, m.src_reg, m.src_slot, m.dst_reg, m.dst_slot),
             );
         }
     }

@@ -14,10 +14,10 @@
 //! ```
 //! use std::hex::{self, FromHex};
 //!
-//! assert_eq(hex::encode("Hello"), "48656c6c6f");
-//! assert_eq(hex::encode_upper(b"\xca\xfe"), "CAFE");
-//! assert_eq(hex::decode("48656c6c6f").unwrap(), b"Hello");
-//! assert_eq(<[u8; 2]>::from_hex("cafe").unwrap(), [0xca, 0xfe]);
+//! assert_eq!(hex::encode("Hello"), "48656c6c6f");
+//! assert_eq!(hex::encode_upper(b"\xca\xfe"), "CAFE");
+//! assert_eq!(hex::decode("48656c6c6f").unwrap(), b"Hello");
+//! assert_eq!(<[u8; 2]>::from_hex("cafe").unwrap(), [0xca, 0xfe]);
 //! ```
 
 use crate::{
@@ -37,15 +37,9 @@ use crate::{
 /// ```
 /// use std::hex::{self, FromHexError};
 ///
-/// assert_eq(hex::decode("abc"), Err(FromHexError::OddLength));
-/// assert_eq(
-///     hex::decode("0x"),
-///     Err(FromHexError::InvalidHexCharacter { c: 'x', index: 1 }),
-/// );
-/// assert_eq(
-///     hex::decode("0x").unwrap_err().to_string(),
-///     "Invalid character 'x' at position 1",
-/// );
+/// assert_eq!(hex::decode("abc"), Err(FromHexError::OddLength));
+/// assert_eq!(hex::decode("0x"), Err(FromHexError::InvalidHexCharacter { c: 'x', index: 1 }));
+/// assert_eq!(hex::decode("0x").unwrap_err().to_string(), "Invalid character 'x' at position 1");
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FromHexError {
@@ -60,9 +54,9 @@ pub enum FromHexError {
 impl Display for FromHexError {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
-            FromHexError::InvalidHexCharacter { c, index } => {
-                f.write_fmt(`Invalid character ${*c:?} at position ${*index}`)
-            }
+            FromHexError::InvalidHexCharacter { c, index } => f.write_fmt(
+                crate::format_args!("Invalid character {:?} at position {}", *c, *index),
+            ),
             FromHexError::OddLength => f.write_str("Odd number of digits"),
             FromHexError::InvalidStringLength => f.write_str("Invalid string length"),
         }
@@ -100,9 +94,9 @@ fn encode_with(data: &[u8], digits: &[u8; 16]) -> String {
 /// # Examples
 ///
 /// ```
-/// assert_eq(std::hex::encode("kiwi"), "6b697769");
-/// assert_eq(std::hex::encode(b"\x00\xff"), "00ff");
-/// assert_eq(std::hex::encode(Vec::from([1u8, 2, 255])), "0102ff");
+/// assert_eq!(std::hex::encode("kiwi"), "6b697769");
+/// assert_eq!(std::hex::encode(b"\x00\xff"), "00ff");
+/// assert_eq!(std::hex::encode(Vec::from([1u8, 2, 255])), "0102ff");
 /// ```
 pub fn encode<T: AsRef<[u8]>>(data: T) -> String {
     encode_with(data.as_ref(), &LOWER)
@@ -113,8 +107,8 @@ pub fn encode<T: AsRef<[u8]>>(data: T) -> String {
 /// # Examples
 ///
 /// ```
-/// assert_eq(std::hex::encode_upper("kiwi"), "6B697769");
-/// assert_eq(std::hex::encode_upper(b"\xde\xad"), "DEAD");
+/// assert_eq!(std::hex::encode_upper("kiwi"), "6B697769");
+/// assert_eq!(std::hex::encode_upper(b"\xde\xad"), "DEAD");
 /// ```
 pub fn encode_upper<T: AsRef<[u8]>>(data: T) -> String {
     encode_with(data.as_ref(), &UPPER)
@@ -171,13 +165,10 @@ fn decode_into(data: &[u8], out: &mut [u8]) -> Result<(), FromHexError> {
 /// ```
 /// use std::hex::{self, FromHexError};
 ///
-/// assert_eq(hex::decode("48656C6c6f").unwrap(), b"Hello");
-/// assert_eq(hex::decode("123"), Err(FromHexError::OddLength));
-/// assert_eq(hex::decode("foo"), Err(FromHexError::OddLength));
-/// assert_eq(
-///     hex::decode("fo"),
-///     Err(FromHexError::InvalidHexCharacter { c: 'o', index: 1 }),
-/// );
+/// assert_eq!(hex::decode("48656C6c6f").unwrap(), b"Hello");
+/// assert_eq!(hex::decode("123"), Err(FromHexError::OddLength));
+/// assert_eq!(hex::decode("foo"), Err(FromHexError::OddLength));
+/// assert_eq!(hex::decode("fo"), Err(FromHexError::InvalidHexCharacter { c: 'o', index: 1 }));
 /// ```
 pub fn decode<T: AsRef<[u8]>>(data: T) -> Result<Vec<u8>, FromHexError> {
     let d = data.as_ref();
@@ -206,12 +197,9 @@ pub fn decode<T: AsRef<[u8]>>(data: T) -> Result<Vec<u8>, FromHexError> {
 /// use std::hex::{self, FromHexError};
 ///
 /// let mut bytes = [0u8; 4];
-/// assert_eq(hex::decode_to_slice("6b697769", &mut bytes), Ok(()));
-/// assert_eq(&bytes[..], b"kiwi");
-/// assert_eq(
-///     hex::decode_to_slice("6b69", &mut bytes),
-///     Err(FromHexError::InvalidStringLength),
-/// );
+/// assert_eq!(hex::decode_to_slice("6b697769", &mut bytes), Ok(()));
+/// assert_eq!(&bytes[..], b"kiwi");
+/// assert_eq!(hex::decode_to_slice("6b69", &mut bytes), Err(FromHexError::InvalidStringLength));
 /// ```
 pub fn decode_to_slice<T: AsRef<[u8]>>(data: T, out: &mut [u8]) -> Result<(), FromHexError> {
     let d = data.as_ref();
@@ -238,12 +226,9 @@ pub fn decode_to_slice<T: AsRef<[u8]>>(data: T, out: &mut [u8]) -> Result<(), Fr
 /// use std::hex::{self, FromHexError};
 ///
 /// let mut out = [0u8; 4];
-/// assert_eq(hex::encode_to_slice(b"\x01\xab", &mut out), Ok(()));
-/// assert_eq(&out[..], b"01ab");
-/// assert_eq(
-///     hex::encode_to_slice(b"\x01", &mut out),
-///     Err(FromHexError::InvalidStringLength),
-/// );
+/// assert_eq!(hex::encode_to_slice(b"\x01\xab", &mut out), Ok(()));
+/// assert_eq!(&out[..], b"01ab");
+/// assert_eq!(hex::encode_to_slice(b"\x01", &mut out), Err(FromHexError::InvalidStringLength));
 /// ```
 pub fn encode_to_slice<T: AsRef<[u8]>>(input: T, output: &mut [u8]) -> Result<(), FromHexError> {
     let d = input.as_ref();
@@ -269,8 +254,8 @@ pub fn encode_to_slice<T: AsRef<[u8]>>(input: T, output: &mut [u8]) -> Result<()
 /// ```
 /// use std::hex::ToHex;
 ///
-/// assert_eq("Hi".encode_hex(), "4869");
-/// assert_eq(Vec::from([0xabu8, 0xcd]).encode_hex_upper(), "ABCD");
+/// assert_eq!("Hi".encode_hex(), "4869");
+/// assert_eq!(Vec::from([0xabu8, 0xcd]).encode_hex_upper(), "ABCD");
 /// ```
 pub trait ToHex {
     /// The lowercase hex digits.
@@ -299,15 +284,9 @@ impl<T: AsRef<[u8]> + ?Sized> ToHex for T {
 /// ```
 /// use std::hex::{FromHex, FromHexError};
 ///
-/// assert_eq(Vec::<u8>::from_hex("0102"), Ok(Vec::from([1u8, 2])));
-/// assert_eq(
-///     <[u8; 4]>::from_hex("deadbeef"),
-///     Ok([0xde, 0xad, 0xbe, 0xef]),
-/// );
-/// assert_eq(
-///     <[u8; 4]>::from_hex("dead"),
-///     Err(FromHexError::InvalidStringLength),
-/// );
+/// assert_eq!(Vec::<u8>::from_hex("0102"), Ok(Vec::from([1u8, 2])));
+/// assert_eq!(<[u8; 4]>::from_hex("deadbeef"), Ok([0xde, 0xad, 0xbe, 0xef]));
+/// assert_eq!(<[u8; 4]>::from_hex("dead"), Err(FromHexError::InvalidStringLength));
 /// ```
 pub trait FromHex: Sized {
     /// The error returned when decoding fails.

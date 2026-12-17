@@ -34,7 +34,7 @@ use crate::{
 /// let mut rng = rand::rng();
 /// let x: u64 = rng.random();
 /// let y = rng.random_range(0..10);
-/// assert(y < 10);
+/// assert!(y < 10);
 /// ```
 #[derive(Clone)]
 pub struct ThreadRng {
@@ -55,7 +55,7 @@ impl ThreadState {
         let mut s = [0u8; 32];
         match crate::rand::os::fill(&mut s[..]) {
             Ok(()) => {}
-            Err(e) => panic(`could not initialize ThreadRng: ${e}`),
+            Err(e) => crate::panic!("could not initialize ThreadRng: {}", e),
         }
         ThreadState {
             core: ChaChaCore::new(&s, 12),
@@ -146,7 +146,7 @@ impl Debug for ThreadRng {
 ///
 /// let mut a = StdRng::seed_from_u64(42);
 /// let mut b = StdRng::seed_from_u64(42);
-/// assert_eq(a.random::<u32>(), b.random::<u32>());
+/// assert_eq!(a.random::<u32>(), b.random::<u32>());
 ///
 /// // Seeded from the operating system: not reproducible.
 /// let mut r = StdRng::from_os_rng();
@@ -199,7 +199,7 @@ impl Debug for StdRng {
 ///
 /// let mut rng = SmallRng::seed_from_u64(9);
 /// let rolls: Vec<u8> = (0..10).map(|_| rng.random_range(1..=6)).collect();
-/// assert(rolls.iter().all(|r: &u8| -> bool { *r >= 1 && *r <= 6 }));
+/// assert!(rolls.iter().all(|r: &u8| -> bool { *r >= 1 && *r <= 6 }));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmallRng {
@@ -287,21 +287,21 @@ impl RngCore for OsRng {
     fn next_u32(&mut self) -> u32 {
         match self.try_next_u32() {
             Ok(v) => v,
-            Err(e) => panic(`OsRng failed: ${e}`),
+            Err(e) => crate::panic!("OsRng failed: {}", e),
         }
     }
 
     fn next_u64(&mut self) -> u64 {
         match self.try_next_u64() {
             Ok(v) => v,
-            Err(e) => panic(`OsRng failed: ${e}`),
+            Err(e) => crate::panic!("OsRng failed: {}", e),
         }
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
         match self.try_fill_bytes(dest) {
             Ok(()) => {}
-            Err(e) => panic(`OsRng failed: ${e}`),
+            Err(e) => crate::panic!("OsRng failed: {}", e),
         }
     }
 }
@@ -342,12 +342,12 @@ pub struct ChaCha12Rng {
 /// use std::rand::{RngCore, SeedableRng, rngs::ChaCha20Rng};
 ///
 /// let mut rng = ChaCha20Rng::from_seed([0u8; 32]);
-/// assert_eq(rng.next_u32(), 0xade0b876);
-/// assert_eq(rng.next_u32(), 0x903df1a0);
-/// assert_eq(rng.get_word_pos(), 2);
+/// assert_eq!(rng.next_u32(), 0xade0b876);
+/// assert_eq!(rng.next_u32(), 0x903df1a0);
+/// assert_eq!(rng.get_word_pos(), 2);
 ///
 /// rng.set_word_pos(0);
-/// assert_eq(rng.next_u32(), 0xade0b876);
+/// assert_eq!(rng.next_u32(), 0xade0b876);
 /// ```
 #[derive(Clone)]
 pub struct ChaCha20Rng {
@@ -530,9 +530,9 @@ pub mod mock {
     /// use std::rand::{RngCore, rngs::mock::StepRng};
     ///
     /// let mut rng = StepRng::new(10, 5);
-    /// assert_eq(rng.next_u64(), 10);
-    /// assert_eq(rng.next_u64(), 15);
-    /// assert_eq(rng.next_u32(), 20);
+    /// assert_eq!(rng.next_u64(), 10);
+    /// assert_eq!(rng.next_u64(), 15);
+    /// assert_eq!(rng.next_u32(), 20);
     /// ```
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct StepRng {
