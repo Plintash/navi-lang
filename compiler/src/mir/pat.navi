@@ -51,8 +51,8 @@ impl Builder {
                 walk::inspect_pat(st.pat, |v| {
                     if let Visit::Pat(p) = v {
                         if let PatKind::Ident { .. } = &p.kind {
-                            if let Some(l) = res.bindings.get(&p.id) {
-                                binds.push(*l);
+                            if let Some(l) = res.get_binding(p.id) {
+                                binds.push(l);
                             }
                         }
                     }
@@ -84,8 +84,7 @@ impl Builder {
         }
         if let PatKind::Ident { sub, .. } = &st.pat.r().kind {
             if sub.is_none() && !self.body.ref_bindings.contains_key(&st.pat.id) {
-                if let Some(l) = self.info.res.bindings.get(&st.pat.id) {
-                    let l = *l;
+                if let Some(l) = self.info.res.get_binding(st.pat.id) {
                     let lt = self.body.locals[&l.id];
                     let dst = self.declare(l, lt);
                     let dl = dst.local;
@@ -184,7 +183,7 @@ impl Builder {
         match &p.r().kind {
             PatKind::Wild(_) | PatKind::Rest(_) => return,
             PatKind::Ident { sub, .. } => {
-                if let Some(res) = self.info.res.pat_consts.get(&p.id) {
+                if let Some(res) = self.info.res.get_pat_const(p.id) {
                     let def = res.def.unwrap();
                     while t.kind == types::K_REF {
                         sp = sp.deref();
@@ -199,8 +198,8 @@ impl Builder {
                 if self.pat_test_only {
                     return;
                 }
-                let l = match self.info.res.bindings.get(&p.id) {
-                    Some(l) => *l,
+                let l = match self.info.res.get_binding(p.id) {
+                    Some(l) => l,
                     None => return,
                 };
                 let lt = self.body.locals[&l.id];
@@ -252,9 +251,9 @@ impl Builder {
                     walk::inspect_pat(p, |v| {
                         if let Visit::Pat(ip) = v {
                             if let PatKind::Ident { .. } = &ip.kind {
-                                if !res.pat_consts.contains_key(&ip.id) {
-                                    if let Some(l) = res.bindings.get(&ip.id) {
-                                        binds.push(*l);
+                                if res.get_pat_const(ip.id).is_none() {
+                                    if let Some(l) = res.get_binding(ip.id) {
+                                        binds.push(l);
                                     }
                                 }
                             }
@@ -373,7 +372,7 @@ impl Builder {
                 }
             }
             PatKind::Path(path) => {
-                let res = self.info.res.paths[&path.id].clone();
+                let res = self.info.res.get_path(path.id).unwrap();
                 let mut def = res.def;
                 if res.rest.len() == 1 && t.kind == types::K_ADT {
                     def = self.variant_by_name(t, res.rest[0].name.value.as_str());
@@ -383,7 +382,7 @@ impl Builder {
                 }
             }
             PatKind::TupleStruct { path, elems } => {
-                let res = self.info.res.paths[&path.id].clone();
+                let res = self.info.res.get_path(path.id).unwrap();
                 let mut def = res.def;
                 if res.rest.len() == 1 && t.kind == types::K_ADT {
                     def = self.variant_by_name(t, res.rest[0].name.value.as_str());
@@ -407,7 +406,7 @@ impl Builder {
             PatKind::Struct {
                 path, fields: fps, ..
             } => {
-                let res = self.info.res.paths[&path.id].clone();
+                let res = self.info.res.get_path(path.id).unwrap();
                 let mut def = res.def;
                 if res.rest.len() == 1 && t.kind == types::K_ADT {
                     def = self.variant_by_name(t, res.rest[0].name.value.as_str());
@@ -646,8 +645,8 @@ impl Builder {
             return;
         }
         let l = match &p.r().kind {
-            PatKind::Ident { .. } => match self.info.res.bindings.get(&p.id) {
-                Some(l) => *l,
+            PatKind::Ident { .. } => match self.info.res.get_binding(p.id) {
+                Some(l) => l,
                 None => return,
             },
             _ => return,

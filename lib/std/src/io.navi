@@ -124,15 +124,18 @@ pub(crate) fn default_read_to_end<R: Read + ?crate::marker::Sized>(
     buf: &mut Vec<u8>,
 ) -> Result<usize> {
     let start = buf.len();
-    let mut chunk = 32;
+    let mut chunk = 1024usize;
     loop {
         if buf.capacity() - buf.len() < chunk {
             buf.reserve(chunk);
         }
         let len = buf.len();
         let room = buf.capacity() - len;
-        // (The room zeroed, then read into.)
-        buf.resize(len + room, 0);
+        let take = if room < chunk { room } else { chunk };
+        unsafe {
+            crate::ptr::write_bytes(buf.as_mut_ptr().add(len), 0, take);
+            buf.set_len(len + take);
+        }
         let n = match r.read(&mut buf[len..]) {
             Ok(n) => n,
             Err(e) => {

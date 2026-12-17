@@ -1,7 +1,7 @@
 //! Export data v2 (docs/navih2.md): serialization and hydration of
 //! crate-level name resolution results (`resolve::Info`).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 use crate::{
     arena::{Mut, Ref, alloc_mut},
@@ -9,7 +9,10 @@ use crate::{
     resolve::{
         self, Binding, Crate, Def, Info, Local, Module, NS_COUNT, Node, Res, Resolver, Visibility,
     },
-    syntax::{ast::Item, source::File},
+    syntax::{
+        ast::{Item, Path},
+        source::File,
+    },
 };
 
 struct ResEnc<'a> {
@@ -129,12 +132,42 @@ pub fn collect_mods(m: Mut<Module>, out: &mut Vec<Mut<Module>>) {
     }
 }
 
+fn file_of_rel(ends: &Vec<u32>, rel: u32) -> usize {
+    let mut lo = 0usize;
+    let mut hi = ends.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if rel < ends[mid] {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+fn file_of_rel_parts(parts: &Vec<crate::navih::LazyPart>, rel: u32) -> usize {
+    let mut lo = 0usize;
+    let mut hi = parts.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if rel < parts[mid].rel_base + parts[mid].ids {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
 /// Encodes crate `c`'s portion of `info` (`resolve::Info`).
 pub fn encode(
     info: Mut<Info>,
     c: Mut<Crate>,
     paths: &Vec<String>,
     id_map: &HashMap<u32, u32>,
+    file_id_ends: &Vec<u32>,
+    kept_fns: &HashMap<u32, bool>,
 ) -> Vec<u8> {
     let mut file_by_name: HashMap<String, u32> = HashMap::with_capacity(paths.len());
     let mut i = 0;
@@ -254,7 +287,14 @@ pub fn encode(
             flags = flags | 2;
         }
         w.e.k(flags);
+        let kept_body = match &d.node {
+            Node::Item(Item::Fn(fd)) => kept_fns.contains_key(&fd.base.id),
+            _ => false,
+        };
+        let (def_flags, ln) = resolve::compute_def_flags(*d, kept_body);
+        w.e.u(def_flags);
         w.e.s_str(d.link.as_str());
+        w.e.s_str(ln.as_str());
     }
 
     // 4. Module bindings, globs, and underscore_traits.
@@ -290,163 +330,217 @@ pub fn encode(
         }
     }
 
-    // 5. Collect filtered node tables and deduplicated locals.
-    let mut path_entries: Vec<(u32, u32)> = Vec::new(); // (rel_id, orig_id)
+    // 5. Collect filtered node tables partitioned by file index so lazy
+    // consumers only hydrate tables for files they actually instantiate.
+    let nf = paths.len();
+    let mut f_paths: Vec<Vec<(u32, u32)>> = Vec::with_capacity(nf);
+    let mut f_binds: Vec<Vec<(u32, Mut<Local>)>> = Vec::with_capacity(nf);
+    let mut f_pat_consts: Vec<Vec<(u32, u32)>> = Vec::with_capacity(nf);
+    let mut f_selfs: Vec<Vec<(u32, Mut<Local>)>> = Vec::with_capacity(nf);
+    let mut f_labels: Vec<Vec<(u32, Node)>> = Vec::with_capacity(nf);
+    let mut f_bms: Vec<Vec<(u32, u32)>> = Vec::with_capacity(nf);
+    i = 0;
+    while i < nf {
+        f_paths.push(Vec::new());
+        f_binds.push(Vec::new());
+        f_pat_consts.push(Vec::new());
+        f_selfs.push(Vec::new());
+        f_labels.push(Vec::new());
+        f_bms.push(Vec::new());
+        i += 1;
+    }
+
     for (orig, _) in info.paths.iter() {
         if let Some(rel) = id_map.get(orig) {
-            path_entries.push((*rel, *orig));
+            let fi = file_of_rel(file_id_ends, *rel);
+            if fi < nf {
+                f_paths[fi].push((*rel, *orig));
+            }
         }
     }
-    path_entries.sort_by_key(|x| x.0);
-
-    let mut bind_entries: Vec<(u32, Mut<Local>)> = Vec::new();
     for (orig, loc) in info.bindings.iter() {
         if let Some(rel) = id_map.get(orig) {
-            bind_entries.push((*rel, *loc));
+            let fi = file_of_rel(file_id_ends, *rel);
+            if fi < nf {
+                f_binds[fi].push((*rel, *loc));
+            }
         }
     }
-    bind_entries.sort_by_key(|x| x.0);
-
-    let mut pat_const_entries: Vec<(u32, u32)> = Vec::new();
     for (orig, _) in info.pat_consts.iter() {
         if let Some(rel) = id_map.get(orig) {
-            pat_const_entries.push((*rel, *orig));
+            let fi = file_of_rel(file_id_ends, *rel);
+            if fi < nf {
+                f_pat_consts[fi].push((*rel, *orig));
+            }
         }
     }
-    pat_const_entries.sort_by_key(|x| x.0);
-
-    let mut self_entries: Vec<(u32, Mut<Local>)> = Vec::new();
     for (orig, loc) in info.self_locals.iter() {
         if let Some(rel) = id_map.get(orig) {
-            self_entries.push((*rel, *loc));
+            let fi = file_of_rel(file_id_ends, *rel);
+            if fi < nf {
+                f_selfs[fi].push((*rel, *loc));
+            }
         }
     }
-    self_entries.sort_by_key(|x| x.0);
-
-    let mut label_entries: Vec<(u32, Node)> = Vec::new();
     for (orig, n) in info.labels.iter() {
         if let Some(rel) = id_map.get(orig) {
-            label_entries.push((*rel, *n));
+            let fi = file_of_rel(file_id_ends, *rel);
+            if fi < nf {
+                f_labels[fi].push((*rel, *n));
+            }
         }
     }
-    label_entries.sort_by_key(|x| x.0);
-
-    let mut bm_entries: Vec<(u32, u32)> = Vec::new(); // (rel_id, mod_idx)
     for (orig, m) in info.block_modules.iter() {
         if let Some(rel) = id_map.get(orig) {
             if let Some((cn, mi)) = mod_loc.get(&m.id) {
                 if *cn == c.name {
-                    bm_entries.push((*rel, *mi));
+                    let fi = file_of_rel(file_id_ends, *rel);
+                    if fi < nf {
+                        f_bms[fi].push((*rel, *mi));
+                    }
                 }
             }
         }
     }
-    bm_entries.sort_by_key(|x| x.0);
 
-    // Deduplicate all referenced Locals (by local.id, deterministically
-    // ordered).
-    let mut locals: Vec<(u32, Mut<Local>)> = Vec::new(); // (rel_id_of_local, loc)
-    let mut seen_local: HashMap<u32, bool> = HashMap::new();
-    for (_, loc) in bind_entries.iter() {
-        if !seen_local.contains_key(&loc.id) {
-            if let Some(rel) = id_map.get(&loc.id) {
-                seen_local.insert(loc.id, true);
-                locals.push((*rel, *loc));
-            }
+    let mut table_offsets: Vec<(u32, u32)> = Vec::with_capacity(nf);
+    let mut tables_blob: Vec<u8> = Vec::new();
+    let mut fi = 0;
+    while fi < nf {
+        f_paths[fi].sort_by_key(|x| x.0);
+        f_binds[fi].sort_by_key(|x| x.0);
+        f_pat_consts[fi].sort_by_key(|x| x.0);
+        f_selfs[fi].sort_by_key(|x| x.0);
+        f_labels[fi].sort_by_key(|x| x.0);
+        f_bms[fi].sort_by_key(|x| x.0);
+
+        let empty_file = f_paths[fi].len() == 0
+            && f_binds[fi].len() == 0
+            && f_pat_consts[fi].len() == 0
+            && f_selfs[fi].len() == 0
+            && f_labels[fi].len() == 0
+            && f_bms[fi].len() == 0;
+        if empty_file {
+            table_offsets.push((tables_blob.len() as u32, 0));
+            fi += 1;
+            continue;
         }
-    }
-    for (_, loc) in self_entries.iter() {
-        if !seen_local.contains_key(&loc.id) {
-            if let Some(rel) = id_map.get(&loc.id) {
-                seen_local.insert(loc.id, true);
-                locals.push((*rel, *loc));
-            }
-        }
-    }
-    for (_, orig) in path_entries.iter() {
-        let r = &info.paths[orig];
-        if let Some(loc) = r.local {
+
+        // Deduplicate all Locals referenced by this file.
+        let mut locals: Vec<(u32, Mut<Local>)> = Vec::new();
+        let mut seen_local: HashMap<u32, bool> = HashMap::new();
+        for (_, loc) in f_binds[fi].iter() {
             if !seen_local.contains_key(&loc.id) {
                 if let Some(rel) = id_map.get(&loc.id) {
                     seen_local.insert(loc.id, true);
-                    locals.push((*rel, loc));
+                    locals.push((*rel, *loc));
                 }
             }
         }
-    }
-    locals.sort_by_key(|x| x.0);
-    let mut local_idx: HashMap<u32, u32> = HashMap::with_capacity(locals.len());
-    i = 0;
-    while i < locals.len() {
-        local_idx.insert(locals[i].1.id, i as u32 + 1);
-        i += 1;
-    }
+        for (_, loc) in f_selfs[fi].iter() {
+            if !seen_local.contains_key(&loc.id) {
+                if let Some(rel) = id_map.get(&loc.id) {
+                    seen_local.insert(loc.id, true);
+                    locals.push((*rel, *loc));
+                }
+            }
+        }
+        for (_, orig) in f_paths[fi].iter() {
+            let r = &info.paths[orig];
+            if let Some(loc) = r.local {
+                if !seen_local.contains_key(&loc.id) {
+                    if let Some(rel) = id_map.get(&loc.id) {
+                        seen_local.insert(loc.id, true);
+                        locals.push((*rel, loc));
+                    }
+                }
+            }
+        }
+        locals.sort_by_key(|x| x.0);
+        let mut local_idx: HashMap<u32, u32> = HashMap::with_capacity(locals.len());
+        let mut li_i = 0;
+        while li_i < locals.len() {
+            local_idx.insert(locals[li_i].1.id, li_i as u32 + 1);
+            li_i += 1;
+        }
 
-    // Write locals.
-    w.e.u(locals.len() as u32);
-    for (rel, loc) in locals.iter() {
-        w.e.u(*rel);
-        w.e.s_str(loc.name.as_str());
-        w.e.pos(loc.pos);
-        w.e.b(loc.is_mut);
-        w.node_ref(loc.fn_node);
-    }
+        // Temporarily swap w.e with a fresh per-file Enc so w.dep_crates stays
+        // shared.
+        let saved_enc = std::mem::replace(&mut w.e, Enc::new());
 
-    // Write paths (path_files is unused by compilation).
-    w.e.u(path_entries.len() as u32);
-    for (rel, orig) in path_entries.iter() {
-        let r = &info.paths[orig];
-        w.e.u(*rel);
-        w.e.k(r.kind);
-        w.def_ref(r.def);
-        match r.local {
-            None => w.e.u(0),
-            Some(loc) => match local_idx.get(&loc.id) {
-                Some(li) => w.e.u(*li),
+        w.e.u(locals.len() as u32);
+        for (rel, loc) in locals.iter() {
+            w.e.u(*rel);
+            w.e.s_str(loc.name.as_str());
+            w.e.pos(loc.pos);
+            w.e.b(loc.is_mut);
+            w.node_ref(loc.fn_node);
+        }
+
+        w.e.u(f_paths[fi].len() as u32);
+        for (rel, orig) in f_paths[fi].iter() {
+            let r = &info.paths[orig];
+            w.e.u(*rel);
+            w.e.k(r.kind);
+            w.def_ref(r.def);
+            match r.local {
                 None => w.e.u(0),
-            },
+                Some(loc) => match local_idx.get(&loc.id) {
+                    Some(li) => w.e.u(*li),
+                    None => w.e.u(0),
+                },
+            }
+            if r.kind == resolve::RES_PRIM {
+                w.e.s_str(r.prim.as_str());
+            }
+            w.e.u(r.rest.len() as u32);
         }
-        if r.kind == resolve::RES_PRIM {
-            w.e.s_str(r.prim.as_str());
+
+        w.e.u(f_binds[fi].len() as u32);
+        for (rel, loc) in f_binds[fi].iter() {
+            w.e.u(*rel);
+            w.e.u(local_idx[&loc.id]);
         }
-        w.e.u(r.rest.len() as u32);
+
+        w.e.u(f_pat_consts[fi].len() as u32);
+        for (rel, orig) in f_pat_consts[fi].iter() {
+            let r = &info.pat_consts[orig];
+            w.e.u(*rel);
+            w.res_no_local(r);
+        }
+
+        w.e.u(f_selfs[fi].len() as u32);
+        for (rel, loc) in f_selfs[fi].iter() {
+            w.e.u(*rel);
+            w.e.u(local_idx[&loc.id]);
+        }
+
+        w.e.u(f_labels[fi].len() as u32);
+        for (rel, n) in f_labels[fi].iter() {
+            w.e.u(*rel);
+            w.node_ref(*n);
+        }
+
+        w.e.u(f_bms[fi].len() as u32);
+        for (rel, mi) in f_bms[fi].iter() {
+            w.e.u(*rel);
+            w.e.u(*mi);
+        }
+
+        let sub = std::mem::replace(&mut w.e, saved_enc);
+        let off = tables_blob.len() as u32;
+        let len = sub.b.len() as u32;
+        table_offsets.push((off, len));
+        tables_blob.extend_from_slice(sub.b.as_slice());
+        fi += 1;
     }
 
-    // Write bindings.
-    w.e.u(bind_entries.len() as u32);
-    for (rel, loc) in bind_entries.iter() {
-        w.e.u(*rel);
-        w.e.u(local_idx[&loc.id]);
+    w.e.u(nf as u32);
+    for (off, len) in table_offsets.iter() {
+        w.e.u(*off);
+        w.e.u(*len);
     }
-
-    // Write pat_consts.
-    w.e.u(pat_const_entries.len() as u32);
-    for (rel, orig) in pat_const_entries.iter() {
-        let r = &info.pat_consts[orig];
-        w.e.u(*rel);
-        w.res_no_local(r);
-    }
-
-    // Write self_locals.
-    w.e.u(self_entries.len() as u32);
-    for (rel, loc) in self_entries.iter() {
-        w.e.u(*rel);
-        w.e.u(local_idx[&loc.id]);
-    }
-
-    // Write labels.
-    w.e.u(label_entries.len() as u32);
-    for (rel, n) in label_entries.iter() {
-        w.e.u(*rel);
-        w.node_ref(*n);
-    }
-
-    // Write block_modules.
-    w.e.u(bm_entries.len() as u32);
-    for (rel, mi) in bm_entries.iter() {
-        w.e.u(*rel);
-        w.e.u(*mi);
-    }
+    w.e.b.extend_from_slice(tables_blob.as_slice());
 
     // Prepend dep_crates table.
     let mut out = Enc::new();
@@ -465,7 +559,22 @@ pub struct Hydrated {
     pub dep_crates: Vec<String>,
     pub mods: Vec<Mut<Module>>,
     pub defs: Vec<Mut<Def>>,
+    pub file_defs: Vec<Vec<(usize, u32)>>, // per-file (def_idx, rel_node_id) when pre.lazy
     pub dec: Dec,
+}
+
+/// State kept on `resolve::Info` for a lazily preloaded crate so individual
+/// files' ASTs and body resolution tables can be hydrated on demand.
+pub struct LazyCrate {
+    pub pre: Mut<Preloaded>,
+    pub dep_crates: Vec<String>,
+    pub mods: Vec<Mut<Module>>,
+    pub defs: Vec<Mut<Def>>,
+    pub crate_defs: HashMap<String, Vec<Mut<Def>>>,
+    pub file_defs: Vec<Vec<(usize, u32)>>,
+    pub table_bytes: Vec<u8>,
+    pub table_base: usize,
+    pub file_tables: Vec<(u32, u32)>,
 }
 
 fn dec_file(d: &mut Dec, pre: Mut<Preloaded>) -> Option<Ref<File>> {
@@ -473,11 +582,11 @@ fn dec_file(d: &mut Dec, pre: Mut<Preloaded>) -> Option<Ref<File>> {
     if idx == 0 {
         return None;
     }
-    if idx > pre.files_vec.len() {
+    if idx > pre.file_headers.len() {
         d.bad = true;
         return None;
     }
-    Some(pre.files_vec[idx - 1].file)
+    Some(pre.file_headers[idx - 1])
 }
 
 fn dec_node(d: &mut Dec, pre: Mut<Preloaded>) -> Node {
@@ -491,6 +600,24 @@ fn dec_node(d: &mut Dec, pre: Mut<Preloaded>) -> Node {
         return Node::None;
     }
     pre.nodes[rel]
+}
+
+fn dec_node_local(d: &mut Dec, nodes: &Vec<Node>, rel_base: u32) -> Node {
+    let tag = d.k();
+    if tag == 0 {
+        return Node::None;
+    }
+    let rel = d.u();
+    if rel < rel_base {
+        d.bad = true;
+        return Node::None;
+    }
+    let idx = (rel - rel_base) as usize;
+    if idx >= nodes.len() {
+        d.bad = true;
+        return Node::None;
+    }
+    nodes[idx]
 }
 
 fn dec_def_ref(
@@ -610,14 +737,18 @@ pub fn hydrate_decls(
         i += 1;
     }
     let nf = d.u() as usize;
-    c.files = Vec::with_capacity(nf);
+    if !pre.lazy {
+        c.files = Vec::with_capacity(nf);
+    }
     i = 0;
     while i < nf && !d.bad {
         let idx = d.u() as usize;
-        if idx == 0 || idx > pre.files_vec.len() {
+        if idx == 0 || idx > pre.file_headers.len() {
             return None;
         }
-        c.files.push(pre.files_vec[idx - 1]);
+        if !pre.lazy {
+            c.files.push(pre.files_vec[idx - 1]);
+        }
         i += 1;
     }
     // Module headers.
@@ -634,16 +765,22 @@ pub fn hydrate_decls(
         let path_dir = d.s();
         let file = dec_file(&mut d, pre);
         let ni = d.u() as usize;
-        let mut items: Vec<Item> = Vec::with_capacity(ni);
+        let mut items: Vec<Item> = if pre.lazy {
+            Vec::new()
+        } else {
+            Vec::with_capacity(ni)
+        };
         let mut k = 0;
         while k < ni && !d.bad {
             let rel = d.u() as usize;
-            if rel < pre.nodes.len() {
-                if let Node::Item(it) = pre.nodes[rel] {
-                    items.push(it);
+            if !pre.lazy {
+                if rel < pre.nodes.len() {
+                    if let Node::Item(it) = pre.nodes[rel] {
+                        items.push(it);
+                    }
+                } else {
+                    d.bad = true;
                 }
-            } else {
-                d.bad = true;
             }
             k += 1;
         }
@@ -673,16 +810,44 @@ pub fn hydrate_decls(
     // Defs (create all first, then wire intra-crate parent pointers).
     let nd = d.u() as usize;
     r.info.defs.reserve(nd);
-    r.info.def_of.reserve(nd);
+    if !pre.lazy {
+        r.info.def_of.reserve(nd);
+    }
     let mut defs: Vec<Mut<Def>> = Vec::with_capacity(nd);
     let mut parent_refs: Vec<u32> = Vec::with_capacity(nd);
+    let mut file_defs: Vec<Vec<(usize, u32)>> = Vec::new();
+    if pre.lazy {
+        let n_parts = pre.parts.len();
+        file_defs = Vec::with_capacity(n_parts);
+        let mut fi = 0;
+        while fi < n_parts {
+            file_defs.push(Vec::new());
+            fi += 1;
+        }
+    }
     i = 0;
     while i < nd && !d.bad {
         let kind = d.k();
         let name = d.s();
         let file = dec_file(&mut d, pre);
         let pos = d.pos();
-        let node = dec_node(&mut d, pre);
+        let mut node = Node::None;
+        let mut lazy_file: i32 = -1;
+        if pre.lazy {
+            let tag = d.k();
+            if tag != 0 {
+                let rel = d.u();
+                let fi = file_of_rel_parts(&pre.parts, rel);
+                if fi < pre.parts.len() {
+                    lazy_file = fi as i32;
+                    file_defs[fi].push((i, rel));
+                } else {
+                    d.bad = true;
+                }
+            }
+        } else {
+            node = dec_node(&mut d, pre);
+        }
         // Def.parent is always intra-crate (tag 0 or 1).
         let ptag = d.u();
         let pidx = if ptag == 1 {
@@ -719,7 +884,9 @@ pub fn hydrate_decls(
             return None;
         };
         let flags = d.k();
+        let def_flags = d.u();
         let link = d.s();
+        let link_name = d.s();
         let def = alloc_mut(Def {
             id: 0,
             kind,
@@ -736,6 +903,9 @@ pub fn hydrate_decls(
             ctor: (flags & 1) != 0,
             nonblocking: (flags & 2) != 0,
             link,
+            link_name,
+            flags: def_flags,
+            lazy_file,
         });
         r.add_def(def);
         defs.push(def);
@@ -767,7 +937,9 @@ pub fn hydrate_decls(
         }
         i += 1;
     }
-    c.sources = pre.files.clone();
+    if !pre.lazy {
+        c.sources = pre.files.clone();
+    }
     c.preloaded = true;
     c.preloaded_resolve = true;
     Some(alloc_mut(Hydrated {
@@ -776,6 +948,7 @@ pub fn hydrate_decls(
         dep_crates,
         mods,
         defs,
+        file_defs,
         dec: d,
     }))
 }
@@ -853,16 +1026,20 @@ pub fn hydrate_bindings(
     ok
 }
 
-/// Phase 3 (before `resolve_all`): populates `paths`, `path_files`,
-/// `bindings`, `pat_consts`, `self_locals`, `labels`, `block_modules`.
-pub fn hydrate_tables(
-    r: &mut Resolver,
-    mut h: Mut<Hydrated>,
+fn hydrate_file_table_slice(
+    mut info: Mut<Info>,
+    mut dec: Dec,
+    base: u32,
+    rel_base: u32,
+    nodes: &Vec<Node>,
+    ast_paths: &Vec<Option<Ref<Path>>>,
+    local_defs: &Vec<Mut<Def>>,
+    local_mods: &Vec<Mut<Module>>,
+    dep_crates: &Vec<String>,
     crate_defs: &HashMap<String, Vec<Mut<Def>>>,
+    shared: bool,
 ) -> bool {
-    let pre = h.pre;
-    let base = pre.base_id;
-    let mut dec = std::mem::replace(&mut h.m().dec, Dec::new(Vec::new()));
+    let mut ov = info.overlay;
     let nl = dec.u() as usize;
     let mut locals: Vec<Mut<Local>> = Vec::with_capacity(nl);
     let mut i = 0;
@@ -871,7 +1048,7 @@ pub fn hydrate_tables(
         let name = dec.s();
         let pos = dec.pos();
         let is_mut = dec.b();
-        let fn_node = dec_node(&mut dec, pre);
+        let fn_node = dec_node_local(&mut dec, nodes, rel_base);
         locals.push(alloc_mut(Local {
             id: base + rel,
             name,
@@ -883,12 +1060,16 @@ pub fn hydrate_tables(
     }
     // paths
     let np = dec.u() as usize;
-    r.info.paths.reserve(np);
+    if shared {
+        ov.paths.reserve(np);
+    } else {
+        info.paths.reserve(np);
+    }
     i = 0;
     while i < np && !dec.bad {
         let rel = dec.u();
         let kind = dec.k();
-        let def = dec_def_ref(&mut dec, &h.defs, &h.dep_crates, crate_defs);
+        let def = dec_def_ref(&mut dec, local_defs, dep_crates, crate_defs);
         let li = dec.u() as usize;
         let local = if li == 0 {
             None
@@ -906,8 +1087,8 @@ pub fn hydrate_tables(
         let rest_len = dec.u() as usize;
         let mut rest = Vec::new();
         if rest_len > 0 {
-            if (rel as usize) < pre.ast_paths.len() {
-                if let Some(p) = pre.ast_paths[rel as usize] {
+            if rel >= rel_base && ((rel - rel_base) as usize) < ast_paths.len() {
+                if let Some(p) = ast_paths[(rel - rel_base) as usize] {
                     let segs = &p.segments;
                     if rest_len <= segs.len() {
                         rest = segs[segs.len() - rest_len..].to_vec();
@@ -922,21 +1103,27 @@ pub fn hydrate_tables(
             }
         }
         let id = base + rel;
-        r.info.paths.insert(
-            id,
-            Res {
-                kind,
-                def,
-                local,
-                prim,
-                rest,
-            },
-        );
+        let r = Res {
+            kind,
+            def,
+            local,
+            prim,
+            rest,
+        };
+        if shared {
+            ov.paths.insert(id, r);
+        } else {
+            info.paths.insert(id, r);
+        }
         i += 1;
     }
     // bindings
     let nb = dec.u() as usize;
-    r.info.bindings.reserve(nb);
+    if shared {
+        ov.bindings.reserve(nb);
+    } else {
+        info.bindings.reserve(nb);
+    }
     i = 0;
     while i < nb && !dec.bad {
         let rel = dec.u();
@@ -945,22 +1132,38 @@ pub fn hydrate_tables(
             dec.bad = true;
             break;
         }
-        r.info.bindings.insert(base + rel, locals[li - 1]);
+        if shared {
+            ov.bindings.insert(base + rel, locals[li - 1]);
+        } else {
+            info.bindings.insert(base + rel, locals[li - 1]);
+        }
         i += 1;
     }
     // pat_consts
     let npc = dec.u() as usize;
-    r.info.pat_consts.reserve(npc);
+    if shared {
+        ov.pat_consts.reserve(npc);
+    } else {
+        info.pat_consts.reserve(npc);
+    }
     i = 0;
     while i < npc && !dec.bad {
         let rel = dec.u();
-        let res = dec_res_no_local(&mut dec, &h.defs, &h.dep_crates, crate_defs);
-        r.info.pat_consts.insert(base + rel, res);
+        let res = dec_res_no_local(&mut dec, local_defs, dep_crates, crate_defs);
+        if shared {
+            ov.pat_consts.insert(base + rel, res);
+        } else {
+            info.pat_consts.insert(base + rel, res);
+        }
         i += 1;
     }
     // self_locals
     let ns = dec.u() as usize;
-    r.info.self_locals.reserve(ns);
+    if shared {
+        ov.self_locals.reserve(ns);
+    } else {
+        info.self_locals.reserve(ns);
+    }
     i = 0;
     while i < ns && !dec.bad {
         let rel = dec.u();
@@ -969,38 +1172,206 @@ pub fn hydrate_tables(
             dec.bad = true;
             break;
         }
-        r.info.self_locals.insert(base + rel, locals[li - 1]);
+        if shared {
+            ov.self_locals.insert(base + rel, locals[li - 1]);
+        } else {
+            info.self_locals.insert(base + rel, locals[li - 1]);
+        }
         i += 1;
     }
     // labels
     let nlb = dec.u() as usize;
-    r.info.labels.reserve(nlb);
+    if shared {
+        ov.labels.reserve(nlb);
+    } else {
+        info.labels.reserve(nlb);
+    }
     i = 0;
     while i < nlb && !dec.bad {
         let rel = dec.u();
-        let target = dec_node(&mut dec, pre);
-        r.info.labels.insert(base + rel, target);
+        let target = dec_node_local(&mut dec, nodes, rel_base);
+        if shared {
+            ov.labels.insert(base + rel, target);
+        } else {
+            info.labels.insert(base + rel, target);
+        }
         i += 1;
     }
     // block_modules
     let nbm = dec.u() as usize;
-    r.info.block_modules.reserve(nbm);
+    if shared {
+        ov.block_modules.reserve(nbm);
+    } else {
+        info.block_modules.reserve(nbm);
+    }
     i = 0;
     while i < nbm && !dec.bad {
         let rel = dec.u();
         let mi = dec.u() as usize;
-        if mi >= h.mods.len() {
+        if mi >= local_mods.len() {
             dec.bad = true;
             break;
         }
-        r.info.block_modules.insert(base + rel, h.mods[mi]);
+        if shared {
+            ov.block_modules.insert(base + rel, local_mods[mi]);
+        } else {
+            info.block_modules.insert(base + rel, local_mods[mi]);
+        }
         i += 1;
+    }
+    !dec.bad && dec.at == dec.b.len()
+}
+
+/// Phase 3 (before `resolve_all`): populates `paths`, `bindings`, `pat_consts`,
+/// `self_locals`, `labels`, `block_modules` eagerly, or stashes the per-file
+/// table index on `r.info.lazy_crates` when `pre.lazy` is true.
+pub fn hydrate_tables(
+    r: &mut Resolver,
+    mut h: Mut<Hydrated>,
+    crate_defs: &HashMap<String, Vec<Mut<Def>>>,
+) -> bool {
+    let pre = h.pre;
+    let mut dec = std::mem::replace(&mut h.m().dec, Dec::new(Vec::new()));
+    let nf = dec.u() as usize;
+    if dec.bad || nf != pre.file_headers.len() {
+        return false;
+    }
+    let mut file_tables: Vec<(u32, u32)> = Vec::with_capacity(nf);
+    let mut i = 0;
+    while i < nf && !dec.bad {
+        let off = dec.u();
+        let len = dec.u();
+        file_tables.push((off, len));
+        i += 1;
+    }
+    if dec.bad {
+        return false;
+    }
+    let table_base = dec.at;
+    let table_bytes = dec.b;
+    if pre.lazy {
+        let lc = alloc_mut(LazyCrate {
+            pre,
+            dep_crates: h.dep_crates.clone(),
+            mods: h.mods.clone(),
+            defs: h.defs.clone(),
+            crate_defs: crate_defs.clone(),
+            file_defs: std::mem::take(&mut h.m().file_defs),
+            table_bytes,
+            table_base,
+            file_tables,
+        });
+        r.info.lazy_crates.insert(h.krate.name.clone(), lc);
+        return true;
+    }
+    let base = pre.base_id;
+    let mut fi = 0;
+    while fi < nf {
+        let (off, len) = file_tables[fi];
+        if len > 0 {
+            let from = table_base + off as usize;
+            let to = from + len as usize;
+            if to > table_bytes.len() {
+                return false;
+            }
+            let sub = Dec::new(table_bytes[from..to].to_vec());
+            if !hydrate_file_table_slice(
+                r.info,
+                sub,
+                base,
+                0,
+                &pre.nodes,
+                &pre.ast_paths,
+                &h.defs,
+                &h.mods,
+                &h.dep_crates,
+                crate_defs,
+                false,
+            ) {
+                return false;
+            }
+        }
+        fi += 1;
     }
     // Release temporary AST index tables now that hydration is complete.
     let mut pre_m = pre;
     pre_m.nodes = Vec::new();
     pre_m.ast_paths = Vec::new();
-    let ok = !dec.bad && dec.at == dec.b.len();
-    h.m().dec = dec;
-    ok
+    true
+}
+
+/// On-demand materialization of a single lazily preloaded file's AST and
+/// resolution tables when any `Def` in that file is accessed.
+pub fn load_lazy_file(mut info: Mut<Info>, mut d: Mut<Def>, shared: bool) {
+    let fi_i = d.lazy_file;
+    if fi_i < 0 {
+        return;
+    }
+    let fi = fi_i as usize;
+    let lc = match info.lazy_crates.get(&d.krate.name) {
+        Some(x) => *x,
+        None => {
+            d.lazy_file = -1;
+            return;
+        }
+    };
+    if fi >= lc.pre.parts.len() || lc.pre.parts[fi].decoded {
+        d.lazy_file = -1;
+        return;
+    }
+    let rel_base = lc.pre.parts[fi].rel_base;
+    let (sf, local_nodes, local_ast_paths) = match crate::navih::decode_part(lc.pre, fi) {
+        Some(v) => v,
+        None => panic(`navih: failed to lazily decode file ${lc.pre.parts[fi].path}`),
+    };
+    let mut ov = info.overlay;
+    for (di, rel) in lc.file_defs[fi].iter() {
+        let mut dd = lc.defs[*di];
+        if shared {
+            ov.files.push((dd, sf.file));
+        } else {
+            dd.file = Some(sf.file);
+        }
+        if *rel >= rel_base {
+            let idx = (*rel - rel_base) as usize;
+            if idx < local_nodes.len() {
+                dd.node = local_nodes[idx];
+                if !dd.node.is_none() {
+                    if shared {
+                        ov.def_of.insert(dd.node.id(), dd);
+                    } else {
+                        info.def_of.insert(dd.node.id(), dd);
+                    }
+                }
+            }
+        }
+    }
+    let (off, len) = lc.file_tables[fi];
+    if len > 0 {
+        let from = lc.table_base + off as usize;
+        let to = from + len as usize;
+        let sub = Dec::new(lc.table_bytes[from..to].to_vec());
+        if !hydrate_file_table_slice(
+            info,
+            sub,
+            lc.pre.base_id,
+            rel_base,
+            &local_nodes,
+            &local_ast_paths,
+            &lc.defs,
+            &lc.mods,
+            &lc.dep_crates,
+            &lc.crate_defs,
+            shared,
+        ) {
+            panic(`navih_res: failed to lazily hydrate tables for ${lc.pre.parts[fi].path}`);
+        }
+    }
+    if shared {
+        ov.active.r().store(true, Ordering::Release);
+    }
+    for (di, _) in lc.file_defs[fi].iter() {
+        let mut dd = lc.defs[*di];
+        dd.lazy_file = -1;
+    }
 }

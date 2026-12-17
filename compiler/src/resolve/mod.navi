@@ -10,11 +10,14 @@ pub mod load;
 
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use crate::{
-    arena::{Mut, Ref, alloc_mut},
+    arena::{Mut, Ref, alloc, alloc_mut},
     diag::{Error, Sink},
     syntax::{
         ast::*,
@@ -107,6 +110,158 @@ impl Node {
     }
 }
 
+pub const DEF_FLAG_BODY_KEPT: u32 = 1 << 0;
+pub const DEF_FLAG_HAS_BODY: u32 = 1 << 1;
+pub const DEF_FLAG_INLINE_HINT: u32 = 1 << 2;
+pub const DEF_FLAG_INLINE_ALWAYS: u32 = 1 << 3;
+pub const DEF_FLAG_INLINE_NEVER: u32 = 1 << 4;
+pub const DEF_FLAG_INTRINSIC: u32 = 1 << 5;
+pub const DEF_FLAG_ASM: u32 = 1 << 6;
+pub const DEF_FLAG_TRACK_CALLER: u32 = 1 << 7;
+pub const DEF_FLAG_CALLER_ARGS: u32 = 1 << 8;
+pub const DEF_FLAG_ALLOCATOR_ENTRY: u32 = 1 << 9;
+pub const DEF_FLAG_MAY_DANGLE: u32 = 1 << 10;
+pub const DEF_FLAG_TRAIT_STATIC: u32 = 1 << 11;
+pub const DEF_FLAG_UNSAFE_TRAIT: u32 = 1 << 12;
+pub const DEF_FLAG_HAS_DEFAULT: u32 = 1 << 13;
+pub const DEF_FLAG_UNIT_CTOR: u32 = 1 << 14;
+pub const DEF_FLAG_CONST_PARAM: u32 = 1 << 15;
+pub const DEF_FLAG_C_ENTRY: u32 = 1 << 16;
+pub const DEF_FLAG_LINK_SECTION: u32 = 1 << 17;
+pub const DEF_FLAG_STATIC_MUT: u32 = 1 << 18;
+
+/// Computes the serialized property bitmask and optional `#[link_name]` for
+/// `d`.
+pub fn compute_def_flags(d: Mut<Def>, kept_body: bool) -> (u32, String) {
+    let mut f: u32 = 0;
+    let mut ln = String::new();
+    match &d.node {
+        Node::Item(Item::Fn(fd)) => {
+            if fd.body.is_some() && kept_body {
+                f = f | DEF_FLAG_BODY_KEPT;
+            }
+            if fd.body.is_some() && (d.kind == DEF_FN || d.kind == DEF_ASSOC_FN) {
+                f = f | DEF_FLAG_HAS_BODY;
+            }
+            if fd.body.is_some() {
+                f = f | DEF_FLAG_HAS_DEFAULT;
+                if fd.abi == "C" && (d.kind == DEF_FN || d.kind == DEF_ASSOC_FN) {
+                    f = f | DEF_FLAG_C_ENTRY;
+                }
+            }
+            let mut has_inline = false;
+            let mut inline_never = false;
+            let mut inline_always = false;
+            for a in fd.base.attrs.iter() {
+                if a.path.segments.len() != 1 {
+                    continue;
+                }
+                match a.path.segments[0].name.value.as_str() {
+                    "inline" => {
+                        has_inline = true;
+                        for t in a.args.iter() {
+                            if t.text == "never" {
+                                inline_never = true;
+                            } else if t.text == "always" {
+                                inline_always = true;
+                            }
+                        }
+                    }
+                    "intrinsic" => f = f | DEF_FLAG_INTRINSIC,
+                    "asm" => f = f | DEF_FLAG_ASM,
+                    "track_caller" => f = f | DEF_FLAG_TRACK_CALLER,
+                    "caller_args" => f = f | DEF_FLAG_CALLER_ARGS,
+                    "allocator_entry" => f = f | DEF_FLAG_ALLOCATOR_ENTRY,
+                    "link_name" => {
+                        if let Some(v) = a.value {
+                            if let ExprKind::Lit { kind, value, .. } = &v.kind {
+                                if *kind == LitKind::Str {
+                                    ln = String::from_utf8_lossy(
+                                        crate::mir::expr::unquote(value.as_str()).as_slice(),
+                                    )
+                                    .to_string();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_inline && !inline_never {
+                f = f | DEF_FLAG_INLINE_HINT;
+            }
+            if inline_always {
+                f = f | DEF_FLAG_INLINE_ALWAYS;
+            }
+            if inline_never {
+                f = f | DEF_FLAG_INLINE_NEVER;
+            }
+        }
+        Node::Item(Item::Const(c)) => {
+            if c.value.is_some() {
+                f = f | DEF_FLAG_HAS_BODY | DEF_FLAG_HAS_DEFAULT;
+            }
+        }
+        Node::Item(Item::Static(s)) => {
+            if s.value.is_some() {
+                f = f | DEF_FLAG_HAS_BODY;
+            }
+            if s.is_mut {
+                f = f | DEF_FLAG_STATIC_MUT;
+            }
+            for a in s.base.attrs.iter() {
+                if a.path.segments.len() == 1 && a.path.segments[0].name.value == "link_section" {
+                    f = f | DEF_FLAG_LINK_SECTION;
+                    break;
+                }
+            }
+        }
+        Node::Item(Item::TypeAlias(t)) => {
+            if t.ty.is_some() {
+                f = f | DEF_FLAG_HAS_DEFAULT;
+            }
+        }
+        Node::Item(Item::Struct(sd)) => {
+            if sd.kind == StructKind::Unit {
+                f = f | DEF_FLAG_UNIT_CTOR;
+            }
+        }
+        Node::Variant(v) => {
+            if v.kind == StructKind::Unit {
+                f = f | DEF_FLAG_UNIT_CTOR;
+            }
+        }
+        Node::Param(gp) => {
+            if gp.ty.is_some() {
+                f = f | DEF_FLAG_CONST_PARAM;
+            }
+        }
+        Node::Item(Item::Impl(im)) => {
+            for a in im.base.attrs.iter() {
+                if a.path.segments.len() == 1 && a.path.segments[0].name.value == "may_dangle" {
+                    f = f | DEF_FLAG_MAY_DANGLE;
+                    break;
+                }
+            }
+        }
+        Node::Item(Item::Trait(tr)) => {
+            if tr.is_unsafe {
+                f = f | DEF_FLAG_UNSAFE_TRAIT;
+            }
+            for b in tr.supers.iter() {
+                if let Bound::Lifetime(l) = b.r() {
+                    if l.value == "static" {
+                        f = f | DEF_FLAG_TRAIT_STATIC;
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (f, ln)
+}
+
 /// A named (or, for impls, anonymous) definition.
 pub struct Def {
     pub id: u32,
@@ -126,12 +281,291 @@ pub struct Def {
     // An extern function's library (#[link] on its extern block): "kind:name"
     // ("dylib:z", "framework:Cocoa"), or "" for the system C library.
     pub link: String,
+    // Optional #[link_name = "..."] on an extern fn (cached for preloaded defs).
+    pub link_name: String,
+    // Cached AST attribute/property flags for preloaded defs (DEF_FLAG_*).
+    pub flags: u32,
+    // File index in Preloaded for lazily decoded AST/tables (-1: loaded or not lazy).
+    pub lazy_file: i32,
 }
 
 impl Def {
     pub fn is(&self, other: Mut<Def>) -> bool {
         self.id == other.id
     }
+
+    pub fn is_intrinsic(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INTRINSIC) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "intrinsic")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_asm(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_ASM) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => crate::types::collect::has_attr(&fd.base.attrs, "asm"),
+            _ => false,
+        }
+    }
+
+    pub fn is_track_caller(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_TRACK_CALLER) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "track_caller")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_caller_args(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_CALLER_ARGS) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "caller_args")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_inline_hint(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INLINE_HINT) != 0;
+        }
+        let attrs = match &self.node {
+            Node::Item(Item::Fn(fd)) => &fd.base.attrs,
+            _ => return false,
+        };
+        for a in attrs.iter() {
+            if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
+                for t in a.args.iter() {
+                    if t.text == "never" {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_inline_always(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INLINE_ALWAYS) != 0;
+        }
+        let attrs = match &self.node {
+            Node::Item(Item::Fn(fd)) => &fd.base.attrs,
+            _ => return false,
+        };
+        for a in attrs.iter() {
+            if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
+                for t in a.args.iter() {
+                    if t.text == "always" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_inline_never(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_INLINE_NEVER) != 0;
+        }
+        let attrs = match &self.node {
+            Node::Item(Item::Fn(fd)) => &fd.base.attrs,
+            _ => return false,
+        };
+        for a in attrs.iter() {
+            if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
+                for t in a.args.iter() {
+                    if t.text == "never" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_allocator_entry(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_ALLOCATOR_ENTRY) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(fd)) => {
+                crate::types::collect::has_attr(&fd.base.attrs, "allocator_entry")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn has_may_dangle(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_MAY_DANGLE) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Impl(im)) => {
+                crate::types::collect::has_attr(&im.base.attrs, "may_dangle")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_trait_static(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_TRAIT_STATIC) != 0;
+        }
+        if let Node::Item(Item::Trait(t)) = &self.node {
+            for b in t.supers.iter() {
+                if let Bound::Lifetime(l) = b.r() {
+                    if l.value == "static" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_unsafe_trait(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_UNSAFE_TRAIT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Trait(t)) => t.is_unsafe,
+            _ => false,
+        }
+    }
+
+    pub fn has_default_item(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_HAS_DEFAULT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(n)) => n.body.is_some(),
+            Node::Item(Item::Const(n)) => n.value.is_some(),
+            Node::Item(Item::TypeAlias(n)) => n.ty.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn body_kept_flag(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_BODY_KEPT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(n)) => n.body.is_some() && !n.elided,
+            _ => false,
+        }
+    }
+
+    pub fn has_body_flag(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_HAS_BODY) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(n)) => {
+                n.body.is_some() && (self.kind == DEF_FN || self.kind == DEF_ASSOC_FN)
+            }
+            Node::Item(Item::Const(n)) => n.value.is_some(),
+            Node::Item(Item::Static(n)) => n.value.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn is_unit_ctor(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_UNIT_CTOR) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Struct(sd)) => sd.kind == StructKind::Unit,
+            Node::Variant(v) => v.kind == StructKind::Unit,
+            _ => false,
+        }
+    }
+
+    pub fn is_const_param(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_CONST_PARAM) != 0;
+        }
+        match &self.node {
+            Node::Param(gp) => gp.ty.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn is_c_entry(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_C_ENTRY) != 0;
+        }
+        if self.kind != DEF_FN && self.kind != DEF_ASSOC_FN {
+            return false;
+        }
+        match &self.node {
+            Node::Item(Item::Fn(f)) => f.abi == "C" && f.body.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn has_link_section(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_LINK_SECTION) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Static(st)) => {
+                crate::types::collect::has_attr(&st.base.attrs, "link_section")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_static_mut(&self) -> bool {
+        if self.krate.preloaded {
+            return (self.flags & DEF_FLAG_STATIC_MUT) != 0;
+        }
+        match &self.node {
+            Node::Item(Item::Static(s)) => s.is_mut,
+            _ => true,
+        }
+    }
+}
+
+/// Ensures `d`'s AST node and enclosing file's resolution tables are loaded
+/// when `d` belongs to a lazily preloaded crate. Safe to call while threads
+/// share `info` (`info.shared`): concurrent loads serialize on `overlay.lock`
+/// and publish into `overlay` so the main resolution maps are never mutated
+/// concurrently with readers.
+pub fn ensure_loaded(info: Mut<Info>, d: Mut<Def>) {
+    if !d.krate.preloaded {
+        return;
+    }
+    if !info.shared {
+        if d.lazy_file < 0 {
+            return;
+        }
+        crate::navih_res::load_lazy_file(info, d, false);
+        return;
+    }
+    let lock = info.overlay.lock;
+    let _g = lock.r().lock().unwrap();
+    if d.lazy_file < 0 {
+        return;
+    }
+    crate::navih_res::load_lazy_file(info, d, true);
 }
 
 pub fn same_def(a: Option<Mut<Def>>, b: Option<Mut<Def>>) -> bool {
@@ -490,6 +924,37 @@ impl Crate {
     }
 }
 
+/// Thread-safe overlay populated when a lazily preloaded file is materialized
+/// during a parallel phase (`Info::shared`). Drained into `Info`'s main maps
+/// when threads finish so single-threaded readers hit the main maps directly.
+pub struct LazyOverlay {
+    pub lock: Ref<Mutex<()>>,
+    pub active: Ref<AtomicBool>,
+    pub def_of: HashMap<u32, Mut<Def>>,
+    pub paths: HashMap<u32, Res>,
+    pub bindings: HashMap<u32, Mut<Local>>,
+    pub pat_consts: HashMap<u32, Res>,
+    pub self_locals: HashMap<u32, Mut<Local>>,
+    pub labels: HashMap<u32, Node>,
+    pub block_modules: HashMap<u32, Mut<Module>>,
+    pub files: Vec<(Mut<Def>, Ref<File>)>,
+}
+
+pub fn new_lazy_overlay() -> Mut<LazyOverlay> {
+    alloc_mut(LazyOverlay {
+        lock: alloc(Mutex::new(())),
+        active: alloc(AtomicBool::new(false)),
+        def_of: HashMap::new(),
+        paths: HashMap::new(),
+        bindings: HashMap::new(),
+        pat_consts: HashMap::new(),
+        self_locals: HashMap::new(),
+        labels: HashMap::new(),
+        block_modules: HashMap::new(),
+        files: Vec::new(),
+    })
+}
+
 /// The results of name resolution.
 pub struct Info {
     pub crates: Vec<Mut<Crate>>,
@@ -506,6 +971,124 @@ pub struct Info {
     /// The anonymous module of each block (by its expression's id) that
     /// declares items: the type checker finds the traits it imports there.
     pub block_modules: HashMap<u32, Mut<Module>>,
+    /// Lazily preloaded crates whose per-file ASTs and body resolution tables
+    /// are decoded on demand (crate::navih_res::load_lazy_file).
+    pub lazy_crates: HashMap<String, Mut<crate::navih_res::LazyCrate>>,
+    /// True while worker threads share `Info` (synchronized with `Ctx::threads`).
+    pub shared: bool,
+    /// Overlay tables for lazy loads occurring while `shared` is true.
+    pub overlay: Mut<LazyOverlay>,
+}
+
+impl Info {
+    pub fn drain_lazy_overlay(&mut self) {
+        if !self.overlay.active.r().load(Ordering::Relaxed) {
+            return;
+        }
+        let ov = self.overlay.m();
+        for (k, v) in std::mem::take(&mut ov.def_of).into_iter() {
+            self.def_of.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.paths).into_iter() {
+            self.paths.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.bindings).into_iter() {
+            self.bindings.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.pat_consts).into_iter() {
+            self.pat_consts.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.self_locals).into_iter() {
+            self.self_locals.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.labels).into_iter() {
+            self.labels.insert(k, v);
+        }
+        for (k, v) in std::mem::take(&mut ov.block_modules).into_iter() {
+            self.block_modules.insert(k, v);
+        }
+        for (mut dd, f) in std::mem::take(&mut ov.files).into_iter() {
+            dd.file = Some(f);
+        }
+        ov.active.r().store(false, Ordering::Relaxed);
+    }
+
+    pub fn get_def_of(&self, id: u32) -> Option<Mut<Def>> {
+        if let Some(d) = self.def_of.get(&id) {
+            return Some(*d);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.def_of.get(&id).map(|d| *d);
+        }
+        None
+    }
+
+    pub fn get_path(&self, id: u32) -> Option<Res> {
+        if let Some(r) = self.paths.get(&id) {
+            return Some(r.clone());
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.paths.get(&id).map(|r| r.clone());
+        }
+        None
+    }
+
+    pub fn get_binding(&self, id: u32) -> Option<Mut<Local>> {
+        if let Some(l) = self.bindings.get(&id) {
+            return Some(*l);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.bindings.get(&id).map(|l| *l);
+        }
+        None
+    }
+
+    pub fn get_pat_const(&self, id: u32) -> Option<Res> {
+        if let Some(r) = self.pat_consts.get(&id) {
+            return Some(r.clone());
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.pat_consts.get(&id).map(|r| r.clone());
+        }
+        None
+    }
+
+    pub fn get_self_local(&self, id: u32) -> Option<Mut<Local>> {
+        if let Some(l) = self.self_locals.get(&id) {
+            return Some(*l);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.self_locals.get(&id).map(|l| *l);
+        }
+        None
+    }
+
+    pub fn get_label(&self, id: u32) -> Option<Node> {
+        if let Some(n) = self.labels.get(&id) {
+            return Some(*n);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.labels.get(&id).map(|n| *n);
+        }
+        None
+    }
+
+    pub fn get_block_module(&self, id: u32) -> Option<Mut<Module>> {
+        if let Some(m) = self.block_modules.get(&id) {
+            return Some(*m);
+        }
+        if self.overlay.active.r().load(Ordering::Acquire) {
+            let _g = self.overlay.lock.r().lock().unwrap();
+            return self.overlay.block_modules.get(&id).map(|m| *m);
+        }
+        None
+    }
 }
 
 /// The #[cfg] settings.
@@ -577,6 +1160,9 @@ impl Resolver {
             ctor: false,
             nonblocking: false,
             link: String::new(),
+            link_name: String::new(),
+            flags: 0,
+            lazy_file: -1,
         });
         if self.par {
             self.unit_defs.push(d);
@@ -629,6 +1215,9 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
         labels: HashMap::new(),
         macro_uses: Vec::new(),
         block_modules: HashMap::new(),
+        lazy_crates: HashMap::new(),
+        shared: false,
+        overlay: new_lazy_overlay(),
     });
     let test_crate = if cfg.test && specs.len() > 0 {
         specs[specs.len() - 1].name.clone()
@@ -718,6 +1307,12 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
                 panic(`navih_res: failed to hydrate bindings for ${h.krate.name}`);
             }
         }
+        let hydrated = std::mem::take(&mut r.hydrated);
+        for h in hydrated.iter() {
+            if !crate::navih_res::hydrate_tables(&mut r, *h, &crate_defs) {
+                panic(`navih_res: failed to hydrate tables for ${h.krate.name}`);
+            }
+        }
     }
     // Fixed-point: resolve imports + expand item-level macro_rules! calls
     // (which may generate items, imports, or more macros).
@@ -767,18 +1362,6 @@ pub fn resolve(cfg: Config, specs: &Vec<Ref<CrateSpec>>) -> (Mut<Info>, Vec<Erro
     // Expand remaining item-level macro calls (e.g. from derives) and all
     // body/signature macro calls before name resolution.
     crate::macro_rules::expand_all_macros(&mut r);
-    if r.hydrated.len() > 0 {
-        let mut crate_defs: HashMap<String, Vec<Mut<Def>>> = HashMap::new();
-        for h in r.hydrated.iter() {
-            crate_defs.insert(h.krate.name.clone(), h.defs.clone());
-        }
-        let hydrated = std::mem::take(&mut r.hydrated);
-        for h in hydrated.iter() {
-            if !crate::navih_res::hydrate_tables(&mut r, *h, &crate_defs) {
-                panic(`navih_res: failed to hydrate tables for ${h.krate.name}`);
-            }
-        }
-    }
     let crates = r.info.crates.clone();
     r.resolve_all(&crates);
     (r.info, r.errs.sorted())

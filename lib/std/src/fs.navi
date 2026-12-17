@@ -655,17 +655,45 @@ pub fn read_dir<P: AsRef<Path>>(path: P) -> io::Result<ReadDir> {
 /// The whole file.
 pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     let mut f = File::open(path)?;
-    let mut v = Vec::new();
+    let size = match f.metadata() {
+        Ok(m) => m.len() as usize,
+        Err(_) => 0,
+    };
+    let mut v: Vec<u8> = Vec::with_capacity(if size > 0 { size + 1 } else { 0 });
+    if size > 0 {
+        let mut got = 0usize;
+        while got < size {
+            let buf = unsafe {
+                crate::intrinsics::slice_from_raw_mut(v.as_mut_ptr().add(got), size - got)
+            };
+            match f.read(buf) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        unsafe {
+            v.set_len(got);
+        }
+        if got < size {
+            return Ok(v);
+        }
+    }
     f.read_to_end(&mut v)?;
     Ok(v)
 }
 
 /// The whole file, which must be UTF-8 (InvalidData if not).
 pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
-    let mut f = File::open(path)?;
-    let mut s = String::new();
-    f.read_to_string(&mut s)?;
-    Ok(s)
+    let v = read(path)?;
+    match String::from_utf8(v) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(Error::from_static(
+            ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    }
 }
 
 /// Makes the file at path hold contents (created or truncated).

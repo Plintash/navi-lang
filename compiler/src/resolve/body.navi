@@ -161,6 +161,9 @@ impl Resolver {
                 labels: HashMap::new(),
                 macro_uses: Vec::new(),
                 block_modules: HashMap::new(),
+                lazy_crates: HashMap::new(),
+                shared: false,
+                overlay: crate::resolve::new_lazy_overlay(),
             });
             workers.push(alloc_mut(Resolver {
                 cfg: self.cfg.clone(),
@@ -1665,18 +1668,9 @@ impl Resolver {
         let k = d.kind;
         match k {
             DEF_CONST | DEF_STATIC | DEF_ASSOC_CONST => return Some(res),
-            DEF_STRUCT => {
-                if let Node::Item(Item::Struct(sd)) = &d.node {
-                    if sd.kind == StructKind::Unit {
-                        return Some(res);
-                    }
-                }
-            }
-            DEF_VARIANT => {
-                if let Node::Variant(v) = &d.node {
-                    if v.kind == StructKind::Unit {
-                        return Some(res);
-                    }
+            DEF_STRUCT | DEF_VARIANT => {
+                if d.is_unit_ctor() {
+                    return Some(res);
                 }
             }
             _ => {}
@@ -1688,13 +1682,7 @@ impl Resolver {
 /// Whether d is a const generic parameter.
 pub fn is_const_param(d: Option<Mut<Def>>) -> bool {
     match d {
-        Some(x) => {
-            x.kind == DEF_TYPE_PARAM
-                && match &x.node {
-                    Node::Param(gp) => gp.ty.is_some(),
-                    _ => false,
-                }
-        }
+        Some(x) => x.kind == DEF_TYPE_PARAM && x.is_const_param(),
         None => false,
     }
 }

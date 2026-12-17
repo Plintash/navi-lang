@@ -66,15 +66,7 @@ fn generic_def(p: Mut<Program>, d: Mut<Def>) -> bool {
 }
 
 fn special(d: Mut<Def>) -> bool {
-    if d.kind == resolve::DEF_EXTERN_FN {
-        return true;
-    }
-    match &d.node {
-        resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) => {
-            has_attr(&fd.base.attrs, "intrinsic") || has_attr(&fd.base.attrs, "asm")
-        }
-        _ => false,
-    }
+    d.kind == resolve::DEF_EXTERN_FN || d.is_intrinsic() || d.is_asm()
 }
 
 /// Key for a monomorphized generic instance (zero heap allocation for <= 2
@@ -1555,10 +1547,7 @@ fn native_def(p: Mut<Program>, name: &str) -> Option<Mut<Def>> {
 }
 
 fn fn_has_attr(d: Mut<Def>, name: &str) -> bool {
-    match &d.node {
-        resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) => has_attr(&fd.base.attrs, name),
-        _ => false,
-    }
+    crate::codegen::fn_has_attr(d, name)
 }
 
 // Function constant c naming r instead.

@@ -108,8 +108,8 @@ impl Collector {
                 }
             }
             ExprKind::Path(p) => {
-                let res = match self.info.res.paths.get(&p.id) {
-                    Some(r) => r.clone(),
+                let res = match self.info.res.get_path(p.id) {
+                    Some(r) => r,
                     None => return (0, false),
                 };
                 if res.kind != resolve::RES_DEF
@@ -147,6 +147,7 @@ impl Collector {
         if let Some(v) = self.consts.get(&d.id) {
             return (*v, true);
         }
+        resolve::ensure_loaded(self.info.res, d);
         let value = match &d.node {
             Node::Item(Item::Const(n)) => match n.value {
                 Some(v) => v,

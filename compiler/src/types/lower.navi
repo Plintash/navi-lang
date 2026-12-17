@@ -623,16 +623,7 @@ fn static_trait(d: Option<Mut<resolve::Def>>) -> bool {
         Some(d) => d,
         None => return false,
     };
-    if let resolve::Node::Item(ast::Item::Trait(t)) = d.node {
-        for b in t.supers.iter() {
-            if let ast::Bound::Lifetime(l) = b.r() {
-                if l.value == "static" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    d.is_trait_static()
 }
 
 impl Collector {
@@ -1064,8 +1055,8 @@ impl Collector {
 
     /// Lowers a named type.
     fn lower_path_type(&mut self, e: Env, p: Ref<ast::Path>) -> Ref<Type> {
-        let res = match self.info.res.paths.get(&p.id) {
-            Some(r) => r.clone(),
+        let res = match self.info.res.get_path(p.id) {
+            Some(r) => r,
             None => return self.ctx().err,
         };
         if res.kind == resolve::RES_ERR {
@@ -1284,7 +1275,7 @@ impl Collector {
                 None => continue,
             };
             for gp in g.params.iter() {
-                let is_it = match self.info.res.def_of.get(&gp.id) {
+                let is_it = match self.info.res.get_def_of(gp.id) {
                     Some(d) => d.id == param.d().id,
                     None => false,
                 };
@@ -1312,7 +1303,7 @@ impl Collector {
                 if pp.segments.len() != 1 {
                     continue;
                 }
-                let hit = match self.info.res.paths.get(&pp.id) {
+                let hit = match self.info.res.get_path(pp.id) {
                     Some(res) => {
                         res.kind == resolve::RES_DEF
                             && res.def.unwrap().id == param.d().id
@@ -1355,8 +1346,8 @@ impl Collector {
         p: Ref<ast::Path>,
         self_ty: Option<Ref<Type>>,
     ) -> Option<Ref<TraitRef>> {
-        let res = match self.info.res.paths.get(&p.id) {
-            Some(r) => r.clone(),
+        let res = match self.info.res.get_path(p.id) {
+            Some(r) => r,
             None => return None,
         };
         if res.kind != resolve::RES_DEF
@@ -1571,7 +1562,7 @@ impl Collector {
             }
             _ => return None,
         };
-        let r = self.info.res.paths.get(&p.id)?.clone();
+        let r = self.info.res.get_path(p.id)?;
         if r.rest.len() != 1 {
             return None;
         }
@@ -1622,7 +1613,7 @@ impl Collector {
     pub fn const_param_expr(&self, x: Ref<ast::Expr>) -> Option<Mut<Def>> {
         match &x.kind {
             ast::ExprKind::Path(p) => {
-                let r = self.info.res.paths.get(&p.id)?;
+                let r = self.info.res.get_path(p.id)?;
                 if r.kind == resolve::RES_DEF && crate::resolve::body::is_const_param(r.def) {
                     return r.def;
                 }
@@ -1641,6 +1632,7 @@ impl Collector {
     /// The value type of a const generic parameter (an integer, bool or
     /// char type).
     pub fn const_param_type(&self, d: Mut<Def>) -> Ref<Type> {
+        resolve::ensure_loaded(self.info.res, d);
         if let Node::Param(gp) = d.node {
             if let Some(t) = gp.ty {
                 if let TypeKind::Path(p) = &t.kind {

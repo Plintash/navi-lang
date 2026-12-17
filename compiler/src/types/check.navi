@@ -158,17 +158,14 @@ impl Collector {
             Some(t) => t,
             None => return,
         };
-        let tn = match &ti.def.node {
-            Node::Item(Item::Trait(x)) => *x,
-            _ => return,
-        };
-        if tn.is_unsafe && !n.is_unsafe && !n.negative {
+        let trait_is_unsafe = ti.def.is_unsafe_trait();
+        if trait_is_unsafe && !n.is_unsafe && !n.negative {
             self.errorf(
                 d.file,
                 d.pos,
                 `implementing the unsafe trait ${ti.def.name} requires an unsafe impl`.to_string(),
             );
-        } else if !tn.is_unsafe && n.is_unsafe {
+        } else if !trait_is_unsafe && n.is_unsafe {
             self.errorf(
                 d.file,
                 d.pos,
@@ -298,17 +295,13 @@ impl Collector {
 
     /// Reports whether a trait item has a default (body, value or type).
     fn has_default(&self, it: Mut<Def>) -> bool {
-        match &it.node {
-            Node::Item(Item::Fn(n)) => n.body.is_some(),
-            Node::Item(Item::Const(n)) => n.value.is_some(),
-            Node::Item(Item::TypeAlias(n)) => n.ty.is_some(),
-            _ => false,
-        }
+        it.has_default_item()
     }
 
     /// Compares the receiver and parameter count of an impl method with the
     /// trait declaration; full signature comparison happens later.
     fn check_method_shape(&mut self, imp: Mut<Def>, decl: Mut<Def>, trait_def: Mut<Def>) {
+        resolve::ensure_loaded(self.info.res, decl);
         let is = fn_decl(imp);
         let ds = fn_decl(decl);
         match (is.self_param, ds.self_param) {
@@ -448,8 +441,8 @@ impl Info {
                 };
             }
             resolve::DEF_FN | resolve::DEF_ASSOC_FN | resolve::DEF_EXTERN_FN => {
-                return match self.fns.get(&d.id) {
-                    Some(fs) => self.fn_sig_string(*fs),
+                return match self.get_fn_sig(d) {
+                    Some(fs) => self.fn_sig_string(fs),
                     None => String::new(),
                 };
             }

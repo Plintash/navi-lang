@@ -175,6 +175,17 @@ impl Info {
             None => Vec::new(),
         }
     }
+    pub fn get_fn_sig(&self, d: Mut<Def>) -> Option<Mut<FnSig>> {
+        if let Some(fs) = self.fns.get(&d.id) {
+            return Some(*fs);
+        }
+        if d.krate.preloaded_types {
+            if let Some(c) = self.c {
+                return crate::navih_types::load_lazy_fn(c, d);
+            }
+        }
+        None
+    }
 }
 
 /// Computes item signatures on demand and caches them.
@@ -193,6 +204,9 @@ pub struct Collector {
     pub lang_of: Mut<HashMap<u32, String>>,
     /// The generics declaring each type parameter (by parameter def id).
     pub param_owner: Mut<HashMap<u32, Mut<Generics>>>,
+    /// On-demand type/signature decoders for lazily-preloaded crates (read-only
+    /// map after hydration; each LazyTypes synchronizes its own decode state).
+    pub lazy_types: Mut<HashMap<String, Mut<crate::navih_types::LazyTypes>>>,
     /// Inherent impls by impl_key of the self type.
     pub inherent: Option<Ref<HashMap<String, Vec<Mut<ImplInfo>>>>>,
     next_synth: u32,
@@ -225,6 +239,7 @@ impl Collector {
             consts: self.consts,
             lang_of: self.lang_of,
             param_owner: self.param_owner,
+            lazy_types: self.lazy_types,
             inherent: self.inherent,
             next_synth: self.next_synth,
             worker: true,
@@ -296,6 +311,9 @@ impl Collector {
             ctor: false,
             nonblocking: false,
             link: String::new(),
+            link_name: String::new(),
+            flags: 0,
+            lazy_file: -1,
         })
     }
 
@@ -327,8 +345,10 @@ impl Collector {
 /// Computes the signatures of every item in the resolved crates and runs
 /// the item-level and body checks.
 pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
+    let mut ctx = new_ctx();
+    ctx.res = Some(res);
     let mut info = alloc_mut(Info {
-        ctx: new_ctx(),
+        ctx,
         res,
         adts: HashMap::new(),
         fns: HashMap::new(),
@@ -366,6 +386,7 @@ pub fn collect(res: Mut<resolve::Info>, errs: Mut<Sink>) -> Mut<Info> {
         consts: alloc_mut(HashMap::new()),
         lang_of: alloc_mut(HashMap::new()),
         param_owner: alloc_mut(HashMap::new()),
+        lazy_types: alloc_mut(HashMap::new()),
         inherent: None,
         next_synth: 0,
         worker: false,
@@ -578,8 +599,8 @@ fn relaxed(c: &Collector, ag: Mut<ast::Generics>, gp: Ref<ast::GenericParam>) ->
             return true;
         }
     }
-    let pd = match c.info.res.def_of.get(&gp.id) {
-        Some(d) => *d,
+    let pd = match c.info.res.get_def_of(gp.id) {
+        Some(d) => d,
         None => return false,
     };
     for wp in ag.wheres.iter() {
@@ -587,7 +608,7 @@ fn relaxed(c: &Collector, ag: Mut<ast::Generics>, gp: Ref<ast::GenericParam>) ->
             continue;
         };
         let ast::TypeKind::Path(p) = &ty.kind else { continue };
-        let is_it = match c.info.res.paths.get(&p.id) {
+        let is_it = match c.info.res.get_path(p.id) {
             Some(r) => {
                 r.kind == resolve::RES_DEF && r.def.unwrap().id == pd.id && r.rest.len() == 0
             }
@@ -739,6 +760,11 @@ impl Collector {
         if let Some(g) = self.gens.get(&d.id) {
             return *g;
         }
+        if d.krate.preloaded_types {
+            if let Some(g) = crate::navih_types::load_lazy_gen(Mut::from_mut(self), d) {
+                return g;
+            }
+        }
         let parent = if is_assoc(d) {
             Some(self.generics_of(d.parent.unwrap()))
         } else {
@@ -772,8 +798,8 @@ impl Collector {
             g.lifetimes.push(ld);
         }
         for gp in ag.params.iter() {
-            let pd = match self.info.res.def_of.get(&gp.id) {
-                Some(p) => *p,
+            let pd = match self.info.res.get_def_of(gp.id) {
+                Some(p) => p,
                 None => continue,
             };
             let tp = alloc_mut(TypeParam {
@@ -1075,7 +1101,7 @@ impl Collector {
                 let mut next = 0i64;
                 let mut seen: HashMap<i64, String> = HashMap::new();
                 for v in n.variants.iter() {
-                    let vd = self.info.res.def_of[&v.id];
+                    let vd = self.info.res.get_def_of(v.id).unwrap();
                     let mut fields = self.lower_fields(e, d, &v.fields);
                     for f in fields.iter_mut() {
                         f.vis = resolve::public();
@@ -1593,6 +1619,11 @@ impl Collector {
         if let Some(fs) = self.info.fns.get(&d.id) {
             return *fs;
         }
+        if d.krate.preloaded_types {
+            if let Some(fs) = crate::navih_types::load_lazy_fn(Mut::from_mut(self), d) {
+                return fs;
+            }
+        }
         let n = fn_decl(d);
         let g = self.generics_of(d);
         let unit = self.ctx().unit;
@@ -1830,7 +1861,16 @@ impl Collector {
 
     pub fn const_info(&mut self, d: Mut<Def>) -> Mut<ConstInfo> {
         if let Some(ci) = self.info.consts.get(&d.id) {
-            return *ci;
+            let ci = *ci;
+            if d.lazy_file >= 0
+                && (d.kind == resolve::DEF_CONST || d.kind == resolve::DEF_ASSOC_CONST)
+            {
+                resolve::ensure_loaded(self.info.res, d);
+                if ci.ty.kind == K_INT && ci.ty.int != I128 && ci.ty.int != U128 {
+                    let _ = self.const_value(d);
+                }
+            }
+            return ci;
         }
         let err = self.ctx().err;
         let mut ci = alloc_mut(ConstInfo {

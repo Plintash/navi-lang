@@ -344,7 +344,7 @@ impl FnCtx {
         match &p.kind {
             PatKind::Wild(_) | PatKind::Rest(_) => return wild(),
             PatKind::Ident { sub, .. } => {
-                if let Some(r) = self.info.res.pat_consts.get(&p.id).map(|res| res.clone()) {
+                if let Some(r) = self.info.res.get_pat_const(p.id) {
                     return self.with_refs_const(t, &r);
                 }
                 if let Some(s) = sub {
@@ -501,8 +501,8 @@ impl FnCtx {
                 return d;
             }
             PatKind::Path(path) => {
-                let res = match self.info.res.paths.get(&path.id) {
-                    Some(r) => r.clone(),
+                let res = match self.info.res.get_path(path.id) {
+                    Some(r) => r,
                     None => resolve::res_err(),
                 };
                 if res.kind == resolve::RES_DEF && res.rest.len() == 0 {
@@ -513,8 +513,8 @@ impl FnCtx {
                 return d;
             }
             PatKind::TupleStruct { path, elems } => {
-                let res = match self.info.res.paths.get(&path.id) {
-                    Some(r) => r.clone(),
+                let res = match self.info.res.get_path(path.id) {
+                    Some(r) => r,
                     None => resolve::res_err(),
                 };
                 let types = self.ctor_field_types(&res, t);
@@ -532,8 +532,8 @@ impl FnCtx {
             PatKind::Struct {
                 path, fields: fps, ..
             } => {
-                let res = match self.info.res.paths.get(&path.id) {
-                    Some(r) => r.clone(),
+                let res = match self.info.res.get_path(path.id) {
+                    Some(r) => r,
                     None => resolve::res_err(),
                 };
                 let mut variant: Option<Mut<Def>> = None;
@@ -741,8 +741,8 @@ impl FnCtx {
                 }
             }
             ExprKind::Path(p) => {
-                let res = match self.info.res.paths.get(&p.id) {
-                    Some(r) => r.clone(),
+                let res = match self.info.res.get_path(p.id) {
+                    Some(r) => r,
                     None => return (0, false),
                 };
                 if res.kind == resolve::RES_DEF

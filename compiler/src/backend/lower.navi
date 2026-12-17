@@ -157,6 +157,12 @@ pub(crate) fn int_min(size: i64) -> i64 {
 
 /// The C symbol of an extern function (#[link_name = "..."]).
 fn link_name(d: Mut<Def>) -> String {
+    if d.krate.preloaded {
+        if d.link_name.len() > 0 {
+            return d.link_name.clone();
+        }
+        return d.name.clone();
+    }
     if let Node::Item(Item::Fn(f)) = d.node {
         for a in f.base.attrs.iter() {
             if a.path.segments.len() == 1 && a.path.segments[0].name.value == "link_name" {
@@ -713,16 +719,9 @@ impl Gen {
 /// Whether d is a navi function with the C ABI (extern "C" fn with a body):
 /// its code gets a C entry (sym.c), which is its value.
 pub(crate) fn c_entry(d: Option<Mut<Def>>) -> bool {
-    let d = match d {
-        Some(d) => d,
-        None => return false,
-    };
-    if d.kind != crate::resolve::DEF_FN && d.kind != crate::resolve::DEF_ASSOC_FN {
-        return false;
-    }
-    match d.node {
-        Node::Item(Item::Fn(f)) => f.abi == "C" && f.body.is_some(),
-        _ => false,
+    match d {
+        Some(d) => d.is_c_entry(),
+        None => false,
     }
 }
 

@@ -840,7 +840,12 @@ fn preload(order: &Vec<Ref<CrateSpec>>, editor: bool) {
             } else {
                 c.dir.clone()
             };
-            if let Some(pre) = crate::navih::load_crate(key.as_str(), dir.as_str()) {
+            let loaded_pre = if editor {
+                crate::navih::load_crate(key.as_str(), dir.as_str())
+            } else {
+                crate::navih::load_crate_lazy(key.as_str(), dir.as_str())
+            };
+            if let Some(pre) = loaded_pre {
                 crate::navih::preload_crate(c.name.as_str(), pre);
                 loaded.insert(c.name.clone(), true);
             }
@@ -1166,9 +1171,10 @@ fn lazy_errors(info: Mut<types::collect::Info>) -> Result<(), String> {
 fn link_sections(info: Mut<types::collect::Info>) -> Vec<(String, Vec<u8>)> {
     let mut parts: Vec<(String, String, Vec<u8>)> = Vec::new();
     for d in info.res.r().defs.iter() {
-        if d.kind != resolve::DEF_STATIC {
+        if d.kind != resolve::DEF_STATIC || !d.has_link_section() {
             continue;
         }
+        resolve::ensure_loaded(info.res, *d);
         let st = match &d.node {
             resolve::Node::Item(crate::syntax::ast::Item::Static(st)) => *st,
             _ => continue,
@@ -2001,7 +2007,7 @@ fn build_parallel(
 // Starts a workspace's next unit: the files read are those read before
 // the units (the dependencies' and manifests, every unit's) and its own,
 // not an earlier unit's (each unit's cache entry lists its files).
-fn next_unit(read: &Vec<(String, Vec<u8>)>) {
+fn next_unit(read: &Vec<(String, String)>) {
     crate::cache::READ = read.clone();
 }
 

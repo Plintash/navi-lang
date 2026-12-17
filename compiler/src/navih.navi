@@ -33,7 +33,7 @@ use crate::{
     util,
 };
 
-const MAGIC: &str = "navih7\n";
+const MAGIC: &str = "navih8\n";
 
 /// The writing of trees and export sections.
 pub struct Enc {
@@ -44,6 +44,8 @@ pub struct Enc {
     // The functions whose bodies are written (by item id), and how deep
     // the writing is inside one (everything in a body written is).
     keep: HashMap<u32, bool>,
+    // Exact set of FnDecl item ids whose bodies were actually written (tag 1).
+    kept_fns: HashMap<u32, bool>,
     inside: u32,
     // The node ids the decoding of the file gives.
     ids: u32,
@@ -60,6 +62,7 @@ impl Enc {
             seen: HashMap::new(),
             counts: Vec::new(),
             keep: HashMap::new(),
+            kept_fns: HashMap::new(),
             inside: 0,
             ids: 0,
             id_base: 0,
@@ -152,6 +155,7 @@ impl Enc {
                 panic(`navih: the body of ${f.name.value} was left out already`);
             }
             self.u(1);
+            self.kept_fns.insert(f.base.id, true);
             self.inside += 1;
             body.codec_enc(self);
             self.inside -= 1;
@@ -501,16 +505,34 @@ fn has_impl(t: Ref<Type>) -> bool {
     }
 }
 
-/// A crate decoded from its export data: its syntax trees, its node-id
-/// lookup tables, and the serialized resolution and type-collection sections.
+/// Metadata for one file in a lazily preloaded crate's export data.
+pub struct LazyPart {
+    pub path: String,
+    pub file: Ref<File>,
+    pub rel_base: u32,
+    pub ids: u32,
+    pub from: usize,
+    pub to: usize,
+    pub origin_fi: i32,
+    pub full_file: Option<Ref<File>>,
+    pub decoded: bool,
+}
+
+/// A crate decoded from its export data: its syntax trees (or lazy file parts),
+/// its node-id lookup tables, and the serialized resolution and type-collection
+/// sections.
 pub struct Preloaded {
+    pub lazy: bool,
     pub files: HashMap<String, Ref<SourceFile>>,
     pub paths: Vec<String>,
+    pub file_headers: Vec<Ref<File>>,
     pub files_vec: Vec<Ref<SourceFile>>,
     pub base_id: u32,
     pub total_ids: u32,
     pub nodes: Vec<crate::resolve::Node>,
     pub ast_paths: Vec<Option<Ref<Path>>>,
+    pub raw: Vec<u8>,
+    pub parts: Vec<LazyPart>,
     pub res_bytes: Vec<u8>,
     pub types_bytes: Vec<u8>,
 }
@@ -518,7 +540,13 @@ pub struct Preloaded {
 fn encode_files(
     files: &HashMap<String, Ref<SourceFile>>,
     all: bool,
-) -> (Vec<u8>, Vec<String>, HashMap<u32, u32>) {
+) -> (
+    Vec<u8>,
+    Vec<String>,
+    HashMap<u32, u32>,
+    Vec<u32>,
+    HashMap<u32, bool>,
+) {
     let mut keep: HashMap<u32, bool> = HashMap::new();
     let mut paths: Vec<String> = Vec::new();
     for (p, sf) in files.iter() {
@@ -533,6 +561,8 @@ fn encode_files(
     }
     let mut out = Enc::new();
     let mut id_map: HashMap<u32, u32> = HashMap::new();
+    let mut kept_fns: HashMap<u32, bool> = HashMap::new();
+    let mut file_id_ends: Vec<u32> = Vec::with_capacity(paths.len());
     let mut id_base = 0u32;
     out.u(paths.len() as u32);
     for p in paths.iter() {
@@ -542,39 +572,20 @@ fn encode_files(
             seen: HashMap::new(),
             counts: Vec::new(),
             keep,
+            kept_fns,
             inside: 0,
             ids: 0,
             id_base,
             id_map,
         };
+        // Per-file blob: delta-encoded line starts + attrs + items (skipped
+        // completely on lazy preload until this file is actually needed).
         let lines = sf.file.line_starts();
         e.u(lines.len() as u32);
         let mut prev = 0;
         for l in lines.iter() {
             e.u((*l - prev) as u32);
             prev = *l;
-        }
-        // Derived code: the file it comes from and its spans (positions
-        // there are the user's, as when compiled from source).
-        let origin_path = match sf.file.origin {
-            Some(o) => by_name.get(&o.file.name),
-            None => None,
-        };
-        match origin_path {
-            Some(op) => {
-                let o = sf.file.origin.unwrap();
-                e.u(1);
-                e.s_str(op.as_str());
-                e.u(o.at as u32);
-                e.s_str(o.what.as_str());
-                e.u(o.spans.len() as u32);
-                for (a, b, c) in o.spans.iter() {
-                    e.u(*a as u32);
-                    e.u(*b as u32);
-                    e.u(*c as u32);
-                }
-            }
-            None => e.u(0),
         }
         e.u(sf.attrs.len() as u32);
         for a in sf.attrs.iter() {
@@ -586,13 +597,35 @@ fn encode_files(
         }
         out.s_str(p.as_str());
         out.u(e.ids);
+        let origin_path = match sf.file.origin {
+            Some(o) => by_name.get(&o.file.name),
+            None => None,
+        };
+        match origin_path {
+            Some(op) => {
+                let o = sf.file.origin.unwrap();
+                out.u(1);
+                out.s_str(op.as_str());
+                out.u(o.at as u32);
+                out.s_str(o.what.as_str());
+                out.u(o.spans.len() as u32);
+                for (a, b, c) in o.spans.iter() {
+                    out.u(*a as u32);
+                    out.u(*b as u32);
+                    out.u(*c as u32);
+                }
+            }
+            None => out.u(0),
+        }
         out.u(e.b.len() as u32);
         out.b.extend_from_slice(e.b.as_slice());
         id_base += e.ids;
+        file_id_ends.push(id_base);
         keep = e.keep;
+        kept_fns = e.kept_fns;
         id_map = e.id_map;
     }
-    (out.b, paths, id_map)
+    (out.b, paths, id_map, file_id_ends, kept_fns)
 }
 
 fn wrap_body(body: &Vec<u8>) -> Vec<u8> {
@@ -609,7 +642,7 @@ pub fn encode(files: &HashMap<String, Ref<SourceFile>>) -> Vec<u8> {
 
 /// encode, every body kept if all (to test the encoding).
 pub fn encode_with(files: &HashMap<String, Ref<SourceFile>>, all: bool) -> Vec<u8> {
-    let (mut body, _, _) = encode_files(files, all);
+    let (mut body, _, _, _, _) = encode_files(files, all);
     let mut tail = Enc::new();
     tail.u(0); // res_len
     tail.u(0); // types_len
@@ -622,8 +655,9 @@ pub fn encode_crate(
     info: Mut<crate::types::collect::Info>,
     c: Mut<crate::resolve::Crate>,
 ) -> Vec<u8> {
-    let (mut body, paths, id_map) = encode_files(&c.sources, false);
-    let res_bytes = crate::navih_res::encode(info.res, c, &paths, &id_map);
+    let (mut body, paths, id_map, file_id_ends, kept_fns) = encode_files(&c.sources, false);
+    let res_bytes =
+        crate::navih_res::encode(info.res, c, &paths, &id_map, &file_id_ends, &kept_fns);
     let types_bytes = crate::navih_types::encode(info, c, &paths);
     let mut tail = Enc::new();
     tail.u(res_bytes.len() as u32);
@@ -656,21 +690,23 @@ fn collect_ast_items(items: &Vec<Item>, out: &mut Vec<Item>) {
 
 struct DecodedFile {
     sf: Ref<SourceFile>,
-    fo: Option<Ref<FileOrigin>>,
     seen: Seen,
     items: Vec<Item>,
 }
 
-/// A crate's files and export sections from its export data, the crate's
-/// directory dir (resolve::Crate::dir) naming them (None: not export data,
-/// or damaged).
+/// Eagerly decodes a crate's files and export sections from its export data.
 pub fn decode_crate(data: Vec<u8>, dir: &str) -> Option<Mut<Preloaded>> {
+    decode_crate_with(data, dir, false)
+}
+
+/// Decodes a crate's export data; when `lazy` is true, only lightweight `File`
+/// headers and section slices are read up front, and each file's AST is
+/// decoded on demand via `decode_part`.
+pub fn decode_crate_with(data: Vec<u8>, dir: &str, lazy: bool) -> Option<Mut<Preloaded>> {
     let head = MAGIC.len();
     if data.len() < head || &data[0..head] != MAGIC.as_bytes() {
         return None;
     }
-    // The files' parts and id ranges, then the parts decoded on several
-    // threads.
     let mut d = Dec {
         b: data,
         at: head,
@@ -680,17 +716,48 @@ pub fn decode_crate(data: Vec<u8>, dir: &str) -> Option<Mut<Preloaded>> {
         end: 0,
     };
     let n = d.u() as usize;
-    let mut parts: Vec<(String, u32, usize, usize)> = Vec::with_capacity(n); // (path, ids, from, to)
+    let mut paths: Vec<String> = Vec::with_capacity(n);
+    let mut file_headers: Vec<Ref<File>> = Vec::with_capacity(n);
+    let mut origins: Vec<Option<Ref<FileOrigin>>> = Vec::with_capacity(n);
+    let mut part_meta: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(n); // (rel_base, ids, from, to)
+    let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n);
     let mut total = 0u64;
     let mut k = 0;
     while k < n && !d.bad {
         let p = d.s();
         let ids = d.u();
+        let mut fo: Option<Ref<FileOrigin>> = None;
+        if d.u() == 1 {
+            let opath = d.s();
+            let at = d.u() as Pos;
+            let what = d.s();
+            let ns = d.u() as usize;
+            let mut spans: Vec<(Pos, Pos, Pos)> = Vec::with_capacity(ns);
+            let mut si = 0;
+            while si < ns && !d.bad {
+                let a = d.u() as Pos;
+                let b = d.u() as Pos;
+                let c = d.u() as Pos;
+                spans.push((a, b, c));
+                si += 1;
+            }
+            fo = Some(alloc(FileOrigin {
+                path: opath,
+                at,
+                what,
+                spans,
+            }));
+        }
         let len = d.u() as usize;
-        if len > d.b.len() - d.at {
+        if d.bad || len > d.b.len() - d.at {
             return None;
         }
-        parts.push((p, ids, d.at, d.at + len));
+        let full_name = util::path_join(dir, p.as_str());
+        file_headers.push(File::with_lines(full_name.as_str(), Vec::from([0])));
+        origins.push(fo);
+        by_path.insert(p.clone(), k);
+        paths.push(p);
+        part_meta.push((total as u32, ids, d.at, d.at + len));
         d.at += len;
         total += ids as u64;
         k += 1;
@@ -720,31 +787,86 @@ pub fn decode_crate(data: Vec<u8>, dir: &str) -> Option<Mut<Preloaded>> {
     } else {
         Vec::new()
     };
-    let need_index = res_len > 0;
-    let base = reserve_ids(total as u32);
-    let mut bases: Vec<u32> = Vec::with_capacity(parts.len());
-    let mut b = base;
-    for (_, ids, _, _) in parts.iter() {
-        bases.push(b);
-        b += *ids;
+    let total_ids = total as u32;
+    let base = reserve_ids(total_ids);
+    let mut i = 0;
+    if lazy && res_len > 0 {
+        // Wire File::origin pointers for derived/macro-generated files.
+        let mut origin_fis: Vec<i32> = Vec::with_capacity(n);
+        i = 0;
+        while i < n {
+            let mut ofi: i32 = -1;
+            if let Some(fo) = origins[i] {
+                let src_idx = match by_path.get(&fo.path) {
+                    Some(idx) => *idx,
+                    None => return None,
+                };
+                ofi = src_idx as i32;
+                let o = alloc(Origin {
+                    file: file_headers[src_idx],
+                    at: fo.at,
+                    spans: fo.spans.clone(),
+                    what: fo.what.clone(),
+                });
+                file_headers[i] =
+                    File::with_lines_origin(file_headers[i].name.as_str(), Vec::from([0]), o);
+            }
+            origin_fis.push(ofi);
+            i += 1;
+        }
+        let mut lazy_parts: Vec<LazyPart> = Vec::with_capacity(n);
+        i = 0;
+        while i < n {
+            let (rel_base, ids, from, to) = part_meta[i];
+            lazy_parts.push(LazyPart {
+                path: paths[i].clone(),
+                file: file_headers[i],
+                rel_base,
+                ids,
+                from,
+                to,
+                origin_fi: origin_fis[i],
+                full_file: None,
+                decoded: false,
+            });
+            i += 1;
+        }
+        return Some(alloc_mut(Preloaded {
+            lazy: true,
+            files: HashMap::new(),
+            paths,
+            file_headers,
+            files_vec: Vec::new(),
+            base_id: base,
+            total_ids,
+            nodes: Vec::new(),
+            ast_paths: Vec::new(),
+            raw: d.b,
+            parts: lazy_parts,
+            res_bytes,
+            types_bytes,
+        }));
     }
-    let mut outs_vec: Vec<Option<DecodedFile>> = Vec::with_capacity(parts.len());
-    for _ in parts.iter() {
+    let need_index = res_len > 0;
+    let mut outs_vec: Vec<Option<DecodedFile>> = Vec::with_capacity(n);
+    i = 0;
+    while i < n {
         outs_vec.push(None);
+        i += 1;
     }
     let outs = alloc_mut(outs_vec);
     let all = d.b;
-    crate::util::par_for(parts.len(), 1, |i| {
-        let (p, ids, from, to) = &parts[i];
+    crate::util::par_for(n, 1, |idx| {
+        let (rel_base, ids, from, to) = part_meta[idx];
         let mut fd = Dec {
-            b: all[*from..*to].to_vec(),
+            b: all[from..to].to_vec(),
             at: 0,
             bad: false,
             seen: new_seen(),
-            next: bases[i],
-            end: bases[i] + *ids,
+            next: base + rel_base,
+            end: base + rel_base + ids,
         };
-        if let Some((sf, fo)) = decode_file(&mut fd, util::path_join(dir, p.as_str()).as_str()) {
+        if let Some(sf) = decode_ast_body(&mut fd, file_headers[idx]) {
             let mut items: Vec<Item> = Vec::new();
             if need_index {
                 collect_ast_items(&sf.items, &mut items);
@@ -760,64 +882,60 @@ pub fn decode_crate(data: Vec<u8>, dir: &str) -> Option<Mut<Preloaded>> {
                     }
                 }
             }
-            outs.m()[i] = Some(DecodedFile {
+            outs.m()[idx] = Some(DecodedFile {
                 sf,
-                fo,
                 seen: fd.seen,
                 items,
             });
         }
     });
-    let mut out: HashMap<String, Ref<SourceFile>> = HashMap::with_capacity(parts.len());
-    let mut paths: Vec<String> = Vec::with_capacity(parts.len());
-    let mut i = 0;
-    while i < parts.len() {
+    let mut out: HashMap<String, Ref<SourceFile>> = HashMap::with_capacity(n);
+    i = 0;
+    while i < n {
         match &outs[i] {
             Some(df) => {
-                paths.push(parts[i].0.clone());
-                out.insert(parts[i].0.clone(), df.sf);
+                file_headers[i] = df.sf.file;
+                out.insert(paths[i].clone(), df.sf);
             }
             None => return None,
         }
         i += 1;
     }
-    // Derived code's files mapped to the files they come from.
     i = 0;
-    while i < parts.len() {
-        if let Some(df) = &outs[i] {
-            if let Some(fo) = df.fo {
-                let src = match out.get(&fo.path) {
-                    Some(s) => *s,
-                    None => return None,
-                };
-                let o = alloc(Origin {
-                    file: src.file,
-                    at: fo.at,
-                    spans: fo.spans.clone(),
-                    what: fo.what.clone(),
-                });
-                let file = File::with_lines_origin(
-                    df.sf.file.name.as_str(),
-                    df.sf.file.line_starts().clone(),
-                    o,
-                );
-                out.insert(
-                    parts[i].0.clone(),
-                    alloc(SourceFile {
-                        file,
-                        attrs: df.sf.attrs.clone(),
-                        items: df.sf.items.clone(),
-                    }),
-                );
-            }
+    while i < n {
+        if let Some(fo) = origins[i] {
+            let src_idx = match by_path.get(&fo.path) {
+                Some(idx) => *idx,
+                None => return None,
+            };
+            let o = alloc(Origin {
+                file: file_headers[src_idx],
+                at: fo.at,
+                spans: fo.spans.clone(),
+                what: fo.what.clone(),
+            });
+            let f = File::with_lines_origin(
+                file_headers[i].name.as_str(),
+                file_headers[i].line_starts().clone(),
+                o,
+            );
+            file_headers[i] = f;
+            let sf = out[&paths[i]];
+            out.insert(
+                paths[i].clone(),
+                alloc(SourceFile {
+                    file: f,
+                    attrs: sf.attrs.clone(),
+                    items: sf.items.clone(),
+                }),
+            );
         }
         i += 1;
     }
-    let mut files_vec: Vec<Ref<SourceFile>> = Vec::with_capacity(paths.len());
+    let mut files_vec: Vec<Ref<SourceFile>> = Vec::with_capacity(n);
     for p in paths.iter() {
         files_vec.push(out[p]);
     }
-    let total_ids = total as u32;
     let mut nodes: Vec<crate::resolve::Node> = Vec::new();
     let mut ast_paths: Vec<Option<Ref<Path>>> = Vec::new();
     if need_index {
@@ -831,7 +949,7 @@ pub fn decode_crate(data: Vec<u8>, dir: &str) -> Option<Mut<Preloaded>> {
             j += 1;
         }
         i = 0;
-        while i < parts.len() {
+        while i < n {
             if let Some(df) = &outs[i] {
                 for v in df.seen.n_variant.iter() {
                     nodes[(v.id - base) as usize] = crate::resolve::Node::Variant((*v).as_ref());
@@ -856,16 +974,148 @@ pub fn decode_crate(data: Vec<u8>, dir: &str) -> Option<Mut<Preloaded>> {
         }
     }
     Some(alloc_mut(Preloaded {
+        lazy: false,
         files: out,
         paths,
+        file_headers,
         files_vec,
         base_id: base,
         total_ids,
         nodes,
         ast_paths,
+        raw: Vec::new(),
+        parts: Vec::new(),
         res_bytes,
         types_bytes,
     }))
+}
+
+fn decode_u32_at(b: &[u8], at: &mut usize, end: usize) -> Option<u32> {
+    let mut v = 0u32;
+    let mut shift = 0u32;
+    loop {
+        if *at >= end || shift > 28 {
+            return None;
+        }
+        let c = b[*at];
+        *at += 1;
+        v = v | ((c & 0x7f) as u32) << shift;
+        if c < 0x80 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+}
+
+fn decode_file_with_lines(mut pre: Mut<Preloaded>, fi: usize) -> Option<Ref<File>> {
+    if fi >= pre.parts.len() {
+        return None;
+    }
+    if let Some(f) = pre.parts[fi].full_file {
+        return Some(f);
+    }
+    let from = pre.parts[fi].from;
+    let to = pre.parts[fi].to;
+    let mut at = from;
+    let nl = decode_u32_at(pre.raw.as_slice(), &mut at, to)? as usize;
+    let mut lines: Vec<Pos> = Vec::with_capacity(nl);
+    let mut prev: Pos = 0;
+    let mut li = 0;
+    while li < nl {
+        prev = prev + decode_u32_at(pre.raw.as_slice(), &mut at, to)? as Pos;
+        lines.push(prev);
+        li += 1;
+    }
+    let base_file = pre.parts[fi].file;
+    let origin_fi = pre.parts[fi].origin_fi;
+    let full = if origin_fi >= 0 {
+        let orig_file = decode_file_with_lines(pre, origin_fi as usize)?;
+        let old = base_file.origin.unwrap();
+        let o = alloc(Origin {
+            file: orig_file,
+            at: old.at,
+            spans: old.spans.clone(),
+            what: old.what.clone(),
+        });
+        File::with_lines_origin(base_file.name.as_str(), lines, o)
+    } else {
+        File::with_lines(base_file.name.as_str(), lines)
+    };
+    pre.parts[fi].full_file = Some(full);
+    Some(full)
+}
+
+/// Decodes a single file part `fi` of a lazily preloaded crate on demand,
+/// returning its `SourceFile` and file-local `(nodes, ast_paths)` indexed by
+/// `rel_id - part.rel_base`.
+pub fn decode_part(
+    mut pre: Mut<Preloaded>,
+    fi: usize,
+) -> Option<(
+    Ref<SourceFile>,
+    Vec<crate::resolve::Node>,
+    Vec<Option<Ref<Path>>>,
+)> {
+    if fi >= pre.parts.len() {
+        return None;
+    }
+    let file = decode_file_with_lines(pre, fi)?;
+    let rel_base = pre.parts[fi].rel_base;
+    let ids = pre.parts[fi].ids;
+    let from = pre.parts[fi].from;
+    let to = pre.parts[fi].to;
+    let id_start = pre.base_id + rel_base;
+    let mut fd = Dec {
+        b: pre.raw[from..to].to_vec(),
+        at: 0,
+        bad: false,
+        seen: new_seen(),
+        next: id_start,
+        end: id_start + ids,
+    };
+    let sf = decode_ast_body(&mut fd, file)?;
+    let mut items: Vec<Item> = Vec::new();
+    collect_ast_items(&sf.items, &mut items);
+    for ex in fd.seen.n_expr.iter() {
+        if let ExprKind::Block(blk) = &ex.kind {
+            for st in blk.stmts.iter() {
+                if let Stmt::Item(it) = st.r() {
+                    let mut one: Vec<Item> = Vec::new();
+                    one.push(*it);
+                    collect_ast_items(&one, &mut items);
+                }
+            }
+        }
+    }
+    let n_ids = ids as usize;
+    let mut nodes: Vec<crate::resolve::Node> = Vec::with_capacity(n_ids);
+    let mut ast_paths: Vec<Option<Ref<Path>>> = Vec::with_capacity(n_ids);
+    let mut j = 0;
+    while j < n_ids {
+        nodes.push(crate::resolve::Node::None);
+        ast_paths.push(None);
+        j += 1;
+    }
+    for v in fd.seen.n_variant.iter() {
+        nodes[(v.id - id_start) as usize] = crate::resolve::Node::Variant((*v).as_ref());
+    }
+    for p in fd.seen.n_generic_param.iter() {
+        nodes[(p.id - id_start) as usize] = crate::resolve::Node::Param((*p).as_ref());
+    }
+    for t in fd.seen.n_type.iter() {
+        nodes[(t.id - id_start) as usize] = crate::resolve::Node::Type((*t).as_ref());
+    }
+    for x in fd.seen.n_expr.iter() {
+        nodes[(x.id - id_start) as usize] = crate::resolve::Node::Expr((*x).as_ref());
+    }
+    for it in items.iter() {
+        nodes[(it.id() - id_start) as usize] = crate::resolve::Node::Item(*it);
+    }
+    for p in fd.seen.n_path.iter() {
+        ast_paths[(p.id - id_start) as usize] = Some((*p).as_ref());
+    }
+    pre.parts[fi].decoded = true;
+    Some((sf, nodes, ast_paths))
 }
 
 // Where a derived code's file comes from (see encode).
@@ -876,43 +1126,24 @@ struct FileOrigin {
     spans: Vec<(Pos, Pos, Pos)>,
 }
 
-// One file's part (see decode), and its origin if it is derived code.
-fn decode_file(d: &mut Dec, name: &str) -> Option<(Ref<SourceFile>, Option<Ref<FileOrigin>>)> {
+// One file's AST body (delta-encoded line starts + attrs + items).
+fn decode_ast_body(d: &mut Dec, base_file: Ref<File>) -> Option<Ref<SourceFile>> {
     let nl = d.u() as usize;
     let mut lines: Vec<Pos> = Vec::with_capacity(nl);
     let mut prev = 0;
-    let mut i = 0;
-    while i < nl && !d.bad {
+    let mut li = 0;
+    while li < nl && !d.bad {
         prev = prev + d.u() as Pos;
         lines.push(prev);
-        i += 1;
+        li += 1;
     }
-    let file = File::with_lines(name, lines);
-    let mut fo: Option<Ref<FileOrigin>> = None;
-    if d.u() == 1 {
-        let path = d.s();
-        let at = d.u() as Pos;
-        let what = d.s();
-        let ns = d.u() as usize;
-        let mut spans: Vec<(Pos, Pos, Pos)> = Vec::new();
-        let mut k = 0;
-        while k < ns && !d.bad {
-            let a = d.u() as Pos;
-            let b = d.u() as Pos;
-            let c = d.u() as Pos;
-            spans.push((a, b, c));
-            k += 1;
-        }
-        fo = Some(alloc(FileOrigin {
-            path,
-            at,
-            what,
-            spans,
-        }));
-    }
+    let file = match base_file.origin {
+        Some(o) => File::with_lines_origin(base_file.name.as_str(), lines, o),
+        None => File::with_lines(base_file.name.as_str(), lines),
+    };
     let na = d.u() as usize;
     let mut attrs: Vec<Ref<Attr>> = Vec::with_capacity(na);
-    i = 0;
+    let mut i = 0;
     while i < na && !d.bad {
         attrs.push(Attr::codec_dec_ref(d).as_ref());
         i += 1;
@@ -927,7 +1158,7 @@ fn decode_file(d: &mut Dec, name: &str) -> Option<(Ref<SourceFile>, Option<Ref<F
     if d.bad || d.at != d.b.len() || d.next != d.end {
         return None;
     }
-    Some((alloc(SourceFile { file, attrs, items }), fo))
+    Some(alloc(SourceFile { file, attrs, items }))
 }
 
 // The crates whose data comes from their export data, by name (set before
@@ -962,11 +1193,22 @@ pub fn preloaded_crate(name: &str) -> Option<Mut<Preloaded>> {
     }
 }
 
-/// The export data stored under a crate's key (crate::libcache).
+/// The export data stored under a crate's key (crate::libcache), decoded
+/// eagerly.
 pub fn load_crate(key: &str, dir: &str) -> Option<Mut<Preloaded>> {
     let p = path(key)?;
     let data = std::fs::read(p.as_str()).ok()?;
     let out = decode_crate(data, dir)?;
+    crate::cache::mark_used(p.as_str());
+    Some(out)
+}
+
+/// The export data stored under a crate's key, decoded lazily (per-file ASTs
+/// and resolution tables are materialized on demand).
+pub fn load_crate_lazy(key: &str, dir: &str) -> Option<Mut<Preloaded>> {
+    let p = path(key)?;
+    let data = std::fs::read(p.as_str()).ok()?;
+    let out = decode_crate_with(data, dir, true)?;
     crate::cache::mark_used(p.as_str());
     Some(out)
 }

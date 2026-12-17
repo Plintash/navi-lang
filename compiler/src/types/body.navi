@@ -337,6 +337,7 @@ impl Collector {
 
     /// Type-checks the body of d, if it has one.
     pub fn check_body_of(&mut self, d: Mut<Def>) {
+        resolve::ensure_loaded(self.info.res, d);
         match &d.node {
             Node::Item(Item::Fn(n)) => {
                 if n.body.is_some()
@@ -404,7 +405,7 @@ impl Collector {
         }
         let ret = fc.replace_opaques(fs.ret);
         fc.ret = Some(fc.normalize(ret));
-        if let Some(l) = self.info.res.self_locals.get(&n.base.id).map(|x| *x) {
+        if let Some(l) = self.info.res.get_self_local(n.base.id) {
             if let Some(st) = fs.self_ty {
                 let t = fc.normalize(st);
                 fc.set_local(l, t);

@@ -4,7 +4,14 @@
 //! the crate's source files, and taken from there by any later build, of
 //! any program, that has the same key.
 
-use std::{collections::HashMap, sync::Mutex, thread};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use crate::{
     arena::{Mut, alloc_mut},
@@ -60,6 +67,21 @@ pub fn key(
         text.push_str(`dep ${d}\n`.to_string().as_str());
     }
     let mut uses_build = false;
+    // Fast path: stat index cache (Cargo/Go-style). When every file's
+    // (size, mtime) in the crate matches the cached index and is strictly
+    // older than the current second (preventing coarse-mtime races), reuse
+    // the exact source manifest without reading or hashing any file.
+    if !cache::has_overlay() {
+        if let Some((cached_text, cached_uses_build)) =
+            stat_cache_try(name, root, root_file, &paths)
+        {
+            text.push_str(cached_text.as_str());
+            uses_build = cached_uses_build;
+            text.push_str(crate::driver::build_info_key(name, uses_build).as_str());
+            text.push_str(crate::buildscript::key_line(root).as_str());
+            return Some(cache::hex(&sha256::sum(text.as_bytes())));
+        }
+    }
     // The files modules' #[path]s name outside those (and what they
     // declare), as the source's are.
     let mut extra: Vec<String> = Vec::new();
@@ -78,43 +100,47 @@ pub fn key(
             Err(_) => return,
         };
         let rel = p[root.len()..].to_string();
-        let line = `${cache::hex(&sha256::sum(src.as_bytes()))} ${rel}\n`.to_string();
+        let digest = cache::hex(&sha256::sum(src.as_bytes()));
+        let line = `${digest} ${rel}\n`.to_string();
         let ub = !is_std && names_build(src.as_str());
         let mods =
             crate::resolve::load::module_paths(p.as_str(), src.as_str(), *p == root_path, false);
         let mut inc_lines: Vec<String> = Vec::new();
-        let mut inc_notes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut inc_entries: Vec<(String, String, bool)> = Vec::new();
         // The files its include_str and include_bytes calls read (or that
         // one is not there: made later, it changes the key).
         for inc in crate::include::scan(src.as_str()).iter() {
             let ip = crate::include::path_of(p.as_str(), inc.as_str());
-            let h = match std::fs::read(ip.as_str()) {
+            let (h, exists) = match std::fs::read(ip.as_str()) {
                 Ok(b) => {
                     let hx = cache::hex(&sha256::sum(b.as_slice()));
-                    inc_notes.push((ip, b));
-                    hx
+                    (hx, true)
                 }
-                Err(_) => "missing".to_string(),
+                Err(_) => ("missing".to_string(), false),
             };
+            inc_entries.push((ip, h.clone(), exists));
             inc_lines.push(`include ${h} ${inc} from ${rel}\n`.to_string());
         }
         parts.m()[i] = Some(KeyPart {
-            src,
+            digest,
             line,
             uses_build: ub,
             mods,
             inc_lines,
-            inc_notes,
+            inc_entries,
         });
     });
+    let mut src_text = String::new();
+    let mut stat_files: Vec<(String, String, bool)> = Vec::with_capacity(paths.len());
     let mut i = 0;
     while i < paths.len() {
         let part = match parts.m()[i].take() {
             Some(x) => x,
             None => return None,
         };
-        text.push_str(part.line.as_str());
-        cache::note(paths[i].as_str(), &part.src);
+        src_text.push_str(part.line.as_str());
+        cache::note_hash(paths[i].as_str(), part.digest.as_str());
+        stat_files.push((paths[i].clone(), part.digest, true));
         if part.uses_build {
             uses_build = true;
         }
@@ -123,11 +149,14 @@ pub fn key(
                 extra.push(m.clone());
             }
         }
-        for (ip, b) in part.inc_notes.iter() {
-            cache::note_bytes(ip.as_str(), b);
+        for (ip, h, exists) in part.inc_entries.into_iter() {
+            if exists {
+                cache::note_hash(ip.as_str(), h.as_str());
+            }
+            stat_files.push((ip, h, exists));
         }
         for il in part.inc_lines.iter() {
-            text.push_str(il.as_str());
+            src_text.push_str(il.as_str());
         }
         i += 1;
     }
@@ -135,9 +164,10 @@ pub fn key(
     while k < extra.len() {
         let e = extra[k].clone();
         k += 1;
-        let h = match cache::read_source(e.as_str()) {
+        let (h, exists) = match cache::read_source(e.as_str()) {
             Ok(src) => {
-                cache::note(e.as_str(), &src);
+                let hx = cache::hex(&sha256::sum(src.as_bytes()));
+                cache::note_hash(e.as_str(), hx.as_str());
                 for m in
                     crate::resolve::load::module_paths(e.as_str(), src.as_str(), true, true).iter()
                 {
@@ -145,12 +175,25 @@ pub fn key(
                         extra.push(m.clone());
                     }
                 }
-                cache::hex(&sha256::sum(src.as_bytes()))
+                (hx, true)
             }
-            Err(_) => "missing".to_string(),
+            Err(_) => ("missing".to_string(), false),
         };
-        text.push_str(`module ${h} ${e}\n`.to_string().as_str());
+        stat_files.push((e.clone(), h.clone(), exists));
+        src_text.push_str(`module ${h} ${e}\n`.to_string().as_str());
     }
+    if !cache::has_overlay() {
+        stat_cache_save(
+            name,
+            root,
+            root_file,
+            &paths,
+            uses_build,
+            &stat_files,
+            &src_text,
+        );
+    }
+    text.push_str(src_text.as_str());
     // What std::build gives the crate: its package (derives call it too),
     // the --var values if its source may name std::build (others are not
     // compiled again for another --var). A call through another crate's
@@ -163,12 +206,151 @@ pub fn key(
 }
 
 struct KeyPart {
-    src: String,
+    digest: String,
     line: String,
     uses_build: bool,
     mods: Vec<String>,
     inc_lines: Vec<String>,
-    inc_notes: Vec<(String, Vec<u8>)>,
+    inc_entries: Vec<(String, String, bool)>,
+}
+
+const KSTAT_MAGIC: &str = "kstat1\n";
+
+fn stat_cache_path(name: &str, root: &str, root_file: &str) -> Option<String> {
+    let d = cache::dir()?;
+    let id = `${name}\n${root}\n${root_file}`.to_string();
+    let h = cache::hex(&sha256::sum(id.as_bytes()));
+    Some(util::path_join(
+        d.as_str(),
+        `kstat-${h}.idx`.to_string().as_str(),
+    ))
+}
+
+fn stat_cache_try(
+    name: &str,
+    root: &str,
+    root_file: &str,
+    paths: &Vec<String>,
+) -> Option<(String, bool)> {
+    let sp = stat_cache_path(name, root, root_file)?;
+    let data = std::fs::read(sp.as_str()).ok()?;
+    let head = KSTAT_MAGIC.len();
+    if data.len() < head || &data[0..head] != KSTAT_MAGIC.as_bytes() {
+        return None;
+    }
+    let mut d = crate::navih::Dec::new(data);
+    d.at = head;
+    let uses_build = d.b();
+    let n_paths = d.u() as usize;
+    if d.bad || n_paths != paths.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i < n_paths && !d.bad {
+        let p = d.s();
+        if p != paths[i] {
+            return None;
+        }
+        i += 1;
+    }
+    let n_files = d.u() as usize;
+    if d.bad {
+        return None;
+    }
+    let mut files: Vec<(String, String, bool, u64, u64, u32)> = Vec::with_capacity(n_files);
+    i = 0;
+    while i < n_files && !d.bad {
+        let p = d.s();
+        let h = d.s();
+        let exists = d.b();
+        let sz = d.u64();
+        let ms = d.u64();
+        let mn = d.u();
+        files.push((p, h, exists, sz, ms, mn));
+        i += 1;
+    }
+    let src_text = d.s();
+    if d.bad || d.at != d.b.len() {
+        return None;
+    }
+    let now = cache::now_secs();
+    // Verify every tracked file's metadata in parallel.
+    let ok_flag = AtomicBool::new(true);
+    util::par_for(files.len(), 8, |idx| {
+        if !ok_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        let (p, _, exists, sz, ms, mn) = &files[idx];
+        if *exists {
+            if *ms + 1 >= now {
+                ok_flag.store(false, Ordering::Relaxed);
+                return;
+            }
+            match cache::stat_sig(p.as_str()) {
+                Some((csz, cms, cmn)) if csz == *sz && cms == *ms && cmn == *mn => {}
+                _ => ok_flag.store(false, Ordering::Relaxed),
+            }
+        } else if std::path::Path::new(p.as_str()).exists() {
+            ok_flag.store(false, Ordering::Relaxed);
+        }
+    });
+    if !ok_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+    for (p, h, exists, _, _, _) in files.iter() {
+        if *exists {
+            cache::note_hash(p.as_str(), h.as_str());
+        }
+    }
+    Some((src_text, uses_build))
+}
+
+fn stat_cache_save(
+    name: &str,
+    root: &str,
+    root_file: &str,
+    paths: &Vec<String>,
+    uses_build: bool,
+    files: &Vec<(String, String, bool)>,
+    src_text: &String,
+) {
+    let sp = match stat_cache_path(name, root, root_file) {
+        Some(p) => p,
+        None => return,
+    };
+    let now = cache::now_secs();
+    let mut e = crate::navih::Enc::new();
+    e.b.extend_from_slice(KSTAT_MAGIC.as_bytes());
+    e.b(uses_build);
+    e.u(paths.len() as u32);
+    for p in paths.iter() {
+        e.s_str(p.as_str());
+    }
+    e.u(files.len() as u32);
+    for (p, h, exists) in files.iter() {
+        e.s_str(p.as_str());
+        e.s_str(h.as_str());
+        e.b(*exists);
+        if *exists {
+            match cache::stat_sig(p.as_str()) {
+                Some((sz, ms, mn)) => {
+                    if ms + 1 >= now {
+                        return;
+                    }
+                    e.u64(sz);
+                    e.u64(ms);
+                    e.u(mn);
+                }
+                None => return,
+            }
+        } else {
+            e.u64(0);
+            e.u64(0);
+            e.u(0);
+        }
+    }
+    e.s_str(src_text.as_str());
+    let _ = crate::driver::write_new(sp.as_str(), e.b.as_slice());
 }
 
 // Whether src has the word build (std::build, use std::{build, ..}, a

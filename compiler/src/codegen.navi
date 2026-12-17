@@ -497,9 +497,16 @@ fn sanitize(s: &str) -> String {
 }
 
 pub fn fn_has_attr(d: Mut<Def>, name: &str) -> bool {
-    match d.node {
-        Node::Item(Item::Fn(f)) => has_attr(&f.base.attrs, name),
-        _ => false,
+    match name {
+        "intrinsic" => d.is_intrinsic(),
+        "asm" => d.is_asm(),
+        "track_caller" => d.is_track_caller(),
+        "caller_args" => d.is_caller_args(),
+        "allocator_entry" => d.is_allocator_entry(),
+        _ => match d.node {
+            Node::Item(Item::Fn(f)) => has_attr(&f.base.attrs, name),
+            _ => false,
+        },
     }
 }
 
@@ -1233,6 +1240,7 @@ impl Plan {
         let mut e = crate::macros::info::Enc::new();
         if t.kind == types::K_ADT {
             let def = t.d();
+            resolve::ensure_loaded(self.info.res, def);
             if let resolve::Node::Item(it) = def.node {
                 let mp = match resolve::module_of(def) {
                     Some(m) => m.path(),

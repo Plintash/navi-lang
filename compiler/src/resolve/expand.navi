@@ -900,16 +900,19 @@ impl Resolver {
                 None => None,
             };
             let g = match def {
-                Some(d) => match &d.node {
-                    Node::Item(Item::Fn(g)) => {
-                        if d.kind == DEF_FN {
-                            Some(*g)
-                        } else {
-                            None
+                Some(d) => {
+                    ensure_loaded(self.info, d);
+                    match &d.node {
+                        Node::Item(Item::Fn(g)) => {
+                            if d.kind == DEF_FN {
+                                Some(*g)
+                            } else {
+                                None
+                            }
                         }
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
                 None => None,
             };
             let g = match g {
@@ -957,6 +960,7 @@ impl Resolver {
                         continue;
                     }
                 };
+                ensure_loaded(self.info, d);
                 let md = match &d.node {
                     Node::Item(Item::Fn(f)) => macro_decl(&f.base.attrs),
                     _ => None,
@@ -1047,6 +1051,7 @@ impl Resolver {
                         continue;
                     }
                 };
+                ensure_loaded(self.info, d);
                 let md = match &d.node {
                     Node::Item(Item::Fn(f)) => crate::macros::attr_macro_decl(&f.base.attrs),
                     _ => None,

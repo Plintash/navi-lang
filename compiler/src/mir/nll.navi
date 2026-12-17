@@ -164,7 +164,8 @@ pub fn build_tables(info: Mut<Info>) -> NllTables {
                 continue;
             }
             let mut names: Vec<String> = Vec::new();
-            if ii.def.krate.is_std {
+            if ii.def.krate.is_std && ii.def.has_may_dangle() {
+                crate::resolve::ensure_loaded(info.res, ii.def);
                 if let crate::resolve::Node::Item(crate::syntax::ast::Item::Impl(x)) = &ii.def.node
                 {
                     for a in x.base.attrs.iter() {
@@ -277,8 +278,8 @@ impl<'a> Nll<'a> {
             Some(d) => d,
             None => return,
         };
-        let fs = match self.info.fns.get(&d.id) {
-            Some(s) => *s,
+        let fs = match self.info.get_fn_sig(d) {
+            Some(s) => s,
             None => return,
         };
         let mut g: Option<Mut<Generics>> = Some(fs.generics);
@@ -457,7 +458,7 @@ impl<'a> Nll<'a> {
         let f = self.f;
         let mut sig: Option<Ref<types::RegionSig>> = None;
         if let Some(d) = f.def {
-            if let Some(fs) = self.info.fns.get(&d.id) {
+            if let Some(fs) = self.info.get_fn_sig(d) {
                 sig = fs.rsig;
             }
         }
@@ -1058,8 +1059,8 @@ impl<'a> Nll<'a> {
             Some(x) => x,
             None => return,
         };
-        let fs = match self.info.fns.get(&d.id) {
-            Some(s) => *s,
+        let fs = match self.info.get_fn_sig(d) {
+            Some(s) => s,
             None => return,
         };
         let sig = match fs.rsig {
@@ -1579,8 +1580,7 @@ impl<'a> Nll<'a> {
             i += 1;
         }
         if let Some(d) = self.f.def {
-            if let Some(fsr) = self.info.fns.get(&d.id) {
-                let fs = *fsr;
+            if let Some(fs) = self.info.get_fn_sig(d) {
                 let mut g: Option<Mut<Generics>> = Some(fs.generics);
                 while let Some(gg) = g {
                     for o in gg.outlives.iter() {

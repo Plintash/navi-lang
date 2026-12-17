@@ -126,7 +126,7 @@ impl Builder {
     // variant is a value (&M borrows a temporary, extended or promoted).
     fn names_place(&self, x: Ref<Expr>) -> bool {
         if let ExprKind::Path(p) = &x.kind {
-            if let Some(r) = self.info.res.paths.get(&p.id) {
+            if let Some(r) = self.info.res.get_path(p.id) {
                 if r.kind == resolve::RES_LOCAL {
                     return true;
                 }
@@ -333,7 +333,7 @@ impl Builder {
             }
             ExprKind::Paren { x: inner, .. } => return self.raw_operand(*inner),
             ExprKind::Path(p) => {
-                if let Some(r) = self.info.res.paths.get(&p.id) {
+                if let Some(r) = self.info.res.get_path(p.id) {
                     if r.kind == resolve::RES_LOCAL {
                         let loc = r.local.unwrap();
                         return copy(self.local_place_of(loc));
@@ -478,6 +478,7 @@ impl Builder {
             if t.int != types::U64 && t.int != types::USIZE {
                 return None;
             }
+            resolve::ensure_loaded(self.info.res, d);
             if let resolve::Node::Item(ast::Item::Const(n)) = d.node {
                 if let Some(x) = n.value {
                     if let ExprKind::Lit { kind, value, .. } = &x.kind {
@@ -656,7 +657,7 @@ impl Builder {
         match &x.r().kind {
             ExprKind::Paren { x: inner, .. } => return self.place(*inner, is_mut),
             ExprKind::Path(p) => {
-                if let Some(r) = self.info.res.paths.get(&p.id) {
+                if let Some(r) = self.info.res.get_path(p.id) {
                     if r.kind == resolve::RES_LOCAL {
                         let loc = r.local.unwrap();
                         return self.local_place_of(loc);
@@ -768,7 +769,7 @@ impl Builder {
             if *by_ref || self.body.ref_bindings.contains_key(id) {
                 continue;
             }
-            if let Some(l) = self.info.res.bindings.get(id) {
+            if let Some(l) = self.info.res.get_binding(*id) {
                 let t = self.body.locals[&l.id];
                 if !self.info.is_copy(Some(self.body.owner), t) {
                     return true;
@@ -2019,7 +2020,7 @@ impl Builder {
         let mut fields: &[Mut<types::Field>] = ai.r().fields.as_slice();
         if ai.is_enum {
             let mut name = String::new();
-            if let Some(res) = self.info.res.paths.get(&path.id) {
+            if let Some(res) = self.info.res.get_path(path.id) {
                 if res.kind == resolve::RES_DEF && res.def.unwrap().kind == resolve::DEF_VARIANT {
                     name = res.def.unwrap().name.clone();
                 } else if res.rest.len() == 1 {
@@ -2310,7 +2311,7 @@ impl Builder {
 
     fn loop_for(&self, x: Ref<Expr>, label: Option<Ref<Name>>) -> Option<usize> {
         if label.is_some() {
-            let node = match self.info.res.labels.get(&x.id) {
+            let node = match self.info.res.get_label(x.id) {
                 Some(n) => n.id(),
                 None => 0,
             };

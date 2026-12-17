@@ -105,69 +105,24 @@ pub fn func_in_runtime(f: Mut<Func>, unknown: bool) -> bool {
 // generic code that is large before its calls become operations, like
 // Range::next).
 fn inline_always(d: Mut<Def>) -> bool {
-    let attrs = match &d.node {
-        Node::Item(Item::Fn(f)) => f.base.attrs.clone(),
-        _ => return false,
-    };
-    for a in attrs.iter() {
-        if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
-            for t in a.args.iter() {
-                if t.text == "always" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    d.is_inline_always()
 }
 
 /// Whether d is marked #[inline] (not #[inline(never)]): also what makes a
 /// function's body cross crates (as Rust).
 pub fn inline_hint(d: Mut<Def>) -> bool {
-    let attrs = match &d.node {
-        Node::Item(Item::Fn(f)) => f.base.attrs.clone(),
-        _ => return false,
-    };
-    for a in attrs.iter() {
-        if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
-            for t in a.args.iter() {
-                if t.text == "never" {
-                    return false;
-                }
-            }
-            return true;
-        }
-    }
-    false
+    d.is_inline_hint()
 }
 
 fn is_track_caller(d: Mut<Def>) -> bool {
-    match &d.node {
-        Node::Item(Item::Fn(f)) => has_attr(&f.base.attrs, "track_caller"),
-        _ => false,
-    }
+    d.is_track_caller()
 }
 
 fn never_inline(d: Mut<Def>) -> bool {
-    let attrs = match &d.node {
-        Node::Item(Item::Fn(f)) => f.base.attrs.clone(),
-        _ => return true,
-    };
-    // #[track_caller] functions inline: the copy's positions are the call
-    // site's, which is the location they would report (Copier::same_file).
-    if has_attr(&attrs, "intrinsic") {
+    if !d.has_body_flag() {
         return true;
     }
-    for a in attrs.iter() {
-        if a.path.segments.len() == 1 && a.path.segments[0].name.value == "inline" {
-            for t in a.args.iter() {
-                if t.text == "never" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    d.is_intrinsic() || d.is_inline_never()
 }
 
 // Whether f calls nothing.
@@ -197,11 +152,7 @@ fn plain_intrinsic(fn_op: &Operand) -> bool {
         Some(d) => d,
         None => return false,
     };
-    let attrs = match &d.node {
-        Node::Item(Item::Fn(fd)) => fd.base.attrs.clone(),
-        _ => return false,
-    };
-    if !has_attr(&attrs, "intrinsic") {
+    if !d.is_intrinsic() {
         return false;
     }
     crate::mir::intrinsic::has(d.name.as_str(), crate::mir::intrinsic::PLAIN)

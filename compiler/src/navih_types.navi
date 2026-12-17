@@ -1,7 +1,7 @@
 //! Export data v2 (docs/navih2.md): serialization and hydration of
 //! crate-level collected type signatures (`types::collect::Info`).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Mutex};
 
 use crate::{
     arena::{Mut, Ref, alloc, alloc_mut},
@@ -38,6 +38,7 @@ struct TypesEnc<'a> {
     // Interned Type DAG (topologically ordered: children before parent).
     type_idx: HashMap<u32, u32>,
     type_count: u32,
+    type_offsets: Vec<u32>,
     types_enc: Enc,
     body_enc: Enc,
 }
@@ -306,6 +307,7 @@ impl<'a> TypesEnc<'a> {
             _ => {}
         }
         // Now emit this type's record into types_enc.
+        self.type_offsets.push(self.types_enc.b.len() as u32);
         self.types_enc.k(t.kind);
         match t.kind {
             types::K_ERROR | types::K_BOOL | types::K_CHAR | types::K_STR | types::K_NEVER => {}
@@ -497,6 +499,75 @@ impl<'a> TypesEnc<'a> {
         self.body_enc.pos(f.pos);
         self.write_body_opt_ty(f.rty);
     }
+
+    fn write_gen_payload(&mut self, parent_local: u32, g: Mut<Generics>) {
+        self.body_enc.u(parent_local);
+        self.write_def_ref(false, g.self_trait);
+        self.body_enc.u(g.lifetimes.len() as u32);
+        for ld in g.lifetimes.iter() {
+            self.write_def_ref(false, Some(*ld));
+        }
+        self.body_enc.u(g.params.len() as u32);
+        for p in g.params.iter() {
+            self.write_def_ref(false, Some(p.def));
+            self.write_body_ty(p.ty);
+            self.write_body_opt_ty(p.default);
+        }
+        self.body_enc.u(g.preds.len() as u32);
+        for pr in g.preds.iter() {
+            self.write_body_tr(pr.trait_ref);
+            self.write_body_opt_tr(pr.rtrait_ref);
+        }
+        self.body_enc.u(g.outlives.len() as u32);
+        for o in g.outlives.iter() {
+            self.write_body_ty(o.ty);
+            self.write_body_ty(o.bound);
+        }
+    }
+
+    fn write_fn_payload(&mut self, fs: Mut<FnSig>) {
+        self.write_body_opt_ty(fs.self_ty);
+        self.body_enc.u(fs.params.len() as u32);
+        for p in fs.params.iter() {
+            self.write_body_ty(*p);
+        }
+        self.write_body_ty(fs.ret);
+        self.body_enc.s_str(fs.abi.as_str());
+        let mut flags: u8 = 0;
+        if fs.is_const {
+            flags = flags | 1;
+        }
+        if fs.is_unsafe {
+            flags = flags | 2;
+        }
+        if fs.has_body {
+            flags = flags | 4;
+        }
+        if fs.variadic {
+            flags = flags | 8;
+        }
+        self.body_enc.k(flags);
+        self.body_enc.u(fs.opaques.len() as u32);
+        for o in fs.opaques.iter() {
+            self.write_body_ty(*o);
+        }
+        match fs.rsig {
+            None => self.body_enc.b(false),
+            Some(rs) => {
+                self.body_enc.b(true);
+                self.write_body_opt_ty(rs.self_ty);
+                self.body_enc.u(rs.params.len() as u32);
+                for p in rs.params.iter() {
+                    self.write_body_ty(*p);
+                }
+                self.write_body_ty(rs.ret);
+            }
+        }
+    }
+}
+
+fn is_lazy_fn_kind(k: resolve::DefKind) -> bool {
+    k == resolve::DEF_FN || k == resolve::DEF_ASSOC_FN || k == resolve::DEF_EXTERN_FN
 }
 
 fn struct_kind_u8(k: StructKind) -> u8 {
@@ -564,19 +635,27 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         synth_idx: HashMap::new(),
         type_idx: HashMap::new(),
         type_count: 0,
+        type_offsets: Vec::new(),
         types_enc: Enc::new(),
         body_enc: Enc::new(),
     };
 
-    // 1. Generics (col.gens) for c's defs.
-    let mut gens_list: Vec<(u32, Mut<Def>, Mut<Generics>)> = Vec::new();
+    // 1. Eager Generics (non-function items: ADTs, traits, impls, assoc types,
+    // aliases). Function generics are encoded in a separate indexed blob below
+    // so lazy hydration skips untouched std functions.
+    let mut eager_gens: Vec<(u32, Mut<Def>, Mut<Generics>)> = Vec::new();
+    let mut fn_gens: Vec<(u32, Mut<Def>, Mut<Generics>)> = Vec::new();
     for (idx, d) in c_defs.iter() {
         if let Some(g) = col.gens.get(&d.id) {
-            gens_list.push((*idx, *d, *g));
+            if is_lazy_fn_kind(d.kind) {
+                fn_gens.push((*idx, *d, *g));
+            } else {
+                eager_gens.push((*idx, *d, *g));
+            }
         }
     }
-    w.body_enc.u(gens_list.len() as u32);
-    for (idx, d, g) in gens_list.iter() {
+    w.body_enc.u(eager_gens.len() as u32);
+    for (idx, d, g) in eager_gens.iter() {
         w.body_enc.u(*idx);
         let parent_local = if g.parent.is_some() {
             match d.parent {
@@ -589,28 +668,7 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         } else {
             0
         };
-        w.body_enc.u(parent_local);
-        w.write_def_ref(false, g.self_trait);
-        w.body_enc.u(g.lifetimes.len() as u32);
-        for ld in g.lifetimes.iter() {
-            w.write_def_ref(false, Some(*ld));
-        }
-        w.body_enc.u(g.params.len() as u32);
-        for p in g.params.iter() {
-            w.write_def_ref(false, Some(p.def));
-            w.write_body_ty(p.ty);
-            w.write_body_opt_ty(p.default);
-        }
-        w.body_enc.u(g.preds.len() as u32);
-        for pr in g.preds.iter() {
-            w.write_body_tr(pr.trait_ref);
-            w.write_body_opt_tr(pr.rtrait_ref);
-        }
-        w.body_enc.u(g.outlives.len() as u32);
-        for o in g.outlives.iter() {
-            w.write_body_ty(o.ty);
-            w.write_body_ty(o.bound);
-        }
+        w.write_gen_payload(parent_local, *g);
     }
 
     // 2. ADTs (info.adts).
@@ -709,56 +767,7 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         }
     }
 
-    // 5. Functions (info.fns).
-    let mut fns_list: Vec<(u32, Mut<FnSig>)> = Vec::new();
-    for (idx, d) in c_defs.iter() {
-        if let Some(fs) = info.fns.get(&d.id) {
-            fns_list.push((*idx, *fs));
-        }
-    }
-    w.body_enc.u(fns_list.len() as u32);
-    for (idx, fs) in fns_list.iter() {
-        w.body_enc.u(*idx);
-        w.write_body_opt_ty(fs.self_ty);
-        w.body_enc.u(fs.params.len() as u32);
-        for p in fs.params.iter() {
-            w.write_body_ty(*p);
-        }
-        w.write_body_ty(fs.ret);
-        w.body_enc.s_str(fs.abi.as_str());
-        let mut flags: u8 = 0;
-        if fs.is_const {
-            flags = flags | 1;
-        }
-        if fs.is_unsafe {
-            flags = flags | 2;
-        }
-        if fs.has_body {
-            flags = flags | 4;
-        }
-        if fs.variadic {
-            flags = flags | 8;
-        }
-        w.body_enc.k(flags);
-        w.body_enc.u(fs.opaques.len() as u32);
-        for o in fs.opaques.iter() {
-            w.write_body_ty(*o);
-        }
-        match fs.rsig {
-            None => w.body_enc.b(false),
-            Some(rs) => {
-                w.body_enc.b(true);
-                w.write_body_opt_ty(rs.self_ty);
-                w.body_enc.u(rs.params.len() as u32);
-                for p in rs.params.iter() {
-                    w.write_body_ty(*p);
-                }
-                w.write_body_ty(rs.ret);
-            }
-        }
-    }
-
-    // 6. Associated types (info.assoc).
+    // 5. Associated types (info.assoc).
     let mut assoc_list: Vec<(u32, Mut<AssocTypeInfo>)> = Vec::new();
     for (idx, d) in c_defs.iter() {
         if let Some(ai) = info.assoc.get(&d.id) {
@@ -776,7 +785,7 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         w.write_body_opt_ty(ai.rvalue);
     }
 
-    // 7. Constants & statics (info.consts).
+    // 6. Constants & statics (info.consts).
     let mut consts_list: Vec<(u32, Mut<ConstInfo>)> = Vec::new();
     for (idx, d) in c_defs.iter() {
         if let Some(ci) = info.consts.get(&d.id) {
@@ -791,7 +800,7 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         w.write_body_opt_ty(ci.rty);
     }
 
-    // 8. Type aliases (info.aliases).
+    // 7. Type aliases (info.aliases).
     let mut aliases_list: Vec<(u32, Mut<AliasInfo>)> = Vec::new();
     for (idx, d) in c_defs.iter() {
         if let Some(ai) = info.aliases.get(&d.id) {
@@ -805,7 +814,7 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         w.write_body_opt_ty(ai.rty);
     }
 
-    // 9. Evaluated const values (col.consts).
+    // 8. Evaluated const values (col.consts).
     let mut evals_list: Vec<(u32, i64)> = Vec::new();
     for (idx, d) in c_defs.iter() {
         if let Some(val) = col.consts.get(&d.id) {
@@ -818,8 +827,43 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         w.body_enc.i64(*val);
     }
 
-    // Assemble header: dep_crates, synth_defs, type_count + types_enc,
-    // body_enc.
+    let eager_body = std::mem::replace(&mut w.body_enc, Enc::new());
+
+    // Lazy indexed blob A: function generics.
+    let mut fn_gens_idx: Vec<(u32, u32)> = Vec::with_capacity(fn_gens.len());
+    for (idx, d, g) in fn_gens.iter() {
+        fn_gens_idx.push((*idx, w.body_enc.b.len() as u32));
+        let parent_local = if g.parent.is_some() {
+            match d.parent {
+                Some(pd) => match def_loc.get(&pd.id) {
+                    Some((cn, pi)) if *cn == c.name => *pi + 1,
+                    _ => 0,
+                },
+                None => 0,
+            }
+        } else {
+            0
+        };
+        w.write_gen_payload(parent_local, *g);
+    }
+    let fn_gens_blob = std::mem::replace(&mut w.body_enc, Enc::new());
+
+    // Lazy indexed blob B: function signatures (info.fns).
+    let mut fns_list: Vec<(u32, Mut<FnSig>)> = Vec::new();
+    for (idx, d) in c_defs.iter() {
+        if let Some(fs) = info.fns.get(&d.id) {
+            fns_list.push((*idx, *fs));
+        }
+    }
+    let mut fns_idx: Vec<(u32, u32)> = Vec::with_capacity(fns_list.len());
+    for (idx, fs) in fns_list.iter() {
+        fns_idx.push((*idx, w.body_enc.b.len() as u32));
+        w.write_fn_payload(*fs);
+    }
+    let fns_blob = std::mem::replace(&mut w.body_enc, Enc::new());
+
+    // Assemble: dep_crates, synth_defs, types (offsets + blob),
+    // fn_gens (index + blob), fns (index + blob), eager_body.
     let mut out = Enc::new();
     out.u(w.dep_crates.len() as u32);
     for dc in w.dep_crates.iter() {
@@ -834,23 +878,83 @@ pub fn encode(info: Mut<Info>, c: Mut<Crate>, paths: &Vec<String>) -> Vec<u8> {
         out.pos(sr.pos);
     }
     out.u(w.type_count);
+    let mut prev_off: u32 = 0;
+    for off in w.type_offsets.iter() {
+        out.u(*off - prev_off);
+        prev_off = *off;
+    }
+    out.u(w.types_enc.b.len() as u32);
     out.b.extend_from_slice(w.types_enc.b.as_slice());
-    out.b.extend_from_slice(w.body_enc.b.as_slice());
+
+    out.u(fn_gens_idx.len() as u32);
+    let mut prev_idx: u32 = 0;
+    prev_off = 0;
+    for (idx, off) in fn_gens_idx.iter() {
+        out.u(*idx - prev_idx);
+        out.u(*off - prev_off);
+        prev_idx = *idx;
+        prev_off = *off;
+    }
+    out.u(fn_gens_blob.b.len() as u32);
+    out.b.extend_from_slice(fn_gens_blob.b.as_slice());
+
+    out.u(fns_idx.len() as u32);
+    prev_idx = 0;
+    prev_off = 0;
+    for (idx, off) in fns_idx.iter() {
+        out.u(*idx - prev_idx);
+        out.u(*off - prev_off);
+        prev_idx = *idx;
+        prev_off = *off;
+    }
+    out.u(fns_blob.b.len() as u32);
+    out.b.extend_from_slice(fns_blob.b.as_slice());
+
+    out.b.extend_from_slice(eager_body.b.as_slice());
     out.b
 }
 
-struct TypesDec<'a> {
-    d: Dec,
-    dep_crates: Vec<String>,
-    local_defs: &'a Vec<Mut<Def>>,
-    local_mods: &'a Vec<Mut<Module>>,
-    crate_defs: &'a HashMap<String, Vec<Mut<Def>>>,
-    crate_mods: &'a HashMap<String, Vec<Mut<Module>>>,
-    synth_defs: Vec<Mut<Def>>,
-    types: Vec<Ref<Type>>,
+fn bsearch_idx(idx: &Vec<(u32, u32, u32)>, key: u32) -> Option<u32> {
+    let mut lo: usize = 0;
+    let mut hi: usize = idx.len();
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let k = idx[mid].0;
+        if k == key {
+            return Some(idx[mid].2);
+        }
+        if k < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
 }
 
-impl<'a> TypesDec<'a> {
+/// On-demand decoder for a preloaded crate's interned `Type` DAG, function
+/// `Generics`, and `FnSig`s.
+pub struct LazyTypes {
+    d: Dec,
+    ctx: Mut<Ctx>,
+    local_defs: Vec<Mut<Def>>,
+    local_mods: Vec<Mut<Module>>,
+    dep_defs: Vec<Vec<Mut<Def>>>,
+    dep_mods: Vec<Vec<Mut<Module>>>,
+    synth_defs: Vec<Mut<Def>>,
+    types_base: usize,
+    type_offsets: Vec<u32>,
+    types_cache: Vec<Option<Ref<Type>>>,
+    fn_gens_base: usize,
+    fn_gens_idx: Vec<(u32, u32, u32)>,
+    fns_base: usize,
+    fns_idx: Vec<(u32, u32, u32)>,
+    decoded_gens: HashMap<u32, Mut<Generics>>,
+    decoded_fns: HashMap<u32, Mut<FnSig>>,
+    lock: Ref<Mutex<()>>,
+}
+
+impl LazyTypes {
     fn def_ref(&mut self) -> Option<Mut<Def>> {
         match self.d.u() {
             0 => None,
@@ -865,16 +969,16 @@ impl<'a> TypesDec<'a> {
             2 => {
                 let ci = self.d.u() as usize;
                 let idx = self.d.u() as usize;
-                if ci == 0 || ci > self.dep_crates.len() {
+                if ci == 0 || ci > self.dep_defs.len() {
                     self.d.bad = true;
                     return None;
                 }
-                match self.crate_defs.get(&self.dep_crates[ci - 1]) {
-                    Some(ds) if idx < ds.len() => Some(ds[idx]),
-                    _ => {
-                        self.d.bad = true;
-                        None
-                    }
+                let ds = &self.dep_defs[ci - 1];
+                if idx < ds.len() {
+                    Some(ds[idx])
+                } else {
+                    self.d.bad = true;
+                    None
                 }
             }
             3 => {
@@ -906,16 +1010,16 @@ impl<'a> TypesDec<'a> {
             2 => {
                 let ci = self.d.u() as usize;
                 let idx = self.d.u() as usize;
-                if ci == 0 || ci > self.dep_crates.len() {
+                if ci == 0 || ci > self.dep_mods.len() {
                     self.d.bad = true;
                     return None;
                 }
-                match self.crate_mods.get(&self.dep_crates[ci - 1]) {
-                    Some(ms) if idx < ms.len() => Some(ms[idx]),
-                    _ => {
-                        self.d.bad = true;
-                        None
-                    }
+                let ms = &self.dep_mods[ci - 1];
+                if idx < ms.len() {
+                    Some(ms[idx])
+                } else {
+                    self.d.bad = true;
+                    None
                 }
             }
             _ => {
@@ -925,13 +1029,25 @@ impl<'a> TypesDec<'a> {
         }
     }
 
-    fn ty(&mut self, err: Ref<Type>) -> Ref<Type> {
-        let idx = self.d.u() as usize;
-        if idx >= self.types.len() {
+    fn get_type(&mut self, idx: usize) -> Ref<Type> {
+        if idx >= self.types_cache.len() {
             self.d.bad = true;
-            return err;
+            return self.ctx.err;
         }
-        self.types[idx]
+        if let Some(t) = self.types_cache[idx] {
+            return t;
+        }
+        let saved = self.d.at;
+        self.d.at = self.types_base + self.type_offsets[idx] as usize;
+        let t = self.decode_type();
+        self.d.at = saved;
+        self.types_cache[idx] = Some(t);
+        t
+    }
+
+    fn ty(&mut self) -> Ref<Type> {
+        let idx = self.d.u() as usize;
+        self.get_type(idx)
     }
 
     fn opt_ty(&mut self) -> Option<Ref<Type>> {
@@ -939,21 +1055,21 @@ impl<'a> TypesDec<'a> {
         if idx == 0 {
             return None;
         }
-        if idx > self.types.len() {
+        if idx > self.types_cache.len() {
             self.d.bad = true;
             return None;
         }
-        Some(self.types[idx - 1])
+        Some(self.get_type(idx - 1))
     }
 
-    fn trait_ref(&mut self, err: Ref<Type>) -> Ref<TraitRef> {
+    fn trait_ref(&mut self) -> Ref<TraitRef> {
         let tdef = self.def_ref();
         let self_ty = self.opt_ty();
         let na = self.d.u() as usize;
         let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
         let mut i = 0;
         while i < na && !self.d.bad {
-            args.push(self.ty(err));
+            args.push(self.ty());
             i += 1;
         }
         let nb = self.d.u() as usize;
@@ -965,10 +1081,10 @@ impl<'a> TypesDec<'a> {
             let mut bargs: Vec<Ref<Type>> = Vec::with_capacity(nba);
             let mut j = 0;
             while j < nba && !self.d.bad {
-                bargs.push(self.ty(err));
+                bargs.push(self.ty());
                 j += 1;
             }
-            let bty = self.ty(err);
+            let bty = self.ty();
             bindings.push(AssocBinding {
                 name,
                 args: bargs,
@@ -984,17 +1100,17 @@ impl<'a> TypesDec<'a> {
         })
     }
 
-    fn opt_trait_ref(&mut self, err: Ref<Type>) -> Option<Ref<TraitRef>> {
+    fn opt_trait_ref(&mut self) -> Option<Ref<TraitRef>> {
         if self.d.b() {
-            Some(self.trait_ref(err))
+            Some(self.trait_ref())
         } else {
             None
         }
     }
 
-    fn field(&mut self, err: Ref<Type>) -> Mut<Field> {
+    fn field(&mut self) -> Mut<Field> {
         let name = self.d.s();
-        let ty = self.ty(err);
+        let ty = self.ty();
         let vis = Visibility {
             restricted: self.mod_ref(),
         };
@@ -1008,244 +1124,456 @@ impl<'a> TypesDec<'a> {
             rty,
         })
     }
-}
 
-fn decode_type(td: &mut TypesDec, mut ctx: Mut<Ctx>) -> Ref<Type> {
-    let err = ctx.err;
-    let kind = td.d.k();
-    match kind {
-        types::K_ERROR => ctx.err,
-        types::K_BOOL => ctx.bool_,
-        types::K_CHAR => ctx.char_,
-        types::K_STR => ctx.str_,
-        types::K_NEVER => ctx.never,
-        types::K_INT => {
-            let ik = td.d.k();
-            if ik < types::NUM_INTS {
-                ctx.int(ik)
-            } else {
-                td.d.bad = true;
+    fn decode_type(&mut self) -> Ref<Type> {
+        let mut ctx = self.ctx;
+        let err = ctx.err;
+        let kind = self.d.k();
+        match kind {
+            types::K_ERROR => ctx.err,
+            types::K_BOOL => ctx.bool_,
+            types::K_CHAR => ctx.char_,
+            types::K_STR => ctx.str_,
+            types::K_NEVER => ctx.never,
+            types::K_INT => {
+                let ik = self.d.k();
+                if ik < types::NUM_INTS {
+                    ctx.int(ik)
+                } else {
+                    self.d.bad = true;
+                    err
+                }
+            }
+            types::K_FLOAT => {
+                if self.d.b() {
+                    ctx.f64
+                } else {
+                    ctx.f32
+                }
+            }
+            types::K_TUPLE => {
+                let len = self.d.i64();
+                let ne = self.d.u() as usize;
+                let mut elems: Vec<Ref<Type>> = Vec::with_capacity(ne);
+                let mut i = 0;
+                while i < ne && !self.d.bad {
+                    elems.push(self.ty());
+                    i += 1;
+                }
+                ctx.tuple_overlap(elems, len)
+            }
+            types::K_REF => {
+                let is_mut = self.d.b();
+                let elem = self.ty();
+                let region = self.opt_ty();
+                ctx.reference_r(region, is_mut, elem)
+            }
+            types::K_PTR => {
+                let is_mut = self.d.b();
+                let elem = self.ty();
+                ctx.ptr(is_mut, elem)
+            }
+            types::K_SLICE => {
+                let elem = self.ty();
+                ctx.slice(elem)
+            }
+            types::K_ARRAY => {
+                let elem = self.ty();
+                let len = self.d.i64();
+                let ret = self.opt_ty();
+                match ret {
+                    Some(l) => ctx.array_n(elem, l),
+                    None => ctx.array(elem, len),
+                }
+            }
+            types::K_FN => {
+                let abi = self.d.s();
+                let ne = self.d.u() as usize;
+                let mut elems: Vec<Ref<Type>> = Vec::with_capacity(ne);
+                let mut i = 0;
+                while i < ne && !self.d.bad {
+                    elems.push(self.ty());
+                    i += 1;
+                }
+                let ret = self.ty();
+                ctx.func(elems, ret, abi.as_str())
+            }
+            types::K_ADT => {
+                let def = self.def_ref();
+                let na = self.d.u() as usize;
+                let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+                let mut i = 0;
+                while i < na && !self.d.bad {
+                    args.push(self.ty());
+                    i += 1;
+                }
+                match def {
+                    Some(d) => ctx.adt(d, args),
+                    None => {
+                        self.d.bad = true;
+                        err
+                    }
+                }
+            }
+            types::K_PARAM => {
+                let def = self.def_ref();
+                let is_self = self.d.b();
+                match def {
+                    Some(d) => {
+                        if is_self {
+                            ctx.self_param(d)
+                        } else {
+                            ctx.param(d)
+                        }
+                    }
+                    None => {
+                        self.d.bad = true;
+                        err
+                    }
+                }
+            }
+            types::K_PROJ => {
+                let def = self.def_ref();
+                let tr = self.trait_ref();
+                let na = self.d.u() as usize;
+                let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+                let mut i = 0;
+                while i < na && !self.d.bad {
+                    args.push(self.ty());
+                    i += 1;
+                }
+                match def {
+                    Some(d) => ctx.proj_args(d, tr, args),
+                    None => {
+                        self.d.bad = true;
+                        err
+                    }
+                }
+            }
+            types::K_DYN => {
+                let nb = self.d.u() as usize;
+                let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
+                let mut i = 0;
+                while i < nb && !self.d.bad {
+                    bounds.push(self.trait_ref());
+                    i += 1;
+                }
+                let region = self.opt_ty();
+                ctx.dyn_r(bounds, region)
+            }
+            types::K_OPAQUE => {
+                let def = self.def_ref();
+                let index = self.d.i();
+                let nb = self.d.u() as usize;
+                let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
+                let mut i = 0;
+                while i < nb && !self.d.bad {
+                    bounds.push(self.trait_ref());
+                    i += 1;
+                }
+                let na = self.d.u() as usize;
+                let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+                i = 0;
+                while i < na && !self.d.bad {
+                    args.push(self.ty());
+                    i += 1;
+                }
+                let region = self.opt_ty();
+                match def {
+                    Some(d) => ctx.opaque_full(d, index, bounds, args, region),
+                    None => {
+                        self.d.bad = true;
+                        err
+                    }
+                }
+            }
+            types::K_CONST => {
+                let len = self.d.i64();
+                ctx.const_val(len)
+            }
+            types::K_REGION => {
+                let rkind = self.d.k();
+                match rkind {
+                    types::R_STATIC => ctx.region_static(),
+                    types::R_PARAM => match self.def_ref() {
+                        Some(d) => ctx.region_param(d),
+                        None => {
+                            self.d.bad = true;
+                            err
+                        }
+                    },
+                    types::R_BOUND => {
+                        let depth = self.d.i64() as i32;
+                        let index = self.d.i();
+                        ctx.region_bound(depth, index)
+                    }
+                    _ => {
+                        let index = self.d.i();
+                        ctx.region_var(index)
+                    }
+                }
+            }
+            types::K_CLOSURE => {
+                let def = self.def_ref();
+                let len = self.d.i64();
+                let index = self.d.i();
+                let int = self.d.k();
+                let is_mut = self.d.b();
+                let is_self = self.d.b();
+                let sig = self.ty();
+                let na = self.d.u() as usize;
+                let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
+                let mut i = 0;
+                while i < na && !self.d.bad {
+                    args.push(self.ty());
+                    i += 1;
+                }
+                match def {
+                    Some(d) => {
+                        if is_self {
+                            let n = len as usize;
+                            let st = if args.len() > n { Some(args[n]) } else { None };
+                            let gargs = if n <= args.len() {
+                                args[..n].to_vec()
+                            } else {
+                                args
+                            };
+                            ctx.fn_item(d, sig, gargs, st)
+                        } else if int == 2 {
+                            ctx.async_block(d, len as u32, index, sig, args)
+                        } else if int >= 3 && int <= 5 {
+                            ctx.async_closure(d, len as u32, index, sig, args, is_mut, int)
+                        } else {
+                            ctx.closure(d, len as u32, index, sig, args, is_mut, int == 1)
+                        }
+                    }
+                    None => {
+                        self.d.bad = true;
+                        err
+                    }
+                }
+            }
+            _ => {
+                self.d.bad = true;
                 err
             }
         }
-        types::K_FLOAT => {
-            if td.d.b() {
-                ctx.f64
-            } else {
-                ctx.f32
+    }
+
+    fn decode_gen_payload(&mut self) -> (u32, Mut<Generics>) {
+        let parent_local = self.d.u();
+        let self_trait = self.def_ref();
+        let nl = self.d.u() as usize;
+        let mut lifetimes: Vec<Mut<Def>> = Vec::with_capacity(nl);
+        let mut k = 0;
+        while k < nl && !self.d.bad {
+            if let Some(ld) = self.def_ref() {
+                lifetimes.push(ld);
             }
+            k += 1;
         }
-        types::K_TUPLE => {
-            let len = td.d.i64();
-            let ne = td.d.u() as usize;
-            let mut elems: Vec<Ref<Type>> = Vec::with_capacity(ne);
-            let mut i = 0;
-            while i < ne && !td.d.bad {
-                elems.push(td.ty(err));
-                i += 1;
-            }
-            ctx.tuple_overlap(elems, len)
-        }
-        types::K_REF => {
-            let is_mut = td.d.b();
-            let elem = td.ty(err);
-            let region = td.opt_ty();
-            ctx.reference_r(region, is_mut, elem)
-        }
-        types::K_PTR => {
-            let is_mut = td.d.b();
-            let elem = td.ty(err);
-            ctx.ptr(is_mut, elem)
-        }
-        types::K_SLICE => {
-            let elem = td.ty(err);
-            ctx.slice(elem)
-        }
-        types::K_ARRAY => {
-            let elem = td.ty(err);
-            let len = td.d.i64();
-            let ret = td.opt_ty();
-            match ret {
-                Some(l) => ctx.array_n(elem, l),
-                None => ctx.array(elem, len),
-            }
-        }
-        types::K_FN => {
-            let abi = td.d.s();
-            let ne = td.d.u() as usize;
-            let mut elems: Vec<Ref<Type>> = Vec::with_capacity(ne);
-            let mut i = 0;
-            while i < ne && !td.d.bad {
-                elems.push(td.ty(err));
-                i += 1;
-            }
-            let ret = td.ty(err);
-            ctx.func(elems, ret, abi.as_str())
-        }
-        types::K_ADT => {
-            let def = td.def_ref();
-            let na = td.d.u() as usize;
-            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
-            let mut i = 0;
-            while i < na && !td.d.bad {
-                args.push(td.ty(err));
-                i += 1;
-            }
-            match def {
-                Some(d) => ctx.adt(d, args),
+        let np = self.d.u() as usize;
+        let mut params: Vec<Mut<TypeParam>> = Vec::with_capacity(np);
+        k = 0;
+        while k < np && !self.d.bad {
+            let pdef = match self.def_ref() {
+                Some(pd) => pd,
                 None => {
-                    td.d.bad = true;
-                    err
+                    self.d.bad = true;
+                    break;
+                }
+            };
+            let pty = self.ty();
+            let pdef_ty = self.opt_ty();
+            params.push(alloc_mut(TypeParam {
+                def: pdef,
+                ty: pty,
+                default: pdef_ty,
+            }));
+            k += 1;
+        }
+        let npr = self.d.u() as usize;
+        let mut preds: Vec<Ref<Pred>> = Vec::with_capacity(npr);
+        k = 0;
+        while k < npr && !self.d.bad {
+            let tr = self.trait_ref();
+            let rtr = self.opt_trait_ref();
+            preds.push(alloc(Pred {
+                trait_ref: tr,
+                rtrait_ref: rtr,
+            }));
+            k += 1;
+        }
+        let no = self.d.u() as usize;
+        let mut outlives: Vec<Ref<Outlives>> = Vec::with_capacity(no);
+        k = 0;
+        while k < no && !self.d.bad {
+            let ty = self.ty();
+            let bound = self.ty();
+            outlives.push(alloc(Outlives { ty, bound }));
+            k += 1;
+        }
+        let g = alloc_mut(Generics {
+            parent: None,
+            params,
+            preds,
+            self_trait,
+            lifetimes,
+            outlives,
+        });
+        (parent_local, g)
+    }
+
+    fn decode_fn_payload(&mut self, def: Mut<Def>, generics: Mut<Generics>) -> Mut<FnSig> {
+        let self_ty = self.opt_ty();
+        let np = self.d.u() as usize;
+        let mut params: Vec<Ref<Type>> = Vec::with_capacity(np);
+        let mut k = 0;
+        while k < np && !self.d.bad {
+            params.push(self.ty());
+            k += 1;
+        }
+        let ret = self.ty();
+        let abi = self.d.s();
+        let flags = self.d.k();
+        let no = self.d.u() as usize;
+        let mut opaques: Vec<Ref<Type>> = Vec::with_capacity(no);
+        k = 0;
+        while k < no && !self.d.bad {
+            opaques.push(self.ty());
+            k += 1;
+        }
+        let rsig = if self.d.b() {
+            let rst = self.opt_ty();
+            let nrp = self.d.u() as usize;
+            let mut rparams: Vec<Ref<Type>> = Vec::with_capacity(nrp);
+            k = 0;
+            while k < nrp && !self.d.bad {
+                rparams.push(self.ty());
+                k += 1;
+            }
+            let rret = self.ty();
+            Some(alloc(RegionSig {
+                self_ty: rst,
+                params: rparams,
+                ret: rret,
+            }))
+        } else {
+            None
+        };
+        alloc_mut(FnSig {
+            def,
+            generics,
+            self_ty,
+            params,
+            ret,
+            abi,
+            is_const: (flags & 1) != 0,
+            is_unsafe: (flags & 2) != 0,
+            has_body: (flags & 4) != 0,
+            opaques,
+            variadic: (flags & 8) != 0,
+            rsig,
+        })
+    }
+
+    fn load_gen_locked(
+        &mut self,
+        mut col: Mut<Collector>,
+        d: Mut<Def>,
+        shared: bool,
+    ) -> Option<Mut<Generics>> {
+        if let Some(g) = self.decoded_gens.get(&d.id) {
+            return Some(*g);
+        }
+        let off = bsearch_idx(&self.fn_gens_idx, d.id)?;
+        let saved = self.d.at;
+        self.d.at = self.fn_gens_base + off as usize;
+        let (parent_local, mut g) = self.decode_gen_payload();
+        self.d.at = saved;
+        if self.d.bad {
+            return None;
+        }
+        if parent_local > 0 {
+            let pi = (parent_local - 1) as usize;
+            if pi < self.local_defs.len() {
+                let pd = self.local_defs[pi];
+                if let Some(pg) = col.gens.get(&pd.id) {
+                    g.parent = Some(*pg);
+                } else if let Some(pg) = self.load_gen_locked(col, pd, shared) {
+                    g.parent = Some(pg);
                 }
             }
         }
-        types::K_PARAM => {
-            let def = td.def_ref();
-            let is_self = td.d.b();
-            match def {
-                Some(d) => {
-                    if is_self {
-                        ctx.self_param(d)
-                    } else {
-                        ctx.param(d)
-                    }
-                }
-                None => {
-                    td.d.bad = true;
-                    err
-                }
-            }
+        self.decoded_gens.insert(d.id, g);
+        if !shared {
+            col.gens.insert(d.id, g);
         }
-        types::K_PROJ => {
-            let def = td.def_ref();
-            let tr = td.trait_ref(err);
-            let na = td.d.u() as usize;
-            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
-            let mut i = 0;
-            while i < na && !td.d.bad {
-                args.push(td.ty(err));
-                i += 1;
-            }
-            match def {
-                Some(d) => ctx.proj_args(d, tr, args),
-                None => {
-                    td.d.bad = true;
-                    err
-                }
-            }
+        Some(g)
+    }
+
+    fn load_fn_locked(
+        &mut self,
+        mut col: Mut<Collector>,
+        d: Mut<Def>,
+        shared: bool,
+    ) -> Option<Mut<FnSig>> {
+        if let Some(fs) = self.decoded_fns.get(&d.id) {
+            return Some(*fs);
         }
-        types::K_DYN => {
-            let nb = td.d.u() as usize;
-            let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
-            let mut i = 0;
-            while i < nb && !td.d.bad {
-                bounds.push(td.trait_ref(err));
-                i += 1;
-            }
-            let region = td.opt_ty();
-            ctx.dyn_r(bounds, region)
+        let off = bsearch_idx(&self.fns_idx, d.id)?;
+        let generics = match col.gens.get(&d.id) {
+            Some(g) => *g,
+            None => self.load_gen_locked(col, d, shared)?,
+        };
+        let saved = self.d.at;
+        self.d.at = self.fns_base + off as usize;
+        let fs = self.decode_fn_payload(d, generics);
+        self.d.at = saved;
+        if self.d.bad {
+            return None;
         }
-        types::K_OPAQUE => {
-            let def = td.def_ref();
-            let index = td.d.i();
-            let nb = td.d.u() as usize;
-            let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
-            let mut i = 0;
-            while i < nb && !td.d.bad {
-                bounds.push(td.trait_ref(err));
-                i += 1;
-            }
-            let na = td.d.u() as usize;
-            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
-            i = 0;
-            while i < na && !td.d.bad {
-                args.push(td.ty(err));
-                i += 1;
-            }
-            let region = td.opt_ty();
-            match def {
-                Some(d) => ctx.opaque_full(d, index, bounds, args, region),
-                None => {
-                    td.d.bad = true;
-                    err
-                }
-            }
+        self.decoded_fns.insert(d.id, fs);
+        if !shared {
+            col.info.m().fns.insert(d.id, fs);
         }
-        types::K_CONST => {
-            let len = td.d.i64();
-            ctx.const_val(len)
-        }
-        types::K_REGION => {
-            let rkind = td.d.k();
-            match rkind {
-                types::R_STATIC => ctx.region_static(),
-                types::R_PARAM => match td.def_ref() {
-                    Some(d) => ctx.region_param(d),
-                    None => {
-                        td.d.bad = true;
-                        err
-                    }
-                },
-                types::R_BOUND => {
-                    let depth = td.d.i64() as i32;
-                    let index = td.d.i();
-                    ctx.region_bound(depth, index)
-                }
-                _ => {
-                    let index = td.d.i();
-                    ctx.region_var(index)
-                }
-            }
-        }
-        types::K_CLOSURE => {
-            let def = td.def_ref();
-            let len = td.d.i64();
-            let index = td.d.i();
-            let int = td.d.k();
-            let is_mut = td.d.b();
-            let is_self = td.d.b();
-            let sig = td.ty(err);
-            let na = td.d.u() as usize;
-            let mut args: Vec<Ref<Type>> = Vec::with_capacity(na);
-            let mut i = 0;
-            while i < na && !td.d.bad {
-                args.push(td.ty(err));
-                i += 1;
-            }
-            match def {
-                Some(d) => {
-                    if is_self {
-                        let n = len as usize;
-                        let st = if args.len() > n { Some(args[n]) } else { None };
-                        let gargs = if n <= args.len() {
-                            args[..n].to_vec()
-                        } else {
-                            args
-                        };
-                        ctx.fn_item(d, sig, gargs, st)
-                    } else if int == 2 {
-                        ctx.async_block(d, len as u32, index, sig, args)
-                    } else if int >= 3 && int <= 5 {
-                        ctx.async_closure(d, len as u32, index, sig, args, is_mut, int)
-                    } else {
-                        ctx.closure(d, len as u32, index, sig, args, is_mut, int == 1)
-                    }
-                }
-                None => {
-                    td.d.bad = true;
-                    err
-                }
-            }
-        }
-        _ => {
-            td.d.bad = true;
-            err
-        }
+        Some(fs)
     }
 }
 
+/// Decodes a lazily-loaded crate's function `Generics` on demand.
+pub fn load_lazy_gen(col: Mut<Collector>, d: Mut<Def>) -> Option<Mut<Generics>> {
+    let mut lt = match col.lazy_types.get(&d.krate.name) {
+        Some(x) => *x,
+        None => return None,
+    };
+    let shared = col.info.ctx.shared();
+    if shared {
+        let lock = lt.lock;
+        let _g = lock.r().lock().unwrap();
+        return lt.m().load_gen_locked(col, d, true);
+    }
+    lt.m().load_gen_locked(col, d, false)
+}
+
+/// Decodes a lazily-loaded crate's `FnSig` on demand.
+pub fn load_lazy_fn(col: Mut<Collector>, d: Mut<Def>) -> Option<Mut<FnSig>> {
+    let mut lt = match col.lazy_types.get(&d.krate.name) {
+        Some(x) => *x,
+        None => return None,
+    };
+    let shared = col.info.ctx.shared();
+    if shared {
+        let lock = lt.lock;
+        let _g = lock.r().lock().unwrap();
+        return lt.m().load_fn_locked(col, d, true);
+    }
+    lt.m().load_fn_locked(col, d, false)
+}
+
 /// Hydrates crate `cr`'s collected type signatures from `pre.types_bytes`
-/// directly into `col` and `col.info`.
+/// directly into `col` and `col.info`. When `pre.lazy` is true, interned
+/// `Type`s, function `Generics`, and `FnSig`s are decoded on demand.
 pub fn hydrate(
     mut col: Mut<Collector>,
     mut cr: Mut<Crate>,
@@ -1258,19 +1586,36 @@ pub fn hydrate(
         return false;
     }
     let local_defs = match crate_defs.get(&cr.name) {
-        Some(v) => v,
+        Some(v) => v.clone(),
         None => return false,
     };
     let local_mods = match crate_mods.get(&cr.name) {
-        Some(v) => v,
+        Some(v) => v.clone(),
         None => return false,
     };
     let mut d = Dec::new(std::mem::take(&mut pre.m().types_bytes));
     let ndep = d.u() as usize;
     let mut dep_crates: Vec<String> = Vec::with_capacity(ndep);
+    let mut dep_defs: Vec<Vec<Mut<Def>>> = Vec::with_capacity(ndep);
+    let mut dep_mods: Vec<Vec<Mut<Module>>> = Vec::with_capacity(ndep);
     let mut i = 0;
     while i < ndep && !d.bad {
-        dep_crates.push(d.s());
+        let cname = d.s();
+        match crate_defs.get(&cname) {
+            Some(v) => dep_defs.push(v.clone()),
+            None => {
+                d.bad = true;
+                dep_defs.push(Vec::new());
+            }
+        }
+        match crate_mods.get(&cname) {
+            Some(v) => dep_mods.push(v.clone()),
+            None => {
+                d.bad = true;
+                dep_mods.push(Vec::new());
+            }
+        }
+        dep_crates.push(cname);
         i += 1;
     }
     let nsynth = d.u() as usize;
@@ -1298,8 +1643,8 @@ pub fn hydrate(
         };
         let file = if fref == 0 {
             None
-        } else if fref <= pre.files_vec.len() {
-            Some(pre.files_vec[fref - 1].file)
+        } else if fref <= pre.file_headers.len() {
+            Some(pre.file_headers[fref - 1])
         } else {
             d.bad = true;
             None
@@ -1308,114 +1653,142 @@ pub fn hydrate(
         i += 1;
     }
     let ntypes = d.u() as usize;
-    let mut td = TypesDec {
-        d,
-        dep_crates,
-        local_defs,
-        local_mods,
-        crate_defs,
-        crate_mods,
-        synth_defs,
-        types: Vec::with_capacity(ntypes),
-    };
-    let ctx = col.ctx();
-    let err = ctx.err;
+    let mut type_offsets: Vec<u32> = Vec::with_capacity(ntypes);
+    let mut acc: u32 = 0;
     i = 0;
-    while i < ntypes && !td.d.bad {
-        let t = decode_type(&mut td, ctx);
-        td.types.push(t);
+    while i < ntypes && !d.bad {
+        acc += d.u();
+        type_offsets.push(acc);
         i += 1;
     }
-    if td.d.bad {
+    let types_blob_len = d.u() as usize;
+    let types_base = d.at;
+    if types_base + types_blob_len > d.b.len() {
         return false;
     }
+    d.at = types_base + types_blob_len;
+
+    let nfg = d.u() as usize;
+    let mut fn_gens_idx: Vec<(u32, u32, u32)> = Vec::with_capacity(nfg);
+    let mut prev_idx: u32 = 0;
+    let mut prev_off: u32 = 0;
+    let mut fg_sorted = true;
+    let mut prev_id: u32 = 0;
+    i = 0;
+    while i < nfg && !d.bad {
+        let def_idx = prev_idx + d.u();
+        let off = prev_off + d.u();
+        prev_idx = def_idx;
+        prev_off = off;
+        if (def_idx as usize) >= local_defs.len() {
+            d.bad = true;
+            break;
+        }
+        let id = local_defs[def_idx as usize].id;
+        if i > 0 && id < prev_id {
+            fg_sorted = false;
+        }
+        prev_id = id;
+        fn_gens_idx.push((id, def_idx, off));
+        i += 1;
+    }
+    if !fg_sorted {
+        fn_gens_idx.sort_by_key(|p| p.0);
+    }
+    let fn_gens_blob_len = d.u() as usize;
+    let fn_gens_base = d.at;
+    if fn_gens_base + fn_gens_blob_len > d.b.len() {
+        return false;
+    }
+    d.at = fn_gens_base + fn_gens_blob_len;
+
+    let nfn = d.u() as usize;
+    let mut fns_idx: Vec<(u32, u32, u32)> = Vec::with_capacity(nfn);
+    prev_idx = 0;
+    prev_off = 0;
+    let mut fn_sorted = true;
+    prev_id = 0;
+    i = 0;
+    while i < nfn && !d.bad {
+        let def_idx = prev_idx + d.u();
+        let off = prev_off + d.u();
+        prev_idx = def_idx;
+        prev_off = off;
+        if (def_idx as usize) >= local_defs.len() {
+            d.bad = true;
+            break;
+        }
+        let id = local_defs[def_idx as usize].id;
+        if i > 0 && id < prev_id {
+            fn_sorted = false;
+        }
+        prev_id = id;
+        fns_idx.push((id, def_idx, off));
+        i += 1;
+    }
+    if !fn_sorted {
+        fns_idx.sort_by_key(|p| p.0);
+    }
+    let fns_blob_len = d.u() as usize;
+    let fns_base = d.at;
+    if fns_base + fns_blob_len > d.b.len() {
+        return false;
+    }
+    d.at = fns_base + fns_blob_len;
+    if d.bad {
+        return false;
+    }
+
+    let mut types_cache: Vec<Option<Ref<Type>>> = Vec::with_capacity(ntypes);
+    i = 0;
+    while i < ntypes {
+        types_cache.push(None);
+        i += 1;
+    }
+
+    let mut td = LazyTypes {
+        d,
+        ctx: col.ctx(),
+        local_defs,
+        local_mods,
+        dep_defs,
+        dep_mods,
+        synth_defs,
+        types_base,
+        type_offsets,
+        types_cache,
+        fn_gens_base,
+        fn_gens_idx,
+        fns_base,
+        fns_idx,
+        decoded_gens: HashMap::new(),
+        decoded_fns: HashMap::new(),
+        lock: alloc(Mutex::new(())),
+    };
     let mut info = col.info;
 
-    // 1. Generics (2-pass to wire parent pointers).
+    // 1. Eager Generics (2-pass to wire parent pointers).
     let ng = td.d.u() as usize;
     col.gens.reserve(ng);
-    col.param_owner.reserve(ng);
     let mut gen_parents: Vec<(Mut<Generics>, u32)> = Vec::with_capacity(ng);
     i = 0;
     while i < ng && !td.d.bad {
         let def_idx = td.d.u() as usize;
-        let parent_local = td.d.u();
-        let self_trait = td.def_ref();
-        let nl = td.d.u() as usize;
-        let mut lifetimes: Vec<Mut<Def>> = Vec::with_capacity(nl);
-        let mut k = 0;
-        while k < nl && !td.d.bad {
-            if let Some(ld) = td.def_ref() {
-                lifetimes.push(ld);
-            }
-            k += 1;
-        }
-        let np = td.d.u() as usize;
-        let mut params: Vec<Mut<TypeParam>> = Vec::with_capacity(np);
-        k = 0;
-        while k < np && !td.d.bad {
-            let pdef = match td.def_ref() {
-                Some(pd) => pd,
-                None => {
-                    td.d.bad = true;
-                    break;
-                }
-            };
-            let pty = td.ty(err);
-            let pdef_ty = td.opt_ty();
-            params.push(alloc_mut(TypeParam {
-                def: pdef,
-                ty: pty,
-                default: pdef_ty,
-            }));
-            k += 1;
-        }
-        let npr = td.d.u() as usize;
-        let mut preds: Vec<Ref<Pred>> = Vec::with_capacity(npr);
-        k = 0;
-        while k < npr && !td.d.bad {
-            let tr = td.trait_ref(err);
-            let rtr = td.opt_trait_ref(err);
-            preds.push(alloc(Pred {
-                trait_ref: tr,
-                rtrait_ref: rtr,
-            }));
-            k += 1;
-        }
-        let no = td.d.u() as usize;
-        let mut outlives: Vec<Ref<Outlives>> = Vec::with_capacity(no);
-        k = 0;
-        while k < no && !td.d.bad {
-            let ty = td.ty(err);
-            let bound = td.ty(err);
-            outlives.push(alloc(Outlives { ty, bound }));
-            k += 1;
-        }
-        if def_idx >= local_defs.len() {
+        let (parent_local, g) = td.decode_gen_payload();
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        let def = local_defs[def_idx];
-        let g = alloc_mut(Generics {
-            parent: None,
-            params,
-            preds,
-            self_trait,
-            lifetimes,
-            outlives,
-        });
+        let def = td.local_defs[def_idx];
         col.gens.insert(def.id, g);
-        for p in g.params.iter() {
-            col.param_owner.insert(p.def.id, g);
-        }
         if parent_local > 0 {
             gen_parents.push((g, parent_local - 1));
         }
         i += 1;
     }
     for (mut g, pi) in gen_parents.into_iter() {
-        if (pi as usize) < local_defs.len() {
-            let pd = local_defs[pi as usize];
+        if (pi as usize) < td.local_defs.len() {
+            let pd = td.local_defs[pi as usize];
             if let Some(pg) = col.gens.get(&pd.id) {
                 g.parent = Some(*pg);
             }
@@ -1438,7 +1811,7 @@ pub fn hydrate(
         let mut fields: Vec<Mut<Field>> = Vec::with_capacity(nf);
         let mut k = 0;
         while k < nf && !td.d.bad {
-            fields.push(td.field(err));
+            fields.push(td.field());
             k += 1;
         }
         let nv = td.d.u() as usize;
@@ -1458,7 +1831,7 @@ pub fn hydrate(
             let mut vfields: Vec<Mut<Field>> = Vec::with_capacity(nvf);
             let mut j = 0;
             while j < nvf && !td.d.bad {
-                vfields.push(td.field(err));
+                vfields.push(td.field());
                 j += 1;
             }
             variants.push(alloc_mut(VariantInfo {
@@ -1469,11 +1842,11 @@ pub fn hydrate(
             }));
             k += 1;
         }
-        if def_idx >= local_defs.len() {
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        let def = local_defs[def_idx];
+        let def = td.local_defs[def_idx];
         if (flags & 4) != 0 {
             crate::layout::set_dst_newtype(def.id);
         }
@@ -1510,14 +1883,14 @@ pub fn hydrate(
         let mut supers: Vec<Ref<TraitRef>> = Vec::with_capacity(ns);
         let mut k = 0;
         while k < ns && !td.d.bad {
-            supers.push(td.trait_ref(err));
+            supers.push(td.trait_ref());
             k += 1;
         }
         let nrs = td.d.u() as usize;
         let mut rsupers: Vec<Ref<TraitRef>> = Vec::with_capacity(nrs);
         k = 0;
         while k < nrs && !td.d.bad {
-            rsupers.push(td.trait_ref(err));
+            rsupers.push(td.trait_ref());
             k += 1;
         }
         let no = td.d.u() as usize;
@@ -1531,11 +1904,11 @@ pub fn hydrate(
             }
             k += 1;
         }
-        if def_idx >= local_defs.len() {
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        let def = local_defs[def_idx];
+        let def = td.local_defs[def_idx];
         let generics = col.gens[&def.id];
         info.traits.insert(
             def.id,
@@ -1559,9 +1932,9 @@ pub fn hydrate(
     i = 0;
     while i < nim && !td.d.bad {
         let def_idx = td.d.u() as usize;
-        let trait_ref = td.opt_trait_ref(err);
-        let self_ty = td.ty(err);
-        let rtrait_ref = td.opt_trait_ref(err);
+        let trait_ref = td.opt_trait_ref();
+        let self_ty = td.ty();
+        let rtrait_ref = td.opt_trait_ref();
         let rself_ty = td.opt_ty();
         let negative = td.d.b();
         let ni = td.d.u() as usize;
@@ -1573,11 +1946,11 @@ pub fn hydrate(
             }
             k += 1;
         }
-        if def_idx >= local_defs.len() {
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        let def = local_defs[def_idx];
+        let def = td.local_defs[def_idx];
         let generics = col.gens[&def.id];
         let ii = alloc_mut(ImplInfo {
             def,
@@ -1605,75 +1978,7 @@ pub fn hydrate(
         i += 1;
     }
 
-    // 5. Functions.
-    let nfn = td.d.u() as usize;
-    info.fns.reserve(nfn);
-    i = 0;
-    while i < nfn && !td.d.bad {
-        let def_idx = td.d.u() as usize;
-        let self_ty = td.opt_ty();
-        let np = td.d.u() as usize;
-        let mut params: Vec<Ref<Type>> = Vec::with_capacity(np);
-        let mut k = 0;
-        while k < np && !td.d.bad {
-            params.push(td.ty(err));
-            k += 1;
-        }
-        let ret = td.ty(err);
-        let abi = td.d.s();
-        let flags = td.d.k();
-        let no = td.d.u() as usize;
-        let mut opaques: Vec<Ref<Type>> = Vec::with_capacity(no);
-        k = 0;
-        while k < no && !td.d.bad {
-            opaques.push(td.ty(err));
-            k += 1;
-        }
-        let rsig = if td.d.b() {
-            let rst = td.opt_ty();
-            let nrp = td.d.u() as usize;
-            let mut rparams: Vec<Ref<Type>> = Vec::with_capacity(nrp);
-            k = 0;
-            while k < nrp && !td.d.bad {
-                rparams.push(td.ty(err));
-                k += 1;
-            }
-            let rret = td.ty(err);
-            Some(alloc(RegionSig {
-                self_ty: rst,
-                params: rparams,
-                ret: rret,
-            }))
-        } else {
-            None
-        };
-        if def_idx >= local_defs.len() {
-            td.d.bad = true;
-            break;
-        }
-        let def = local_defs[def_idx];
-        let generics = col.gens[&def.id];
-        info.fns.insert(
-            def.id,
-            alloc_mut(FnSig {
-                def,
-                generics,
-                self_ty,
-                params,
-                ret,
-                abi,
-                is_const: (flags & 1) != 0,
-                is_unsafe: (flags & 2) != 0,
-                has_body: (flags & 4) != 0,
-                opaques,
-                variadic: (flags & 8) != 0,
-                rsig,
-            }),
-        );
-        i += 1;
-    }
-
-    // 6. Associated types.
+    // 5. Associated types.
     let nas = td.d.u() as usize;
     info.assoc.reserve(nas);
     i = 0;
@@ -1683,16 +1988,16 @@ pub fn hydrate(
         let mut bounds: Vec<Ref<TraitRef>> = Vec::with_capacity(nb);
         let mut k = 0;
         while k < nb && !td.d.bad {
-            bounds.push(td.trait_ref(err));
+            bounds.push(td.trait_ref());
             k += 1;
         }
         let value = td.opt_ty();
         let rvalue = td.opt_ty();
-        if def_idx >= local_defs.len() {
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        let def = local_defs[def_idx];
+        let def = td.local_defs[def_idx];
         let generics = col.gens[&def.id];
         info.assoc.insert(
             def.id,
@@ -1707,20 +2012,20 @@ pub fn hydrate(
         i += 1;
     }
 
-    // 7. Constants & statics.
+    // 6. Constants & statics.
     let nc = td.d.u() as usize;
     info.consts.reserve(nc);
     i = 0;
     while i < nc && !td.d.bad {
         let def_idx = td.d.u() as usize;
-        let ty = td.ty(err);
+        let ty = td.ty();
         let is_mut = td.d.b();
         let rty = td.opt_ty();
-        if def_idx >= local_defs.len() {
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        let def = local_defs[def_idx];
+        let def = td.local_defs[def_idx];
         info.consts.insert(
             def.id,
             alloc_mut(ConstInfo {
@@ -1733,19 +2038,19 @@ pub fn hydrate(
         i += 1;
     }
 
-    // 8. Type aliases.
+    // 7. Type aliases.
     let nal = td.d.u() as usize;
     info.aliases.reserve(nal);
     i = 0;
     while i < nal && !td.d.bad {
         let def_idx = td.d.u() as usize;
-        let ty = td.ty(err);
+        let ty = td.ty();
         let rty = td.opt_ty();
-        if def_idx >= local_defs.len() {
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        let def = local_defs[def_idx];
+        let def = td.local_defs[def_idx];
         let generics = col.gens[&def.id];
         info.aliases.insert(
             def.id,
@@ -1759,23 +2064,65 @@ pub fn hydrate(
         i += 1;
     }
 
-    // 9. Evaluated consts.
+    // 8. Evaluated consts.
     let nev = td.d.u() as usize;
     col.consts.reserve(nev);
     i = 0;
     while i < nev && !td.d.bad {
         let def_idx = td.d.u() as usize;
         let val = td.d.i64();
-        if def_idx >= local_defs.len() {
+        if def_idx >= td.local_defs.len() {
             td.d.bad = true;
             break;
         }
-        col.consts.insert(local_defs[def_idx].id, val);
+        col.consts.insert(td.local_defs[def_idx].id, val);
         i += 1;
     }
 
     if td.d.bad || td.d.at != td.d.b.len() {
         return false;
+    }
+
+    if !pre.lazy {
+        // Eager mode (`navih-check`, LSP): hydrate all function generics and
+        // signatures up front and drop the decoder buffer.
+        let fg_list = std::mem::take(&mut td.fn_gens_idx);
+        col.gens.reserve(fg_list.len());
+        let mut fn_parents: Vec<(Mut<Generics>, u32)> = Vec::new();
+        for (_, def_idx, off) in fg_list.iter() {
+            td.d.at = td.fn_gens_base + *off as usize;
+            let (parent_local, g) = td.decode_gen_payload();
+            if td.d.bad {
+                return false;
+            }
+            let def = td.local_defs[*def_idx as usize];
+            col.gens.insert(def.id, g);
+            if parent_local > 0 {
+                fn_parents.push((g, parent_local - 1));
+            }
+        }
+        for (mut g, pi) in fn_parents.into_iter() {
+            if (pi as usize) < td.local_defs.len() {
+                let pd = td.local_defs[pi as usize];
+                if let Some(pg) = col.gens.get(&pd.id) {
+                    g.parent = Some(*pg);
+                }
+            }
+        }
+        let fn_list = std::mem::take(&mut td.fns_idx);
+        info.fns.reserve(fn_list.len());
+        for (_, def_idx, off) in fn_list.iter() {
+            td.d.at = td.fns_base + *off as usize;
+            let def = td.local_defs[*def_idx as usize];
+            let generics = col.gens[&def.id];
+            let fs = td.decode_fn_payload(def, generics);
+            if td.d.bad {
+                return false;
+            }
+            info.fns.insert(def.id, fs);
+        }
+    } else {
+        col.lazy_types.insert(cr.name.clone(), alloc_mut(td));
     }
     cr.preloaded_types = true;
     true

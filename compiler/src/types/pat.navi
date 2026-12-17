@@ -88,7 +88,7 @@ impl FnCtx {
         match &p.kind {
             PatKind::Wild(_) | PatKind::Rest(_) => return,
             PatKind::Ident { sub, .. } => {
-                if let Some(res) = self.info.res.pat_consts.get(&p.id).map(|r| r.clone()) {
+                if let Some(res) = self.info.res.get_pat_const(p.id) {
                     let (pe, _) = self.peel(exp, mode);
                     let t = self.const_pat_type(p.pos(), &res);
                     if !self.inf.try_unify(t, pe) {
@@ -108,7 +108,7 @@ impl FnCtx {
                     }
                     _ => {}
                 }
-                if let Some(l) = self.info.res.bindings.get(&p.id).map(|l| *l) {
+                if let Some(l) = self.info.res.get_binding(p.id) {
                     match self.body.locals.get(&l.id).map(|t| *t) {
                         Some(old) => {
                             // The same binding in another alternative of an
@@ -196,8 +196,8 @@ impl FnCtx {
                 }
             }
             PatKind::Path(path) => {
-                let res = match self.info.res.paths.get(&path.id) {
-                    Some(r) => r.clone(),
+                let res = match self.info.res.get_path(path.id) {
+                    Some(r) => r,
                     None => resolve::res_err(),
                 };
                 let mut t = self.const_pat_type(p.pos(), &res);
@@ -363,7 +363,7 @@ impl FnCtx {
                     if is_rest(*el) {
                         match &el.kind {
                             PatKind::Ident { .. } => {
-                                if let Some(l) = self.info.res.bindings.get(&el.id).map(|l| *l) {
+                                if let Some(l) = self.info.res.get_binding(el.id) {
                                     let t = self.ctx().slice(elem);
                                     let rt = self.ctx().reference(mode == BY_REF_MUT, t);
                                     self.set_local(l, rt);
@@ -482,8 +482,8 @@ impl FnCtx {
         p: Ref<Pat>,
         path: Ref<Path>,
     ) -> (Option<Ref<Type>>, Vec<Mut<Field>>) {
-        let res = match self.info.res.paths.get(&path.id) {
-            Some(r) => r.clone(),
+        let res = match self.info.res.get_path(path.id) {
+            Some(r) => r,
             None => resolve::res_err(),
         };
         let mut adt: Option<Ref<Type>> = None;

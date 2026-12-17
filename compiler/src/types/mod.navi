@@ -386,6 +386,7 @@ pub struct Ctx {
     infer_count: AtomicU32,
     // How many parallel phases are under way (see shared).
     threads: u32,
+    pub res: Option<Mut<crate::resolve::Info>>,
     pub bool_: Ref<Type>,
     pub char_: Ref<Type>,
     pub str_: Ref<Type>,
@@ -618,6 +619,7 @@ pub fn new_ctx() -> Mut<Ctx> {
         shards,
         infer_count: AtomicU32::new(0),
         threads: 0,
+        res: None,
         bool_: x,
         char_: x,
         str_: x,
@@ -715,10 +717,19 @@ impl Ctx {
     /// leave_threads (phases may nest).
     pub fn enter_threads(&mut self) {
         self.threads += 1;
+        if let Some(mut r) = self.res {
+            r.shared = true;
+        }
     }
 
     pub fn leave_threads(&mut self) {
         self.threads -= 1;
+        if self.threads == 0 {
+            if let Some(mut r) = self.res {
+                r.shared = false;
+                r.drain_lazy_overlay();
+            }
+        }
     }
 
     fn intern(&mut self, t: Type) -> Ref<Type> {

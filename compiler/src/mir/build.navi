@@ -331,12 +331,8 @@ pub fn allocator_fn(info: Mut<Info>, name: &str) -> Option<Mut<Def>> {
     }
     let want = `__navi_${name}`.to_string();
     for d in info.res.defs.iter() {
-        if d.kind == resolve::DEF_FN && d.name == want {
-            if let resolve::Node::Item(crate::syntax::ast::Item::Fn(fd)) = d.node {
-                if crate::types::collect::has_attr(&fd.base.attrs, "allocator_entry") {
-                    return Some(*d);
-                }
-            }
+        if d.kind == resolve::DEF_FN && d.name == want && d.is_allocator_entry() {
+            return Some(*d);
         }
     }
     None
@@ -372,22 +368,12 @@ const LANG_FNS: [&str; 5] = [
 // Whether an external function's body came with its export data (not left
 // out).
 fn body_kept(d: Mut<Def>) -> bool {
-    match d.node {
-        Node::Item(Item::Fn(n)) => n.body.is_some() && !n.elided,
-        _ => false,
-    }
+    d.body_kept_flag()
 }
 
 /// Whether d has a body to type-check and lower.
 pub fn has_body(d: Mut<Def>) -> bool {
-    match d.node {
-        Node::Item(Item::Fn(n)) => {
-            n.body.is_some() && (d.kind == resolve::DEF_FN || d.kind == resolve::DEF_ASSOC_FN)
-        }
-        Node::Item(Item::Const(n)) => n.value.is_some(),
-        Node::Item(Item::Static(n)) => n.value.is_some(),
-        _ => false,
-    }
+    d.has_body_flag()
 }
 
 /// Whether d is a std helper that builtin and derived impls call: most
@@ -494,6 +480,12 @@ impl Program {
                 }
             }
             work = Vec::new();
+            for d in level.iter() {
+                resolve::ensure_loaded(self.info.res, *d);
+                if let Some(p) = d.parent {
+                    resolve::ensure_loaded(self.info.res, p);
+                }
+            }
             if par {
                 self.info.check_lazily(&level);
             }
@@ -574,10 +566,8 @@ impl Program {
                 return false;
             }
         }
-        if let Node::Item(Item::Fn(fd)) = d.node {
-            if crate::types::collect::has_attr(&fd.base.attrs, "intrinsic") {
-                return false;
-            }
+        if d.is_intrinsic() {
+            return false;
         }
         // (Returning impl Trait, an async fn: built here too, from the body
         // its export data has, so that the closures and async blocks in its
@@ -712,13 +702,9 @@ impl Program {
         }
         // An intrinsic the backend does not expand calls its native
         // implementation.
-        if let Node::Item(Item::Fn(fd)) = d.node {
-            if crate::types::collect::has_attr(&fd.base.attrs, "intrinsic")
-                && !crate::codegen::is_inline(d.name.as_str())
-            {
-                if let Some(nd) = self.native_fn(d.name.as_str()) {
-                    work.push(nd);
-                }
+        if d.is_intrinsic() && !crate::codegen::is_inline(d.name.as_str()) {
+            if let Some(nd) = self.native_fn(d.name.as_str()) {
+                work.push(nd);
             }
         }
     }
@@ -1091,6 +1077,10 @@ impl Builder {
 
     fn build(&mut self) -> Mut<Func> {
         let def = self.body.owner;
+        resolve::ensure_loaded(self.info.res, def);
+        if let Some(p) = def.parent {
+            resolve::ensure_loaded(self.info.res, p);
+        }
         let unit = self.ctx().unit;
         self.new_local(unit, ""); // return place
         self.cur = self.new_block() as i64;
@@ -1098,12 +1088,11 @@ impl Builder {
         self.push_scope(true);
         match def.node {
             Node::Item(Item::Fn(n)) => {
-                let sig = self.info.fns[&def.id];
+                let sig = self.info.fn_sig_of(def);
                 let rt = self.ret_type(sig);
                 self.fn_.locals[0].m().ty = rt;
                 let mut self_arg: Option<(Mut<RLocal>, usize)> = None;
-                if let Some(l) = self.info.res.self_locals.get(&n.base.id) {
-                    let l = *l;
+                if let Some(l) = self.info.res.get_self_local(n.base.id) {
                     if let Some(st) = sig.self_ty {
                         self.fn_.nargs += 1;
                         self_arg = Some((l, self.new_local(st, "self")));

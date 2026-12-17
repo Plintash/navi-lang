@@ -434,7 +434,7 @@ impl FnCtx {
 
     fn loop_for(&mut self, x: Ref<Expr>, label: Option<Ref<ast::Name>>) -> Option<Mut<LoopCtx>> {
         if label.is_some() {
-            let node = match self.info.res.labels.get(&x.id) {
+            let node = match self.info.res.get_label(x.id) {
                 Some(n) => n.id(),
                 None => 0,
             };
@@ -1242,7 +1242,7 @@ impl FnCtx {
     // Whether fun names a C variadic function (extra arguments allowed).
     fn c_variadic(&mut self, fun: Ref<Expr>) -> bool {
         if let ExprKind::Path(p) = &fun.kind {
-            if let Some(r) = self.info.res.paths.get(&p.id) {
+            if let Some(r) = self.info.res.get_path(p.id) {
                 if r.kind == resolve::RES_DEF && r.rest.len() == 0 {
                     let d = r.def.unwrap();
                     if d.kind == resolve::DEF_EXTERN_FN {
@@ -1489,8 +1489,8 @@ impl FnCtx {
         base: Option<Ref<Expr>>,
         hint: Option<Ref<Type>>,
     ) -> Ref<Type> {
-        let res = match self.info.res.paths.get(&path.id) {
-            Some(r) => r.clone(),
+        let res = match self.info.res.get_path(path.id) {
+            Some(r) => r,
             None => resolve::res_err(),
         };
         let mut adt: Option<Ref<Type>> = None;
@@ -2197,12 +2197,12 @@ impl FnCtx {
             }
             true
         });
-        let paths = &self.info.res.paths;
+        let res = self.info.res;
         let mut locals: Vec<u32> = Vec::new();
         crate::syntax::walk::inspect_expr(body, |v: crate::syntax::walk::Visit| -> bool {
             if let crate::syntax::walk::Visit::Expr(x) = v {
                 if let ExprKind::Path(p) = &x.kind {
-                    if let Some(r) = paths.get(&p.id) {
+                    if let Some(r) = res.get_path(p.id) {
                         if r.kind == resolve::RES_LOCAL
                             && !inside.contains_key(&r.local.unwrap().fn_node.id())
                         {
@@ -2524,7 +2524,7 @@ impl FnCtx {
     // Whether x is a captured variable, or a field of one.
     fn captured_place(&self, x: Ref<Expr>, inside: &HashMap<u32, bool>) -> bool {
         match &x.kind {
-            ExprKind::Path(p) => match self.info.res.paths.get(&p.id) {
+            ExprKind::Path(p) => match self.info.res.get_path(p.id) {
                 Some(r) if r.kind == resolve::RES_LOCAL => {
                     !inside.contains_key(&r.local.unwrap().fn_node.id())
                 }
@@ -2625,12 +2625,12 @@ impl FnCtx {
             }
             true
         });
-        let paths = &self.info.res.paths;
+        let res = self.info.res;
         let mut found = false;
         crate::syntax::walk::inspect_expr(body, |v: crate::syntax::walk::Visit| -> bool {
             if let crate::syntax::walk::Visit::Expr(x) = v {
                 if let ExprKind::Path(p) = &x.kind {
-                    if let Some(r) = paths.get(&p.id) {
+                    if let Some(r) = res.get_path(p.id) {
                         if r.kind == resolve::RES_LOCAL
                             && !inside.contains_key(&r.local.unwrap().fn_node.id())
                         {
@@ -2664,7 +2664,7 @@ impl FnCtx {
             ExprKind::Path(p) => *p,
             _ => return,
         };
-        let l = match self.info.res.paths.get(&p.id) {
+        let l = match self.info.res.get_path(p.id) {
             Some(r) if r.kind == resolve::RES_LOCAL => r.local.unwrap(),
             _ => return,
         };
@@ -2838,10 +2838,7 @@ impl FnCtx {
     pub fn check_block(&mut self, x: Ref<Expr>, hint: Option<Ref<Type>>) -> Ref<Type> {
         // A block that imports traits (use inside a function) adds them to
         // the ones whose methods can be called, within it.
-        let bm = match self.info.res.block_modules.get(&x.id) {
-            Some(m) => Some(*m),
-            None => None,
-        };
+        let bm = self.info.res.get_block_module(x.id);
         match bm {
             Some(m) => {
                 let old = self.traits.clone();
@@ -2947,7 +2944,7 @@ impl FnCtx {
         // A unit struct or variant, or a constant, is a value: borrowing it
         // borrows a temporary (OsRng.fill_bytes(..), &mut CONST).
         if let ExprKind::Path(p) = &x.kind {
-            if let Some(r) = self.info.res.paths.get(&p.id) {
+            if let Some(r) = self.info.res.get_path(p.id) {
                 if r.kind == resolve::RES_DEF || r.kind == resolve::RES_SELF_TY {
                     let k = match r.def {
                         Some(d) => d.kind,
@@ -3006,7 +3003,7 @@ impl FnCtx {
                 }
                 self.local_part(*inner)
             }
-            ExprKind::Path(p) => match self.info.res.paths.get(&p.id) {
+            ExprKind::Path(p) => match self.info.res.get_path(p.id) {
                 Some(r) => r.kind == resolve::RES_LOCAL,
                 None => false,
             },
@@ -3019,8 +3016,8 @@ impl FnCtx {
         match &x.kind {
             ExprKind::Paren { x: inner, .. } => return self.is_mut_place(*inner),
             ExprKind::Path(p) => {
-                let res = match self.info.res.paths.get(&p.id) {
-                    Some(r) => r.clone(),
+                let res = match self.info.res.get_path(p.id) {
+                    Some(r) => r,
                     None => resolve::res_err(),
                 };
                 match res.kind {

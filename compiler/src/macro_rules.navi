@@ -1280,7 +1280,7 @@ fn lookup_macro(
         while let Some(cur) = x {
             let (b, st) = r.lookup_in(cur, name, resolve::MACRO_NS, m);
             if st == resolve::imports::FOUND {
-                return check_macro_def(b.unwrap().res.def, name);
+                return check_macro_def(r.info, b.unwrap().res.def, name);
             }
             if st == resolve::imports::PRIVATE {
                 return LookupResult::Error(`macro ${name} is private`.to_string());
@@ -1299,7 +1299,7 @@ fn lookup_macro(
         if let Some(pm) = m.krate.prelude {
             let (b, st) = r.lookup_in(pm, name, resolve::MACRO_NS, m);
             if st == resolve::imports::FOUND {
-                return check_macro_def(b.unwrap().res.def, name);
+                return check_macro_def(r.info, b.unwrap().res.def, name);
             }
         }
         return LookupResult::NotFound;
@@ -1318,7 +1318,7 @@ fn lookup_macro(
     };
     let (b, st) = r.lookup_in(src, last, resolve::MACRO_NS, m);
     match st {
-        resolve::imports::FOUND => check_macro_def(b.unwrap().res.def, last),
+        resolve::imports::FOUND => check_macro_def(r.info, b.unwrap().res.def, last),
         resolve::imports::PRIVATE => {
             LookupResult::Error(`macro ${last} is private in ${src.path()}`.to_string())
         }
@@ -1329,10 +1329,11 @@ fn lookup_macro(
     }
 }
 
-fn check_macro_def(def: Option<Mut<Def>>, name: &str) -> LookupResult {
+fn check_macro_def(info: Mut<resolve::Info>, def: Option<Mut<Def>>, name: &str) -> LookupResult {
     match def {
         Some(d) => {
             if d.kind == resolve::DEF_MACRO {
+                resolve::ensure_loaded(info, d);
                 if let Node::Item(Item::MacroDef(md)) = d.node {
                     return LookupResult::Found(md, d.krate.name.clone());
                 }
@@ -2576,6 +2577,7 @@ impl<'a> BodyExpander<'a> {
                     if b.vis.accessible_from(m) {
                         if let Some(d) = b.res.def {
                             if d.kind == resolve::DEF_MACRO {
+                                resolve::ensure_loaded(self.r.info, d);
                                 if let Node::Item(Item::MacroDef(md)) = d.node {
                                     self.locals[idx]
                                         .insert(name.clone(), (md, d.krate.name.clone()));
@@ -2588,6 +2590,7 @@ impl<'a> BodyExpander<'a> {
                     if bs.len() == 1 && bs[0].vis.accessible_from(m) {
                         if let Some(d) = bs[0].res.def {
                             if d.kind == resolve::DEF_MACRO {
+                                resolve::ensure_loaded(self.r.info, d);
                                 if let Node::Item(Item::MacroDef(md)) = d.node {
                                     self.locals[idx]
                                         .insert(name.clone(), (md, d.krate.name.clone()));
